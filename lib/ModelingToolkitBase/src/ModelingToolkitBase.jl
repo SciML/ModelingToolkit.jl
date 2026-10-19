@@ -539,6 +539,7 @@ const set_scalar_metadata = setmetadata
 @public HomotopyCtx, homotopy_enabled, strip_homotopy
 @public MTKVerbosityCtx
 @public expand_record_equations
+@public get_ir_for_equations
 
 for prop in [SYS_PROPS; [:continuous_events, :discrete_events]]
     getter = Symbol(:get_, prop)
