@@ -2769,4 +2769,73 @@ end
         consistent = ODEProblem(osys, [xo => [1.0, 2.0]], (0.0, 1.0); skip...)
         @test is_skipped(consistent)
     end
+
+    @testset "Symbolic values in `remake` are rejected" begin
+        @variables xs(t)
+        @parameters ks = 1.0
+        @named ssys = System([D(xs) ~ -ks * xs], t)
+        ssys = mtkcompile(ssys)
+        sprob = ODEProblem(ssys, [xs => 1.0], (0.0, 1.0); skip...)
+        @test is_skipped(sprob)
+        @test_throws "skip_trivial_initialization" remake(sprob; u0 = [xs => ks])
+        @test_throws "skip_trivial_initialization" remake(sprob; u0 = [xs => 2ks])
+        @test remake(sprob; u0 = [xs => 2]).u0 == [2.0]
+    end
+
+    @testset "Unknowns fixed by initialization equations are checked at solve" begin
+        @variables xf(t)
+        @named fsys = System([D(xf) ~ -xf], t; initialization_eqs = [xf ~ 1.0])
+        fsys = mtkcompile(fsys)
+        fprob = ODEProblem(fsys, [], (0.0, 1.0); skip...)
+        fref = ODEProblem(fsys, [], (0.0, 1.0))
+        @test is_skipped(fprob)
+        @test SciMLBase.successful_retcode(solve(fprob, Tsit5()))
+        fprob.u0[1] = 3.0
+        fref.u0[1] = 3.0
+        @test solve(fref, Tsit5()).u[1] == [1.0]
+        @test_throws "skip_trivial_initialization" solve(fprob, Tsit5())
+    end
+
+    @testset "Options which change the initialization" begin
+        @variables xp(t)
+        @named psys = System([D(xp) ~ -xp], t; initialization_eqs = [xp ~ 1.0])
+        psys = mtkcompile(psys)
+        # An unknown given both by the operating point and an initialization equation
+        @test !is_skipped(ODEProblem(psys, [xp => 1.0], (0.0, 1.0); skip...))
+        # `algebraic_only` disables the initialization equations
+        @test_throws Exception ODEProblem(
+            psys, [], (0.0, 1.0); algebraic_only = true, fully_determined = true
+        )
+        @test_throws Exception ODEProblem(
+            psys, [], (0.0, 1.0); algebraic_only = true, fully_determined = true, skip...
+        )
+        # Options which change how initialization is validated or built take the normal path
+        for kw in (
+                (; algebraic_only = true), (; fully_determined = false),
+                (; fully_determined = true), (; check_initialization_units = true),
+                (; use_scc = false), (; initsys_mtkcompile_kwargs = (; simplify = true)),
+            )
+            skipped = try
+                is_skipped(ODEProblem(psys, [], (0.0, 1.0); skip..., kw...))
+            catch
+                false
+            end
+            @test !skipped
+        end
+        # Options which only change how `u0` and `p` are built agree with the default
+        for kw in (
+                (; warn_initialize_determined = false), (; tofloat = false),
+                (; time_dependent_init = true),
+                (; guesses = [xp => 5.0]),
+            )
+            prob = ODEProblem(psys, [], (0.0, 1.0); skip..., kw...)
+            ref = ODEProblem(psys, [], (0.0, 1.0); kw...)
+            @test prob.u0 == ref.u0
+            @test typeof(prob.u0) == typeof(ref.u0)
+            @test solve(prob, Tsit5()).u[end] ≈ solve(ref, Tsit5()).u[end]
+        end
+        fprob = ODEProblem{true, SciMLBase.FullSpecialize}(psys, [], (0.0, 1.0); skip...)
+        @test is_skipped(fprob)
+        @test SciMLBase.successful_retcode(solve(fprob, Tsit5()))
+    end
 end

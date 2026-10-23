@@ -2196,6 +2196,14 @@ function trivial_initialization_values(
     )
     is_time_dependent(sys) && opts.time_dependent_init || return nothing
     (opts.implicit_dae || opts.is_steadystateprob || opts.is_initializeprob) && return nothing
+    # Options which change which initialization equations apply or how the initialization
+    # is validated. `guesses` and the options which only affect how `u0` and `p` are
+    # constructed do not matter when no variable is solved for.
+    (
+        opts.algebraic_only || opts.fully_determined !== nothing ||
+            opts.check_initialization_units || !opts.use_scc ||
+            !isempty(opts.initsys_mtkcompile_kwargs)
+    ) && return nothing
     is_dde(sys) && return nothing
     isempty(continuous_events(sys)) && isempty(discrete_events(sys)) || return nothing
     isempty(get_inputs(sys)) && isempty(get_all_discretes_fast(sys)) || return nothing
@@ -2232,7 +2240,8 @@ function trivial_initialization_values(
         icv = get(ic_values, x, COMMON_NOTHING)
         if v === COMMON_NOTHING
             icv === COMMON_NOTHING && return nothing
-        elseif !SU.isconst(v) || (icv !== COMMON_NOTHING && !isequal(v, icv))
+        elseif !SU.isconst(v) || icv !== COMMON_NOTHING
+            # An unknown given both ways would make the initialization system overdetermined.
             return nothing
         end
     end
@@ -2307,7 +2316,39 @@ struct TrivialInitializationCheck{G}
     Indices in `u0` of the unknowns whose `Initial` parameters are checked.
     """
     idxs::Vector{Int}
+    """
+    Indices in `u0` of the unknowns fixed by initialization equations.
+    """
+    ic_idxs::Vector{Int}
+    """
+    The values of the unknowns at `ic_idxs`.
+    """
+    ic_vals::Vector{Any}
 end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Whether the value `a` of an unknown, possibly converted to a different number type, is the
+value `b`.
+"""
+function same_value(a, b)
+    isequal(a, b) && return true
+    return try
+        isequal(a, convert(typeof(a), b))
+    catch
+        false
+    end
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Whether `v` is a concrete real number or array of real numbers, with no symbolic parts.
+"""
+is_concrete_value(v::Real) = symbolic_type(v) == NotSymbolic()
+is_concrete_value(v::AbstractArray) = all(is_concrete_value, v)
+is_concrete_value(v) = false
 
 const SKIP_TRIVIAL_INITIALIZATION_NOTE = "The problem was built with \
     `skip_trivial_initialization = true`, which skips the initialization problem. To get \
@@ -2316,6 +2357,17 @@ const SKIP_TRIVIAL_INITIALIZATION_NOTE = "The problem was built with \
 
 function (check::TrivialInitializationCheck)(initprob, valp)
     u = state_values(valp)
+    for (i, v) in zip(check.ic_idxs, check.ic_vals)
+        same_value(u[i], v) && continue
+        throw(
+            ArgumentError(
+                "$SKIP_TRIVIAL_INITIALIZATION_NOTE. The initial value of the unknown at \
+                index $i of `u0` is $(u[i]) but it is fixed to $v by an initialization \
+                equation. With the initialization problem, the unknown would be reset to \
+                $v."
+            )
+        )
+    end
     initials = check.initial_getter(parameter_values(valp))
     for (j, i) in enumerate(check.idxs)
         isequal(initials[j], u[i]) && continue
@@ -2363,7 +2415,7 @@ function check_trivial_initialization_remake(sys, meta, u0, newu0)
     dvs = flat_unknowns(sys)
     if !(eltype(u0) <: Pair)
         for (i, v) in zip(meta.ic_idxs, meta.ic_vals)
-            isequal(newu0[i], v) && continue
+            same_value(newu0[i], v) && continue
             throw(
                 ArgumentError(
                     "$SKIP_TRIVIAL_INITIALIZATION_NOTE. `remake` changed the initial value \
@@ -2381,12 +2433,12 @@ function check_trivial_initialization_remake(sys, meta, u0, newu0)
                 SU.is_array_shape(SU.shape(k)) ? [k[i] for i in SU.stable_eachindex(k)] : [k]
             ) : SymbolicT[]
         ok = !isempty(elems) && all(e -> e in dvset && !(e in fixed), elems) &&
-            (v isa Number || v isa AbstractArray{<:Number})
+            is_concrete_value(v)
         ok && continue
         throw(
             ArgumentError(
                 "$SKIP_TRIVIAL_INITIALIZATION_NOTE. `remake` was given the initial value \
-                `$k => $v`, which is not a number for an unknown which is not fixed by an \
+                `$k => $v`, which is not a concrete number for an unknown which is not fixed by an \
                 initialization equation. Other initial values (symbolic, `nothing`, \
                 `missing`, observed variables, or unknowns fixed by initialization \
                 equations) require the initialization problem."
@@ -2848,7 +2900,9 @@ function __process_SciMLProblem(
         ic_vals = Any[unwrap_const(ic_values[dvs_all[i]]) for i in ic_idxs]
         checked, initial_syms = apply_trivial_initialization!(sys, op, ic_values)
         metadata = TrivialInitializationMetadata(SetInitialUnknowns(sys), ic_idxs, ic_vals)
-        check = TrivialInitializationCheck(SymbolicIndexingInterface.getp(sys, initial_syms), checked)
+        check = TrivialInitializationCheck(
+            SymbolicIndexingInterface.getp(sys, initial_syms), checked, ic_idxs, ic_vals
+        )
         kwargs = merge(kwargs, (; initialization_data = trivial_initialization_data(metadata, check)))
     elseif build_initializeprob
         problem_specialize = SciMLBase.specialization(constructor)
