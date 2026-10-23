@@ -482,7 +482,7 @@ end
     @parameters p
     @named sys = System(D(x) ~ x * p, t)
     sys = complete(sys)
-    prob = ODEProblem(sys, SA[x => 1.0, p => 1.0], (0.0, 1.0); initialization_eqs = [x^3 + x ~ 2])
+    prob = ODEProblem(sys, SA[x => 1.0, p => 1.0], (0.0, 1.0))
     @test isbits(prob.p)
     @test isbits(prob.f.initialization_data.initializeprob.p)
 end

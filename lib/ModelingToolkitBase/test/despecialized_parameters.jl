@@ -12,7 +12,7 @@ using Test
     @variables x(t) = 1.0 z(t)
     sys = mtkcompile(
         System(
-            [D(x) ~ -a * x], t; initialization_eqs = [x^3 + x ~ 2],
+            [D(x) ~ -a * x], t;
             observed = [z ~ a * x], name = :despecialized_parameters
         )
     )

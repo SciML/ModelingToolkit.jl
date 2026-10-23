@@ -2115,6 +2115,7 @@ struct SciMLProblemOptions{expression}
     is_steadystateprob::Bool
     return_operating_point::Bool
     init_compiler_options::CompilerOptions
+    skip_trivial_initialization::Bool
 end
 
 function SciMLProblemOptions(
@@ -2138,6 +2139,7 @@ function SciMLProblemOptions(
         allow_incomplete::Bool = false, is_initializeprob::Bool = false,
         is_steadystateprob::Bool = false, return_operating_point::Bool = false,
         init_compiler_options::CompilerOptions = CompilerOptions(),
+        skip_trivial_initialization::Bool = false,
     ) where {E}
     if !(guesses isa SymmapT)
         guesses = anydict(guesses)
@@ -2152,6 +2154,7 @@ function SciMLProblemOptions(
         circular_dependency_max_cycles, initsys_mtkcompile_kwargs, substitution_limit,
         use_scc, time_dependent_init, algebraic_only, missing_guess_value, allow_incomplete,
         is_initializeprob, is_steadystateprob, return_operating_point, init_compiler_options,
+        skip_trivial_initialization,
     )
 end
 
@@ -2176,12 +2179,14 @@ end
     $(TYPEDSIGNATURES)
 
 Decide whether the initialization of `sys` at the operating point `op` is provably the
-identity, so that the initialization problem need not be built. This is the case for an ODE
-(every equation a differential equation, no events, delays, inputs or discretes) where every
-unknown has a constant initial value, given either in `op` or by an initialization equation
-`x ~ value`, and nothing else constrains the initialization: no other initialization
-equation, no value in `op` that is symbolic, missing, a derivative or for an observed
-variable, and only constant parameter bindings.
+identity, so that the initialization problem can be skipped when the problem is built with
+`skip_trivial_initialization = true`. This is the case for an ODE (every equation a
+differential equation, no events, delays, inputs or discretes) where every unknown has a
+constant initial value, given either in `op` or by an initialization equation `x ~ value`,
+and nothing else constrains the initialization: no other initialization equation, no
+`Initial` parameter referenced by the system, no value in `op` that is symbolic, missing, a
+derivative or for an observed variable (including elements of array-valued observed
+variables), and only constant parameter bindings.
 
 Returns `nothing` if the initialization problem is required (the check is conservative).
 Otherwise returns the map from unknowns to the values given by initialization equations.
@@ -2201,14 +2206,22 @@ function trivial_initialization_values(
     for (k, v) in op
         v !== COMMON_MISSING && SU.isconst(v) && !isdifferential(k) || return nothing
     end
-    for eq in observed(sys)
-        # The elements of an array-valued observed are covered by their own equations.
-        SU.is_array_shape(SU.shape(eq.lhs)) && continue
-        get_possibly_indexed(op, eq.lhs, COMMON_NOTHING) === COMMON_NOTHING || return nothing
-    end
-    initial_referenced(sys) && return nothing
     dvs = flat_unknowns(sys)
     dvset = Set{SymbolicT}(dvs)
+    for eq in observed(sys)
+        lhs = eq.lhs
+        if SU.is_array_shape(SU.shape(lhs))
+            # Elements of an array-valued observed which are unknowns are checked below.
+            for i in SU.stable_eachindex(lhs)
+                lhs[i] in dvset && continue
+                get_possibly_indexed(op, lhs[i], COMMON_NOTHING) === COMMON_NOTHING ||
+                    return nothing
+            end
+        else
+            get_possibly_indexed(op, lhs, COMMON_NOTHING) === COMMON_NOTHING || return nothing
+        end
+    end
+    initial_referenced(sys) && return nothing
     ic_values = Dict{SymbolicT, SymbolicT}()
     for eq in Iterators.flatten((initialization_equations(sys), opts.initialization_eqs))
         eq.lhs in dvset && SU.isconst(eq.rhs) && !haskey(ic_values, eq.lhs) || return nothing
@@ -2250,25 +2263,73 @@ end
 """
     $(TYPEDEF)
 
-Metadata of the placeholder `initialization_data` of a problem for which the initialization
-problem was skipped by [`trivial_initialization_values`](@ref). `build` constructs the
-`initialization_data` which would have been built otherwise. It is called when a `remake`
-could interact with the constraints that were dropped.
+Metadata of the placeholder `initialization_data` of a problem built with
+`skip_trivial_initialization = true`, whose initialization problem was skipped.
 
 # Fields
 
 $(TYPEDFIELDS)
 """
-struct TrivialInitializationMetadata{B, S}
-    """
-    A function taking no arguments and returning the full `OverrideInitData`.
-    """
-    build::B
+struct TrivialInitializationMetadata{S}
     """
     Sets the `Initial` parameters of unknowns from the values of the unknowns, as in
     [`InitializationMetadata`](@ref).
     """
     set_initial_unknowns!::S
+    """
+    Indices in `u0` of the unknowns fixed by initialization equations.
+    """
+    ic_idxs::Vector{Int}
+    """
+    The values of the unknowns at `ic_idxs`.
+    """
+    ic_vals::Vector{Any}
+end
+
+"""
+    $(TYPEDEF)
+
+The `update_initializeprob!` of the placeholder `initialization_data` of a problem built with
+`skip_trivial_initialization = true`. Throws if an `Initial` parameter of an unknown whose value
+was given by the operating point no longer equals the value of the unknown, since the skipped
+initialization would have used it.
+
+# Fields
+
+$(TYPEDFIELDS)
+"""
+struct TrivialInitializationCheck{G}
+    """
+    Getter of the `Initial` parameters of `unknowns` from a parameter object.
+    """
+    initial_getter::G
+    """
+    Indices in `u0` of the unknowns whose `Initial` parameters are checked.
+    """
+    idxs::Vector{Int}
+end
+
+const SKIP_TRIVIAL_INITIALIZATION_NOTE = "The problem was built with \
+    `skip_trivial_initialization = true`, which skips the initialization problem. To get \
+    the behaviour of the default, rebuild the problem with `skip_trivial_initialization = \
+    false` (the default) and apply the change there"
+
+function (check::TrivialInitializationCheck)(initprob, valp)
+    u = state_values(valp)
+    initials = check.initial_getter(parameter_values(valp))
+    for (j, i) in enumerate(check.idxs)
+        isequal(initials[j], u[i]) && continue
+        throw(
+            ArgumentError(
+                "$SKIP_TRIVIAL_INITIALIZATION_NOTE. An `Initial` parameter was modified: \
+                the `Initial` parameter of the unknown at index $i of `u0` is \
+                $(initials[j]) but the value of the unknown is $(u[i]). With the \
+                initialization problem, the unknown would be reset to the `Initial` \
+                parameter."
+            )
+        )
+    end
+    return initprob
 end
 
 _trivial_initialization_residual(du, u, p) = nothing
@@ -2279,49 +2340,79 @@ _trivial_initialization_residual(du, u, p) = nothing
 The placeholder `initialization_data` for a problem whose initialization is trivial. Its
 initialization problem has no unknowns, so solving it leaves `u0` and `p` unchanged.
 """
-function trivial_initialization_data(build, set_initial_unknowns!)
+function trivial_initialization_data(metadata, check)
     initializeprob = NonlinearProblem{true}(
         NonlinearFunction{true}(_trivial_initialization_residual), nothing, nothing
     )
     return SciMLBase.OverrideInitData(
-        initializeprob, nothing, nothing, nothing;
-        metadata = TrivialInitializationMetadata(build, set_initial_unknowns!), is_update_oop = Val(false)
+        initializeprob, check, nothing, nothing; metadata, is_update_oop = Val(true)
     )
 end
 
 """
     $(TYPEDSIGNATURES)
 
-Replace the placeholder `initialization_data` of a problem built with
-[`trivial_initialization_values`](@ref) by the full one. Other values are returned as-is.
+Throw if a `remake` with `u0` (`missing` if not provided) of a problem built with
+`skip_trivial_initialization = true` could differ from the same `remake` of the problem
+built without it. `u0` as an array of values must leave the unknowns fixed by
+initialization equations unchanged. `u0` as a map may only set unknowns not fixed by
+initialization equations to numbers. Other forms of `u0` are errors.
 """
-materialize_initialization_data(initdata) = initdata
-function materialize_initialization_data(initdata::SciMLBase.OverrideInitData)
-    meta = initdata.metadata
-    return meta isa TrivialInitializationMetadata ? meta.build() : initdata
+check_trivial_initialization_remake(sys, meta, ::Missing, newu0) = nothing
+function check_trivial_initialization_remake(sys, meta, u0, newu0)
+    dvs = flat_unknowns(sys)
+    if !(eltype(u0) <: Pair)
+        for (i, v) in zip(meta.ic_idxs, meta.ic_vals)
+            isequal(newu0[i], v) && continue
+            throw(
+                ArgumentError(
+                    "$SKIP_TRIVIAL_INITIALIZATION_NOTE. `remake` changed the initial value \
+                    of `$(dvs[i])`, which is fixed by an initialization equation."
+                )
+            )
+        end
+        return
+    end
+    fixed = Set{SymbolicT}(dvs[meta.ic_idxs])
+    dvset = Set{SymbolicT}(dvs)
+    for (k, v) in u0
+        k = unwrap(k)
+        elems = k isa SymbolicT ? (
+                SU.is_array_shape(SU.shape(k)) ? [k[i] for i in SU.stable_eachindex(k)] : [k]
+            ) : SymbolicT[]
+        ok = !isempty(elems) && all(e -> e in dvset && !(e in fixed), elems) &&
+            (v isa Number || v isa AbstractArray{<:Number})
+        ok && continue
+        throw(
+            ArgumentError(
+                "$SKIP_TRIVIAL_INITIALIZATION_NOTE. `remake` was given the initial value \
+                `$k => $v`, which is not a number for an unknown which is not fixed by an \
+                initialization equation. Other initial values (symbolic, `nothing`, \
+                `missing`, observed variables, or unknowns fixed by initialization \
+                equations) require the initialization problem."
+            )
+        )
+    end
+    return
 end
-
-"""
-    $(TYPEDSIGNATURES)
-
-Whether a `remake` with the given `u0` (`missing` if not provided) can interact with the
-initialization constraints dropped from a problem with trivial initialization. This is the
-case when `u0` is given as a map from variables to values, which may leave variables unset or
-set observed variables. Replacing `u0` with an array of values never rebuilds the
-initialization data, as it never did for the initialization data it stands in for.
-"""
-@inline remake_needs_initialization(u0) = eltype(u0) <: Pair
-@inline remake_needs_initialization(::Missing) = false
 
 """
     $(TYPEDSIGNATURES)
 
 Write the unknown values `ic_values` returned by [`trivial_initialization_values`](@ref) to
-`op`, along with the `Initial` parameters of the unknowns, whose value is that of their unknown. The `Initial` parameters of other variables keep their placeholder value. This replaces the
-initial values which solving the initialization problem would have produced.
+`op`, after setting the `Initial` parameters of the unknowns whose value was already in `op`
+to the value of the unknown, as solving the initialization problem would have. Returns the
+indices in `u0` of those unknowns whose `Initial` parameter can be checked, and the symbols
+of the `Initial` parameters.
 """
 function apply_trivial_initialization!(
         sys::AbstractSystem, op::SymmapT, ic_values::Dict{SymbolicT, SymbolicT}
+    )
+    dvs = flat_unknowns(sys)
+    from_op = Set{SymbolicT}(
+        x for x in dvs
+            if !haskey(ic_values, x) &&
+            get_possibly_indexed(op, x, COMMON_NOTHING) !== COMMON_NOTHING
     )
     buffers = Dict{SymbolicT, Array{SymbolicT}}()
     for (x, v) in ic_values
@@ -2330,22 +2421,35 @@ function apply_trivial_initialization!(
     for arr in collect(keys(buffers))
         store_observed_buffer!(op, buffers, arr)
     end
-    dvset = Set{SymbolicT}(flat_unknowns(sys))
     for p in get_ps(sys)
         Moshi.Match.@match p begin
             BSImpl.Term(; f, args) && if f isa Initial end => begin
                 x = args[1]
-                if x in dvset || (
-                        SU.is_array_shape(SU.shape(x)) &&
-                            all(i -> x[i] in dvset, SU.stable_eachindex(x))
-                    )
+                if SU.is_array_shape(SU.shape(x))
+                    any(i -> x[i] in from_op, SU.stable_eachindex(x)) &&
+                        write_possibly_indexed_array!(op, p, x, COMMON_FALSE)
+                elseif x in from_op
                     write_possibly_indexed_array!(op, p, x, COMMON_FALSE)
                 end
             end
             _ => nothing
         end
     end
-    return
+    idxs = Int[]
+    initials = SymbolicT[]
+    for (i, x) in enumerate(dvs)
+        x in from_op || continue
+        arr, isarr = split_indexed_var(x)
+        if is_parameter(sys, Initial(x))
+            push!(initials, Initial(x))
+        elseif isarr && is_parameter(sys, Initial(arr))
+            push!(initials, Initial(arr)[unwrap_const.(arguments(x)[2:end])...])
+        else
+            continue
+        end
+        push!(idxs, i)
+    end
+    return idxs, initials
 end
 
 """
@@ -2636,6 +2740,7 @@ Base.@nospecializeinfer function process_SciMLProblem(
         return_operating_point = false,
         compiler_options::CompilerOptions = CompilerOptions(),
         init_compiler_options::CompilerOptions = CompilerOptions(),
+        skip_trivial_initialization::Bool = false,
         kwargs...
     )
     fn_opts = SciMLFunctionOptions(; t, eval_expression, eval_module, compiler_options, kwargs...)
@@ -2648,6 +2753,7 @@ Base.@nospecializeinfer function process_SciMLProblem(
         circular_dependency_max_cycles, initsys_mtkcompile_kwargs, substitution_limit,
         use_scc, time_dependent_init, algebraic_only, missing_guess_value, allow_incomplete,
         is_initializeprob, is_steadystateprob, return_operating_point, init_compiler_options,
+        skip_trivial_initialization,
     )
 
     process_SciMLProblem(constructor, sys, op, opts; kwargs...)
@@ -2730,33 +2836,29 @@ function __process_SciMLProblem(
         add_observed_equations!(op, obs, bindings(sys))
     end
 
-    ic_values = if build_initializeprob && constructor <: SciMLBase.ODEFunction
+    ic_values = if build_initializeprob && opts.skip_trivial_initialization &&
+            constructor <: SciMLBase.ODEFunction
         trivial_initialization_values(sys, op, opts)
     else
         nothing
     end
-    if build_initializeprob
+    if ic_values !== nothing
+        dvs_all = flat_unknowns(sys)
+        ic_idxs = findall(in(keys(ic_values)), dvs_all)
+        ic_vals = Any[unwrap_const(ic_values[dvs_all[i]]) for i in ic_idxs]
+        checked, initial_syms = apply_trivial_initialization!(sys, op, ic_values)
+        metadata = TrivialInitializationMetadata(SetInitialUnknowns(sys), ic_idxs, ic_vals)
+        check = TrivialInitializationCheck(SymbolicIndexingInterface.getp(sys, initial_syms), checked)
+        kwargs = merge(kwargs, (; initialization_data = trivial_initialization_data(metadata, check)))
+    elseif build_initializeprob
         problem_specialize = SciMLBase.specialization(constructor)
-        iip = constructor <: SciMLBase.AbstractSciMLFunction{true}
-        specialize = initialization_specialization(problem_specialize)
-        kws = if ic_values !== nothing
-            build_initialization_data = let sys = sys, iip = iip, op0 = copy(op), t = t,
-                    guesses = guesses, opts = opts, kwargs = kwargs, specialize = specialize,
-                    problem_specialize = problem_specialize
+        kws = maybe_build_initialization_problem(
+            sys, constructor <: SciMLBase.AbstractSciMLFunction{true},
+            op, t, guesses, opts;
+            specialize = initialization_specialization(problem_specialize),
+            map_specialize = problem_specialize, kwargs...
+        )
 
-                () -> maybe_build_initialization_problem(
-                    sys, iip, copy(op0), t, guesses, opts;
-                    specialize, map_specialize = problem_specialize, kwargs...
-                ).initialization_data
-            end
-            apply_trivial_initialization!(sys, op, ic_values)
-            (; initialization_data = trivial_initialization_data(build_initialization_data, SetInitialUnknowns(sys)))
-        else
-            maybe_build_initialization_problem(
-                sys, iip, op, t, guesses, opts;
-                specialize, map_specialize = problem_specialize, kwargs...
-            )
-        end
         kwargs = merge(kwargs, kws)
     end
 

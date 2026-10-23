@@ -681,11 +681,8 @@ function _remake_initialization_data_impl(
     # it now
     oldinitdata === nothing && return nothing
     if oldinitdata.metadata isa TrivialInitializationMetadata
-        remake_needs_initialization(u0) || return oldinitdata
-        return _remake_initialization_data_impl(
-            sys, remake(odefn; initialization_data = materialize_initialization_data(oldinitdata)),
-            u0, t0, p, newu0, newp
-        )
+        check_trivial_initialization_remake(sys, oldinitdata.metadata, u0, newu0)
+        return oldinitdata
     end
     meta = oldinitdata.metadata
     meta isa InitializationMetadata || return oldinitdata
