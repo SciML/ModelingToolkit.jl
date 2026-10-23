@@ -1971,14 +1971,14 @@ end
 
     array_parameter(x) = SVector(x, 2x)
     @parameters (array_fn::typeof(array_parameter))(..)[1:2] = array_parameter [tunable = false]
-    @variables array_input(t) array_output(t) array_x(t) = 1.0
+    @variables array_input(t) array_output(t) array_x(t) [guess = 1.0]
     array_block = System(
         [array_output ~ array_fn(array_input)[1]], t,
         [array_input, array_output], [array_fn]; name = :array_block
     )
     @mtkcompile array_sys = System(
         [D(array_x) ~ array_block.array_output, array_block.array_input ~ array_x], t;
-        systems = [array_block]
+        systems = [array_block], initialization_eqs = [array_x^3 + array_x ~ 2]
     )
     array_prob = ODEProblem{true, SciMLBase.FullSpecialize}(
         array_sys, [], (0.0, 1.0)
@@ -2591,9 +2591,9 @@ end
     # `EnzymeVJP` differentiates the whole `ODEFunction` as `Duplicated`; the
     # rebuild-only initialization metadata must not get a shadow that is
     # re-zeroed on every adjoint RHS evaluation.
-    @variables x(t) = 1.0
+    @variables x(t) [guess = 1.0]
     @parameters k = 2.0
-    @mtkcompile sys = System([D(x) ~ -k * x], t)
+    @mtkcompile sys = System([D(x) ~ -k * x], t; initialization_eqs = [x^3 + x ~ 2])
     prob = ODEProblem(sys, [], (0.0, 1.0))
     meta = prob.f.initialization_data.metadata
     @test meta isa ModelingToolkitBase.InitializationMetadata
@@ -2660,4 +2660,47 @@ end
     pins = pinned(isys)
     @test length(pins) == n
     @test issetequal(pins, ModelingToolkitBase.unwrap.(ps))
+end
+
+@testset "Trivial ODE initialization is skipped" begin
+    @variables x(t) y(t)
+    @parameters k = 2.0
+    @named sys = System([D(x) ~ -k * x + y, D(y) ~ -x], t)
+    sys = mtkcompile(sys)
+
+    prob = ODEProblem(sys, [x => 1.0, y => 0.5], (0.0, 1.0))
+    @test prob.f.initialization_data === nothing
+    @test prob.u0 == [1.0, 0.5]
+    @test prob.ps[Initial(x)] == 1.0
+    @test prob.ps[Initial(y)] == 0.5
+    @test SciMLBase.successful_retcode(solve(prob, Tsit5()))
+
+    # `remake` keeps `Initial` parameters in sync
+    prob2 = remake(prob; u0 = [x => 3.0], p = [k => 5.0])
+    @test prob2.f.initialization_data === nothing
+    @test prob2.u0 == [3.0, 0.5]
+    @test prob2.ps[k] == 5.0
+    @test prob2.ps[Initial(x)] == 3.0
+
+    # initial conditions given as initialization equations of the form `x ~ value`
+    @named sys_ie = System(
+        [D(x) ~ -k * x + y, D(y) ~ -x], t; initialization_eqs = [x ~ 1.0, y ~ 0.5]
+    )
+    sys_ie = mtkcompile(sys_ie)
+    prob_ie = ODEProblem(sys_ie, [], (0.0, 1.0))
+    @test prob_ie.f.initialization_data === nothing
+    @test prob_ie.u0 == [1.0, 0.5]
+    @test prob_ie.ps[Initial(x)] == 1.0
+
+    # anything which needs a solve still builds the initialization problem
+    @named sys_nl = System(
+        [D(x) ~ -k * x + y, D(y) ~ -x], t; initialization_eqs = [x^3 + x ~ 2, y ~ 2x]
+    )
+    sys_nl = mtkcompile(sys_nl)
+    prob_nl = ODEProblem(sys_nl, [x => 1.0], (0.0, 1.0))
+    @test prob_nl.f.initialization_data !== nothing
+    prob_dep = ODEProblem(sys, [x => 1.0, y => 2k], (0.0, 1.0))
+    @test prob_dep.f.initialization_data !== nothing
+    prob_partial = ODEProblem(sys, [x => 1.0], (0.0, 1.0); guesses = [y => 0.5])
+    @test prob_partial.f.initialization_data !== nothing
 end

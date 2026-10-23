@@ -60,8 +60,10 @@ end
     @test SciMLBase.successful_retcode(sol)
     @test sol.u[end] ≈ fill(exp(-1.0), n) rtol = 1.0e-6
 
-    # the default initialization problem is built from the scalarized equations
-    prob2 = ODEProblem(sys, [u => ones(n)], (0.0, 1.0))
+    # the initialization problem is built from the scalarized equations. It is skipped
+    # when the initial conditions are fully specified.
+    @test ODEProblem(sys, [u => ones(n)], (0.0, 1.0)).f.initialization_data === nothing
+    prob2 = ODEProblem(sys, [u => ones(n)], (0.0, 1.0); initialization_eqs = [sum(u) ~ n])
     @test prob2.f.initialization_data !== nothing
     sol2 = solve(prob2, Tsit5(); reltol = 1.0e-8, abstol = 1.0e-8)
     @test SciMLBase.successful_retcode(sol2)

@@ -860,7 +860,7 @@ function _late_binding_update_u0_p_impl(
 
     initdata = prob.f.initialization_data
     # Also catches the JumpProblem case
-    if initdata === nothing && prob isa Union{ODEProblem, SDEProblem, DiscreteProblem}
+    if initdata === nothing && prob isa Union{SDEProblem, DiscreteProblem}
         return newu0, newp
     end
 

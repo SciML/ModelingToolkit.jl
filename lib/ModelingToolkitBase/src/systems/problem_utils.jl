@@ -2175,6 +2175,88 @@ end
 """
     $(TYPEDSIGNATURES)
 
+Decide whether the initialization of `sys` at the operating point `op` is provably the
+identity, so that the initialization problem need not be built. This is the case for an ODE
+(every equation a differential equation, no events, delays, inputs or discretes) where every
+unknown has a constant initial value, given either in `op` or by an initialization equation
+`x ~ value`, and nothing else constrains the initialization: no other initialization
+equation, no value in `op` that is symbolic, missing, a derivative or for an observed
+variable, and only constant parameter bindings.
+
+Returns `nothing` if the initialization problem is required (the check is conservative).
+Otherwise returns the map from unknowns to the values given by initialization equations.
+"""
+function trivial_initialization_values(
+        sys::AbstractSystem, op::SymmapT, opts::SciMLProblemOptions
+    )
+    is_time_dependent(sys) && opts.time_dependent_init || return nothing
+    (opts.implicit_dae || opts.is_steadystateprob || opts.is_initializeprob) && return nothing
+    is_dde(sys) && return nothing
+    isempty(continuous_events(sys)) && isempty(discrete_events(sys)) || return nothing
+    isempty(get_inputs(sys)) && isempty(get_all_discretes_fast(sys)) || return nothing
+    all(isdiffeq, equations(sys)) || return nothing
+    for (k, v) in bindings(sys)
+        v !== COMMON_MISSING && SU.isconst(v) && is_parameter(sys, k) || return nothing
+    end
+    for (k, v) in op
+        v !== COMMON_MISSING && SU.isconst(v) && !isdifferential(k) || return nothing
+    end
+    for eq in observed(sys)
+        # The elements of an array-valued observed are covered by their own equations.
+        SU.is_array_shape(SU.shape(eq.lhs)) && continue
+        get_possibly_indexed(op, eq.lhs, COMMON_NOTHING) === COMMON_NOTHING || return nothing
+    end
+    dvs = flat_unknowns(sys)
+    dvset = Set{SymbolicT}(dvs)
+    ic_values = Dict{SymbolicT, SymbolicT}()
+    for eq in Iterators.flatten((initialization_equations(sys), opts.initialization_eqs))
+        eq.lhs in dvset && SU.isconst(eq.rhs) && !haskey(ic_values, eq.lhs) || return nothing
+        ic_values[eq.lhs] = eq.rhs
+    end
+    for x in dvs
+        v = get_possibly_indexed(op, x, COMMON_NOTHING)
+        icv = get(ic_values, x, COMMON_NOTHING)
+        if v === COMMON_NOTHING
+            icv === COMMON_NOTHING && return nothing
+        elseif !SU.isconst(v) || (icv !== COMMON_NOTHING && !isequal(v, icv))
+            return nothing
+        end
+    end
+    return ic_values
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Write the unknown values `ic_values` returned by [`trivial_initialization_values`](@ref) to
+`op`, along with the `Initial` parameters of the unknowns, whose value is that of their unknown. The `Initial` parameters of other variables keep their placeholder value. This replaces the
+initial values which solving the initialization problem would have produced.
+"""
+function apply_trivial_initialization!(
+        sys::AbstractSystem, op::SymmapT, ic_values::Dict{SymbolicT, SymbolicT}
+    )
+    buffers = Dict{SymbolicT, Array{SymbolicT}}()
+    for (x, v) in ic_values
+        write_observed!(op, buffers, x, v)
+    end
+    for arr in collect(keys(buffers))
+        store_observed_buffer!(op, buffers, arr)
+    end
+    dvset = Set{SymbolicT}(flat_unknowns(sys))
+    for p in get_ps(sys)
+        Moshi.Match.@match p begin
+            BSImpl.Term(; f, args) && if f isa Initial end => begin
+                args[1] in dvset && write_possibly_indexed_array!(op, p, args[1], COMMON_FALSE)
+            end
+            _ => nothing
+        end
+    end
+    return
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
 Build and return the initialization problem and associated data as a `NamedTuple` to be passed
 to the `SciMLFunction` constructor. Requires the system `sys`, whether the resulting
 `SciMLFunction` is in-place (`iip`), the operating point `op`, initial time `t`, and
@@ -2554,7 +2636,14 @@ function __process_SciMLProblem(
         add_observed_equations!(op, obs, bindings(sys))
     end
 
-    if build_initializeprob
+    ic_values = if build_initializeprob && constructor <: SciMLBase.ODEFunction
+        trivial_initialization_values(sys, op, opts)
+    else
+        nothing
+    end
+    if ic_values !== nothing
+        apply_trivial_initialization!(sys, op, ic_values)
+    elseif build_initializeprob
         problem_specialize = SciMLBase.specialization(constructor)
         kws = maybe_build_initialization_problem(
             sys, constructor <: SciMLBase.AbstractSciMLFunction{true},

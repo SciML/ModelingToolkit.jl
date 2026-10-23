@@ -156,7 +156,7 @@ end
 
     @test SU.symtype(dcp) === SU.FnType{Tuple, Any, Any}
     sys = complete(sys)
-    prob = ODEProblem(sys, [x => 1.0], (0.0, 1.0))
+    prob = ODEProblem(sys, [x => 1.0], (0.0, 1.0); initialization_eqs = [x^3 + x ~ 2])
     # `DiffCache`s are scratch that generated code writes active values into, so they
     # live in the AD-shadowed `caches` portion, not the Enzyme-inactive `nonnumeric` one.
     @test isempty(prob.p.nonnumeric)
