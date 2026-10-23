@@ -680,6 +680,13 @@ function _remake_initialization_data_impl(
     # We _always_ build initialization now. So if we didn't build  it before, don't do
     # it now
     oldinitdata === nothing && return nothing
+    if oldinitdata.metadata isa TrivialInitializationMetadata
+        remake_needs_initialization(u0) || return oldinitdata
+        return _remake_initialization_data_impl(
+            sys, remake(odefn; initialization_data = materialize_initialization_data(oldinitdata)),
+            u0, t0, p, newu0, newp
+        )
+    end
     meta = oldinitdata.metadata
     meta isa InitializationMetadata || return oldinitdata
 
@@ -860,7 +867,7 @@ function _late_binding_update_u0_p_impl(
 
     initdata = prob.f.initialization_data
     # Also catches the JumpProblem case
-    if initdata === nothing && prob isa Union{SDEProblem, DiscreteProblem}
+    if initdata === nothing && prob isa Union{ODEProblem, SDEProblem, DiscreteProblem}
         return newu0, newp
     end
 
@@ -907,7 +914,8 @@ function _late_binding_update_u0_p_impl(
         (newu0 === nothing || isempty(newu0)) && return newu0, newp
         initdata === nothing && return newu0, newp
         meta = initdata.metadata
-        meta isa InitializationMetadata || return newu0, newp
+        meta isa Union{InitializationMetadata, TrivialInitializationMetadata} ||
+            return newu0, newp
         newp = p === missing ? copy(newp) : newp
 
         if length(newu0) != length(prob.u0)

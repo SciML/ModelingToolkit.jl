@@ -2663,24 +2663,33 @@ end
 end
 
 @testset "Trivial ODE initialization is skipped" begin
+    is_skipped(prob) = prob.f.initialization_data.metadata isa
+        ModelingToolkitBase.TrivialInitializationMetadata
     @variables x(t) y(t)
     @parameters k = 2.0
     @named sys = System([D(x) ~ -k * x + y, D(y) ~ -x], t)
     sys = mtkcompile(sys)
 
     prob = ODEProblem(sys, [x => 1.0, y => 0.5], (0.0, 1.0))
-    @test prob.f.initialization_data === nothing
+    @test is_skipped(prob)
     @test prob.u0 == [1.0, 0.5]
     @test prob.ps[Initial(x)] == 1.0
     @test prob.ps[Initial(y)] == 0.5
     @test SciMLBase.successful_retcode(solve(prob, Tsit5()))
 
-    # `remake` keeps `Initial` parameters in sync
+    # `remake` which changes `u0` rebuilds the initialization data
     prob2 = remake(prob; u0 = [x => 3.0], p = [k => 5.0])
-    @test prob2.f.initialization_data === nothing
+    @test !is_skipped(prob2)
     @test prob2.u0 == [3.0, 0.5]
     @test prob2.ps[k] == 5.0
     @test prob2.ps[Initial(x)] == 3.0
+    prob4 = remake(prob; u0 = [3.0, 0.5])
+    @test is_skipped(prob4)
+    @test prob4.u0 == [3.0, 0.5]
+    @test prob4.ps[Initial(x)] == 3.0
+    prob3 = remake(prob; p = [k => 5.0])
+    @test is_skipped(prob3)
+    @test prob3.ps[k] == 5.0
 
     # initial conditions given as initialization equations of the form `x ~ value`
     @named sys_ie = System(
@@ -2688,19 +2697,47 @@ end
     )
     sys_ie = mtkcompile(sys_ie)
     prob_ie = ODEProblem(sys_ie, [], (0.0, 1.0))
-    @test prob_ie.f.initialization_data === nothing
+    @test is_skipped(prob_ie)
     @test prob_ie.u0 == [1.0, 0.5]
-    @test prob_ie.ps[Initial(x)] == 1.0
+    # the dropped constraint is still enforced after a `remake`
+    sol = solve(remake(prob_ie; u0 = [x => 3.0]), Tsit5())
+    @test sol.retcode == SciMLBase.ReturnCode.InitialFailure
 
     # anything which needs a solve still builds the initialization problem
     @named sys_nl = System(
         [D(x) ~ -k * x + y, D(y) ~ -x], t; initialization_eqs = [x^3 + x ~ 2, y ~ 2x]
     )
     sys_nl = mtkcompile(sys_nl)
-    prob_nl = ODEProblem(sys_nl, [x => 1.0], (0.0, 1.0))
-    @test prob_nl.f.initialization_data !== nothing
-    prob_dep = ODEProblem(sys, [x => 1.0, y => 2k], (0.0, 1.0))
-    @test prob_dep.f.initialization_data !== nothing
-    prob_partial = ODEProblem(sys, [x => 1.0], (0.0, 1.0); guesses = [y => 0.5])
-    @test prob_partial.f.initialization_data !== nothing
+    @test !is_skipped(ODEProblem(sys_nl, [x => 1.0], (0.0, 1.0)))
+    @test !is_skipped(ODEProblem(sys, [x => 1.0, y => 2k], (0.0, 1.0)))
+    @test !is_skipped(ODEProblem(sys, [x => 1.0], (0.0, 1.0); guesses = [y => 0.5]))
+
+    @testset "Array `Initial` parameters" begin
+        @variables xa(t)[1:2]
+        @named asys = System([D(xa) ~ -xa], t)
+        asys = mtkcompile(asys)
+        aprob = ODEProblem(asys, [xa => [1.0, 2.0]], (0.0, 1.0))
+        @test aprob.ps[Initial(xa)] == [1.0, 2.0]
+    end
+
+    @testset "Systems referencing `Initial` build the initialization problem" begin
+        @variables xi(t)
+        @named isys = System([D(xi) ~ -xi / Initial(xi)], t)
+        isys = complete(isys)
+        iprob = ODEProblem(isys, [xi => 1.0], (0.0, 1.0))
+        @test !is_skipped(iprob)
+        iprob2 = remake(iprob; u0 = [3.0])
+        @test solve(iprob2, Tsit5(); reltol = 1.0e-10, abstol = 1.0e-10).u[end][1] ≈
+            3exp(-1 / 3) rtol = 1.0e-6
+    end
+
+    @testset "`remake` solves for variables set to `nothing`" begin
+        @variables xo(t) yo(t)
+        @named osys = System([D(xo) ~ -xo, yo ~ 2xo], t)
+        osys = mtkcompile(osys)
+        oprob = ODEProblem(osys, [xo => 1.0], (0.0, 1.0))
+        @test is_skipped(oprob)
+        oprob2 = remake(oprob; u0 = [xo => nothing, yo => 6.0])
+        @test solve(oprob2, Tsit5()).u[1][1] ≈ 3.0
+    end
 end

@@ -62,7 +62,8 @@ end
 
     # the initialization problem is built from the scalarized equations. It is skipped
     # when the initial conditions are fully specified.
-    @test ODEProblem(sys, [u => ones(n)], (0.0, 1.0)).f.initialization_data === nothing
+    @test ODEProblem(sys, [u => ones(n)], (0.0, 1.0)).f.initialization_data.metadata isa
+        ModelingToolkitBase.TrivialInitializationMetadata
     prob2 = ODEProblem(sys, [u => ones(n)], (0.0, 1.0); initialization_eqs = [sum(u) ~ n])
     @test prob2.f.initialization_data !== nothing
     sol2 = solve(prob2, Tsit5(); reltol = 1.0e-8, abstol = 1.0e-8)
