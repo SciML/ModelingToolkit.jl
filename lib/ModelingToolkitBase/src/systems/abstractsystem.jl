@@ -1362,6 +1362,11 @@ function renamespace(sys, x::SymbolicT)
             if f === getindex
                 newargs = copy(parent(args))
                 newargs[1] = renamespace(sys, args[1])
+                if sys isa AbstractSystem
+                    for i in 2:length(args)
+                        newargs[i] = namespace_expr(args[i], sys)
+                    end
+                end
                 return BSImpl.Term{VartypeT}(getindex, newargs; type, shape, metadata)
             elseif f isa SymbolicT
                 let scope = getmetadata(x, SymScope, LocalScope())::Union{LocalScope, ParentScope, GlobalScope}
@@ -1384,8 +1389,14 @@ function renamespace(sys, x::SymbolicT)
             error()
         end
         BSImpl.ArrayOp(; output_idx, expr, term, ranges, reduce, type, shape, metadata) => begin
-            newterm = term isa SymbolicT ? renamespace(sys, term) : term
-            return BSImpl.ArrayOp{VartypeT}(output_idx, renamespace(sys, expr), reduce, newterm, ranges; type, shape, metadata)
+            if sys isa AbstractSystem
+                newterm = term isa SymbolicT ? namespace_expr(term, sys) : term
+                newexpr = namespace_expr(expr, sys)
+            else
+                newterm = term isa SymbolicT ? renamespace(sys, term) : term
+                newexpr = renamespace(sys, expr)
+            end
+            return BSImpl.ArrayOp{VartypeT}(output_idx, newexpr, reduce, newterm, ranges; type, shape, metadata)
         end
     end
 end

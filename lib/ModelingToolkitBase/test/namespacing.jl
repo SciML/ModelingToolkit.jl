@@ -62,6 +62,18 @@ end
     @named rod = System(Equation[], t)
     @test isequal(renamespace(rod, slice), ModelingToolkitBase.unwrap(renamespace(rod, u))[2:3])
 
+    @variables w(t)[1:3, 1:3]
+    @parameters i::Int
+    uw = ModelingToolkitBase.unwrap
+    @test isequal(
+        renamespace(rod, uw(w)[uw(i), 2:3]),
+        uw(renamespace(rod, w))[uw(renamespace(rod, i)), 2:3]
+    )
+    @test isequal(
+        renamespace(rod, uw(2 .* u)[2:3]),
+        uw(2 .* renamespace(rod, u))[2:3]
+    )
+
     eqs = [
         D(u[1]) ~ 0,
         D(u[2:4]) ~ u[1:3] .- 2 .* u[2:4] .+ u[3:5],
@@ -73,6 +85,15 @@ end
     flat = solve(ODEProblem(mtkcompile(inner), [u => u0], (0.0, 1.0)), Tsit5())
     ss = mtkcompile(outer)
     nested = solve(ODEProblem(ss, [ss.inner.u => u0], (0.0, 1.0)), Tsit5())
+    @test SciMLBase.successful_retcode(flat)
+    @test flat.t[end] == 1.0
     @test SciMLBase.successful_retcode(nested)
     @test nested[ss.inner.u][end] ≈ flat[u][end]
+    A = zeros(5, 5)
+    for k in 2:4
+        A[k, k - 1] += 1
+        A[k, k] -= 2
+        A[k, k + 1] += 1
+    end
+    @test flat[u][end] ≈ exp(A) * u0 atol = 1.0e-5
 end
