@@ -553,7 +553,14 @@ would otherwise be a silently wrong Jacobian.
 """
 function check_jacobian_differentiable(sys::System, jac, rhs, dvs)
     iv = get_iv(sys)
-    is_opaque_derivative(x) = isdifferential(x) && !isequal(operation(x).x, iv)
+    # a state derivative is a (possibly repeated) derivative of an unknown with respect to `iv`
+    function is_state_derivative(x)
+        while isdifferential(x) && isequal(operation(x).x, iv)
+            x = only(arguments(x))
+        end
+        return isvariable(x)
+    end
+    is_opaque_derivative(x) = isdifferential(x) && !is_state_derivative(x)
     entries = if jac isa SparseArrays.AbstractSparseMatrix
         zip(findnz(jac)...)
     else

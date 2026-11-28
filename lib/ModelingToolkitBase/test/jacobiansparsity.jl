@@ -215,8 +215,8 @@ if @isdefined(ModelingToolkit)
     end
 end
 
-# The fallback cases need an opaque scalar call whose symbolic derivative stays unexpanded,
-# which the probe below detects through the guard; the others hold on any Symbolics version.
+# The opaque scalar call keeps its derivative unexpanded on every supported Symbolics version,
+# so the guard assertions here are unconditional.
 @testset "Sparse nonlinear prototype with jac = false" begin
     t = ModelingToolkitBase.t_nounits
     n = 4
@@ -249,32 +249,39 @@ end
         nlsys_noad, [x => 2.0]; jac = false, sparse = true
     )
 
-    guard_fires = try
-        calculate_jacobian(nlsys)
-        false
-    catch err
-        err isa ArgumentError
+    # the guard must reject the opaque call in both modes, with its own diagnostic
+    for sparse in (false, true)
+        err = try
+            calculate_jacobian(nlsys; sparse)
+        catch err
+            err
+        end
+        @test err isa ArgumentError
+        @test err isa ArgumentError && startswith(err.msg, ModelingToolkitBase.OPAQUE_JACOBIAN_ERROR_PREFIX)
+        @test err isa ArgumentError && occursin("opaque_scalar", err.msg)
     end
-    if guard_fires
-        # only a pattern is needed, not a Jacobian
-        nlprob = NonlinearProblem(nlsys, [x => 2.0]; jac = false, sparse = true)
-        @test nlprob.f.jac_prototype isa SparseMatrixCSC
-        @test collect(zip(findnz(nlprob.f.jac_prototype)[1:2]...)) == [(1, 1)]
-        @test_throws ArgumentError NonlinearProblem(nlsys, [x => 2.0]; jac = true)
+    @test_throws ArgumentError NonlinearProblem(nlsys, [x => 2.0]; jac = true)
+    @test_throws ArgumentError NonlinearProblem(nlsys, [x => 2.0]; jac = true, sparse = true)
 
-        # the opaque operator on the rhs with a variable only on the lhs
-        @named lhsopsys = System([y2 ~ opaque_scalar(x), x ~ 1], [x, y2], [])
-        lhsopsys = complete(lhsopsys)
-        lhsopprob = NonlinearProblem(
-            lhsopsys, [x => 2.0, y2 => 1.0]; jac = false, sparse = true
-        )
-        lhsopidx = findfirst(
-            v -> isequal(v, SU.unwrap(y2)), ModelingToolkitBase.flat_unknowns(lhsopsys)
-        )
-        @test (1, lhsopidx) in zip(findnz(lhsopprob.f.jac_prototype)[1:2]...)
-    else
-        @test_skip guard_fires
-    end
+    # only a pattern is needed, not a Jacobian
+    nlprob = NonlinearProblem(nlsys, [x => 2.0]; jac = false, sparse = true)
+    @test nlprob.f.jac_prototype isa SparseMatrixCSC
+    @test collect(zip(findnz(nlprob.f.jac_prototype)[1:2]...)) == [(1, 1)]
+
+    # the opaque operator on the rhs with a variable only on the lhs
+    @named lhsopsys = System([y2 ~ opaque_scalar(x), x ~ 1], [x, y2], [])
+    lhsopsys = complete(lhsopsys)
+    lhsopprob = NonlinearProblem(
+        lhsopsys, [x => 2.0, y2 => 1.0]; jac = false, sparse = true
+    )
+    lhsopidx = findfirst(
+        v -> isequal(v, SU.unwrap(y2)), ModelingToolkitBase.flat_unknowns(lhsopsys)
+    )
+    @test (1, lhsopidx) in zip(findnz(lhsopprob.f.jac_prototype)[1:2]...)
+    # hand-derived: row 1 (`y2 - opaque_scalar(x)`) depends on x and y2, row 2 (`x - 1`) on x only
+    xidx = 3 - lhsopidx
+    @test sort(collect(zip(findnz(lhsopprob.f.jac_prototype)[1:2]...))) ==
+        sort([(1, xidx), (1, lhsopidx), (2, xidx)])
 end
 
 # Needs the opaque array operator handling of Symbolics.jl PR #2118; without it Symbolics
@@ -317,6 +324,9 @@ end
         # without a symbolic Jacobian the conservative dense pattern is still available
         @test all(ModelingToolkitBase.jacobian_sparsity(opsys) .== true)
         @test_nowarn ODEProblem(opsys, opop, (0.0, 1.0); sparse = true)
+        # the fallback prototype keeps every analytical nonzero position of `A`
+        opprob = ODEProblem(opsys, opop, (0.0, 1.0); sparse = true, jac = false)
+        @test all(i -> opprob.f.jac_prototype[i...] != 0, zip(findnz(K)[1:2]...))
 
         # a registered call with a derivative rule is differentiated
         ruled(x) = [x, 2x]
@@ -359,6 +369,43 @@ end
             jac = true, build_initializeprob = false
         )
     else
-        @test_skip symbolics_handles_opaque
+        @info "Skipping the opaque array operator assertions: the installed Symbolics discards the derivative of an opaque array call before the guard runs; they wait for a Symbolics release containing Symbolics.jl#2118" symbolics_version = pkgversion(Symbolics)
     end
+end
+
+@testset "Jacobian guard with respect to the independent variable" begin
+    t = ModelingToolkitBase.t_nounits
+    D = ModelingToolkitBase.D_nounits
+    @variables x(t) y(t)
+
+    opaque_square(a) = a * a
+    Symbolics.@register_symbolic opaque_square(a::Real)
+    ruled_square(a) = a * a
+    Symbolics.@register_symbolic ruled_square(a::Real)
+    Symbolics.@register_derivative ruled_square(a) 1 2a
+
+    # differentiating an opaque call with respect to `t` itself must not leave `Differential(t)`
+    @named tsys = System([0 ~ opaque_square(t) + x], t, [x], [])
+    tsys = complete(tsys)
+    for sparse in (false, true)
+        err = try
+            calculate_jacobian(tsys; dvs = [t], sparse)
+        catch err
+            err
+        end
+        @test err isa ArgumentError
+        @test err isa ArgumentError && startswith(err.msg, ModelingToolkitBase.OPAQUE_JACOBIAN_ERROR_PREFIX)
+    end
+
+    # a registered derivative rule is used with respect to `t`
+    @named rsys = System([0 ~ ruled_square(t) + x], t, [x], [])
+    rsys = complete(rsys)
+    # (the unknown `x(t)` also depends on `t`, which contributes its state derivative)
+    @test isequal(only(calculate_jacobian(rsys; dvs = [t])), D(x) + 2t)
+
+    # ordinary DAE Jacobians, whose residuals contain state derivatives, are unchanged
+    @named daesys = System([0 ~ -2x - 3y + D(x), 0 ~ x - y], t, [x, y], [])
+    daesys = complete(daesys)
+    @test SU.unwrap_const.(calculate_jacobian(daesys)) == [-2 -3; 1 -1]
+    @test SU.unwrap_const.(Matrix(calculate_jacobian(daesys; sparse = true))) == [-2 -3; 1 -1]
 end
