@@ -73,6 +73,9 @@ end
         renamespace(rod, uw(2 .* u)[2:3]),
         uw(2 .* renamespace(rod, u))[2:3]
     )
+    for expr in (uw(w)[uw(i), 2:3], uw(2 .* u)[2:3], uw(w)[1, 2], uw(2 .* u))
+        @test isequal(renamespace(:rod, expr), renamespace(rod, expr))
+    end
 
     eqs = [
         D(u[1]) ~ 0,
