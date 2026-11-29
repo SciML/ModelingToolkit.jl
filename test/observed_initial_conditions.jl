@@ -6,6 +6,10 @@ using OrdinaryDiffEqTsit5: Tsit5
 using SCCNonlinearSolve: SCCAlg
 using Test
 
+indexed_observation_error = ArgumentError(
+    "Initial conditions for indexed observations are unsupported. Assign the whole observed array or the underlying unknowns."
+)
+
 @testset "ODEProblem observed initial conditions" begin
     @variables x(t) y(t) z(t)
     @parameters k
@@ -52,18 +56,31 @@ using Test
             [D(x) ~ -x], t, [x], []; observed = [a ~ [3x, 4x]], guesses = [x => 0.5]
         )
         array_sys = complete(array_model)
-        for (i, supplied, expected_x) in ((1, 3.0, 1.0), (2, 8.0, 2.0))
-            @testset "Single assignment at index $i" begin
-                prob = ODEProblem(array_sys, [array_model.a[i] => supplied], span)
-                sol = solve(prob, Tsit5())
-                @test SciMLBase.successful_retcode(sol)
-                @test sol(0.0; idxs = x) ≈ expected_x
-                @test sol(0.0; idxs = a) ≈ [3expected_x, 4expected_x]
-            end
+        for key in (a[1], array_model.a[1], array_model.a[2])
+            @test_throws indexed_observation_error ODEProblem(array_sys, [key => 3.0], span)
         end
-        @testset "Conflicting assignments" begin
-            op = [a[1] => 3.0, array_model.a[1] => 4.0]
-            @test_throws ["duplicate entries", string(a[1])] ODEProblem(array_sys, op, span)
+        for op in ([a[1] => 3.0, array_model.a[1] => 4.0], [array_model.a[1] => 4.0, a[1] => 3.0])
+            @test_throws indexed_observation_error ODEProblem(array_sys, op, span)
+        end
+
+        sol = solve(ODEProblem(array_sys, [array_model.a => [3.0, 4.0]], span), Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol(0.0; idxs = a) ≈ [3.0, 4.0]
+    end
+
+    @testset "Unused sibling observation element" begin
+        @variables a(t)[1:2]
+        @named domain_model = System([D(x) ~ -x], t, [x], []; observed = [a ~ [x, sqrt(-x)]])
+        for build in (complete, mtkcompile)
+            @testset "$build" begin
+                domain = build(domain_model)
+                @test_throws indexed_observation_error ODEProblem(domain, [x => 1.0, a[1] => 1.0], span)
+                prob = ODEProblem(domain, [x => 1.0], span)
+                @test prob.u0 == [1.0]
+                sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+                @test SciMLBase.successful_retcode(sol)
+                @test sol(0.5; idxs = x) ≈ exp(-0.5)
+            end
         end
     end
 
@@ -147,6 +164,28 @@ end
             @test sol(0.5; idxs = idx) ≈ at_half
         end
     end
+end
+
+@testset "Indexed observation alias with a canonical sibling state" begin
+    @variables x(t) a(t)[1:2]
+    child = System(
+        [D(a[2]) ~ -a[2]], t, [a[2]], [];
+        name = :shared, initial_conditions = [a => [1.0, 2.0]]
+    )
+    parent = System(
+        [D(x) ~ -x], t; name = :shared, systems = [child], observed = [a ~ [3x, 4x]],
+        guesses = [x => 0.0]
+    )
+    sys = complete(parent)
+    span = (0.0, 1.0)
+    for key in (a[1], parent.a[1])
+        @test_throws indexed_observation_error ODEProblem(sys, [key => 3.0], span)
+    end
+    prob = ODEProblem(sys, [x => 1.0, child.a[2] => 3.0], span)
+    @test prob.u0 == [1.0, 3.0]
+    sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol(0.5; idxs = child.a[2]) ≈ 3 * exp(-0.5)
 end
 
 @testset "Initial coefficients from the operating point" begin
