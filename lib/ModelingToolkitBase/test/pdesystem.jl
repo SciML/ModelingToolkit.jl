@@ -314,3 +314,26 @@ end
         )
     end
 end
+
+@testset "PDESystem units from wrapped arrays" begin
+    @parameters z
+    @variables A[1:2] [unit = u"m"]
+    @variables B[1:2] [unit = u"s"]
+    @variables C[1:2] [unit = u"m"]
+    domains = [z ∈ (1.0, 2.0)]
+    bcs = Equation[]
+    incompatible = [A ~ B]
+    compatible = [A ~ C]
+
+    @test_throws ModelingToolkitBase.ValidationError PDESystem(
+        incompatible, bcs, domains, [z], [A, B]; name = :incompatible
+    )
+    @test isequal(
+        PDESystem(compatible, bcs, domains, [z], [A, C]; name = :compatible).eqs, compatible
+    )
+    @test isequal(
+        PDESystem(
+            incompatible, bcs, domains, [z], [A, B]; checks = false, name = :unchecked
+        ).eqs, incompatible
+    )
+end
