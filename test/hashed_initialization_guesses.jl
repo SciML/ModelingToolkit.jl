@@ -1,6 +1,6 @@
 using ModelingToolkit, NonlinearSolve, OrdinaryDiffEqBDF, OrdinaryDiffEqNonlinearSolve, Test
 using ModelingToolkit: Symbolics, t_nounits as t, D_nounits as D, renamespace
-using ModelingToolkitBase: varmap_to_vars
+using ModelingToolkitBase: Shift, varmap_to_vars, write_guess_identifier
 import SciMLBase
 using SHA: sha256
 import SymbolicUtils as SU
@@ -159,5 +159,103 @@ end
                 guess_display_alias_enabled[] = false
             end
         end
+    end
+end
+
+struct HashedGuessInner
+    b::Float64
+end
+@symstruct HashedGuessInner
+
+struct HashedGuessOuter
+    a::HashedGuessInner
+    var"a.b"::Float64
+end
+@symstruct HashedGuessOuter
+
+function hashed_guess_fields(s)
+    # Construct the same projections as `s.a.b` and `getproperty(s, Symbol("a.b"))`.
+    # The operator API also works on Symbolics 7.47 with Julia's stricter world ages.
+    a = Symbolics.SymbolicGetproperty{HashedGuessOuter, :a}()(s)
+    nested = Symbolics.SymbolicGetproperty{HashedGuessInner, :b}()(a)
+    dotted = Symbolics.SymbolicGetproperty{HashedGuessOuter, Symbol("a.b")}()(s)
+    return nested, dotted
+end
+
+@testset "Canonical hashed guess identifiers" begin
+    @variables u
+    plain = only(@variables x)
+    state = only(@variables x(t))
+    vector = only(@variables x[1:12])
+    matrix = only(@variables x[1:2, 1:2])
+    literal_call = only(@variables var"x(t)")
+    @variables s(t)::HashedGuessOuter
+    p, q = hashed_guess_fields(s)
+    aliased_t, aliased_u = with_display_alias.((t, u))
+    Dₜ, Dᵤ = Differential.((aliased_t, aliased_u))
+    nested = Dₜ(Dₜ(state))
+    second = Differential(aliased_t, 2)(state)
+    fixtures = (
+        with_display_alias(plain) => "x",
+        with_display_alias(state) => "x(t)",
+        with_display_alias(vector[1]) => "x[1]",
+        with_display_alias(matrix[1, 2]) => "x[1, 2]",
+        with_display_alias(vector[12]) => "x[12]",
+        with_display_alias(renamespace(:sys, plain)) => "sys₊x",
+        with_display_alias(literal_call) => "var\"x(t)\"",
+        with_display_alias(p) => "s(t).a.b",
+        with_display_alias(q) => "s(t).var\"a.b\"",
+        Dₜ(state) => "@Differential(t, @1)(x(t))",
+        second => "@Differential(t, @2)(x(t))",
+        Dₜ(Dᵤ(state)) => "@Differential(t, @1)(@Differential(u, @1)(x(t)))",
+        Shift(aliased_t, -1)(state) => "@Shift(t, @-1)(x(t))",
+    )
+    policy = MissingGuessValue.HashedRandom()
+    @test isequal(nested, second)
+    try
+        for enabled in (false, true)
+            guess_display_alias_enabled[] = enabled
+            bytes = [sprint(write_guess_identifier, Symbolics.unwrap(var)) for (var, _) in fixtures]
+            @test allunique(bytes)
+            @test bytes == collect(last.(fixtures))
+            @test sprint(write_guess_identifier, Symbolics.unwrap(nested)) == bytes[11]
+            for (var, name) in fixtures
+                @test only(varmap_to_vars(Dict(), [var]; missing_values = policy)) == sha_guess(name)
+            end
+        end
+    finally
+        guess_display_alias_enabled[] = false
+    end
+end
+
+@testset "Literal dots in fields retain distinct initialization guesses" begin
+    @variables s(t)::HashedGuessOuter downstream(t)
+    p, q = hashed_guess_fields(s)
+    @test !isequal(p, q)
+    expected = [sha_guess("s(t).a.b"), sha_guess("s(t).var\"a.b\"")]
+    @test allunique(expected)
+    policy = MissingGuessValue.HashedRandom()
+    @test varmap_to_vars(Dict(), [p, q]; missing_values = policy) == expected
+
+    @named raw = System(
+        [
+            D(p) ~ log((p - q)^2) - log(0.36), D(q) ~ exp(p + q) - exp(1.0),
+            D(downstream) ~ downstream^3 + downstream - p - 1.2,
+        ],
+        t, [s, downstream], []; initialization_eqs = [D(p) ~ 0, D(q) ~ 0, D(downstream) ~ 0],
+        guesses = [downstream => 1.0]
+    )
+    sys = mtkcompile(raw)
+    for opts in ((;), (; use_scc = false))
+        prob = ODEProblem(sys, [], (0.0, 1.0); opts...)
+        ip = prob.f.initialization_data.initializeprob
+        @test (ip isa SciMLBase.SCCNonlinearProblem) == isempty(opts)
+        blocks = isempty(opts) ? ip.probs : (ip,)
+        block = only(b for b in blocks if any(isequal(p), unknowns(b.f.sys)))
+        indices = Int[findfirst(isequal(v), unknowns(block.f.sys)) for v in (p, q)]
+        @test block.u0[indices] == expected
+        integrator = init(prob, FBDF(); abstol = 1.0e-10, reltol = 1.0e-10)
+        @test integrator[p] ≈ 0.8 atol = 1.0e-8
+        @test integrator[q] ≈ 0.2 atol = 1.0e-8
     end
 end

@@ -371,17 +371,141 @@ end
 hashed_value(::Type{Float64}, h::UInt64) = Float64(h >> 11) * 0x1p-53
 hashed_value(::Type{T}, h::UInt64) where {T <: Integer} = h % T
 
-# Write the qualified symbolic name and its projections without invoking symbolic display
-# hooks. Keep the spelling of ordinary variables and array elements for existing seeds.
+# The name grammar uses `(...)` for calls, `[...]` for indices, `.` for fields and `@`
+# for tagged leaves. Quote name components containing a delimiter. Symbolics stores
+# qualified variable names as a single Symbol with namespace separators already in place.
+function write_guess_name(io, name::Symbol; qualified = false)
+    raw_name = String(name)
+    if qualified && occursin(NAMESPACE_SEPARATOR, raw_name)
+        for (i, component) in enumerate(eachsplit(raw_name, NAMESPACE_SEPARATOR))
+            i == 1 || print(io, NAMESPACE_SEPARATOR)
+            write_guess_name_component(io, component)
+        end
+        return nothing
+    end
+    return write_guess_name_component(io, raw_name)
+end
+
+function write_guess_name_component(io, name)
+    reserved = ('\\', '"', '(', ')', '[', ']', ',', '.', '@', NAMESPACE_SEPARATOR)
+    if !isempty(name) && !any(in(reserved), name)
+        return print(io, name)
+    end
+    print(io, "var\"")
+    for char in name
+        char in ('\\', '"') && print(io, '\\')
+        print(io, char)
+    end
+    return print(io, '"')
+end
+
 function write_guess_identifier(io::IO, var::SymbolicT)
     return Moshi.Match.@match var begin
-        BSImpl.Sym(; name) => Base.show_unquoted(io, name)
+        BSImpl.Sym(; name) => write_guess_name(io, name; qualified = true)
         BSImpl.Const(; val) => write_guess_identifier(io, val)
-        _ => write_guess_call(io, operation(var), TermInterface.sorted_arguments(var))
+        BSImpl.Term(; f, args) => write_guess_call(io, f, args)
+        BSImpl.ArrayOp(; term) && if term isa SymbolicT end => write_guess_identifier(io, term)
+        BSImpl.AddMul() => begin
+            write_guess_identifier(io, operation(var))
+            print(io, '(')
+            # Sort the encoded operands independently of SymbolicUtils' expression ordering.
+            join(io, sort!([sprint(write_guess_identifier, arg) for arg in arguments(var)]), ", ")
+            print(io, ')')
+        end
+        BSImpl.Div() => write_guess_call(io, /, arguments(var))
+        _ => unsupported_guess_identifier(var)
     end
 end
 
-write_guess_identifier(io::IO, value) = print(io, value)
+# An unrecognized leaf has no canonical name here. Report its type without displaying
+# the value, so custom printers cannot supply an unstable seed.
+function unsupported_guess_identifier(value)
+    throw(
+        ArgumentError(
+            "Cannot encode a canonical HashedRandom identifier for a node of type $(typeof(value)). Supply an explicit guess."
+        )
+    )
+end
+
+# The discrete operators are defined after this file is included.
+function write_guess_identifier(io::IO, value)
+    if value isa Shift
+        return write_guess_tag(io, :Shift, value.t, value.steps)
+    elseif value isa Sample
+        return write_guess_tag(io, :Sample, value.clock)
+    elseif value isa SampleTime
+        return write_guess_tag(io, :SampleTime, value.k, value.init)
+    elseif value isa Hold
+        return write_guess_tag(io, :Hold)
+    elseif value isa ShiftIndex
+        return write_guess_tag(io, :ShiftIndex, value.clock, value.steps)
+    elseif value isa IntegerSequence
+        return write_guess_tag(io, :IntegerSequence)
+    end
+    return unsupported_guess_identifier(value)
+end
+
+write_guess_identifier(io::IO, value::Num) = write_guess_identifier(io, unwrap(value))
+write_guess_identifier(io::IO, ::Nothing) = print(io, "@nothing")
+
+function write_guess_identifier(io::IO, value::Symbol)
+    print(io, "@symbol(")
+    write_guess_name(io, value)
+    return print(io, ')')
+end
+
+function write_guess_identifier(io::IO, value::Union{Integer, Rational, AbstractFloat})
+    print(io, '@')
+    if !isfinite(value) || (iszero(value) && signbit(value))
+        return print(io, Float64(value))
+    elseif value isa Integer
+        return print(io, BigInt(value))
+    end
+    # Use exact rational components so equal numeric arguments have equal encodings.
+    exact = Rational{BigInt}(value)
+    print(io, numerator(exact))
+    isone(denominator(exact)) || print(io, '/', denominator(exact))
+    return nothing
+end
+
+function write_guess_identifier(io::IO, f::Function)
+    mod, name = parentmodule(f), nameof(f)
+    isdefined(mod, name) && getfield(mod, name) === f || return unsupported_guess_identifier(f)
+    print(io, "@function(")
+    for component in fullname(mod)
+        write_guess_name(io, component)
+        print(io, '.')
+    end
+    write_guess_name(io, name)
+    return print(io, ')')
+end
+
+function write_guess_tag(io, tag::Symbol, args...)
+    print(io, '@')
+    write_guess_name(io, tag)
+    print(io, '(')
+    write_guess_arguments(io, args)
+    return print(io, ')')
+end
+
+write_guess_identifier(io::IO, op::Differential) = write_guess_tag(io, :Differential, op.x, op.order)
+write_guess_identifier(io::IO, op::EvalAt) = write_guess_tag(io, :EvalAt, op.t)
+function write_guess_identifier(io::IO, op::Union{Initial, Pre})
+    return write_guess_tag(io, nameof(typeof(op)))
+end
+
+function write_guess_identifier(io::IO, clock::TimeDomain)
+    if SciMLBase.isclock(clock)
+        return write_guess_tag(io, :PeriodicClock, clock.dt, clock.phase)
+    elseif SciMLBase.issolverstepclock(clock)
+        return write_guess_tag(io, :SolverStepClock)
+    elseif SciMLBase.iscontinuous(clock)
+        return write_guess_tag(io, :ContinuousClock)
+    elseif SciMLBase.iseventclock(clock)
+        return write_guess_tag(io, :EventClock, clock.id)
+    end
+    return unsupported_guess_identifier(clock)
+end
 
 function write_guess_arguments(io, args)
     for (i, arg) in enumerate(args)
@@ -405,13 +529,19 @@ function write_guess_call(io, ::typeof(getindex), args)
     write_guess_identifier(io, parent_var)
     needs_parens && print(io, ')')
     print(io, '[')
-    write_guess_arguments(io, @view(args[2:end]))
+    for i in 2:length(args)
+        idx = unwrap_const(args[i])
+        idx isa Integer || return unsupported_guess_identifier(idx)
+        i == 2 || print(io, ", ")
+        print(io, BigInt(idx))
+    end
     return print(io, ']')
 end
 
 function write_guess_call(io, f::Symbolics.SymbolicGetproperty, args)
     write_guess_identifier(io, only(args))
-    return print(io, '.', Symbolics.field_name(f))
+    print(io, '.')
+    return write_guess_name(io, Symbolics.field_name(f))
 end
 
 stable_guess_hash(var) = ntoh(first(reinterpret(UInt64, sha256(sprint(write_guess_identifier, var)))))
