@@ -1,6 +1,6 @@
 using ModelingToolkit, NonlinearSolve, OrdinaryDiffEqBDF, OrdinaryDiffEqNonlinearSolve, Test
 using ModelingToolkit: Symbolics, t_nounits as t, D_nounits as D, renamespace
-using ModelingToolkitBase: Shift, varmap_to_vars, write_guess_identifier
+using ModelingToolkitBase: Shift, SymmapT, varmap_to_vars, write_guess_identifier
 import SciMLBase
 using SHA: sha256
 import SymbolicUtils as SU
@@ -18,6 +18,14 @@ with_display_alias(x) = Symbolics.wrap(setmetadata(Symbolics.unwrap(x), GuessDis
 
 # A hex digit represents four bits. Take the top 53 bits of the first 14 digits.
 sha_guess(identifier) = (parse(UInt64, bytes2hex(sha256(identifier))[1:14]; base = 16) >> 3) / 2.0^53
+
+sha_word(identifier) = parse(UInt64, bytes2hex(sha256(identifier))[1:16]; base = 16)
+sha_integer(::Type{Bool}, identifier) = isodd(sha_word(identifier))
+function sha_integer(::Type{T}, identifier) where {T <: Integer}
+    U = unsigned(T)
+    bits = sha_word(identifier) & UInt64(typemax(U))
+    return reinterpret(T, U(bits))
+end
 
 @testset "Stable fallback for a scalarized initialization unknown (#5454)" begin
     @variables x(t)[1:6]
@@ -68,14 +76,40 @@ end
 end
 
 @testset "Hashed guesses retain the declared integer type" begin
-    @parameters flags[1:2, 1:3]::Bool
-    vars = vec(Symbolics.scalarize(flags))
     policy = MissingGuessValue.HashedRandom()
-    scalar_guesses = varmap_to_vars(Dict(), vars; missing_values = policy, tofloat = false)
-    array_guesses = only(varmap_to_vars(Dict(), [flags]; missing_values = policy, tofloat = false))
-    @test array_guesses isa Matrix{Bool}
-    @test scalar_guesses isa Vector{Bool}
-    @test vec(array_guesses) == scalar_guesses
+    for T in (Bool, Int8, UInt, Int)
+        @variables typed_scalar::T typed_array[1:2, 1:3]::T
+        vars = vec(Symbolics.scalarize(typed_array))
+        scalar_guess = only(varmap_to_vars(Dict(), [typed_scalar]; missing_values = policy, tofloat = false))
+        scalar_guesses = varmap_to_vars(Dict(), vars; missing_values = policy, tofloat = false)
+        array_guesses = only(varmap_to_vars(Dict(), [typed_array]; missing_values = policy, tofloat = false))
+        expected = [sha_integer(T, "typed_array[$i, $j]") for i in 1:2, j in 1:3]
+        @test scalar_guess === sha_integer(T, "typed_scalar")
+        @test array_guesses isa Matrix{T}
+        @test scalar_guesses isa Vector{T}
+        @test array_guesses == expected
+        @test scalar_guesses == vec(expected)
+
+        # These are the two constructors selected by initialization's `use_scc` switch.
+        # Both convert the native guesses above to the solver's floating-point iterate.
+        @variables integer_downstream [irreducible = true]
+        targets = [typed_scalar; vars]
+        eqs = [0 ~ exp(x) + x - 4 for x in targets]
+        push!(eqs, 0 ~ exp(integer_downstream) + integer_downstream - sum(targets))
+        @mtkcompile sys = System(eqs, nothing, [targets; integer_downstream], [])
+        expected_iterate = Float64[sha_integer(T, "typed_scalar"); vec(expected)]
+        for use_scc in (true, false)
+            constructor = use_scc ? SCCNonlinearProblem : NonlinearProblem
+            prob = constructor(sys, []; is_initializeprob = true, build_initializeprob = false)
+            @test (prob isa SciMLBase.SCCNonlinearProblem) == use_scc
+            blocks = use_scc ? prob.probs : (prob,)
+            for (var, value) in zip(targets, expected_iterate)
+                block = only(b for b in blocks if any(isequal(var), unknowns(b.f.sys)))
+                idx = findfirst(isequal(var), unknowns(block.f.sys))
+                @test block.u0[idx] === value
+            end
+        end
+    end
 end
 
 @testset "Hashed guesses agree for array and scalarized unknowns" begin
@@ -258,4 +292,121 @@ end
         @test integrator[p] ≈ 0.8 atol = 1.0e-8
         @test integrator[q] ≈ 0.2 atol = 1.0e-8
     end
+end
+
+struct HashedGuessCallable end
+(::HashedGuessCallable)(x) = sin(x)
+@register_symbolic (f::HashedGuessCallable)(x)
+
+@testset "Hashed guesses for symbolic calls with literal and opaque arguments" begin
+    @variables component(..) downstream(t)
+    for (argument, identifier) in (
+            (π, "@irrational(@symbol(π))"),
+            ("left", "@string(\"left\")"),
+            (HashedGuessCallable()(t), nothing),
+        )
+        @testset "Argument $(typeof(argument))" begin
+            w = component(t, argument)
+            @mtkcompile sys = System(
+                [D(w) ~ exp(w) + w - (exp(1.0) + 1), D(downstream) ~ exp(downstream) + downstream - w],
+                t; initialization_eqs = [D(w) ~ 0, D(downstream) ~ 0]
+            )
+            guesses = Float64[]
+            for opts in ((;), (; use_scc = false))
+                prob = ODEProblem(sys, [], (0.0, 0.1); opts...)
+                ip = prob.f.initialization_data.initializeprob
+                @test (ip isa SciMLBase.SCCNonlinearProblem) == isempty(opts)
+                blocks = isempty(opts) ? ip.probs : (ip,)
+                block = only(b for b in blocks if any(isequal(w), unknowns(b.f.sys)))
+                i = findfirst(isequal(w), unknowns(block.f.sys))
+                guess = block.u0[i]
+                @test 0 <= guess < 1
+                push!(guesses, guess)
+                integrator = init(prob, FBDF(); abstol = 1.0e-9, reltol = 1.0e-9)
+                @test integrator[w] ≈ 1.0 atol = 1.0e-8
+            end
+            @test guesses[1] == guesses[2]
+            if identifier !== nothing
+                @test guesses[1] == sha_guess("component(t, $identifier)")
+            end
+        end
+    end
+
+    @variables y [irreducible = true]
+    for (argument, identifier) in ((π, "@irrational(@symbol(π))"), ("left", "@string(\"left\")"))
+        w = component(argument)
+        @mtkcompile sys = System(
+            [0 ~ exp(w) + w - (exp(1.0) + 1), 0 ~ exp(y) + y - w], nothing, [w, y], []
+        )
+        prob = SCCNonlinearProblem(sys, [])
+        @test prob isa SciMLBase.SCCNonlinearProblem
+        block = only(b for b in prob.probs if any(isequal(w), unknowns(b.f.sys)))
+        @test 0 <= only(block.u0) < 1
+        @test only(block.u0) == sha_guess("component($identifier)")
+        sol = solve(prob, NewtonRaphson(); abstol = 1.0e-10, reltol = 1.0e-10)
+        @test sol[w] ≈ 1.0 atol = 1.0e-8
+    end
+end
+
+@testset "Canonical literals and opaque fallback encodings" begin
+    @variables a xs[1:2] i::Int
+    encode(x) = sprint(write_guess_identifier, Symbolics.unwrap(x))
+    malformed = reinterpret(Char, 0xff000000)
+    literals = (
+        "left" => "@string(\"left\")",
+        "a\"b" => "@string(\"a\\\"b\")",
+        π => "@irrational(@symbol(π))",
+        ℯ => "@irrational(@symbol(ℯ))",
+        'a' => "@char(@97)",
+        malformed => "@fallback(@symbol(Char), @$(hash(malformed)))",
+        :left => "@symbol(left)",
+        SU.Const{Symbolics.VartypeT}(1 + 2im) => "@complex(@1, @2)",
+        ("left", :left) => "@tuple(@string(\"left\"), @symbol(left))",
+    )
+    codes = [encode(value) for (value, _) in literals]
+    @test codes == collect(last.(literals))
+    @test allunique(codes)
+
+    closure = let amount = 2
+        x -> x + amount
+    end
+    opaque = Symbolics.term(closure, Symbolics.unwrap(a); type = Real)
+    @test startswith(encode(opaque), "@fallback(")
+    @test encode(opaque) == encode(opaque)
+    @test encode(xs[i]) == "xs[@index(i)]"
+end
+
+@testset "Hashed guesses for declared offset axes" begin
+    @variables ox(t)[0:2] om(t)[0:1, 3:4]
+    policy = MissingGuessValue.HashedRandom()
+    for (var, elements, identifiers) in (
+            (ox, [ox[i] for i in 0:2], ["(ox(t))[$i]" for i in 0:2]),
+            (
+                om,
+                vec([om[i, j] for i in 0:1, j in 3:4]),
+                vec(["(om(t))[$i, $j]" for i in 0:1, j in 3:4]),
+            ),
+        )
+        @test [sprint(write_guess_identifier, Symbolics.unwrap(x)) for x in elements] == identifiers
+        expected = reshape(sha_guess.(identifiers), size(var))
+        whole_map = SymmapT()
+        whole = only(varmap_to_vars(whole_map, [var]; missing_values = policy))
+        stored = SU.unwrap_const(whole_map[Symbolics.unwrap(var)])
+        @test size(stored) == size(var)
+        @test axes(stored) == map(Base.OneTo, size(var))
+        @test whole == stored == expected
+        @test varmap_to_vars(whole_map, elements; missing_values = policy) == vec(expected)
+        @test varmap_to_vars(Dict(), elements; missing_values = policy) == vec(expected)
+
+        # A supplied element uses the same declared index as the hashed fallback.
+        guesses = varmap_to_vars(Dict(first(elements) => 2.0), elements; missing_values = policy)
+        @test guesses == [2.0; vec(expected)[2:end]]
+    end
+end
+
+@testset "Symbolic products retain operand order when it matters" begin
+    @variables A[1:2, 1:2] B[1:2, 1:2] a b
+    encode(x) = sprint(write_guess_identifier, Symbolics.unwrap(x))
+    @test encode(A * B) != encode(B * A)
+    @test encode(a * b) == encode(b * a)
 end

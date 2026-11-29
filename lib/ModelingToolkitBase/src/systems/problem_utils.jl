@@ -406,25 +406,25 @@ function write_guess_identifier(io::IO, var::SymbolicT)
         BSImpl.Term(; f, args) => write_guess_call(io, f, args)
         BSImpl.ArrayOp(; term) && if term isa SymbolicT end => write_guess_identifier(io, term)
         BSImpl.AddMul() => begin
-            write_guess_identifier(io, operation(var))
+            op = operation(var)
+            args = arguments(var)
+            if op !== (+) && symtype(var) <: AbstractArray
+                return write_guess_call(io, op, args)
+            end
+            write_guess_identifier(io, op)
             print(io, '(')
             # Sort the encoded operands independently of SymbolicUtils' expression ordering.
-            join(io, sort!([sprint(write_guess_identifier, arg) for arg in arguments(var)]), ", ")
+            join(io, sort!([sprint(write_guess_identifier, arg) for arg in args]), ", ")
             print(io, ')')
         end
         BSImpl.Div() => write_guess_call(io, /, arguments(var))
-        _ => unsupported_guess_identifier(var)
+        _ => write_guess_fallback(io, var)
     end
 end
 
-# An unrecognized leaf has no canonical name here. Report its type without displaying
-# the value, so custom printers cannot supply an unstable seed.
-function unsupported_guess_identifier(value)
-    throw(
-        ArgumentError(
-            "Cannot encode a canonical HashedRandom identifier for a node of type $(typeof(value)). Supply an explicit guess."
-        )
-    )
+# Preserve the structural-hash fallback for opaque leaves without invoking a printer.
+function write_guess_fallback(io, value)
+    return write_guess_tag(io, :fallback, nameof(typeof(value)), hash(value))
 end
 
 # The discrete operators are defined after this file is included.
@@ -442,11 +442,29 @@ function write_guess_identifier(io::IO, value)
     elseif value isa IntegerSequence
         return write_guess_tag(io, :IntegerSequence)
     end
-    return unsupported_guess_identifier(value)
+    return write_guess_fallback(io, value)
 end
 
 write_guess_identifier(io::IO, value::Num) = write_guess_identifier(io, unwrap(value))
 write_guess_identifier(io::IO, ::Nothing) = print(io, "@nothing")
+write_guess_identifier(io::IO, ::Irrational{name}) where {name} = write_guess_tag(io, :irrational, name)
+write_guess_identifier(io::IO, value::Tuple) = write_guess_tag(io, :tuple, value...)
+
+function write_guess_identifier(io::IO, value::Char)
+    isvalid(value) || return write_guess_fallback(io, value)
+    return write_guess_tag(io, :char, UInt32(value))
+end
+
+function write_guess_identifier(io::IO, value::AbstractString)
+    print(io, "@string(\"")
+    escape_string(io, value, "\"")
+    return print(io, "\")")
+end
+
+function write_guess_identifier(io::IO, value::Complex)
+    isequal(imag(value), 0) && return write_guess_identifier(io, real(value))
+    return write_guess_tag(io, :complex, real(value), imag(value))
+end
 
 function write_guess_identifier(io::IO, value::Symbol)
     print(io, "@symbol(")
@@ -470,7 +488,7 @@ end
 
 function write_guess_identifier(io::IO, f::Function)
     mod, name = parentmodule(f), nameof(f)
-    isdefined(mod, name) && getfield(mod, name) === f || return unsupported_guess_identifier(f)
+    isdefined(mod, name) && getfield(mod, name) === f || return write_guess_fallback(io, f)
     print(io, "@function(")
     for component in fullname(mod)
         write_guess_name(io, component)
@@ -504,7 +522,7 @@ function write_guess_identifier(io::IO, clock::TimeDomain)
     elseif SciMLBase.iseventclock(clock)
         return write_guess_tag(io, :EventClock, clock.id)
     end
-    return unsupported_guess_identifier(clock)
+    return write_guess_fallback(io, clock)
 end
 
 function write_guess_arguments(io, args)
@@ -531,9 +549,12 @@ function write_guess_call(io, ::typeof(getindex), args)
     print(io, '[')
     for i in 2:length(args)
         idx = unwrap_const(args[i])
-        idx isa Integer || return unsupported_guess_identifier(idx)
         i == 2 || print(io, ", ")
-        print(io, BigInt(idx))
+        if idx isa Integer
+            print(io, BigInt(idx))
+        else
+            write_guess_tag(io, :index, idx)
+        end
     end
     return print(io, ']')
 end
@@ -567,9 +588,10 @@ numerical problem from a `System`.
 - `MissingGuessValue.Random(rng::AbstractRNG)`: Missing guesses are set to `rand(rng)`.
 - `MissingGuessValue.HashedRandom()`: Missing guesses are derived from a SHA-256
   digest of each variable's qualified symbolic identifier, including its indices.
-  Floating-point guesses are in `[0, 1)`. Display aliases and changes to Julia or
-  SymbolicUtils hashing leave these guesses unchanged. Supply an explicit guess to
-  target a particular solution.
+  Floating-point guesses are in `[0, 1)`. Canonically encoded nodes are independent
+  of display aliases and changes to Julia or SymbolicUtils hashing. Opaque nodes
+  fall back to `Base.hash`, so guesses involving them are only as stable as that hash.
+  Supply an explicit guess to target a particular solution.
 - `MissingGuessValue.Error()`: Missing guess values cause an error.
 
 For a variable declared with an integer type, such as `Bool` or `Int`, `Constant` converts
