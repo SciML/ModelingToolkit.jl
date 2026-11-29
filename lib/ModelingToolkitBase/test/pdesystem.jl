@@ -1,5 +1,6 @@
 using ModelingToolkitBase, DiffEqBase, LinearAlgebra, Test
 using ModelingToolkitBase: t_nounits as t, D_nounits as Dt
+using ModelingToolkitBase: VariableUnit, get_unit, setmetadata
 using DynamicQuantities: @u_str
 using Symbolics: getname
 
@@ -336,4 +337,58 @@ end
             incompatible, bcs, domains, [z], [A, B]; checks = false, name = :unchecked
         ).eqs, incompatible
     )
+end
+
+@testset "PDESystem native validation before scalarization" begin
+    @parameters z [unit = u"m"] value_m [unit = u"m"]
+    @variables A[1:3] [unit = u"m"] B[1:3] [unit = u"m"] C[1:3] [unit = u"m"]
+    @variables S[1:3] [unit = u"s"] T[1:3] [unit = u"s"]
+    domains = [z ∈ (1.0, 2.0)]
+    bcs = Equation[]
+
+    @testset "explicit array expression units" begin
+        rhs = setmetadata(B .+ C, VariableUnit, u"s")
+        matching_rhs = setmetadata(S .+ T, VariableUnit, u"m")
+        @test get_unit(rhs) == u"s"
+
+        bad = Equation(A, rhs)
+        @test_throws ModelingToolkitBase.ValidationError PDESystem(
+            [bad], bcs, domains, [z], [A, B, C]; name = :annotated_mismatch
+        )
+        good = Equation(A, matching_rhs)
+        @test isequal(
+            PDESystem(good, bcs, domains, [z], [A, S, T]; name = :annotated_match).eqs, [good]
+        )
+
+        elementwise = Equation(fill(value_m, 3), [value_m, 2 * value_m, 3 * value_m])
+        mixed = [elementwise, good]
+        @test isequal(
+            PDESystem(mixed, bcs, domains, [z], [A, S, T], [value_m]; name = :mixed_match).eqs, mixed
+        )
+        @test_throws ModelingToolkitBase.ValidationError PDESystem(
+            [elementwise, bad], bcs, domains, [z], [A, B, C], [value_m]; name = :mixed_mismatch
+        )
+    end
+
+    @testset "direct equations with unequal sizes" begin
+        @variables One[1:1] [unit = u"m"] Two[1:2] [unit = u"m"]
+        for shorter in (One, Two)
+            eq = Equation(shorter, A)
+            for input in (eq, [eq])
+                @test isequal(
+                    PDESystem(input, bcs, domains, [z], [shorter, A]; name = :unequal_size).eqs, [eq]
+                )
+            end
+        end
+
+        # The native validator rejects symbolic array literals even when the elements agree.
+        for count in (1, 2)
+            eq = Equation(fill(value_m, count), fill(value_m, 3))
+            for input in (eq, [eq])
+                @test_throws ModelingToolkitBase.ValidationError PDESystem(
+                    input, bcs, domains, [z], [A], [value_m]; name = :unequal_literal_size
+                )
+            end
+        end
+    end
 end
