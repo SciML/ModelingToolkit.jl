@@ -45,7 +45,7 @@ parameters to optimize.
 
 ```@example Remake
 using SymbolicIndexingInterface: parameter_values, state_values
-using SciMLStructures: Tunable, replace, replace!
+using SciMLStructures: Tunable, canonicalize, replace, replace!
 
 function loss(x, p)
     odeprob = p[1] # ODEProblem stored as parameters to avoid using global variables
@@ -161,29 +161,29 @@ replacement is required without needing to change types. For example, optimizati
 where the gradient is not computed using dual numbers (as demonstrated above).
 
 ## Querying the positions of parameters
+
 In the above examples, the order of parameters in the queried parameter object is not known.
 This makes it difficult to provide reasonable initial values for each parameter.
 In the following code snippet the positions of parameters can be matched:
 
 ```@example Remake
 x_template = canonicalize(Tunable(), odeprob.p)[1]
-prob_ind = remake(odeprob, p = replace(
-    Tunable(), parameter_values(odeprob), eachindex(x_template))) 
-par_opt = [α, β, γ, δ]
+prob_ind = remake(
+    odeprob; p = replace(Tunable(), parameter_values(odeprob), eachindex(x_template)))
+par_opt = [δ, α, γ, β]
 pos_opt = prob_ind.ps[par_opt]
-pos_par = zeros(Int,length(x_template))
-for (i,pos) in pairs(pos_opt)
-        pos_par[pos] = i
+pos_par = zeros(Int, length(x_template))
+for (i, pos) in pairs(pos_opt)
+    pos_par[pos] = i
 end
+
+candidate = [0.5, 1.0, 1.5, 2.0]
+candidate_prob = remake(
+    odeprob; p = replace(Tunable(), parameter_values(odeprob), view(candidate, pos_par)))
+@assert candidate_prob.ps[par_opt] == candidate
 ```
 
-It makes a copy of the original problem, where all parameters are replaced by their 
-position in an vector. 
-Then, when querying the problem for given parameters, these positions are returned.
-Finally, the positions are inverted, so that `x[pos_par]` sorts the parameters
-in the order of the problem.
-
-This then allows to use `ps = replace(Tunable(), ps, view(x, pos_par))` instead of
-`x` in the cost function and allows providing initial reasonable initial conditions 
-for each parameter in the order of `part_opt = [α, β, γ, δ]`.
-
+The temporary problem stores the position of each scalar tunable parameter as its value.
+Querying it in `par_opt` order yields the positions to invert. Include each scalar tunable
+exactly once in `par_opt`. Write the optimizer's initial guess in that order, then pass
+`view(x, pos_par)` as the last argument to `replace` in `loss`.
