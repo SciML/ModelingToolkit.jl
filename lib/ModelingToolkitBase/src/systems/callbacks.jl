@@ -7,7 +7,11 @@ end
 struct SymbolicAffect
     affect::Vector{Equation}
     discrete_parameters::Vector{SymbolicT}
+    # Pair targets whose discrete declarations must be checked during compilation.
+    assignment_targets::Vector{SymbolicT}
 end
+
+SymbolicAffect(affect, discrete_parameters) = SymbolicAffect(affect, discrete_parameters, SymbolicT[])
 
 @noinline function depwarn_alg_eqs()
     return Base.depwarn(
@@ -39,9 +43,10 @@ function SymbolicAffect(
     return SymbolicAffect(affect, discrete_parameters)
 end
 function SymbolicAffect(affect::SymbolicAffect; kwargs...)
-    return SymbolicAffect(
+    spec = SymbolicAffect(
         affect.affect; discrete_parameters = affect.discrete_parameters, kwargs...
     )
+    return SymbolicAffect(spec.affect, spec.discrete_parameters, affect.assignment_targets)
 end
 SymbolicAffect(affect; kwargs...) = make_affect(affect; kwargs...)
 
@@ -56,23 +61,22 @@ in [`Pre`](@ref). In addition, if the LHS is created using `@discretes` it will 
 be added to the list of `discrete_parameters` typically provided when manually creating
 events.
 """
-function AssignmentAffect(affect::AbstractArray{T}; declared_discretes = SymbolicT[]) where {T <: Pair}
+function AssignmentAffect(affect::AbstractArray{T}) where {T <: Pair}
     discrete_parameters = SymbolicT[]
+    assignment_targets = SymbolicT[]
     new_affect = Equation[]
     for (lhs, rhs) in affect
         lhs = unwrap(lhs)::SymbolicT
         rhs = unwrap(rhs)
         target, _ = split_indexed_var(lhs)
-        if first(getmetadata(lhs, Symbolics.VariableSource)::NTuple{2, Symbol}) == :discretes
+        if first(getmetadata(target, Symbolics.VariableSource)::NTuple{2, Symbol}) == :discretes
             push!(discrete_parameters, lhs)
-        elseif isparameter(target) && !any(
-                d -> isequal(d, lhs) || isequal(d, target), declared_discretes
-            )
-            throw(ArgumentError(lazy"Cannot assign to non-discrete parameter $lhs in a callback. Declare the target with `@discretes`."))
+        else
+            push!(assignment_targets, lhs)
         end
         push!(new_affect, lhs ~ Pre(rhs))
     end
-    return SymbolicAffect(new_affect; discrete_parameters)
+    return SymbolicAffect(new_affect, discrete_parameters, assignment_targets)
 end
 
 function SymbolicAffect(affect::Vector; discrete_parameters = SymbolicT[], kwargs...)
@@ -94,12 +98,15 @@ function SymbolicAffect(affect::Vector; discrete_parameters = SymbolicT[], kwarg
         end
     end
     aff1 = SymbolicAffect(eqs; discrete_parameters, kwargs...)
-    aff2 = AssignmentAffect(assigns; declared_discretes = aff1.discrete_parameters, kwargs...)
-    return SymbolicAffect([aff1.affect; aff2.affect], [aff1.discrete_parameters; aff2.discrete_parameters])
+    aff2 = AssignmentAffect(assigns)
+    return SymbolicAffect(
+        [aff1.affect; aff2.affect], [aff1.discrete_parameters; aff2.discrete_parameters],
+        aff2.assignment_targets
+    )
 end
 
 function (s::SymbolicUtils.Substituter)(aff::SymbolicAffect)
-    return SymbolicAffect(s(aff.affect), s(aff.discrete_parameters))
+    return SymbolicAffect(s(aff.affect), s(aff.discrete_parameters), s(aff.assignment_targets))
 end
 
 discretes(affect::SymbolicAffect) = affect.discrete_parameters
@@ -135,11 +142,28 @@ function AffectSystem(spec::SymbolicAffect; iv = nothing, alg_eqs = Equation[], 
         depwarn_alg_eqs()
         affect = [affect; alg_eqs]
     end
-    return AffectSystem(affect; iv, discrete_parameters = spec.discrete_parameters, kwargs...)
+    return AffectSystem(
+        affect, spec.assignment_targets; iv, discrete_parameters = spec.discrete_parameters, kwargs...
+    )
+end
+
+function AffectSystem(affect::Vector{Equation}; kwargs...)
+    return AffectSystem(affect, SymbolicT[]; kwargs...)
+end
+
+function validate_assignment_targets(targets, parameters, discrete_parameters)
+    for target in targets
+        root, _ = split_indexed_var(target)
+        if (target in parameters || root in parameters || isparameter(root)) &&
+                !(target in discrete_parameters || root in discrete_parameters)
+            throw(ArgumentError(lazy"Cannot assign to non-discrete parameter $target in a callback. Declare the target with `@discretes`."))
+        end
+    end
+    return nothing
 end
 
 function AffectSystem(
-        affect::Vector{Equation}; discrete_parameters = SymbolicT[],
+        affect::Vector{Equation}, assignment_targets::Vector{SymbolicT}; discrete_parameters = SymbolicT[],
         iv = nothing, parent_sys, kwargs...
     )
     isempty(affect) && return nothing
@@ -207,6 +231,7 @@ function AffectSystem(
     sys_params = SymbolicT[]
     disc_ps_set = Set{SymbolicT}(discrete_parameters)
     disc_ps_set = gather_array_params(disc_ps_set)
+    validate_assignment_targets(assignment_targets, parent_ps, disc_ps_set)
     discrete_parameters = collect(disc_ps_set)
     for p in params
         p in disc_ps_set && continue
@@ -721,7 +746,8 @@ end
 function namespace_affects(affect::SymbolicAffect, s)
     return SymbolicAffect(
         namespace_equation.(affect.affect, (s,)),
-        renamespace.((s,), affect.discrete_parameters)
+        renamespace.((s,), affect.discrete_parameters),
+        renamespace.((s,), affect.assignment_targets)
     )
 end
 

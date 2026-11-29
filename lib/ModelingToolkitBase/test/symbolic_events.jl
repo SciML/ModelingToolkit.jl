@@ -1668,6 +1668,55 @@ end
     @test sol[d] ≈ [1.0, 0.5]
 end
 
+@testset "Assignment targets are checked at system completion" begin
+    @testset "Prebuilt affect uses callback declarations" begin
+        @variables x(t) = 0.0 k(t) = 1.0
+        k = ModelingToolkitBase.toparam(k)
+        event = SymbolicDiscreteCallback(
+            [0.5], AssignmentAffect([k => t]); discrete_parameters = [k]
+        )
+        @mtkcompile sys = System([D(x) ~ k], t, [x], [k]; discrete_events = [event])
+        sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x][end] ≈ 0.75
+        @test sol[k] ≈ [1.0, 0.5]
+    end
+
+    @testset "Forwarded keywords cannot declare discretes" begin
+        @parameters p = 2.0
+        @variables x(t) = 0.0
+        event = SymbolicDiscreteCallback([0.5], [p => t]; declared_discretes = [unwrap(p)])
+        @test_throws "Cannot assign to non-discrete parameter p in a callback" @mtkcompile sys = System(
+            [D(x) ~ p], t, [x], [p]; discrete_events = [event]
+        )
+    end
+
+    @testset "Explicit system parameters" begin
+        @variables x(t) = 0.0 v = 2.0
+        @test_throws "Cannot assign to non-discrete parameter v in a callback" @mtkcompile sys = System(
+            [D(x) ~ v], t, [x], [v]; discrete_events = [[0.5] => [v => t]]
+        )
+    end
+
+    @testset "Indexed parameter targets" begin
+        @parameters a[1:2] = [2.0, 3.0]
+        @variables x(t) = 0.0
+        @test_throws "Cannot assign to non-discrete parameter $(a[1]) in a callback" @mtkcompile sys = System(
+            [D(x) ~ a[1]], t, [x], [a]; discrete_events = [[0.5] => [a[1] => t]]
+        )
+
+        @discretes d(t)[1:2] = [1.0, 2.0]
+        @mtkcompile sys = System(
+            [D(x) ~ d[1]], t, [x], [d]; discrete_events = [[0.5] => [d[1] => t]]
+        )
+        sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x][end] ≈ 0.75
+        @test sol[d[1]] ≈ [1.0, 0.5]
+    end
+end
+
 mutable struct ParamTest
     y::Any
 end
