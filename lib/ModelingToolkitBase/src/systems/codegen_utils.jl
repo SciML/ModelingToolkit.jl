@@ -1107,12 +1107,11 @@ Base.@nospecializeinfer function build_function_wrapper(
     # var"##cse#1235" = var"##cse#1234"[1]
     # ```
 
-    required_arrvars = Set{SymbolicT}()
-    search_buffer = SU.IRStructureSearchBuffer(ir, required_arrvars)
-    SU.search_variables!(search_buffer, expr; is_atomic = find_arrvars_is_atomic, recurse = find_arrvars_recurse)
-
     optimize = resolve_optimize_option(opts.codegen.optimize)
     if optimize === nothing || isempty(optimize)
+        required_arrvars = Set{SymbolicT}()
+        search_buffer = SU.IRStructureSearchBuffer(ir, required_arrvars)
+        SU.search_variables!(search_buffer, expr; is_atomic = find_arrvars_is_atomic, recurse = find_arrvars_recurse)
         append_array_reconstruction!(
             assignments, sys, args, required_arrvars, u_argument_name, p_start, p_end,
             n_param_buffers, non_standard_param_layout
@@ -1125,10 +1124,14 @@ Base.@nospecializeinfer function build_function_wrapper(
                 p_end = p_end, insert_at = length(assignments) + 1
             function optimize_and_reconstruct(ir, expr, _)
                 out_ir, out_expr = Code.apply_optimization_rules(ir, expr, rules)
-                search_buffer = SU.IRStructureSearchBuffer(out_ir, required_arrvars)
+                optimized_arrvars = Set{SymbolicT}()
+                search_buffer = SU.IRStructureSearchBuffer(out_ir, optimized_arrvars)
                 search_rule_array_variables!(search_buffer, out_expr)
+                for assignment in @view assignments[insert_at:end]
+                    search_rule_array_variables!(search_buffer, assignment.rhs)
+                end
                 reconstruction = append_array_reconstruction!(
-                    Assignment[], sys, raw_args, required_arrvars, u_argument_name, p_start, p_end,
+                    Assignment[], sys, raw_args, optimized_arrvars, u_argument_name, p_start, p_end,
                     n_param_buffers, non_standard_param_layout
                 )
                 splice!(assignments, insert_at:(insert_at - 1), reconstruction)

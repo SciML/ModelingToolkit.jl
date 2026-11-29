@@ -506,6 +506,11 @@ end
         checkbounds = true, expression = Val(false)
     )
     @test g([2.0], Float64[], [10.0], Vector{BigFloat}(undef, 2), 0.0) == 12.0
+    h = generate_custom_function(
+        sys, a + sum(c); cachesyms = caches, optimize = [scalar_rule],
+        checkbounds = true, expression = Val(false)
+    )
+    @test h([2.0], Float64[], [10.0], Vector{BigFloat}(undef, 2), 0.0) == 12.0
 
     @variables x(t)[1:4] y(t)
     x_scalarized = unwrap.(collect(x))
@@ -538,4 +543,16 @@ end
         optimize = [sum_rule], expression = Val(false)
     )
     @test preface_f(state, Float64[], 0.0) == 101.0
+
+    preface_read_sys = complete(
+        System(
+            Equation[], t, x_scalarized, []; name = :preface_read_sys,
+            preface = [Assignment(unwrap(y), whole)]
+        ); split = false
+    )
+    preface_read_f = generate_custom_function(
+        preface_read_sys, y + 1, x_scalarized, empty(x_scalarized);
+        optimize = [noop], checkbounds = true, expression = Val(false)
+    )
+    @test preface_read_f(state, Float64[], 0.0) == 21.0
 end
