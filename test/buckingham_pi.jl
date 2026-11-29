@@ -1,5 +1,5 @@
 using ModelingToolkit, Test
-using DynamicQuantities: @us_str
+using DynamicQuantities: @u_str, @us_str, dimension, ulength
 using LinearAlgebra: I, rank
 
 @testset "Buckingham π examples" begin
@@ -20,6 +20,29 @@ using LinearAlgebra: I, rank
         θ
     end
     @test isequal(ModelingToolkit.buckingham_pi(variables), [g * T^2 / ℓ, v^2 / (g * ℓ), θ])
+end
+
+@testset "Validation of Buckingham π groups" begin
+    variables = @variables begin
+        d, [unit = us"m^300"]
+        e, [unit = us"m^301"]
+        y
+    end
+    group = only(ModelingToolkit.buckingham_pi(variables[1:2]))
+    @test isequal(group, d^301 / e^300)
+    @test dimension(ModelingToolkit.get_unit(group)) == dimension(u"1")
+    @test ModelingToolkit.validate(y ~ group) === true
+end
+
+@testset "Product dimensions exceed the default width" begin
+    @variables a [unit = us"m^50000"] b [unit = us"m^50000"]
+    @test Rational{BigInt}(ulength(ModelingToolkit.get_unit(a * b))) == 100_000
+end
+
+@testset "Buckingham π input collections" begin
+    variables = @variables a [unit = us"m"] b [unit = us"m"]
+    @test isequal(ModelingToolkit.buckingham_pi(Tuple(variables)), [a / b])
+    @test_throws ArgumentError ModelingToolkit.buckingham_pi(reshape(variables, 1, 2))
 end
 
 function monomial_exponent(group, variables, index)
