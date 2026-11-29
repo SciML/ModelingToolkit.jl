@@ -2,6 +2,7 @@ using ModelingToolkitBase, DiffEqBase, LinearAlgebra, Test
 using ModelingToolkitBase: t_nounits as t, D_nounits as Dt
 using ModelingToolkitBase: VariableUnit, get_unit, setmetadata
 using DynamicQuantities: @u_str
+using Logging: Warn
 using Symbolics: getname
 
 # Define some variables
@@ -326,9 +327,11 @@ end
     incompatible = [A ~ B]
     compatible = [A ~ C]
 
-    @test_throws ModelingToolkitBase.ValidationError PDESystem(
-        incompatible, bcs, domains, [z], [A, B]; name = :incompatible
-    )
+    @test_logs (:warn, r"units .* do not match") min_level = Warn begin
+        @test_throws ModelingToolkitBase.ValidationError PDESystem(
+            incompatible, bcs, domains, [z], [A, B]; name = :incompatible
+        )
+    end
     @test isequal(
         PDESystem(compatible, bcs, domains, [z], [A, C]; name = :compatible).eqs, compatible
     )
@@ -337,6 +340,30 @@ end
             incompatible, bcs, domains, [z], [A, B]; checks = false, name = :unchecked
         ).eqs, incompatible
     )
+end
+
+@testset "PDESystem array validation diagnostics" begin
+    @parameters z [unit = u"m"] rate [unit = u"m^-1"] bad_rate [unit = u"s^-1"]
+    @variables field(z)[1:2] [unit = u"m"]
+    Dz = Differential(z)
+    compatible = Dz(field) ~ (rate .* field)
+    incompatible = Dz(field) ~ (bad_rate .* field)
+    domains = [z ∈ (1.0, 2.0)]
+    bcs = Equation[]
+
+    for input in (compatible, [compatible])
+        @test_logs min_level = Warn begin
+            sys = PDESystem(input, bcs, domains, [z], [field], [rate]; name = :compatible)
+            @test isequal(sys.eqs, [compatible])
+        end
+    end
+    for input in (incompatible, [incompatible])
+        @test_logs (:warn, r"units .* do not match") min_level = Warn match_mode = :any begin
+            @test_throws ModelingToolkitBase.ValidationError PDESystem(
+                input, bcs, domains, [z], [field], [bad_rate]; name = :incompatible
+            )
+        end
+    end
 end
 
 @testset "PDESystem native validation before scalarization" begin
