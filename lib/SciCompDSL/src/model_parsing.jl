@@ -1531,7 +1531,7 @@ function component_applicable(component, args...)
 end
 
 function component_args!(a, b, varexpr, kwargs; index_name = nothing)
-    parameters = MTKBase.canonicalize_call_keywords!(b)
+    parameters = canonicalize_call_keywords!(b)
     keyword_names = Set{Symbol}()
     for (i, arg) in enumerate(parameters.args)
         x, localname = MLStyle.@match arg begin
@@ -1650,7 +1650,7 @@ function _parse_components!(body, kwargs)
             named = component_args!(a, b, varexpr, kwargs)
 
             arg.args[2] = b
-            expr = MTKBase.single_named_expr(arg; named)
+            expr = single_named_expr(arg; named)
             push!(comp_names, a)
             if (isa(b.args[1], Symbol) || Meta.isexpr(b.args[1], :.))
                 push!(comps, [a, b.args[1]])
