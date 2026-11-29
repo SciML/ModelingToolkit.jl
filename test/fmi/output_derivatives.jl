@@ -1,11 +1,17 @@
 using ModelingToolkit: FMIComponent, build_function, equations, iscall, operation, arguments, value
+using ModelingToolkit: System, MTKParameters, @variables, mtkcompile, unknowns,
+    generate_rhs, expand_derivatives, Differential
+using ModelingToolkit: t_nounits as t, D_nounits as D
 import ModelingToolkit
 import FMIImport as FMI
 using Test
 
+const CUBIC_DERIVATIVE_CALLS = Ref(0)
+
 # Native entry points for y = t^3, sampled at the communication point t = 1.
 function cubic_output_derivative(_, refs, nrefs, orders, values)
     nrefs == 1 && unsafe_load(refs) == 17 || return FMI.fmi2StatusError
+    CUBIC_DERIVATIVE_CALLS[] += 1
     order = unsafe_load(orders)
     if order == 1
         unsafe_store!(values, 3.0)
@@ -86,9 +92,10 @@ end
             component = FMIComponent(
                 Val(version); fmu, type = :CS, name = :cubic, communication_step_size = 0.1
             )
-            rhs = only(eq.rhs for eq in equations(component) if iscall(eq.rhs) && operation(eq.rhs) === ext.getOutputDerivative)
+            rhs = only(eq.rhs for eq in equations(component) if iscall(eq.lhs) && operation(eq.lhs) isa Differential)
             args = arguments(rhs)
             @test value(args[4]) === 1
+            gain = getproperty(component, :gain; namespace = false)
 
             empty_refs = UInt32[]
             outputs = UInt32[17]
@@ -106,12 +113,71 @@ end
             end
             wrapper.instance.t = 1.0
 
-            first_derivative = build_function(rhs, args[1], args[2], args[7][1], args[8]; expression = Val(false))
+            first_derivative = build_function(rhs, args[1], args[2], gain, t; expression = Val(false))
             @test first_derivative(functor, wrapper, 1.0, 1.0) === 3.0
 
             buffers = (Float64[], Float64[], [1.0])
             @test ext.getOutputDerivative(functor, wrapper, 1, 2, buffers..., 1.0) === 6.0
             @test ext.getOutputDerivative(functor, wrapper, 1, Int32(1), buffers..., 1.0) === 3.0
+
+            @testset "Symbolic higher orders" begin
+                second_rhs = expand_derivatives(D(rhs))
+                @test operation(second_rhs) === operation(rhs)
+                @test value(arguments(second_rhs)[4]) === 2
+                second_derivative = build_function(
+                    second_rhs, args[1], args[2], gain, t; expression = Val(false)
+                )
+                @test second_derivative(functor, wrapper, 1.0, 1.0) === 6.0
+
+                third_rhs = expand_derivatives(D(second_rhs))
+                @test value(arguments(third_rhs)[4]) === 3
+                third_derivative = build_function(
+                    third_rhs, args[1], args[2], gain, t; expression = Val(false)
+                )
+                @test_throws ["FMU \"Cubic\"", "output \"y\"", "order 3", "maximum 2"] third_derivative(
+                    functor, wrapper, 1.0, 1.0
+                )
+            end
+
+            @variables x(t) z(t)
+            @testset "Composed explicit derivative" begin
+                model = System([D(x) ~ D(component.y)], t; systems = [component], name = :parent)
+                calls = CUBIC_DERIVATIVE_CALLS[]
+                sys = mtkcompile(model)
+                p = MTKParameters(
+                    sys, [
+                        component.wrapper => wrapper, component.functor => functor,
+                        component.__mtk_internal_o => [1.0], x => 0.5,
+                    ]; t0 = 1.0
+                )
+                rhs_function = generate_rhs(sys; expression = Val{false}, wrap_gfw = Val{true})
+                @test CUBIC_DERIVATIVE_CALLS[] == calls
+                @test only(rhs_function([0.5], p, 1.0)) ≈ 3.0
+                @test CUBIC_DERIVATIVE_CALLS[] == calls + 1
+            end
+
+            @testset "Composed index reduction" begin
+                model = System(
+                    [D(x) ~ z, 0 ~ sin(x) - component.y], t; systems = [component], name = :parent
+                )
+                calls = CUBIC_DERIVATIVE_CALLS[]
+                sys = mtkcompile(model)
+                p = MTKParameters(
+                    sys, [
+                        component.wrapper => wrapper, component.functor => functor,
+                        component.__mtk_internal_o => [1.0], x => 0.5,
+                    ]; t0 = 1.0
+                )
+                rhs_function = generate_rhs(sys; expression = Val{false}, wrap_gfw = Val{true})
+                @test CUBIC_DERIVATIVE_CALLS[] == calls
+                # At x = 0.5 the differentiated constraint is cos(x) * x′ - 3 = 0.
+                # The held cubic output equals 1, so the original constraint is off manifold.
+                u = [isequal(var, x) ? 0.5 : 3.0 / cos(0.5) for var in unknowns(sys)]
+                @test rhs_function(u, p, 1.0) ≈ [sin(0.5) - 1.0, 0.0]
+                u_zero_slope = [isequal(var, x) ? 0.5 : 0.0 for var in unknowns(sys)]
+                @test rhs_function(u_zero_slope, p, 1.0) ≈ [sin(0.5) - 1.0, -3.0]
+                @test CUBIC_DERIVATIVE_CALLS[] == calls + 2
+            end
 
             wrapper.instance = nothing
             fmu.modelDescription.coSimulation.maxOutputDerivativeOrder = 1
