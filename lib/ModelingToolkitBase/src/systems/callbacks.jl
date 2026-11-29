@@ -843,9 +843,9 @@ end
 """
     ExplicitAffect{DVS, PS, UF, PF}
 
-Callable struct representing a compiled explicit affect (one with no algebraic equations).
-Invokes `u_up!` to update state variables and `p_up!` to update discrete parameters, then
-optionally resets aggregated jumps. Created by [`compile_explicit_affect`](@ref).
+Callable struct representing a compiled explicit affect that updates either state variables
+or discrete parameters, then optionally resets aggregated jumps. Created by
+[`compile_explicit_affect`](@ref).
 
 # Fields
 - `dvs_to_update`: symbolic unknowns modified by this affect (emptiness is checked at call time)
@@ -863,14 +863,26 @@ struct ExplicitAffect{DVS, PS, UF, PF}
 end
 
 function (ea::ExplicitAffect)(integ)
-    if isempty(ea.dvs_to_update) || isempty(ea.ps_to_update)
-        isempty(ea.dvs_to_update) || ea.u_up!(integ)
-        isempty(ea.ps_to_update) || ea.p_up!(integ)
-    else
-        u = copy(integ.u)
-        ea.u_up!(integ)
-        ea.p_up!((; u, p = integ.p, t = integ.t))
+    isempty(ea.dvs_to_update) || ea.u_up!(integ)
+    isempty(ea.ps_to_update) || ea.p_up!(integ)
+    return ea.reset_jumps && reset_aggregated_jumps!(integ)
+end
+
+struct MixedExplicitAffect{UF, PF, PI}
+    reset_jumps::Bool
+    u_up!::UF
+    p_rhs::PF
+    p_idxs::PI
+end
+
+function (ea::MixedExplicitAffect)(integ)
+    # Stage the discrete outputs before changing the state, while the state update
+    # can still read the old parameters. A staged array may be a view of the state.
+    values = map(ea.p_rhs(integ)) do value
+        Base.mightalias(integ.u, value) ? copy(value) : value
     end
+    ea.u_up!(integ)
+    foreach((idx, value) -> setindex!(integ.p, value, idx), ea.p_idxs, values)
     return ea.reset_jumps && reset_aggregated_jumps!(integ)
 end
 
@@ -1475,8 +1487,8 @@ Compile an affect defined by a set of equations into a callable with signature
 `affect!(integrator)`. Dispatches to [`compile_explicit_affect`](@ref) when the affect
 system has no algebraic equations, or to [`compile_implicit_affect`](@ref) otherwise.
 
-- Explicit affects generate in-place update functions via `build_function_wrapper` and
-  return an [`ExplicitAffect`](@ref) callable struct.
+- Explicit affects generate update functions via `build_function_wrapper` and
+  return an `ExplicitAffect` or `MixedExplicitAffect` callable struct.
 - Implicit affects construct an `ImplicitDiscreteProblem` and return an
   [`ImplicitAffect`](@ref) callable struct that solves it at each callback invocation.
 
@@ -1517,9 +1529,9 @@ end
 """
     compile_explicit_affect(aff::AffectSystem, sys; reset_jumps, eval_expression, eval_module, kwargs...)
 
-Compile an explicit (algebraic-equation-free) equational affect into an
-[`ExplicitAffect`](@ref) callable struct. Generates in-place update functions for state
-variables and discrete parameters via `build_function_wrapper`.
+Compile an explicit (algebraic-equation-free) equational affect into a callable struct.
+For mixed affects, generate the discrete parameter values separately so they can be
+evaluated before the in-place state update.
 
 Called from [`compile_equational_affect`](@ref) when `isempty(equations(system(aff)))`.
 """
@@ -1567,10 +1579,10 @@ Base.@nospecializeinfer function compile_explicit_affect(
     end
     _ps = reorder_parameters(sys, ps)
     integ = MTKINTEGRATOR_ARG
+    args = [Any[dvs]; _ps; Any[t]]
 
-    u_up,
-        u_up! = build_function_wrapper(
-        sys, (@view rhss[is_u]), [Any[dvs]; _ps; Any[t]],
+    _, u_up! = build_function_wrapper(
+        sys, (@view rhss[is_u]), args,
         BuildFunctionWrapperOptions(;
             u_arg = 1, wrap_mtkparameters,
             codegen_function_options = setproperties(
@@ -1581,9 +1593,27 @@ Base.@nospecializeinfer function compile_explicit_affect(
             )
         )
     )
-    p_up,
-        p_up! = build_function_wrapper(
-        sys, (@view rhss[is_p]), [Any[dvs]; _ps; Any[t]],
+    u_up! = eval_or_rgf(u_up!; eval_expression, eval_module)
+
+    if !isempty(dvs_to_update) && !isempty(ps_to_update)
+        p_rhs, _ = build_function_wrapper(
+            sys, (@view rhss[is_p]), args,
+            BuildFunctionWrapperOptions(;
+                u_arg = 1, wrap_mtkparameters, output_type = Tuple,
+                codegen_function_options = setproperties(
+                    opts.codegen, (;
+                        wrap_code = add_integrator_header(sys, integ, :p),
+                        iip_config = (true, false),
+                    )
+                )
+            )
+        )
+        p_rhs = eval_or_rgf(p_rhs; eval_expression, eval_module)
+        return MixedExplicitAffect(reset_jumps, u_up!, p_rhs, Tuple(p_idxs))
+    end
+
+    _, p_up! = build_function_wrapper(
+        sys, (@view rhss[is_p]), args,
         BuildFunctionWrapperOptions(;
             u_arg = 1, wrap_mtkparameters,
             codegen_function_options = setproperties(
@@ -1594,8 +1624,6 @@ Base.@nospecializeinfer function compile_explicit_affect(
             )
         )
     )
-
-    u_up! = eval_or_rgf(u_up!; eval_expression, eval_module)
     p_up! = eval_or_rgf(p_up!; eval_expression, eval_module)
 
     return ExplicitAffect(dvs_to_update, ps_to_update, reset_jumps, u_up!, p_up!)
