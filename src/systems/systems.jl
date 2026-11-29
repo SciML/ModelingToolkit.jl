@@ -21,6 +21,7 @@ topological sort of the observed equations in `sys`.
 
 ### Optional Arguments:
 + optional argument `io` may take a tuple `(inputs, outputs)`. This will convert all `inputs` to parameters and allow them to be unconnected, i.e., simplification will allow models where `n_unknowns = n_equations - n_inputs`.
+  The returned input indices correspond to the entries in `inputs`, including repeated requests.
 
 ### Optional Keyword Arguments:
 + When `simplify=true`, the `simplify` function will be applied during the tearing process.
@@ -58,10 +59,6 @@ function structural_simplify(
     newsys = complete(newsys; split)
     if newsys′ isa Tuple
         idxs = [parameter_index(newsys, i) for i in io[1]]
-        # Only distinct slots in the tunable buffer have a defined order for inputs.
-        tunable_idxs = Iterators.flatten(
-            idx.idx for idx in idxs if idx isa ParameterIndex{SciMLStructures.Tunable})
-        @assert issorted(unique(tunable_idxs))
         return newsys, idxs
     else
         return newsys

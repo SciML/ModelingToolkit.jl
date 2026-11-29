@@ -1,4 +1,5 @@
 using ModelingToolkit, Symbolics, Test
+using Setfield: @set
 using ModelingToolkit: get_namespace, has_var, inputs, outputs, is_bound, bound_inputs,
                        unbound_inputs, bound_outputs, unbound_outputs, isinput, isoutput,
                        ExtraVariablesSystemException
@@ -44,6 +45,19 @@ end
     @test idxs[1] == idxs[4]
     @test [prob.p[idx] for idx in idxs] == [3.0, 5.0, 7.0, 3.0]
     @test only(prob.f(prob.u0, prob.p, 0.0)) == 44.0
+end
+
+@testset "Explicit input indices after parameter reordering" begin
+    @variables x(t) u(t) v(t)
+    @named sys = ODESystem([D(x) ~ 2u + 3v], t)
+
+    reverse_parameters(sys) = @set sys.ps = reverse(ModelingToolkit.get_ps(sys))
+    ssys, idxs = structural_simplify(
+        sys, ([v, u], []); additional_passes = [reverse_parameters])
+    prob = ODEProblem(ssys, [x => 0.0, v => 5.0, u => 7.0], (0.0, 1.0))
+    @test idxs[2].idx < idxs[1].idx
+    @test [prob.p[idx] for idx in idxs] == [5.0, 7.0]
+    @test only(prob.f(prob.u0, prob.p, 0.0)) == 29.0
 end
 
 @variables xx(t) some_input(t) [input = true]
