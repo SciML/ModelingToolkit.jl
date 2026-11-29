@@ -116,8 +116,6 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     Symbol("@__doc__"), :Callable, :Cartesian, :deepcopy_internal, :Experimental,
     :HasEltype, :JLOptions, :literal_pow, Symbol("@nospecializeinfer"), Symbol("@ntuple"),
     :ReinterpretArray, :ReshapedArray, :setindex,
-    # The documented alias check lets mixed callbacks copy only staged outputs that share state.
-    :mightalias,
     # Base.Cartesian
     :poplinenum,
     # Base.Experimental

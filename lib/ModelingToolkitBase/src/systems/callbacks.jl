@@ -880,10 +880,10 @@ struct MixedExplicitAffect{UF, PF, PI}
 end
 
 function (ea::MixedExplicitAffect)(integ)
-    # Stage the discrete outputs before changing the state, while the state update
-    # can still read the old parameters. A staged array may be a view of the state.
+    # Array results can alias state or a parameter changed by another output.
+    # Snapshot them before applying either update.
     values = map(ea.p_rhs(integ)) do value
-        Base.mightalias(integ.u, value) ? copy(value) : value
+        value isa AbstractArray ? copy(value) : value
     end
     ea.u_up!(integ)
     foreach((idx, value) -> setindex!(integ.p, value, idx), ea.p_idxs, values)
