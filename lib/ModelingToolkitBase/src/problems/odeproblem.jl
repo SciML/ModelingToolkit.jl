@@ -170,45 +170,49 @@ function normalize_ode_observed_keys(sys, op)
     isempty(obs) && return op
 
     observed_keys = Set(eq.lhs for eq in obs)
-    symbols = is_split(sys) ? nothing : all_symbols(sys)
-    symbol_index = if symbols === nothing
-        get_index_cache(sys).symbol_to_variable
-    else
-        index = Dict{Symbol, SymbolicT}()
-        for sym in symbols
-            hasname(sym) || continue
-            key = iscall(sym) && operation(sym) === getindex ? first(arguments(sym)) : sym
-            get!(index, getname(sym), key)
-        end
-        index
-    end
+    symbol_index = Ref{Union{Nothing, Dict{Symbol, SymbolicT}}}(
+        is_split(sys) ? get_index_cache(sys).symbol_to_variable : nothing
+    )
     namespace_map = get_namespace_map(sys)
-    observed_array_roots = Ref{Union{Nothing, Set{SymbolicT}}}(nothing)
+    observed_array_aliases = Ref{Union{Nothing, Set{SymbolicT}}}(nothing)
     canonical_keys = Ref{Union{Nothing, AtomicArraySet{Dict{SymbolicT, Nothing}}}}(nothing)
 
     return Iterators.map(op) do (key, value)
         k = recursive_unwrap(key)
         if k isa Symbol
-            resolved = get(symbol_index, k, nothing)
+            index = symbol_index[]
+            if index === nothing
+                index = Dict{Symbol, SymbolicT}()
+                for sym in all_symbols(sys)
+                    hasname(sym) || continue
+                    target = iscall(sym) && operation(sym) === getindex ? first(arguments(sym)) : sym
+                    get!(index, getname(sym), target)
+                end
+                symbol_index[] = index
+            end
+            resolved = get(index, k, nothing)
             return (resolved in observed_keys ? resolved : key) => value
         end
         k isa SymbolicT || return key => value
 
         root, indexed = split_indexed_var(k)
         if indexed
+            k in observed_keys && return key => value
             # A scalarized sibling state can shadow the root alias in the
-            # namespace map. Collect the roots from the observations themselves.
-            roots = observed_array_roots[]
-            if roots === nothing
-                roots = Set{SymbolicT}()
+            # namespace map. Derive aliases from the observations themselves.
+            aliases = observed_array_aliases[]
+            if aliases === nothing
+                aliases = Set{SymbolicT}()
                 for observed_key in observed_keys
                     observed_root, _ = split_indexed_var(observed_key)
                     Symbolics.isarraysymbolic(observed_root) || continue
-                    push!(roots, observed_root, renamespace(sys, observed_root))
+                    alias = renamespace(sys, observed_root)
+                    isequal(alias, observed_root) || push!(aliases, alias)
                 end
-                observed_array_roots[] = roots
+                setdiff!(aliases, observed_keys)
+                observed_array_aliases[] = aliases
             end
-            root in roots || return key => value
+            root in aliases || return key => value
 
             # A scalarized state only claims its own element. A declared array
             # claims its elements through the root.
@@ -220,7 +224,7 @@ function normalize_ode_observed_keys(sys, op)
             end
             throw(
                 ArgumentError(
-                    "Initial conditions for indexed observations are unsupported. Assign the whole observed array or the underlying unknowns."
+                    "Cannot use an alias for an indexed observation in initial conditions. Use the canonical observation element, assign the whole observed array, or assign the underlying unknowns."
                 )
             )
         end
@@ -230,7 +234,7 @@ function normalize_ode_observed_keys(sys, op)
         resolved in observed_keys || return key => value
         keys = canonical_keys[]
         if keys === nothing
-            keys = as_atomic_array_set(symbols === nothing ? all_symbols(sys) : symbols)
+            keys = as_atomic_array_set(all_symbols(sys))
             canonical_keys[] = keys
         end
         return (contains_possibly_indexed_element(keys, k) ? key : resolved) => value
