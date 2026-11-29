@@ -108,6 +108,30 @@ sol_map = solve(prob_map, FunctionMap());
 @test sol_map[S] isa Vector
 @test sol_map[S(k - 1)] isa Vector
 
+@testset "Fractional discrete step with integer or floating-point endpoints" begin
+    @variables x(t)
+    @parameters h
+    k = ShiftIndex(t)
+    @mtkcompile doubling = System([x(k) ~ 2x(k - 1)], t)
+    # The recurrence is evaluated once to initialize x at the start of the span.
+    history = [x(k - 1) => 0.5]
+    parameter_values = Dict(h => 0.25)
+    expected_times = [0.0, 0.25, 0.5, 0.75, 1.0]
+    expected_values = [1, 2, 4, 8, 16]
+
+    for (period_source, dt) in (("literal", 0.25), ("parameter", parameter_values[h]))
+        @testset "$period_source period, tspan = $tspan" for tspan in ((0.0, 1.0), (0, 1))
+            sol = solve(DiscreteProblem(doubling, history, tspan; dt), FunctionMap())
+            @test sol.t == expected_times
+            @test sol[x] == expected_values
+        end
+    end
+
+    sol = solve(DiscreteProblem(doubling, history, (0, 1)), FunctionMap())
+    @test sol.t == [0, 1]
+    @test sol[x] == [1, 2]
+end
+
 # Using defaults constructor
 @parameters c = 10.0 nsteps = 400 δt = 0.1 β = 0.05 γ = 0.25
 @variables S(t) = 990.0 I(t) = 10.0 R(t) = 0.0 R2(t)
