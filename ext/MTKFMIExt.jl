@@ -911,12 +911,6 @@ struct FMI2CSFunctor
     `tspan[2]`, set during callback initialization
     """
     t_end::Base.RefValue{FMI.fmi2Real}
-    "Buffer for the requested output derivative order."
-    output_derivative_order_buffer::Vector{FMI.fmi2Integer}
-end
-
-function FMI2CSFunctor(svref, ovref, t_end)
-    return FMI2CSFunctor(svref, ovref, t_end, FMI.fmi2Integer[1])
 end
 
 function (fn::FMI2CSFunctor)(wrapper::FMI2InstanceWrapper, states, inputs, params, t)
@@ -940,6 +934,22 @@ end
     ndims = 1
 end
 
+function validate_output_derivative_order(fmu, output_reference, order)
+    description = fmu.modelDescription
+    cs = description.coSimulation
+    maximum_order = cs === nothing ? 0 : something(cs.maxOutputDerivativeOrder, 0)
+    if !(1 <= order <= min(maximum_order, typemax(Int32)))
+        output = join(FMI.valueReferenceToString(description, output_reference), ", ")
+        throw(
+            ArgumentError(
+                "FMU \"$(description.modelName)\" output \"$output\" does not support " *
+                    "derivative order $order (supported maximum $maximum_order)."
+            )
+        )
+    end
+    return nothing
+end
+
 """
     $(TYPEDSIGNATURES)
 
@@ -947,16 +957,20 @@ Calculate the output derivative of the given order for output `var`.
 """
 function getOutputDerivative(
         fn::FMI2CSFunctor, wrapper::FMI2InstanceWrapper, var::Int,
-        order::FMI.fmi2Integer, states, inputs, params, t
+        order::Integer, states, inputs, params, t
     )
+    output_reference = fn.output_value_references[var]
+    validate_output_derivative_order(wrapper.fmu, output_reference, order)
+    orders = FMI.fmi2Integer[order]
     states = states isa SubArray ? copy(states) : states
     inputs = inputs isa SubArray ? copy(inputs) : inputs
     params = params isa SubArray ? copy(params) : params
     instance = get_instance_CS!(wrapper, states, inputs, params, t, fn.t_end[])
-    fn.output_derivative_order_buffer[] = order
-    return FMI.fmi2GetRealOutputDerivatives(
-        instance, fn.output_value_references[var], fn.output_derivative_order_buffer
+    values = Vector{FMI.fmi2Real}(undef, 1)
+    @statuscheck FMI.fmi2GetRealOutputDerivatives!(
+        instance, [output_reference], Csize_t(1), orders, values
     )
+    return only(values)
 end
 
 # Only the explicit time argument contributes to the higher output derivative.
@@ -1060,12 +1074,6 @@ struct FMI3CSFunctor
     `tspan[2]`, set during callback initialization
     """
     t_end::Base.RefValue{FMI.fmi3Float64}
-    "Buffer for the requested output derivative order."
-    output_derivative_order_buffer::Vector{FMI.fmi3Int32}
-end
-
-function FMI3CSFunctor(svref, ovref, t_end)
-    return FMI3CSFunctor(svref, ovref, t_end, FMI.fmi3Int32[1])
 end
 
 function (fn::FMI3CSFunctor)(wrapper::FMI3InstanceWrapper, states, inputs, params, t)
@@ -1097,16 +1105,20 @@ Calculate the output derivative of the given order for output `var`.
 """
 function getOutputDerivative(
         fn::FMI3CSFunctor, wrapper::FMI3InstanceWrapper, var::Int,
-        order::FMI.fmi3Int32, states, inputs, params, t
+        order::Integer, states, inputs, params, t
     )
+    output_reference = fn.output_value_references[var]
+    validate_output_derivative_order(wrapper.fmu, output_reference, order)
+    orders = FMI.fmi3Int32[order]
     states = states isa SubArray ? copy(states) : states
     inputs = inputs isa SubArray ? copy(inputs) : inputs
     params = params isa SubArray ? copy(params) : params
     instance = get_instance_CS!(wrapper, states, inputs, params, t, fn.t_end[])
-    fn.output_derivative_order_buffer[] = order
-    return FMI.fmi3GetOutputDerivatives(
-        instance, fn.output_value_references[var], fn.output_derivative_order_buffer
+    values = Vector{FMI.fmi3Float64}(undef, 1)
+    @statuscheck FMI.fmi3GetOutputDerivatives!(
+        instance, [output_reference], Csize_t(1), orders, values, Csize_t(1)
     )
+    return only(values)
 end
 
 """
