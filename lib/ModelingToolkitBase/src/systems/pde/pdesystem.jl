@@ -1,3 +1,17 @@
+function _pde_equations_for_validation(eqs::Vector{Equation})
+    scalar_eqs = Equation[]
+    for eq in eqs
+        lhs_shape = SU.shape(eq.lhs)
+        if lhs_shape isa SU.ShapeVecT && SU.is_array_shape(lhs_shape) &&
+                SU.shape(eq.rhs) isa SU.ShapeVecT
+            append!(scalar_eqs, vec(Symbolics.scalarize(eq)))
+        else
+            push!(scalar_eqs, eq)
+        end
+    end
+    return scalar_eqs
+end
+
 """
 $(TYPEDEF)
 
@@ -109,13 +123,17 @@ struct PDESystem <: AbstractSystem
             name
         )
         eqs = eqs isa Tuple ? collect(eqs) : eqs
+        if ivs isa Tuple
+            ivs = isempty(ivs) ? SymbolicT[] : collect(ivs)
+        end
+        dvs = dvs isa Tuple ? [dvs...] : dvs
+        ps = ps isa Tuple ? collect(ps) : ps
         if checks == true || (checks & CheckUnits) > 0
-            unit_inputs = map(input -> input isa Tuple ? collect(input) : input, (dvs, ivs, ps))
-            u = __get_unit_type(unit_inputs...)
+            u = __get_unit_type(dvs, ivs, ps)
             if u !== nothing
                 unit_eqs = eqs isa Equation ? [eqs] : eqs
                 if unit_eqs isa Vector && all(eq -> eq isa Equation, unit_eqs)
-                    unit_eqs = scalarize_array_equations(convert(Vector{Equation}, unit_eqs))
+                    unit_eqs = _pde_equations_for_validation(convert(Vector{Equation}, unit_eqs))
                 end
                 check_units(u, unit_eqs)
             end
@@ -198,6 +216,11 @@ end
 # variables as `ivs` (plural), whereas the AbstractSystem API expects `unknowns` and `iv`.
 get_unknowns(sys::PDESystem) = getfield(sys, :dvs)
 has_unknowns(::PDESystem) = true
+
+function get_ps(sys::PDESystem)
+    ps = getfield(sys, :ps)
+    return ps === nothing ? SymbolicT[] : ps
+end
 
 # PDESystem stores field roles as variable metadata instead of dedicated fields.
 # Return unwrapped variables to match the AbstractSystem input/output interface.
