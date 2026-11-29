@@ -1,6 +1,7 @@
 using ModelingToolkit, Test
-using DynamicQuantities: @us_str, Dimensions, Quantity
+using DynamicQuantities: @us_str
 using LinearAlgebra: I, rank
+using DynamicQuantities: Dimensions, Quantity
 
 @testset "Buckingham π examples" begin
     variables = @variables begin
