@@ -372,6 +372,7 @@ hashed_value(::Type{Float64}, h::UInt64) = Float64(h >> 11) * 0x1p-53
 hashed_value(::Type{T}, h::UInt64) where {T <: Integer} = h % T
 
 stable_guess_hash(var) = ntoh(first(reinterpret(UInt64, sha256(string(var)))))
+hashed_guess(var, T = guess_eltype(var)) = hashed_value(T, stable_guess_hash(var))
 
 # The value of `MissingGuessValue.Constant(val)` for `var`, converted to its declared type
 # when that is an integer type
@@ -503,15 +504,15 @@ function varmap_to_vars(
             end
             MissingGuessValue.HashedRandom() => begin
                 for var in missing_vars
-                    T = guess_eltype(var)
                     if Symbolics.isarraysymbolic(var)
+                        T = guess_eltype(var)
                         varmap[var] = reshape(
-                            [hashed_value(T, stable_guess_hash(var[i])) for i in SU.stable_eachindex(var)],
+                            [hashed_guess(var[i], T) for i in SU.stable_eachindex(var)],
                             size(var)
                         )
                     else
                         write_possibly_indexed_array!(
-                            varmap, var, Symbolics.SConst(hashed_value(T, stable_guess_hash(var))), COMMON_NOTHING
+                            varmap, var, Symbolics.SConst(hashed_guess(var)), COMMON_NOTHING
                         )
                     end
                 end

@@ -310,6 +310,12 @@ sys = complete(sys) # Important!
 
 Mutation of bindings without copying them is undefined behavior and can lead to unpredictable bugs.
 
+## Stable fallback initialization guesses
+
+The default `MissingGuessValue.HashedRandom()` policy now uses SHA-256 to generate implicit
+initialization guesses. Upgrading can select a different root for models with multiple
+initialization solutions. Pass explicit `guesses` to target the intended root.
+
 ## Array variables as inputs
 
 Previously, ModelingToolkit allowed part of an array variable to be an input. For example, the following
