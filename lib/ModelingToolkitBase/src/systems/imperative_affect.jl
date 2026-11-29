@@ -426,9 +426,9 @@ end
     compile_functional_affect(affect::ImperativeAffect, sys; reset_jumps, kwargs...)
 
 Compile an `ImperativeAffect` into a [`FunctionalAffect`](@ref) callable struct. Generates
-Observed and modified-value readers use `getsym`. Delay systems use generated readers
-that accept a history argument. Setters use `setu` and hook-free setters use the
-value-provider interface.
+Observed and modified-value readers use `getsym` by default. Delay systems and
+non-default code-generation options use generated readers. Setters use `setu` and
+hook-free setters use the value-provider interface.
 
 # Arguments
 - `affect`: the `ImperativeAffect` specification
@@ -511,11 +511,9 @@ function compile_functional_affect(
 
     obs_sym_tuple = Tuple(obs_syms)
     mod_names = Tuple(mod_syms)
-    if is_dde(sys)
-        opts = GeneratedFunctionOptions(;
-            expression = Val{false},
-            codegen_function_options = Symbolics.CodegenFunctionOptions(; kwargs...)
-        )
+    codegen_function_options = Symbolics.CodegenFunctionOptions(; kwargs...)
+    if is_dde(sys) || codegen_function_options !== Symbolics.CodegenFunctionOptions()
+        opts = GeneratedFunctionOptions(; expression = Val{false}, codegen_function_options)
         obs_fun = build_explicit_observed_function(
             sys, Symbolics.scalarize.(obs_exprs), opts; output_type = Tuple
         )
