@@ -1,54 +1,67 @@
 using Documenter, ModelingToolkit
+using ModelingToolkit: SciMLBase
+using ModelingToolkitBase
+using ModelingToolkitTearing
+using StateSelection
+# To load docstring from extension
+import FMI, CommonSolve, JumpProcesses
+
+MTKFMIExt = Base.get_extension(ModelingToolkit, :MTKFMIExt)
+
+# Make sure that plots don't throw a bunch of warnings / errors!
+ENV["GKSwstype"] = "100"
+using Plots
+
+cp("./docs/Manifest.toml", "./docs/src/assets/Manifest.toml", force = true)
+cp("./docs/Project.toml", "./docs/src/assets/Project.toml", force = true)
+
+include("pages.jl")
+
+mathengine = MathJax3(
+    Dict(
+        :loader => Dict("load" => ["[tex]/require", "[tex]/mathtools"]),
+        :tex => Dict(
+            "inlineMath" => [["\$", "\$"], ["\\(", "\\)"]],
+            "packages" => [
+                "base",
+                "ams",
+                "autoload",
+                "mathtools",
+                "require",
+            ]
+        )
+    )
+)
 
 makedocs(
-    sitename="ModelingToolkit.jl",
-    authors="Chris Rackauckas",
-    modules=[ModelingToolkit],
-    clean=true,doctest=false,
-    format = Documenter.HTML(#analytics = "UA-90474609-3",
-                             assets = ["assets/favicon.ico"],
-                             canonical="https://mtk.sciml.ai/stable/"),
-    pages=[
-        "Home" => "index.md",
-        "Symbolic Modeling Tutorials" => Any[
-            "tutorials/ode_modeling.md",
-            "tutorials/acausal_components.md",
-            "tutorials/higher_order.md",
-            "tutorials/tearing_parallelism.md",
-            "tutorials/nonlinear.md",
-            "tutorials/optimization.md",
-            "tutorials/stochastic_diffeq.md",
-            "tutorials/nonlinear_optimal_control.md"
-        ],
-        "ModelingToolkitize Tutorials" => Any[
-            "mtkitize_tutorials/modelingtoolkitize.md",
-            "mtkitize_tutorials/modelingtoolkitize_index_reduction.md",
-            #"mtkitize_tutorials/sparse_jacobians",
-        ],
-        "Basics" => Any[
-            "basics/AbstractSystem.md",
-            "basics/ContextualVariables.md",
-            "basics/Composition.md",
-            "basics/Validation.md",
-            "basics/DependencyGraphs.md",
-            "basics/FAQ.md"
-        ],
-        "System Types" => Any[
-            "systems/ODESystem.md",
-            "systems/SDESystem.md",
-            "systems/JumpSystem.md",
-            "systems/NonlinearSystem.md",
-            "systems/OptimizationSystem.md",
-            "systems/ControlSystem.md",
-            "systems/ReactionSystem.md",
-            "systems/PDESystem.md",
-        ],
-        "comparison.md",
-        "internals.md",
-    ]
+    sitename = "ModelingToolkit.jl",
+    authors = "Chris Rackauckas",
+    modules = [ModelingToolkitBase, ModelingToolkit, ModelingToolkitTearing, StateSelection, MTKFMIExt],
+    clean = true, doctest = true, checkdocs = :exports, linkcheck = true,
+    linkcheck_ignore = [
+        "https://epubs.siam.org/doi/10.1137/0903023",
+        # this link tends to fail linkcheck stochastically and often takes much longer to succeed
+        # even in the browser it takes ages
+        "http://www.scholarpedia.org/article/Differential-algebraic_equations",
+        "https://link.springer.com/book/10.1007/978-3-030-91032-7",
+        # Coveralls denies automated requests with HTTP 403; keep the README badge.
+        "https://coveralls.io/github/SciML/ModelingToolkit.jl?branch=master",
+        # The vendor site intermittently returns HTTP 500 to automated link checks.
+        "https://www.3ds.com/products/catia/dymola/",
+
+    ],
+    format = Documenter.HTML(;
+        assets = ["assets/favicon.ico"],
+        mathengine,
+        canonical = "https://docs.sciml.ai/ModelingToolkit/stable/",
+        prettyurls = (get(ENV, "CI", nothing) == "true"),
+        # This page gets especially big with all the problem docstrings
+        size_threshold_ignore = ["API/problems.md"]
+    ),
+    pages = pages
 )
 
 deploydocs(
-   repo = "github.com/SciML/ModelingToolkit.jl.git";
-   push_preview = true
+    repo = "github.com/SciML/ModelingToolkit.jl.git";
+    push_preview = true
 )
