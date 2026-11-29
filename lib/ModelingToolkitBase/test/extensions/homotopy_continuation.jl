@@ -71,6 +71,57 @@ end
     @test roots ≈ expected
 end
 
+@testset "Polynomial transformation matches the normalized residual" begin
+    @variables x y
+    @testset "Single equation" begin
+        @named sys = System([x + exp(x) ~ x + 2], [x], [])
+        prob = HomotopyContinuationProblem(complete(sys), [x => 1.0])
+        @test only(prob.f.unpolynomialize([2.0], prob.p)) ≈ [log(2)]
+        sol = solve(prob, allrootsalg; seed = 0x00012345)
+        @test sol.converged
+        @test only(sol.u)[x] ≈ log(2)
+    end
+    @testset "Multiple equations" begin
+        @named sys = System([x + exp(x) ~ x + 2, y^2 + sin(y) ~ 4 + sin(y)], [x, y], [])
+        prob = HomotopyContinuationProblem(complete(sys), [x => 1.0, y => 2.0])
+        sol = solve(prob, allrootsalg; seed = 0x00012345)
+        @test sol.converged
+        roots = sort!([candidate.u for candidate in sol.u]; by = last)
+        @test roots ≈ [[log(2), -2.0], [log(2), 2.0]]
+    end
+end
+
+@testset "Polynomial recovery rejects a singular inverse" begin
+    @variables x y
+    @named sys = System([exp(x * y) ~ 2, y^2 - y ~ 0], [x, y], [])
+    prob = HomotopyContinuationProblem(complete(sys), [x => 1.0, y => 1.0])
+    @test isempty(prob.f.unpolynomialize([2.0, 0.0], prob.p))
+    @test any(iszero, prob.f.denominator([2.0, 0.0], prob.p))
+    @test only(prob.f.unpolynomialize([2.0, 1.0], prob.p)) ≈ [log(2), 1.0]
+    # Finite inputs can also produce a finite candidate that does not solve the original system.
+    @test isempty(prob.f.unpolynomialize([3.0, 1.0], prob.p))
+    @test isempty(prob.f.unpolynomialize([-2.0, 1.0], prob.p))
+
+    sol = solve(prob, allrootsalg; seed = 0x00012345)
+    @test sol.converged
+    root = only(sol.u)
+    @test all(isfinite, root.u)
+    @test root.u ≈ [log(2), 1.0]
+    @test exp(root[x] * root[y]) ≈ 2.0
+    @test root[y]^2 - root[y] ≈ 0.0 atol = 1.0e-10
+end
+
+@testset "Polynomial transformation chooses unused generated names" begin
+    @variables x
+    @parameters __mtk_polynomial_1
+    @named sys = System([exp(x) ~ __mtk_polynomial_1], [x], [__mtk_polynomial_1])
+    prob = HomotopyContinuationProblem(complete(sys), [x => 1.0, __mtk_polynomial_1 => 2.0])
+    @test only(prob.f.unpolynomialize([2.0], prob.p)) ≈ [log(2)]
+    sol = solve(prob, allrootsalg; seed = 0x00012345)
+    @test sol.converged
+    @test only(sol.u)[x] ≈ log(2)
+end
+
 @testset "No parameters" begin
     @variables x y z
     eqs = [
@@ -196,6 +247,18 @@ end
 end
 
 import Nemo
+
+@testset "Polynomial recovery propagates prerequisite branches" begin
+    @variables x y
+    @named sys = System([exp(y^2) ~ exp(4.0), exp(x + y) ~ 2], [x, y], [])
+    prob = HomotopyContinuationProblem(complete(sys), [x => 1.0, y => 2.0])
+    roots = sort!(prob.f.unpolynomialize([2.0, exp(4.0)], prob.p); by = last)
+    @test roots ≈ [[log(2) + 2, -2.0], [log(2) - 2, 2.0]]
+    for (xroot, yroot) in roots
+        @test exp(yroot^2) ≈ exp(4.0)
+        @test exp(xroot + yroot) ≈ 2.0
+    end
+end
 
 @testset "With Nemo" begin
     @variables x = 2.0

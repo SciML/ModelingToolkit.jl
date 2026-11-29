@@ -295,11 +295,10 @@ function PolynomialTransformation(sys::System)
     eqs = full_equations(sys)
     dvs = unknowns(sys)
 
-    # Collect polynomial information about all equations
+    # Match the terms that remain in the residual used by transform_system.
     polydata = map(eqs) do eq
         data = PolynomialData()
-        process_polynomial!(data, eq.lhs, dvs)
-        process_polynomial!(data, eq.rhs, dvs)
+        process_polynomial!(data, eq.rhs - eq.lhs, dvs)
         data
     end
 
@@ -372,9 +371,12 @@ function PolynomialTransformation(sys::System)
             continue
         end
         name = Symbol("__mtk_polynomial_", varidx)
-        if name in symbol_names
-            throw(ArgumentError("Polynomial transformation variable $name conflicts with a system symbol."))
+        suffix = 0
+        while name in symbol_names
+            suffix += 1
+            name = Symbol("__mtk_polynomial_", varidx, "_", suffix)
         end
+        push!(symbol_names, name)
         new_var = unwrap(only(@variables $name))
         invterm = Symbolics.ia_solve(
             t - new_var, var; complex_roots = false, periodic_roots = false, warns = false
@@ -396,6 +398,54 @@ function PolynomialTransformation(sys::System)
     end
 
     return PolynomialTransformation(subrules, stages, dependencies, new_dvs, polydata)
+end
+
+function build_validated_homotopy_recovery(sys, sys2, all_solutions, denominator)
+    opts = GeneratedFunctionOptions(; expression = Val{false})
+    branches = map(all_solutions) do inverse
+        return build_explicit_observed_function(sys2, inverse, opts)
+    end
+    eqs = full_equations(sys)
+    n = length(eqs)
+    original_sides = build_explicit_observed_function(
+        sys, vcat(getproperty.(eqs, :lhs), getproperty.(eqs, :rhs)), opts
+    )
+
+    function recover(branch, u, p)
+        try
+            candidate = branch(u, p)
+            all(isfinite, candidate) || return nothing
+            if eltype(u) <: Real && !(eltype(candidate) <: Real)
+                all(isreal, candidate) || return nothing
+                candidate = real.(candidate)
+            end
+            sides = original_sides(candidate, p)
+            all(isfinite, sides) || return nothing
+            for i in 1:n
+                isapprox(sides[i], sides[n + i]; atol = 1.0e-7, rtol = 1.0e-7) ||
+                    return nothing
+            end
+            return candidate
+        catch err
+            err isa Union{DomainError, DivideError, OverflowError} || rethrow()
+            return nothing
+        end
+    end
+
+    function unpolynomialize(u, p)
+        return filter!(!isnothing, map(branch -> recover(branch, u, p), branches))
+    end
+
+    function checked_denominator(u, p)
+        values = denominator(u, p)
+        # The single-root solver tests the denominator before choosing among
+        # inverses, and expects a candidate if that check succeeds.
+        if !any(branch -> recover(branch, u, p) !== nothing, branches)
+            push!(values, zero(eltype(u)))
+        end
+        return values
+    end
+    return unpolynomialize, checked_denominator
 end
 
 function recovery_expressions(transformation::PolynomialTransformation, dvs)
@@ -585,9 +635,14 @@ end
     denominator = build_explicit_observed_function(
         sys2, denoms, GeneratedFunctionOptions(; expression = Val{false})
     )
-    unpolynomialize = build_explicit_observed_function(
-        sys2, all_solutions, GeneratedFunctionOptions(; expression = Val{false})
-    )
+    if isempty(transformation.substitution_rules)
+        unpolynomialize = build_explicit_observed_function(
+            sys2, all_solutions, GeneratedFunctionOptions(; expression = Val{false})
+        )
+    else
+        unpolynomialize, denominator =
+            build_validated_homotopy_recovery(sys, sys2, all_solutions, denominator)
+    end
 
     inv_mapping = Dict(v => k for (k, v) in transformation.substitution_rules)
     polynomialize_terms = [get(inv_mapping, var, var) for var in unknowns(sys2)]
