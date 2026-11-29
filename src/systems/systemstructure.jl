@@ -209,8 +209,15 @@ function mtkcompile!(
         )
     end
     MTKTearing.scalarize_tearing_state_eqs!(state)
-    if get_is_discrete(state.sys) ||
-            continuous_id == 1 && any(Base.Fix2(isoperator, Shift), state.fullvars)
+    has_shift = any(Base.Fix2(isoperator, Shift), state.fullvars)
+    if get_is_discrete(state.sys) || continuous_id == 1 && has_shift
+        if has_shift && any(Base.Fix2(isoperator, Differential), state.fullvars)
+            throw(
+                HybridSystemNotSupportedException(
+                    "The standard MTK compiler cannot mix continuous derivatives and unclocked discrete shifts."
+                )
+            )
+        end
         state.structure.only_discrete = true
         state = MTKTearing.shift_discrete_system(state)
         sys = state.sys

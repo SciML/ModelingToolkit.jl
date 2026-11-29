@@ -1240,6 +1240,11 @@ function _check_if_dde(eqs::Vector{Equation}, iv::SymbolicT, subsystems::Vector{
     return false
 end
 
+# Keep the hierarchy while detaching the vectors that determine its structure.
+function copy_subsystem_collections(sys::System)
+    return @set sys.systems = map(copy_subsystem_collections, get_systems(sys))
+end
+
 """
     $(TYPEDSIGNATURES)
 

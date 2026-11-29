@@ -668,6 +668,9 @@ function complete(
         sys::T; split = true, flatten = true, add_initial_parameters = true,
         allow_parameter_eqs = false
     ) where {T <: AbstractSystem}
+    if !flatten && sys isa System
+        sys = copy_subsystem_collections(sys)
+    end
     sys = discover_globalscoped(sys)
 
     if flatten
