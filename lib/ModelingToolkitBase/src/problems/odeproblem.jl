@@ -159,6 +159,22 @@ function SciMLBase.ODEFunction{iip, spec}(
     return odefn
 end
 
+function ode_operating_point_preprocess(sys, op)
+    normalize_keys = Base.Fix1(normalize_ode_observed_keys, sys)
+    return operating_point_preprocess(sys, op; normalize_keys)
+end
+
+function normalize_ode_observed_keys(sys, op)
+    (op === nothing || isempty(op) || isempty(observed(sys))) && return op
+    namespace_map = get_namespace_map(sys)
+    return Iterators.map(op) do (key, value)
+        k = recursive_unwrap(key)
+        canonical = k isa Symbol ? symbol_to_symbolic(sys, k) : get(namespace_map, k, k)
+        # Resolve aliases before the operating point checks for duplicate keys.
+        return (has_observed_with_lhs(sys, canonical) ? canonical : key) => value
+    end
+end
+
 Base.@nospecializeinfer function _ode_problem(
         ::Type{ODEProblem{iip, spec}}, sys::System, @nospecialize(op), tspan;
         @nospecialize(callback = nothing), check_length = true, eval_expression = false,
@@ -169,17 +185,19 @@ Base.@nospecializeinfer function _ode_problem(
     check_compatibility && check_compatible_system(ODEProblem, sys)
 
     _iip = resolve_iip(iip, op)
+    opts, function_kwargs = _scimlproblem_options(
+        sys; t = tspan !== nothing ? tspan[1] : tspan, check_length, eval_expression,
+        eval_module, expression, check_compatibility, kwargs...
+    )
     if _iip === true
         f, u0, p = process_SciMLProblem(
-            ODEFunction{true, spec}, sys, op;
-            t = tspan !== nothing ? tspan[1] : tspan, check_length, eval_expression,
-            eval_module, expression, check_compatibility, kwargs...
+            ODEFunction{true, spec}, sys, op, opts, ode_operating_point_preprocess;
+            function_kwargs...
         )
     else
         f, u0, p = process_SciMLProblem(
-            ODEFunction{false, spec}, sys, op;
-            t = tspan !== nothing ? tspan[1] : tspan, check_length, eval_expression,
-            eval_module, expression, check_compatibility, kwargs...
+            ODEFunction{false, spec}, sys, op, opts, ode_operating_point_preprocess;
+            function_kwargs...
         )
     end
 

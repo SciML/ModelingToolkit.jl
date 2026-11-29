@@ -1337,6 +1337,11 @@ function discover_maybe_zeros(sys::System)
     mbzs = copy(maybe_zeros(sys))
     for k in [parameters(sys); unknowns(sys)]
         is_variable_numeric(k) || continue
+        # Unassigned Initial parameters are independent of the guesses for their arguments.
+        # Substituting into those arguments can evaluate an unrelated observation.
+        if is_initializesystem(sys) && isinitial(k) && !has_possibly_indexed_key(defs, k)
+            continue
+        end
         sh = SU.shape(k)
         sh isa SU.ShapeVecT || continue
         if !SU.is_array_shape(sh)
