@@ -6,15 +6,25 @@ using ModelingToolkitBase: t_nounits as t, D_nounits as D
         @variables x(t) [bounds = (0.0, 1.0)]
         @mtkcompile bounded = System([D(x) ~ 1.0], t)
 
-        for (predicate, limit) in ((Returns(false), 1.0), ((u, p, t) -> u[1] > 0.5, 0.5))
-            prob = ODEProblem(
-                bounded, [x => 0.0], (0.0, 2.0);
-                enforce_bounds = true, isoutofdomain = predicate
-            )
+        metadata_limited = ODEProblem(
+            bounded, [x => 0.0], (0.0, 2.0);
+            enforce_bounds = true, isoutofdomain = Returns(false)
+        )
+        caller_limited = ODEProblem(
+            bounded, [x => 0.0], (0.0, 2.0);
+            enforce_bounds = true, isoutofdomain = (u, p, t) -> u[1] > 0.5
+        )
+        for (prob, limit) in ((metadata_limited, 1.0), (caller_limited, 0.5))
             sol = solve(prob, Tsit5())
             @test !SciMLBase.successful_retcode(sol)
             @test sol.u[end][1] ≈ limit atol = 1.0e-6
         end
+        domain = metadata_limited.kwargs[:isoutofdomain]
+        @test !domain([0.0], metadata_limited.p, 0.0)
+        @test !domain([1.0], metadata_limited.p, 0.0)
+        @test domain([prevfloat(0.0)], metadata_limited.p, 0.0)
+        @test domain([nextfloat(1.0)], metadata_limited.p, 0.0)
+
         unchecked = ODEProblem(bounded, [x => 0.0], (0.0, 2.0))
         sol = solve(unchecked, Tsit5())
         @test SciMLBase.successful_retcode(sol)
@@ -31,7 +41,18 @@ using ModelingToolkitBase: t_nounits as t, D_nounits as D
         prob = ODEProblem(complex_sys, [q => 0.5 + 0.2im], (0.0, 10.0))
         sol = solve(prob, Tsit5(); dt = 0.1, maxiters = 1)
         @test sol.retcode == SciMLBase.ReturnCode.MaxIters
+        @test isempty(SciMLBase.diagnose_symbolic_instability(complex_sys, [1.25 + 0.2im], [0.5 + 0.2im]))
         report = SciMLBase.diagnose_symbolic_instability(complex_sys, [1.25], [0.5])
         @test occursin("q(t) exceeded its upper bound 1.0 by 0.25", report)
+    end
+
+    @testset "Bounds diagnostics identify elements of retained arrays" begin
+        @variables (x(t))[1:2] [bounds = (zeros(2), ones(2))]
+        @named sys = System([D(x) ~ x], t)
+        sys = complete(sys)
+        @test length(unknowns(sys)) == 1
+        report = SciMLBase.diagnose_symbolic_instability(sys, [0.5, 1.25], [0.5, 0.5])
+        @test occursin("$(x[2]) exceeded its upper bound 1.0 by 0.25", report)
+        @test !occursin("$(x[1]) exceeded", report)
     end
 end

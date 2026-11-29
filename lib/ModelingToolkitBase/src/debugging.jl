@@ -152,8 +152,8 @@ function SciMLBase.diagnose_symbolic_instability(sys::AbstractSystem, u, uprev)
 
     #check for declared variable-bound violations in the current state
     bound_violations = String[]
-    for v in unks
-        val = Symbolics.value(curr_substitution_map[v])
+    for (v, state) in zip(flat_unknowns(sys), u)
+        val = Symbolics.value(state)
         val isa Real || continue
         lo_v, hi_v = map(Symbolics.value, getbounds(v))
         (lo_v isa Real && hi_v isa Real) || continue

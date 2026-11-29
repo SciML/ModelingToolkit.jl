@@ -227,8 +227,9 @@ end
 
 const ODE_BOUNDS_KWARGS = """
 - `enforce_bounds`: If `true`, reject adaptive trial steps that leave the
-  concrete real `bounds` intervals of real-valued state variables. A supplied
-  `isoutofdomain` predicate can also reject a step. Observed variables are skipped.
+  concrete real `bounds` intervals of real-valued state variables. An
+  `isoutofdomain` predicate passed to the constructor can also reject a step.
+  Observed variables are skipped.
   This requires a solver that checks `isoutofdomain` during adaptive stepping and
   is unsupported with `expression = Val{true}`. Defaults to `false`.
 """
