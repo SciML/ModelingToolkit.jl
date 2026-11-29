@@ -1717,6 +1717,47 @@ end
     end
 end
 
+@testset "Assignment targets and bound parameters" begin
+    @testset "Non-discrete bound parameter" begin
+        @parameters p = 2.0
+        @variables x(t) = 0.0 v
+        @test_throws ArgumentError("Cannot assign to non-discrete parameter v in a callback. Declare the target with `@discretes`.") @mtkcompile sys = System(
+            [D(x) ~ v], t, [x], [p, v]; bindings = [v => p],
+            discrete_events = [[0.5] => [v => t]]
+        )
+    end
+
+    @testset "Declared discrete with a binding" begin
+        @parameters p = 2.0
+        @variables x(t) = 0.0 k(t)
+        k = ModelingToolkitBase.toparam(k)
+        event = SymbolicDiscreteCallback([0.5], [k => t]; discrete_parameters = [k])
+        @mtkcompile sys = System(
+            [D(x) ~ k], t, [x], [p, k]; bindings = [k => p], discrete_events = [event]
+        )
+        sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x][end] ≈ 1.25
+        @test sol[k] ≈ [2.0, 0.5]
+    end
+
+    @testset "Prebuilt and raw pair declarations" begin
+        @variables x(t) = 0.0 k(t) = 1.0
+        @discretes d(t) = 1.0
+        k = ModelingToolkitBase.toparam(k)
+        assignments = [d => t, k => t]
+        for affect in (assignments, AssignmentAffect(assignments))
+            event = SymbolicDiscreteCallback([0.5], affect; discrete_parameters = [k])
+            @mtkcompile sys = System([D(x) ~ d + k], t, [x], [d, k]; discrete_events = [event])
+            sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[x][end] ≈ 1.5
+            @test sol[d] ≈ [1.0, 0.5]
+            @test sol[k] ≈ [1.0, 0.5]
+        end
+    end
+end
+
 mutable struct ParamTest
     y::Any
 end

@@ -7,7 +7,7 @@ end
 struct SymbolicAffect
     affect::Vector{Equation}
     discrete_parameters::Vector{SymbolicT}
-    # Pair targets whose discrete declarations must be checked during compilation.
+    # Pair targets retained for discrete declaration inference and compilation.
     assignment_targets::Vector{SymbolicT}
 end
 
@@ -46,7 +46,14 @@ function SymbolicAffect(affect::SymbolicAffect; kwargs...)
     spec = SymbolicAffect(
         affect.affect; discrete_parameters = affect.discrete_parameters, kwargs...
     )
-    return SymbolicAffect(spec.affect, spec.discrete_parameters, affect.assignment_targets)
+    inferred_discretes = filter(affect.assignment_targets) do target
+        root, _ = split_indexed_var(target)
+        source = getmetadata(root, Symbolics.VariableSource, nothing)
+        return source !== nothing && first(source) === :discretes
+    end
+    return SymbolicAffect(
+        spec.affect, union(spec.discrete_parameters, inferred_discretes), affect.assignment_targets
+    )
 end
 SymbolicAffect(affect; kwargs...) = make_affect(affect; kwargs...)
 
@@ -71,9 +78,8 @@ function AssignmentAffect(affect::AbstractArray{T}) where {T <: Pair}
         target, _ = split_indexed_var(lhs)
         if first(getmetadata(target, Symbolics.VariableSource)::NTuple{2, Symbol}) == :discretes
             push!(discrete_parameters, lhs)
-        else
-            push!(assignment_targets, lhs)
         end
+        push!(assignment_targets, lhs)
         push!(new_affect, lhs ~ Pre(rhs))
     end
     return SymbolicAffect(new_affect, discrete_parameters, assignment_targets)
@@ -193,8 +199,11 @@ function AffectSystem(
     for var in values(analytically_integrated(parent_sys))
         push!(discrete_parameters, var)
     end
-    parent_ps = Set{SymbolicT}(parameters(parent_sys))
-    for p in parameters(parent_sys)
+    parent_parameters = parameters(parent_sys)
+    parent_ps = Set{SymbolicT}(parent_parameters)
+    binding_graph = get_parameter_bindings_graph(parent_sys)
+    binding_graph === nothing || union!(parent_ps, binding_graph.bound_ps)
+    for p in parent_parameters
         p in parent_dvs && continue
         push!(parent_ps, split_indexed_var(p)[1])
     end
