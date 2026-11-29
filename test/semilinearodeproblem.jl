@@ -273,6 +273,25 @@ end
     end
 end
 
+@testset "Remaking a semilinear problem with symbolic coefficients" begin
+    @variables x(t) = 0.5 y(t) = 0.75
+    @parameters k = 2.0
+    tspan = (0.0, 1.0)
+    @mtkcompile sys = System([D(x) ~ -k * x + k * x * y, D(y) ~ -2y], t)
+    x_idx = SciMLBase.variable_index(sys, x)
+    y_idx = SciMLBase.variable_index(sys, y)
+
+    prob = SemilinearODEProblem(sys, nothing, tspan)
+    remade = remake(prob; p = [k => 3.0])
+    du = fill(17.0, length(remade.u0))
+    remade.f.f1(du, remade.u0, remade.p, first(tspan))
+    @test du[x_idx] == -3 * 0.5
+    @test du[y_idx] == -2 * 0.75
+    remade.f.f2(du, remade.u0, remade.p, first(tspan))
+    @test du[x_idx] == 3 * 0.5 * 0.75
+    @test iszero(du[y_idx])
+end
+
 @testset "Issue #4257: SemilinearODEProblem with quadratic terms (Lorenz)" begin
     @variables x(t) = 0.1 y(t) = 0.1 z(t) = 0.1
     @parameters σ = 10.0 ρ = 28.0 β = 8 / 3
@@ -292,5 +311,6 @@ end
 
     ref_prob = ODEProblem(sys, nothing, tspan)
     ref_sol = solve(ref_prob, Vern9(); abstol = 1.0e-12, reltol = 1.0e-12)
+    @test SciMLBase.successful_retcode(ref_sol)
     @test sol(1.0) ≈ ref_sol(1.0) atol = 1.0e-4 rtol = 1.0e-4
 end
