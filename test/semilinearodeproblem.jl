@@ -287,7 +287,7 @@ end
     tspan = (0.0, 10.0)
 
     prob = SemilinearODEProblem(sys, nothing, tspan)
-    sol = solve(prob, KenCarp47())
+    sol = solve(prob, KenCarp47(); abstol = 1.0e-10, reltol = 1.0e-10)
     @test SciMLBase.successful_retcode(sol)
 
     ref_prob = ODEProblem(sys, nothing, tspan)
