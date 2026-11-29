@@ -5,6 +5,7 @@ on:
     branches:
       - master
       - 'release-'
+      - as/su-v4
     paths-ignore:
       - 'docs/**'
   push:
@@ -12,6 +13,7 @@ on:
       - master
     paths-ignore:
       - 'docs/**'
+      - 'benchmark/**'
 
 concurrency:
   # Skip intermediate builds: always, but for the master branch.
@@ -21,17 +23,8 @@ concurrency:
 
 jobs:
   tests:
-    name: "Tests"
-    strategy:
-      fail-fast: false
-      matrix:
-        group:
-          - InterfaceI
-          - InterfaceII
-          - Extensions
-          - Downstream
-          - RegressionI
-    uses: "SciML/.github/.github/workflows/tests.yml@v1"
+    uses: "SciML/.github/.github/workflows/grouped-tests.yml@v1"
     with:
-      group: "${{ matrix.group }}"
+      coverage-directories: "src,ext,lib/ModelingToolkitBase/src,lib/ModelingToolkitBase/ext"
+      cache: false
     secrets: "inherit"
