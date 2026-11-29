@@ -2731,7 +2731,7 @@ Base.@nospecializeinfer function process_SciMLProblem(
         substitution_limit = 100, use_scc = true, time_dependent_init = is_time_dependent(sys),
         algebraic_only = false, missing_guess_value = default_missing_guess_value(),
         allow_incomplete = false, is_initializeprob = false, is_steadystateprob = false,
-        return_operating_point = false, _generated_operating_point = false,
+        return_operating_point = false,
         compiler_options::CompilerOptions = CompilerOptions(),
         init_compiler_options::CompilerOptions = CompilerOptions(),
         kwargs...
@@ -2748,7 +2748,7 @@ Base.@nospecializeinfer function process_SciMLProblem(
         is_initializeprob, is_steadystateprob, return_operating_point, init_compiler_options,
     )
 
-    process_SciMLProblem(constructor, sys, op, opts; _generated_operating_point, kwargs...)
+    process_SciMLProblem(constructor, sys, op, opts; kwargs...)
 end
 
 """
