@@ -512,6 +512,16 @@ function generate_initializesystem_timeindependent(
     return isys
 end
 
+# A whole array can be assigned a single `missing` marker. Only project an
+# indexed input when the stored value itself has array shape.
+function initialization_input_value(values::SymmapT, var::SymbolicT)
+    root, indexed = split_indexed_var(var)
+    val = get_possibly_indexed(values, root, COMMON_NOTHING)
+    indexed || return val
+    SU.is_array_shape(SU.shape(val)) || return COMMON_NOTHING
+    return val[get_stable_index(var)]
+end
+
 function explicit_initialization_dependencies!(pending::Vector{SymbolicT}, binds::ROSymmapT, op::SymmapT)
     nonfree = Set{SymbolicT}()
     visited = Set{SymbolicT}()
@@ -528,7 +538,7 @@ function explicit_initialization_dependencies!(pending::Vector{SymbolicT}, binds
         v in visited && continue
         push!(visited, v)
         for values in (parent(binds), op)
-            rhs = get_possibly_indexed(values, v, COMMON_NOTHING)
+            rhs = initialization_input_value(values, v)
             if isconst(rhs)
                 rhs = unwrap_const(rhs)
                 rhs isa AbstractArray{SymbolicT} || continue
@@ -544,8 +554,8 @@ function has_concrete_initial_seed(op::SymmapT, valid_initial_parameters::Atomic
     _, indexed = split_indexed_var(initial)
     indexed && !(is_getindex_indexed(initial) && has_const_int_indices(initial)) && return false
     # Initial(x) aliases x in op. Check the original value without evaluating symbolic seeds.
-    var = get_possibly_indexed(op, initial, COMMON_NOTHING)
-    seed = get_possibly_indexed(op, var, COMMON_NOTHING)
+    var = initialization_input_value(op, initial)
+    seed = initialization_input_value(op, var)
     isconst(seed) || return false
     val = unwrap_const(seed)
     is_numeric(v) = v isa Number && symbolic_type(v) isa NotSymbolic
