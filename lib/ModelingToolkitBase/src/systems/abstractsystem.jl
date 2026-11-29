@@ -3528,11 +3528,7 @@ function compose(sys::AbstractSystem, systems::AbstractArray; name = nameof(sys)
     @set! sys.name = name
     @set! sys.systems = [get_systems(sys); systems]
     if has_is_dde(sys)
-        inferred_dde = _check_if_dde(equations(sys), get_iv(sys), get_systems(sys))
-        @set! sys.is_dde = inferred_dde
-        if inferred_dde
-            sys = setmetadata(sys, InferredDDECtx, true)
-        end
+        @set! sys.is_dde = _check_if_dde(equations(sys), get_iv(sys), get_systems(sys))
     end
     newunknowns = OrderedSet{SymbolicT}()
     newparams = OrderedSet{SymbolicT}()

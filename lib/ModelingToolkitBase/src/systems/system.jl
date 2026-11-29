@@ -12,8 +12,6 @@ end
 
 const MetadataT = Base.ImmutableDict{DataType, Any}
 
-struct InferredDDECtx end
-
 abstract type MutableCacheKey end
 
 const MutableCacheT = Dict{DataType, Any}
@@ -721,8 +719,7 @@ function System(
         throw(EventsInTimeIndependentSystemError(continuous_events, discrete_events))
     end
 
-    infer_dde = is_dde === nothing
-    if infer_dde
+    if is_dde === nothing
         is_dde = _check_if_dde(eqs, iv, systems)
     end
 
@@ -747,9 +744,6 @@ function System(
         metadata = Base.ImmutableDict(
             metadata, MTKVerbosityCtx => _process_verbose_param(verbose)
         )
-    end
-    if infer_dde && is_dde
-        metadata = Base.ImmutableDict(metadata, InferredDDECtx => true)
     end
     metadata = refreshed_metadata(metadata)
     jumps = Vector{JumpType}(jumps)

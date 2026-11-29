@@ -228,39 +228,37 @@ function scalarized_vars(vars)
     return scal
 end
 
-function has_unmatched_model_variable(var, expr)
-    isvariable(var) || return false
-    parent, _ = split_indexed_var(var)
-    issym(parent) && return !SU.query(isequal(parent), expr)
-    iscall(parent) || return false
-    head = operation(parent)
-    issym(head) || return false
-    # A different index or argument can simplify to the same variable.
-    return !SU.query(x -> isequal(x, head) || (iscall(x) && isequal(operation(x), head)), expr)
-end
-
 function remove_constant_model_equations(sys::System)
     eqs = get_eqs(sys)
+    iv = get_iv(sys)
+    model_variables = nothing
+    varsbuf = Set{SymbolicT}()
     retained = filter(eqs) do eq
-        isdiffeq(eq) && return true
         lhs, rhs = eq.lhs, eq.rhs
-        symtype(lhs) <: Number && symtype(rhs) <: Number || return true
         if isconst(lhs) && isconst(rhs)
-            unwrap_const(lhs) == unwrap_const(rhs) && return false
+            left, right = unwrap_const(lhs), unwrap_const(rhs)
+            left isa Number && right isa Number || return true
+            (isequal(lhs, rhs) || left == right) && return false
             throw(ArgumentError(lazy"Inconsistent equation $eq has unequal numeric literals."))
         end
-        (hasderiv(eq) || hasshift(eq)) && return true
+        isequal(lhs, rhs) || return true
 
-        # A bare variable without a counterpart on the other side cannot cancel.
-        (has_unmatched_model_variable(lhs, rhs) || has_unmatched_model_variable(rhs, lhs)) && return true
-        residual = rhs - lhs
-        if !isconst(residual)
-            isvariable(residual) && return true
-            residual = simplify(residual; simplify_fractions = false)
+        if model_variables === nothing
+            model_variables = as_atomic_array_set(unknowns(sys))
+            foreach(Base.Fix1(push_as_atomic_array!, model_variables), observables(sys))
+            foreach(Base.Fix1(push_as_atomic_array!, model_variables), get_all_discretes_fast(sys))
         end
-        isconst(residual) || return true
-        _iszero(residual) && return false
-        throw(ArgumentError(lazy"Inconsistent equation $eq has nonzero constant residual $residual."))
+        empty!(varsbuf)
+        # Visit the arguments of parameter calls as well as their symbolic heads.
+        SU.search_variables!(
+            varsbuf, lhs; is_atomic = term -> begin
+                (isoperator(term, SU.Operator) || isdelay(term, iv) || isequal(term, DDE_HISTORY_FUN)) && return true
+                check_bindings_is_atomic(term) || return false
+                return !(isparameter(term) || isequal(term, iv)) ||
+                    contains_possibly_indexed_element(model_variables, term)
+            end
+        )
+        return !isempty(varsbuf)
     end
     systems = get_systems(sys)
     retained_systems = isempty(systems) ? systems : map(remove_constant_model_equations, systems)
@@ -269,9 +267,6 @@ function remove_constant_model_equations(sys::System)
     end
     @set! sys.eqs = retained
     @set! sys.systems = retained_systems
-    if is_dde(sys) && SU.hasmetadata(sys, InferredDDECtx)
-        @set! sys.is_dde = _check_if_dde(retained, get_iv(sys), retained_systems)
-    end
     return sys
 end
 
