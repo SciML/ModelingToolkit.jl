@@ -50,3 +50,17 @@ end
     @test variable_index(completed, child₊y) == 1
     @test variable_index(completed, child₊added₊y) === nothing
 end
+
+@testset "mtkcompile snapshots the property hierarchy" begin
+    @variables x(t) added₊x(t)
+    children = System[]
+    @named parent = System([D(x) ~ -2x], t; systems = children)
+    compiled = mtkcompile(parent)
+
+    push!(children, System([D(x) ~ -2x], t; name = :added))
+    @test propertynames(compiled) == [:x, :t]
+    @test isequal(compiled.x, x)
+    @test isequal(equations(compiled), [D(x) ~ -2x])
+    @test variable_index(compiled, x) == 1
+    @test variable_index(compiled, added₊x) === nothing
+end
