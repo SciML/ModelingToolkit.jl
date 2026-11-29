@@ -7,7 +7,7 @@ using SCCNonlinearSolve: SCCAlg
 using Test
 
 indexed_observation_error = ArgumentError(
-    "Initial conditions for indexed observations are unsupported. Assign the whole observed array or the underlying unknowns."
+    "Cannot use an alias for an indexed observation in initial conditions. Use the canonical observation element, assign the whole observed array, or assign the underlying unknowns."
 )
 
 @testset "ODEProblem observed initial conditions" begin
@@ -50,13 +50,23 @@ indexed_observation_error = ArgumentError(
         end
     end
 
-    @testset "Indexed observation aliases" begin
+    @testset "Partial observed-array assignments" begin
         @variables a(t)[1:2]
         @named array_model = System(
             [D(x) ~ -x], t, [x], []; observed = [a ~ [3x, 4x]], guesses = [x => 0.5]
         )
+        for build in (complete, mtkcompile)
+            @testset "Canonical element with $build" begin
+                prob = ODEProblem(build(array_model), [a[1] => 3.0], span)
+                sol = solve(prob, Tsit5())
+                @test SciMLBase.successful_retcode(sol)
+                @test sol(0.0; idxs = x) == 1.0
+            end
+        end
+
         array_sys = complete(array_model)
-        for key in (a[1], array_model.a[1], array_model.a[2])
+        @test_throws ["duplicate entries", string(a[1])] ODEProblem(array_sys, [a[1] => 3.0, a[1] => 4.0], span)
+        for key in (array_model.a[1], array_model.a[2])
             @test_throws indexed_observation_error ODEProblem(array_sys, [key => 3.0], span)
         end
         for op in ([a[1] => 3.0, array_model.a[1] => 4.0], [array_model.a[1] => 4.0, a[1] => 3.0])
@@ -74,7 +84,7 @@ indexed_observation_error = ArgumentError(
         for build in (complete, mtkcompile)
             @testset "$build" begin
                 domain = build(domain_model)
-                @test_throws indexed_observation_error ODEProblem(domain, [x => 1.0, a[1] => 1.0], span)
+                @test_throws DomainError ODEProblem(domain, [x => 1.0, a[1] => 1.0], span)
                 prob = ODEProblem(domain, [x => 1.0], span)
                 @test prob.u0 == [1.0]
                 sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
@@ -178,9 +188,9 @@ end
     )
     sys = complete(parent)
     span = (0.0, 1.0)
-    for key in (a[1], parent.a[1])
-        @test_throws indexed_observation_error ODEProblem(sys, [key => 3.0], span)
-    end
+    @test_throws indexed_observation_error ODEProblem(sys, [parent.a[1] => 3.0], span)
+    canonical = ODEProblem(sys, [a[1] => 3.0], span)
+    @test canonical.u0 == [1.0, 2.0]
     prob = ODEProblem(sys, [x => 1.0, child.a[2] => 3.0], span)
     @test prob.u0 == [1.0, 3.0]
     sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
