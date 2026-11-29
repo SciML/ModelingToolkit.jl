@@ -493,10 +493,11 @@ end
 Base.hash(x::Union{SCCCacheA, SCCCacheB}, h::UInt) = hash((typeof(x), x.value), h)
 Base.isequal(x::Union{SCCCacheA, SCCCacheB}, y::Union{SCCCacheA, SCCCacheB}) = x === y
 
-const scc_cache_promotion_deadline = Ref(Inf)
+const scc_cache_promotion_calls = Ref(0)
 
 function Base.promote_rule(::Type{SCCCacheA}, ::Type{SCCCacheB})
-    time() < scc_cache_promotion_deadline[] || error("Timed out selecting an SCC cache type")
+    scc_cache_promotion_calls[] += 1
+    scc_cache_promotion_calls[] <= 8 || error("Repeated promotion of the same SCC cache types")
     return Union{SCCCacheA, SCCCacheB}
 end
 
@@ -519,12 +520,8 @@ end
         decomposition.subsystems[i]; eqs = [eq]
     )
 
-    scc_cache_promotion_deadline[] = time() + 5
-    try
-        ModelingToolkit.build_caches!(sys, decomposition)
-    finally
-        scc_cache_promotion_deadline[] = Inf
-    end
+    scc_cache_promotion_calls[] = 0
+    ModelingToolkit.build_caches!(sys, decomposition)
     T = only(T for (T, exprs) in decomposition.scc_cacheexprs[i] if any(isequal(expr), exprs))
     @test T === Any
     buffer = ModelingToolkitBase._new_cache_buffer(T, 1)
