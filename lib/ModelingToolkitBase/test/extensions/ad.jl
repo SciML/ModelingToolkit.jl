@@ -165,6 +165,68 @@ fwd, back = ChainRulesCore.rrule(remake_buffer, sys, ps, idxs, vals)
     @test seed == original_seed
 end
 
+@testset "remake_buffer pullback composition" begin
+    @parameters updated retained constant_param [tunable = false]
+    @named sys = System(Equation[], t, [], [updated, retained, constant_param])
+    sys = complete(sys)
+    parameters = [updated => 2.0, retained => 3.0, constant_param => 5.0]
+    oldbuf = MTKParameters(sys, parameters)
+    updated_idx = parameter_index(sys, updated)
+    retained_idx = parameter_index(sys, retained)
+    seed = zeros(2)
+    seed[updated_idx.idx] = 3.0
+    seed[retained_idx.idx] = -2.0
+    replacements = [7.0, 11.0]
+    indices = (updated, constant_param)
+    get_updated = getp(sys, updated)
+    get_retained = getp(sys, retained)
+
+    @testset "Replacement cotangent accumulation" begin
+        function loss(vals)
+            newbuf = remake_buffer(sys, oldbuf, indices, vals)
+            # Model a consumer whose pullback returns the flat tunable cotangent.
+            seeded = Zygote.hook(_ -> seed, newbuf)
+            return 3 * get_updated(seeded) - 2 * get_retained(seeded) + sum(vals)
+        end
+        @test only(Zygote.gradient(loss, replacements)) == [4.0, 1.0]
+        @test only(Zygote.gradient(loss, reshape(replacements, 1, 2))) == [4.0 1.0]
+    end
+
+    @testset "Static flat seed with $storage primal buffer" for (storage, p_constructor) in (
+            ("vector", identity), ("static", x -> ModelingToolkitBase.SVector{length(x)}(x)),
+        )
+        buf = MTKParameters(sys, parameters; p_constructor)
+        before = copy(buf)
+        static_seed = ModelingToolkitBase.SVector(seed...)
+        newbuf, back = ChainRulesCore.rrule(remake_buffer, sys, buf, indices, replacements)
+        @test get_updated(newbuf) == 7.0
+        _, _, buf′, _, vals′ = back(static_seed)
+        @test buf′.tunable isa typeof(buf.tunable)
+        @test buf′.tunable[updated_idx.idx] == 0.0
+        @test buf′.tunable[retained_idx.idx] == -2.0
+        @test vals′[1] == 3.0
+        @test vals′[2] isa ChainRulesCore.ZeroTangent
+        @test buf == before
+    end
+
+    structured_seed = ChainRulesCore.Tangent{typeof(oldbuf)}(;
+        tunable = seed, initials = ZeroTangent(), discrete = ZeroTangent(),
+        constant = ZeroTangent(), nonnumeric = ZeroTangent()
+    )
+    @testset "Repeated parameter index with $kind seed" for (kind, cotangent) in (
+            ("flat", seed), ("structured", structured_seed),
+        )
+        newbuf, back = ChainRulesCore.rrule(
+            remake_buffer, sys, oldbuf, (updated_idx, updated_idx), (7.0, 11.0)
+        )
+        @test get_updated(newbuf) == 11.0
+        _, _, buf′, _, vals′ = back(cotangent)
+        @test vals′ == (0.0, 3.0)
+        @test buf′.tunable[updated_idx.idx] == 0.0
+        @test buf′.tunable[retained_idx.idx] == -2.0
+    end
+end
+
 @testset "Dual type promotion in remake with dummy derivatives" begin # https://github.com/SciML/ModelingToolkit.jl/issues/3336
     # Throw ball straight up into the air
     @variables y(t)
