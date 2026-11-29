@@ -253,3 +253,64 @@ end
     sol = solve(prob, Tsit5(); abstol = 1.0e-9, reltol = 1.0e-9)
     @test only(sol.u[end]) ≈ 3exp(-2) rtol = 1.0e-7
 end
+
+@testset "Qualified keyword names respect variable scope" begin
+    @variables x(t)
+    @parameters p
+    for (scope, expected_name) in ((ParentScope, Symbol("branch₊middle₊p")), (GlobalScope, :p))
+        @testset "$scope" begin
+            rate = scope(p)
+            leaf = System([D(x) ~ -rate * x], t, [x], [rate]; name = :leaf)
+            middle = System(Equation[], t, [], []; name = :middle, systems = [leaf])
+            branch = System(Equation[], t, [], []; name = :branch, systems = [middle])
+            root_with_binding(key) = System(
+                Equation[], t, [], []; name = :root, systems = [branch],
+                initial_conditions = [Symbol("branch₊middle₊leaf₊x") => 3.0],
+                bindings = [key => 2.0]
+            )
+            root = root_with_binding(Symbol("branch₊middle₊leaf₊p"))
+            parameter = only(parameters(root))
+            @test ModelingToolkitBase.getname(parameter) === expected_name
+            @test only(keys(bindings(root))) in parameters(root)
+            @test isequal(bindings(root_with_binding(Symbol("branch.middle.leaf.p"))), Dict(parameter => SConst(2.0)))
+            for system in (root_with_binding(parameter), root)
+                prob = ODEProblem(mtkcompile(system), [], (0.0, 1.0))
+                sol = solve(prob, Tsit5(); abstol = 1.0e-9, reltol = 1.0e-9)
+                @test only(sol.u[end]) ≈ 3exp(-2) rtol = 1.0e-7
+            end
+        end
+    end
+end
+
+@testset "System keyword aliases must agree" begin
+    @variables x(t)
+    @parameters p
+    for (keyword, read_map) in ((:initial_conditions, initial_conditions), (:guesses, guesses), (:bindings, bindings))
+        @testset "$keyword" begin
+            with_keyword(entries) = System([D(x) ~ -p * x], t; name = :sys, keyword => entries)
+            for entries in ((:p => 1.0, p => 2.0), (p => 2.0, :p => 1.0))
+                for container in (Pair[entries...], Any[entries...], Dict(entries))
+                    @test_throws ArgumentError with_keyword(container)
+                end
+            end
+            for entries in ((:p => 1.0, p => 1.0), (p => 1.0, :p => 1.0))
+                for container in (Pair[entries...], Any[entries...], Dict(entries))
+                    @test isequal(read_map(with_keyword(container)), Dict(p => SConst(1.0)))
+                end
+            end
+            @test_throws ArgumentError with_keyword(Any[:p => 1.0, :p => 2.0])
+        end
+    end
+end
+
+@testset "Independent variables are ineligible keyword names" begin
+    @variables x(t) y(t)
+    leaf = System([D(x) ~ x], t; name = :leaf, observed = [y ~ x + t])
+    for keyword in (:initial_conditions, :guesses, :bindings)
+        @testset "$keyword" begin
+            @test_throws ArgumentError System([D(x) ~ x], t; name = :root, keyword => [:t => 2.0])
+            @test_throws ArgumentError System(Equation[], t; name = :root, systems = [leaf], keyword => [:leaf₊t => 2.0])
+            @test_throws ArgumentError System(Equation[], t; name = :root, systems = [leaf], keyword => [Symbol("leaf.t") => 2.0])
+        end
+    end
+end
