@@ -1,4 +1,4 @@
-using OrdinaryDiffEq: Tsit5
+using OrdinaryDiffEq: Tsit5, init, solve!
 
 const MTKBase = ModelingToolkit.ModelingToolkitBase
 const SII = MTKBase.SymbolicIndexingInterface
@@ -14,8 +14,15 @@ SII.state_values(integrator::SamplingIntegrator) = integrator.u
 SII.parameter_values(integrator::SamplingIntegrator) = integrator.p
 SII.current_time(integrator::SamplingIntegrator) = integrator.t
 
-function held_parameter(sys)
-    init = only(ModelingToolkit.discrete_events(sys)).initialize
+function held_parameter(sys, wrapper = nothing)
+    callbacks = ModelingToolkit.discrete_events(sys)
+    if wrapper !== nothing
+        callbacks = filter(callbacks) do cb
+            init = cb.initialize
+            isequal(init.obs[findfirst(==(:wrapper), init.obs_syms)], value(wrapper))
+        end
+    end
+    init = only(callbacks).initialize
     return init.modified[findfirst(==(:output_derivatives), init.mod_syms)]
 end
 
@@ -31,7 +38,7 @@ function mock_ok(args...)
 end
 function mock_instantiate(args...)
     NATIVE_CALLS[] += 1
-    return Ptr{Cvoid}(1)
+    return Ptr{Cvoid}(NATIVE_CALLS[])
 end
 function mock_free(_)
     NATIVE_CALLS[] += 1
@@ -305,10 +312,17 @@ end
             sys = mtkcompile(System([D(x) ~ D(left.cubic.y), D(z) ~ slope], t; systems = [left, right], name = :parent))
             empty!(CUBIC_BATCHES)
             prob = ODEProblem(sys, [x => 0.0, z => 0.0], (1.0, 1.05))
-            sol = ModelingToolkit.solve(prob, Tsit5())
+            integrator = init(prob, Tsit5())
+            @test integrator.ps[left.cubic.wrapper].instance.addr != integrator.ps[right.cubic.wrapper].instance.addr
+            sol = solve!(integrator)
             @test sol[x][end] ≈ 0.15
             @test sol[z][end] ≈ (order == 0 ? 0.05 : 0.3)
-            @test sort(only.(CUBIC_BATCHES)) == (order == 0 ? [1] : [1, 2])
+            # Index reduction can retain the lower derivative as an observable of the right copy.
+            left_frame = sol(1.025; idxs = held_parameter(sys, left.cubic.wrapper))
+            right_frame = sol(1.025; idxs = held_parameter(sys, right.cubic.wrapper))
+            @test left_frame.orders == [1]
+            @test order == 0 ? isempty(right_frame.orders) : 2 in right_frame.orders
+            @test length(CUBIC_BATCHES) == (order == 0 ? 1 : 2)
         end
     end
 end

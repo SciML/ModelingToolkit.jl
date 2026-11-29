@@ -355,9 +355,15 @@ function MTK.FMIComponent(
         if symbolic_type(__mtk_internal_u) != NotSymbolic()
             cb_modified = (cb_modified..., states = __mtk_internal_u)
         end
+        init_observed = cb_observed
+        init_modified = cb_modified
+        if !isempty(derivative_outputs)
+            init_observed = (; cb_observed..., wrapper_identity = WrapperIdentity(SymbolicUtils.unwrap(wrapper)))
+            init_modified = (; cb_modified..., instance_wrapper = wrapper)
+        end
         initialize_affect = MTKBase.ImperativeAffect(
-            fmiCSInitialize!; observed = cb_observed,
-            modified = cb_modified, ctx = _functor
+            fmiCSInitialize!; observed = init_observed,
+            modified = init_modified, ctx = _functor
         )
         finalize_affect = MTKBase.ImperativeAffect(fmiFinalize!; observed = (; wrapper))
         # the callback affect performs the stepping
@@ -991,14 +997,10 @@ function fmiCSInitialize!(m, o, ctx::FMI2CSFunctor, integrator)
     inputs = o.inputs
     params = o.params
     t = o.t
-    wrapper = o.wrapper
     if isnan(ctx.t_end[])
         ctx.t_end[] = integrator.sol.prob.tspan[2]
     end
-    if wrapper.instance !== nothing
-        reset_instance!(wrapper)
-    end
-
+    wrapper, samples = prepare_cs_initialization(o, integrator)
     instance = get_instance_CS!(wrapper, states, inputs, params, t, ctx.t_end[])
     if isdefined(m, :states)
         @statuscheck FMI.fmi2GetReal!(instance, ctx.state_value_references, m.states)
@@ -1006,9 +1008,8 @@ function fmiCSInitialize!(m, o, ctx::FMI2CSFunctor, integrator)
     if isdefined(m, :outputs)
         @statuscheck FMI.fmi2GetReal!(instance, ctx.output_value_references, m.outputs)
     end
-    if isdefined(m, :output_derivatives)
-        samples = initial_derivative_samples(integrator, ctx, wrapper)
-        return merge(m, (; output_derivatives = sample_output_derivatives!(wrapper, samples)))
+    if samples !== nothing
+        return merge(m, (; instance_wrapper = wrapper, output_derivatives = sample_output_derivatives!(wrapper, samples)))
     end
 
     return m
@@ -1111,14 +1112,42 @@ function eligible_output(fmu, ref)
     end
 end
 
+# Reused component definitions share their wrapper default. Give each initialized
+# component a live instance of its own before sampling or stepping it.
+function prepare_cs_initialization(o, integrator)
+    w = o.wrapper
+    reset_instance!(w)
+    isdefined(o, :wrapper_identity) || return w, nothing
+    samples = initial_derivative_samples(integrator.f.sys, o.wrapper_identity, w)
+    args = (
+        w.fmu, w.derivative_value_references, w.state_value_references, w.output_value_references,
+        w.param_value_references, w.input_value_references,
+    )
+    live = w isa FMI2InstanceWrapper ? FMI2InstanceWrapper(args..., w.tolerance) : FMI3InstanceWrapper(args...)
+    return live, samples
+end
+
+# Keep the symbolic identity alongside the evaluated wrapper in the initialization affect.
+struct WrapperIdentity{S}
+    symbol::S
+end
+function MTKBase.namespace_expr(id::WrapperIdentity, sys::MTKBase.AbstractSystem, n::Symbol = nameof(sys); kwargs...)
+    return WrapperIdentity(MTKBase.namespace_expr(id.symbol, sys, n; kwargs...))
+end
+
 struct OutputDerivativeSamples
     refs::Vector{UInt32}
     orders::Vector{Int32}
     values::Vector{Float64}
+    slots::Dict{Tuple{UInt32, Int32}, Int}
+end
+function OutputDerivativeSamples(refs, orders, values)
+    slots = Dict((refs[i], orders[i]) => i for i in eachindex(refs))
+    return OutputDerivativeSamples(refs, orders, values, slots)
 end
 OutputDerivativeSamples() = OutputDerivativeSamples(UInt32[], Int32[], Float64[])
 OutputDerivativeSamples(samples::OutputDerivativeSamples) = samples
-Base.copy(samples::OutputDerivativeSamples) = OutputDerivativeSamples(samples.refs, samples.orders, copy(samples.values))
+Base.copy(samples::OutputDerivativeSamples) = OutputDerivativeSamples(samples.refs, samples.orders, copy(samples.values), samples.slots)
 
 function collect_derivatives!(pairs, expr, wrapper)
     SymbolicUtils.iscall(expr) || return
@@ -1131,19 +1160,11 @@ function collect_derivatives!(pairs, expr, wrapper)
     return
 end
 
-function initial_derivative_samples(integrator, ctx, wrapper)
-    sys = integrator.f.sys
-    # The completed parent supplies both the surviving calls and the namespaced
-    # wrapper that distinguishes this component from other FMUs in the model.
-    cb = only(
-        cb for cb in MTKBase.discrete_events(sys)
-            if cb.initialize isa MTKBase.ImperativeAffect && cb.initialize.ctx === ctx
-    )
-    sym = cb.initialize.obs[findfirst(==(:wrapper), cb.initialize.obs_syms)]
+function initial_derivative_samples(sys, wrapper_identity, wrapper)
     pairs = Set{Tuple{UInt32, Int}}()
     for eqs in (MTKBase.equations(sys), MTKBase.observed(sys), MTKBase.initialization_equations(sys)), eq in eqs
-        collect_derivatives!(pairs, eq.lhs, sym)
-        collect_derivatives!(pairs, eq.rhs, sym)
+        collect_derivatives!(pairs, eq.lhs, wrapper_identity.symbol)
+        collect_derivatives!(pairs, eq.rhs, wrapper_identity.symbol)
     end
     for (ref, order) in pairs
         validate_output_derivative_order(wrapper.fmu, ref, order)
@@ -1164,7 +1185,7 @@ function update_derivative_samples(wrapper, m)
     previous = m.output_derivatives
     isempty(previous.refs) && return m
     # Saved discrete values can still refer to the previous communication point.
-    next = OutputDerivativeSamples(previous.refs, previous.orders, similar(previous.values))
+    next = OutputDerivativeSamples(previous.refs, previous.orders, similar(previous.values), previous.slots)
     return merge(m, (; output_derivatives = sample_output_derivatives!(wrapper, next)))
 end
 
@@ -1189,7 +1210,7 @@ function getOutputDerivative(
         order::Integer, ::Real, samples::OutputDerivativeSamples
     )
     validate_output_derivative_order(wrapper.fmu, ref, order)
-    i = findfirst(i -> samples.refs[i] == ref && samples.orders[i] == order, eachindex(samples.refs))
+    i = get(samples.slots, (ref, order), nothing)
     isnothing(i) && throw(ArgumentError("No communication-point sample is available for FMI output $ref, derivative order $order."))
     return samples.values[i]
 end
@@ -1207,13 +1228,10 @@ function fmiCSInitialize!(m, o, ctx::FMI3CSFunctor, integrator)
     inputs = o.inputs
     params = o.params
     t = o.t
-    wrapper = o.wrapper
     if isnan(ctx.t_end[])
         ctx.t_end[] = integrator.sol.prob.tspan[2]
     end
-    if wrapper.instance !== nothing
-        reset_instance!(wrapper)
-    end
+    wrapper, samples = prepare_cs_initialization(o, integrator)
     instance = get_instance_CS!(wrapper, states, inputs, params, t, ctx.t_end[])
     if isdefined(m, :states)
         @statuscheck FMI.fmi3GetFloat64!(instance, ctx.state_value_references, m.states)
@@ -1221,9 +1239,8 @@ function fmiCSInitialize!(m, o, ctx::FMI3CSFunctor, integrator)
     if isdefined(m, :outputs)
         @statuscheck FMI.fmi3GetFloat64!(instance, ctx.output_value_references, m.outputs)
     end
-    if isdefined(m, :output_derivatives)
-        samples = initial_derivative_samples(integrator, ctx, wrapper)
-        return merge(m, (; output_derivatives = sample_output_derivatives!(wrapper, samples)))
+    if samples !== nothing
+        return merge(m, (; instance_wrapper = wrapper, output_derivatives = sample_output_derivatives!(wrapper, samples)))
     end
 
     return m
