@@ -418,6 +418,40 @@ end
     end
 end
 
+@testset "Offset-axis initial values and guesses" begin
+    @variables x(t)[0:2] downstream(t)
+    elements = [x[i] for i in 0:2]
+    values = [0.25, 0.5, 0.75]
+    equations = [D(w) ~ exp(w) + w - exp(1.0) - 1.0 for w in elements]
+    @mtkcompile sys = System(equations, t)
+    for op in ([x => values], elements .=> values)
+        prob = ODEProblem(sys, op, (0.0, 1.0); build_initializeprob = false)
+        @test [prob[w] for w in elements] == values
+    end
+
+    @mtkcompile init_sys = System(
+        [equations; D(downstream) ~ exp(downstream) + downstream - sum(elements)], t;
+        initialization_eqs = [D(w) ~ 0 for w in [elements; downstream]],
+        guesses = [downstream => 0.6]
+    )
+    hashed = [sha_guess("(x(t))[$i]") for i in 0:2]
+    for (guesses, expected) in (
+                ([x => values], values), (elements .=> values, values), (Pair[], hashed),
+            ), use_scc in (true, false)
+        prob = ODEProblem(init_sys, [], (0.0, 1.0); guesses, use_scc)
+        ip = prob.f.initialization_data.initializeprob
+        @test (ip isa SciMLBase.SCCNonlinearProblem) == use_scc
+        blocks = use_scc ? ip.probs : (ip,)
+        actual = map(elements) do w
+            block = only(b for b in blocks if any(isequal(w), unknowns(b.f.sys)))
+            return block.u0[findfirst(isequal(w), unknowns(block.f.sys))]
+        end
+        @test actual == expected
+        integrator = init(prob, FBDF(); abstol = 1.0e-9, reltol = 1.0e-9)
+        @test [integrator[w] for w in elements] ≈ ones(3) atol = 1.0e-8
+    end
+end
+
 @testset "Symbolic products retain operand order when it matters" begin
     @variables A[1:2, 1:2] B[1:2, 1:2] a b
     encode(x) = sprint(write_guess_identifier, Symbolics.unwrap(x))
