@@ -334,8 +334,10 @@ ModelingToolkit.discrete_compile_pass(::InstallClockCallbacks) = true
         return sys
     end
     compiled = mtkcompile(mixed; additional_passes = [compiler])
-    @test map(event -> event.conditions, discrete_events(compiled)) == [[0.125]]
-    @test map(event -> event.conditions, continuous_events(compiled)) == [[y ~ 2]]
+    @test [(cb.conditions, observed(cb.affect.system)) for cb in discrete_events(compiled)] ==
+        [([0.125], [y ~ 1])]
+    @test [(cb.conditions, observed(cb.affect.system)) for cb in continuous_events(compiled)] ==
+        [([y ~ 2], [y ~ 0])]
     @test initialization_equations(compiled) == [x(k) ~ 0.125]
     @test isequal(get(bindings(compiled), Symbolics.unwrap(p), nothing), Symbolics.unwrap(2q))
     @test isequal(SymbolicUtils.unwrap_const(get(initial_conditions(compiled), Symbolics.unwrap(y), nothing)), 3.0)
@@ -347,6 +349,7 @@ end
 struct ClockMetadataArray <: AbstractVector{Any}
     stored::Any
 end
+Base.getproperty(::ClockMetadataArray, ::Symbol) = error("unexpected metadata access")
 Base.size(::ClockMetadataArray) = error("unexpected metadata access")
 Base.getindex(::ClockMetadataArray, ::Int) = error("unexpected metadata access")
 SymbolicUtils.unwrap(::ClockMetadataArray) = error("unexpected metadata access")
