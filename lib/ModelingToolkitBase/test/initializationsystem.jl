@@ -9,6 +9,9 @@ using ModelingToolkitBase: t_nounits as t, D_nounits as D, observed
 using DynamicQuantities
 using DiffEqBase: BrownFullBasicInit
 import DiffEqNoiseProcess
+using LinearSolve: OpenBLASLUFactorization
+using Logging: Info
+using ModelingToolkitBase: SCCNonlinearSolve, SciMLLogging
 using Setfield: @set!
 import SymbolicUtils as SU
 
@@ -2530,6 +2533,37 @@ if @isdefined(ModelingToolkit)
         end
         @test_nowarn ForwardDiff.gradient(costfn, [1.2])
     end
+end
+
+@testset "Linear initialization solver verbosity" begin
+    @parameters k
+    @variables x(t)
+    @named plant = System([D(x) ~ -x], t, [x], [k]; initialization_eqs = [k * x ~ 1])
+    sys = complete(plant)
+    function make_problem(kval; kwargs...)
+        return ODEProblem(sys, [k => kval], (0.0, 1.0); guesses = [x => 1.0], kwargs...)
+    end
+    initprob(prob) = prob.f.initialization_data.initializeprob
+
+    alg = SCCNonlinearSolve.SCCAlg(; linalg = OpenBLASLUFactorization())
+    quiet = initprob(make_problem(2.0))
+    sol = @test_logs min_level = Info solve(quiet, alg)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[x] ≈ 0.5
+
+    verbose = MTKVerbosity(initialization_verbosity = SciMLLogging.Detailed())
+    diagnostic = make_problem(2.0; verbose)
+    u0, _, success = @test_logs (:info, r"BLAS LU factorization .* completed successfully") min_level = Info SciMLBase.get_initial_values(
+        diagnostic, diagnostic, diagnostic.f, SciMLBase.OverrideInit(), Val(true);
+        nlsolve_alg = alg, abstol = 1.0e-8, reltol = 1.0e-8
+    )
+    @test success
+    @test only(u0) ≈ 0.5
+    @test_logs min_level = Info solve(initprob(diagnostic), alg; verbose = SciMLLogging.None())
+
+    singular = initprob(make_problem(0.0))
+    failed = @test_logs (:warn, r"Solver failed") min_level = Info solve(singular, alg)
+    @test failed.retcode == SciMLBase.ReturnCode.Failure
 end
 
 @testset "Output arrays from constant RHS under ForwardDiff" begin

@@ -321,6 +321,8 @@ Other functions that have their own `verbose` keyword (problem constructors,
   `Minimal()` (`None()` under the `None` preset), so inner linear-solver chatter stays
   off during initialization. A preset also applies to a linear initialization problem;
   a `NonlinearVerbosity` does not, and that problem uses `linear_verbosity` instead.
+  With the default problem verbosity, LinearSolve uses summary warnings for linear
+  initialization failures.
   The ModelingToolkit diagnostics of the initialization problem use the toggles of the
   outer `MTKVerbosity`.
 

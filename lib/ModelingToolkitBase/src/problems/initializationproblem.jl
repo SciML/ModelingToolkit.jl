@@ -186,6 +186,9 @@ function InitializationProblem{iip, specialize}(
     check_length_kw = check_length === nothing ? (;) : (; check_length)
     problem_constructor, problem_kwargs =
         _initialization_problem_constructor(TProb, _iip, specialize)
+    if TProb === LinearInitializationProblem
+        problem_kwargs = (; default_verbosity = opts.default_linear_initialization_verbosity)
+    end
     return problem_constructor(
         isys, op; kwargs..., problem_kwargs..., check_length_kw...,
         u0_constructor, p_constructor, missing_guess_value,
@@ -479,7 +482,9 @@ end
     fn_opts = SciMLFunctionOptions(; eval_expression, eval_module)
     # The returned problem is the initialization problem, so a solver `verbose` (a
     # preset, a `Bool` or a solver specifier) is its solver verbosity.
-    verbose = _with_initialization_solver_verbosity(_route_problem_verbose(verbose), verbose)
+    if verbose !== nothing
+        verbose = _with_initialization_solver_verbosity(_route_problem_verbose(verbose), verbose)
+    end
     opts = SciMLProblemOptions(
         sys;
         fn_opts, verbose, warn_initialize_determined, initialization_eqs, fully_determined,
@@ -610,8 +615,15 @@ end
 
 struct LinearInitializationProblem{iip} end
 
+struct LinearInitializationBlock
+    default_verbosity::Bool
+end
+
+(::LinearInitializationBlock)(p, sols) = nothing
+
 function LinearInitializationProblem{iip}(
-        sys::AbstractSystem, op; u0_constructor = identity, kwargs...
+        sys::AbstractSystem, op; u0_constructor = identity, default_verbosity = true,
+        kwargs...
     ) where {iip}
     # check_length = false allows using this for non-square systems
     linprob = LinearProblem{iip}(sys, op; u0_constructor, check_length = false, kwargs...)
@@ -623,5 +635,8 @@ function LinearInitializationProblem{iip}(
             u0 = u0_constructor(ones(eltype(linprob.A), size(linprob.A, 2)))
         )
     end
-    return SCCNonlinearProblem((linprob,), (Returns(nothing),), parameter_values(linprob), true; sys)
+    return SCCNonlinearProblem(
+        (linprob,), (LinearInitializationBlock(default_verbosity),), parameter_values(linprob),
+        true; sys
+    )
 end

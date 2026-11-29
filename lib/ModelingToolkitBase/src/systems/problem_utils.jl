@@ -2346,6 +2346,7 @@ struct SciMLProblemOptions{expression}
     implicit_dae::Bool
     guesses::SymmapT
     verbosity::MTKVerbosity
+    default_linear_initialization_verbosity::Bool
     initialization_eqs::Vector{Equation}
     fully_determined::Union{Nothing, Bool}
     check_initialization_units::Bool
@@ -2411,7 +2412,7 @@ function SciMLProblemOptions(
     )
     return SciMLProblemOptions{E}(
         fn_opts, floatT, u0Type, u0_eltype, build_initializeprob, implicit_dae, guesses,
-        verbosity, initialization_eqs, fully_determined,
+        verbosity, verbose === nothing, initialization_eqs, fully_determined,
         check_initialization_units, tofloat, u0_constructor, p_constructor, check_length,
         symbolic_u0, circular_dependency_max_cycle_length,
         circular_dependency_max_cycles, initsys_mtkcompile_kwargs, substitution_limit,
