@@ -453,12 +453,12 @@ function generate_initializesystem_timeindependent(
     append!(eqs_ics, initialization_eqs)
 
     if infer_from_observed
-        append!(
-            eqs_ics, observed_initialization_equations(
-                _sys, trueobs, initialvars_subber, binds, op,
-                explicit_parameters, missing_ps, allpars, valid_initial_parameters
-            )
+        inferred = observed_initialization_equations(
+            _sys, trueobs, initialvars_subber, binds, op,
+            explicit_parameters, missing_ps, allpars, valid_initial_parameters
         )
+        preserve_observed_array_seeds!(op, inferred)
+        append!(eqs_ics, inferred)
     end
 
     vars = collect(init_vars_set)
@@ -600,6 +600,28 @@ function observed_initialization_equations(
         rules[eq.lhs] = SU.substitute(eq.rhs, rules)
     end
     return Equation[eq.lhs ~ SU.substitute(eq.rhs, rules) for eq in selected]
+end
+
+# Whole-array substitution deliberately skips operating points with holes.
+# For an accepted row that uses a supplied element, alias Initial(a) to the
+# individual a[i] expressions so MTKParameters can resolve each slot normally.
+function preserve_observed_array_seeds!(op, inferred)
+    isempty(inferred) && return
+    vars = Set{SymbolicT}()
+    for eq in inferred
+        SU.search_variables!(vars, eq; is_atomic = OperatorIsAtomic{Initial}())
+    end
+    for v in vars
+        isinitial(v) || continue
+        root, indexed = split_indexed_var(v)
+        indexed || continue
+        var = arguments(root)[1]
+        isequal(get(op, root, COMMON_NOTHING), var) || continue
+        get(AADSubWrapper(op), var, COMMON_NOTHING) === COMMON_NOTHING || continue
+        indices = CartesianIndices(axes(op[var]))
+        op[root] = BSImpl.Const{VartypeT}(map(i -> var[Tuple(i)...], indices))
+    end
+    return
 end
 
 function has_concrete_initial_seed(op::SymmapT, valid_initial_parameters::AtomicArraySet, initial::SymbolicT)
