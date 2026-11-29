@@ -2650,11 +2650,62 @@ end
         @test integ[z] ≈ mod.p.r
         return (; p = (; q = obs.a.b[1]))
     end
-    event = 1.0 => affect
+    event = [1.0] => affect
     @mtkcompile sys = System([D(x) ~ x, D(y) ~ y, D(z) ~ z], t; discrete_events = [event])
-    prob = ODEProblem(sys, [x => 1.0, y => 2.0, z => 3.0], (0.0, 5.0))
-    sol = solve(prob, Tsit5())
+    prob = ODEProblem(sys, [x => 1.0, y => 2.0, z => 3.0], (0.0, 2.0))
+    sol = solve(prob, Tsit5(); abstol = 1.0e-9, reltol = 1.0e-9)
     @test SciMLBase.successful_retcode(sol)
+    @test sol[y, end] ≈ exp(2)
+    @test sol[z, end] ≈ 3 * exp(2)
+end
+
+@testset "ImperativeAffect observations with nested named fields" begin
+    @variables x(t)
+    for items in (((; x),), [(; x)])
+        seen = []
+        affect = ModelingToolkitBase.ImperativeAffect(observed = (; items)) do _, o, _, _
+            push!(seen, only(o.items).x)
+            return (;)
+        end
+        @mtkcompile sys = System([D(x) ~ 1], t; discrete_events = [[1.0] => affect])
+        prob = ODEProblem(sys, [x => 1.0], (0.0, 2.0))
+        solve(prob, Tsit5())
+        value = only(seen)
+        @test value isa Float64 && value ≈ 2.0
+    end
+end
+
+@testset "ImperativeAffect hook-free nested parameter setter" begin
+    @variables x(t)
+    @discretes p(t)
+    modified = (; group = (; items = ((; p),)))
+    affect = ModelingToolkitBase.ImperativeAffect(; modified) do m, _, _, _
+        return (; group = (; items = ((; p = only(m.group.items).p + 1),)))
+    end
+    @mtkcompile sys = System([D(x) ~ p], t; discrete_events = [[1.0] => affect])
+    prob = ODEProblem(sys, [x => 0.0, p => 1.0], (0.0, 2.0))
+    hooked = ModelingToolkitBase.compile_functional_affect(affect, sys)
+    standin = AffectStandIn(copy(prob.u0), deepcopy(prob.p), 1.0)
+    hooked(standin)
+    @test getp(sys, p)(standin) == 2.0
+    @test length(standin.hook_calls) == 1
+
+    empty!(standin.hook_calls)
+    ModelingToolkitBase.without_parameter_hooks(hooked)(standin)
+    @test getp(sys, p)(standin) == 3.0
+    @test isempty(standin.hook_calls)
+end
+
+@testset "ImperativeAffect nested named fields in a subsystem" begin
+    @variables x(t)
+    affect = ModelingToolkitBase.ImperativeAffect(modified = (; group = [(; x)])) do _, _, _, _
+        return (; group = [(; x = 10.0)])
+    end
+    @named child = System([D(x) ~ 1], t; discrete_events = [[1.0] => affect])
+    @mtkcompile sys = System(Equation[], t; systems = [child])
+    prob = ODEProblem(sys, [child.x => 0.0], (0.0, 2.0))
+    sol = solve(prob, Tsit5())
+    @test sol[child.x, end] ≈ 11.0
 end
 
 @testset "ImperativeAffect with no modified variables" begin

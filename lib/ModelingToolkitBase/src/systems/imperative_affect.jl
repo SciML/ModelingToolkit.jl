@@ -139,33 +139,23 @@ end
 
 namespace_affects(af::ImperativeAffect, s) = namespace_affect(af, s)
 
-function map_affect_fields(f, expr)
-    if symbolic_type(expr) == NotSymbolic() && expr isa Union{NamedTuple, Tuple, AbstractArray}
-        return map(value -> map_affect_fields(f, value), expr)
+function is_affect_container(expr)
+    return expr isa Union{NamedTuple, Tuple, AbstractArray} && symbolic_type(expr) == NotSymbolic()
+end
+
+function map_affect_fields(f, expr, combine = identity)
+    if is_affect_container(expr)
+        return combine(map(value -> map_affect_fields(f, value, combine), expr))
     end
     return f(expr)
 end
 
 function namespace_affect(affect::ImperativeAffect, s)
-    rmn = []
-    for modded in modified(affect)
-        if symbolic_type(modded) == NotSymbolic() && modded isa AbstractArray
-            res = []
-            for m in modded
-                push!(res, renamespace(s, m))
-            end
-            push!(rmn, res)
-        elseif modded isa Union{NamedTuple, Tuple}
-            push!(rmn, map_affect_fields(x -> renamespace(s, x), modded))
-        else
-            push!(rmn, renamespace(s, modded))
-        end
-    end
     return ImperativeAffect(
         func(affect),
-        map(expr -> map_affect_fields(x -> namespace_expr(x, s), expr), observed(affect)),
+        map_affect_fields(x -> namespace_expr(x, s), observed(affect)),
         observed_syms(affect),
-        rmn,
+        map_affect_fields(x -> renamespace(s, x), modified(affect)),
         modified_syms(affect),
         context(affect),
         affect.skip_checks
@@ -362,22 +352,22 @@ function functional_affect_parts(fa::FunctionalAffect)
 end
 
 function compile_hook_free_setter(sys, sym)
-    symtype = symbolic_type(sym)
-    if symtype != NotSymbolic()
-        if is_variable(sys, sym)
-            index = variable_index(sys, sym)
-            index isa AbstractArray && return group_affect_setters(map(state_affect_setter, Tuple(index)))
-            return state_affect_setter(index)
-        elseif is_parameter(sys, sym)
-            param_index = parameter_index(sys, sym)
-            return (provider, val) -> set_parameter!(provider, val, param_index)
-        elseif symtype == ArraySymbolic()
-            return group_affect_setters(map(s -> compile_hook_free_setter(sys, s), Tuple(collect(sym))))
+    return map_affect_fields(sym, group_affect_setters) do leaf
+        symtype = symbolic_type(leaf)
+        if symtype != NotSymbolic()
+            if is_variable(sys, leaf)
+                index = variable_index(sys, leaf)
+                index isa AbstractArray && return group_affect_setters(map(state_affect_setter, Tuple(index)))
+                return state_affect_setter(index)
+            elseif is_parameter(sys, leaf)
+                param_index = parameter_index(sys, leaf)
+                return (provider, val) -> set_parameter!(provider, val, param_index)
+            elseif symtype == ArraySymbolic()
+                return compile_hook_free_setter(sys, collect(leaf))
+            end
         end
-    elseif sym isa Union{AbstractArray, Tuple}
-        return group_affect_setters(map(s -> compile_hook_free_setter(sys, s), Tuple(sym)))
+        return setu(sys, leaf)
     end
-    return setu(sys, sym)
 end
 
 state_affect_setter(index) = (provider, val) -> set_state!(provider, val, index)
@@ -392,17 +382,24 @@ function group_affect_setters(setters::Tuple)
     end
 end
 
-function compile_affect_setter(compile_leaf, sys, expr)
-    return compile_leaf(sys, expr)
-end
+group_affect_setters(setters::AbstractArray) = group_affect_setters(Tuple(setters))
 
-function compile_affect_setter(compile_leaf, sys, expr::NamedTuple)
-    setters = map(value -> compile_affect_setter(compile_leaf, sys, value), expr)
+function group_affect_setters(setters::NamedTuple)
     return (provider, values) -> _generated_writeback(provider, setters, values)
 end
 
+compile_affect_setter(sys, expr) = setu(sys, expr)
+
+function compile_affect_setter(sys, expr::NamedTuple)
+    return group_affect_setters(map(value -> compile_affect_setter(sys, value), expr))
+end
+
+function has_named_affect_fields(expr)
+    return is_affect_container(expr) && (expr isa NamedTuple || any(has_named_affect_fields, expr))
+end
+
 function compile_affect_reader(sys, exprs, opts)
-    if !any(expr -> expr isa NamedTuple, exprs)
+    if !has_named_affect_fields(exprs)
         return build_explicit_observed_function(
             sys, Symbolics.scalarize.(exprs), opts; output_type = Tuple
         )
@@ -530,10 +527,10 @@ function compile_functional_affect(
     mod_og_val_fun = compile_affect_reader(sys, mod_exprs, opts)
 
     upd_funs = NamedTuple{mod_names}(
-        Tuple(compile_affect_setter(setu, sys, expr) for expr in mod_exprs)
+        Tuple(compile_affect_setter(sys, expr) for expr in mod_exprs)
     )
     hook_free_upd_funs = NamedTuple{mod_names}(
-        Tuple(compile_affect_setter(compile_hook_free_setter, sys, expr) for expr in mod_exprs)
+        Tuple(compile_hook_free_setter(sys, expr) for expr in mod_exprs)
     )
 
     return FunctionalAffect(
