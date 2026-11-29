@@ -2742,3 +2742,34 @@ end
     @test sol.ps[p] == [1.0, 2.0]
     @test sol[x, end] ≈ 3.0
 end
+
+@testset "ImperativeAffect missing leaves in nested declarations" begin
+    @variables y(t) missing_leaf(t)
+    @mtkcompile sys = System([D(y) ~ 1], t)
+    field = (; x = missing_leaf)
+    for declaration in (field, (; items = [field]), (; items = (field,)))
+        for (keyword, diagnostic) in (
+                ((; observed = declaration), r"Observed equation .* refers to missing variable\(s\) [^;]*missing_leaf\(t\)"),
+                ((; modified = declaration), r"Modified equation .* refers to missing variable\(s\) [^;]*missing_leaf\(t\)"),
+            )
+            affect = ModelingToolkitBase.ImperativeAffect((m, o, ctx, integ) -> (;); keyword...)
+            @test_throws diagnostic ModelingToolkitBase.compile_functional_affect(affect, sys)
+        end
+    end
+end
+
+@testset "ImperativeAffect callback-only parameter discovery" begin
+    @variables x(t)
+    @parameters reset
+    affect = ModelingToolkitBase.ImperativeAffect(modified = (; x), observed = (; items = [(; reset)])) do _, o, _, _
+        return (; x = only(o.items).reset)
+    end
+    event = SymbolicDiscreteCallback([1.0], affect)
+    deps = Set{ModelingToolkitBase.SymbolicT}()
+    SymbolicUtils.search_variables!(deps, event)
+    @test unwrap(reset) in deps
+    ps = filter(ModelingToolkitBase.isparameter, collect(deps))
+    @mtkcompile sys = System([D(x) ~ 1], t, [x], ps; discrete_events = [event])
+    prob = ODEProblem(sys, [x => 0.0, reset => 4.0], (0.0, 2.0))
+    @test solve(prob, Tsit5())[x, end] ≈ 5.0
+end

@@ -10,9 +10,10 @@ the signature
 ```
 
 The function `f` will be called with `observed` and `modified` `NamedTuple`s that are derived from their respective `NamedTuple` definitions.
-Each  declaration`NamedTuple` should map an expression to a symbol; for example if we pass `observed=(; x = a + b)` this will alias the result of executing `a+b` in the system as `x`
-so the value of `a + b` will be accessible as `observed.x` in `f`. `modified` currently restricts symbolic expressions to only bare variables, so only tuples of the form
-`(; x = y)` or `(; x)` (which aliases `x` as itself) are allowed.
+For example, `observed = (; x = a + b)` makes the value of `a + b` available as `observed.x`.
+Declarations can nest named tuples, tuples, and arrays. Each symbolic leaf of `modified` must be
+an assignable variable or parameter. With `modified = (; group = (; x, y))`, returning
+`(; group = (; x = 10.0))` sets `x` to 10 and leaves its omitted sibling `y` at its current value.
 
 The argument NamedTuples (for instance `(;x=y)`) will be populated with the declared values on function entry; if we require `(;x=y)` in `observed` and `y=2`, for example,
 then the NamedTuple `(;x=2)` will be passed as `observed` to the affect function `f`.
@@ -162,16 +163,16 @@ function namespace_affect(affect::ImperativeAffect, s)
     )
 end
 
+function search_affect_variables!(vars, expr; kwargs...)
+    map_affect_fields(expr) do leaf
+        SU.search_variables!(vars, unwrap(leaf); kwargs...)
+    end
+    return vars
+end
+
 function invalid_variables(sys, expr)
-    return setdiff!(SU.search_variables(expr), all_symbols(sys))
-end
-
-function invalid_variables(sys, expr::Union{NamedTuple, Tuple})
-    return union!(Set{SymbolicT}(), (invalid_variables(sys, value) for value in expr)...)
-end
-
-function unassignable_variables(sys, expr::Union{NamedTuple, Tuple})
-    return union!(Set{SymbolicT}(), (unassignable_variables(sys, value) for value in expr)...)
+    vars = search_affect_variables!(Set{SymbolicT}(), expr)
+    return setdiff!(vars, all_symbols(sys))
 end
 
 function unassignable_variables(sys, expr)
@@ -186,8 +187,7 @@ function unassignable_variables(sys, expr)
             push!(assignable_syms, p)
         end
     end
-    vars = Set{SymbolicT}()
-    SU.search_variables!(vars, expr)
+    vars = search_affect_variables!(Set{SymbolicT}(), expr)
     unassignable = SymbolicT[]
     for var in vars
         if Symbolics.isarraysymbolic(var)
@@ -542,12 +542,6 @@ end
 scalarize_affects(affects::ImperativeAffect) = affects
 
 function SU.search_variables!(vars, aff::ImperativeAffect; kwargs...)
-    for var in Iterators.flatten((observed(aff), modified(aff)))
-        if var isa Union{NamedTuple, Tuple}
-            map_affect_fields(x -> SU.search_variables!(vars, unwrap(x); kwargs...), var)
-        elseif symbolic_type(var) == NotSymbolic()
-            SU.search_variables!(vars, var; kwargs...)
-        end
-    end
+    search_affect_variables!(vars, (observed(aff), modified(aff)); kwargs...)
     return
 end
