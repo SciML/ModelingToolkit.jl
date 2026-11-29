@@ -13,6 +13,22 @@ using BipartiteGraphs
 import SymbolicUtils as SU
 include("common/rc_model.jl")
 
+mutable struct ComponentWithoutGUIMetadata <: ModelingToolkitBase.AbstractSystem end
+
+@testset "Component constructor results" begin
+    @component function MetadataComponent(; name)
+        @variables x(t)
+        return System([x ~ 1], t, [x], []; name)
+    end
+    @component custom_component(system; name) = system
+
+    component = MetadataComponent(; name = :instance)
+    @test get_component_type(component) == GlobalRef(@__MODULE__, :MetadataComponent)
+
+    original = ComponentWithoutGUIMetadata()
+    @test custom_component(original; name = :custom) === original
+end
+
 missing_guess_value = if @isdefined(ModelingToolkit)
     MissingGuessValue.Error()
 else
