@@ -205,13 +205,16 @@ Perform the substitutions `subrules` on the subset of equations `eqs` and origin
 should correspond to `𝑠vertices(state.structure.graph)`. Also update the incidence of
 `state.structure.graph` and `state.structure.solvable_graph`.
 
+With `check_residuals = true`, return `false` if an equation would lose all incidences
+without becoming identically zero. In that case only the working copy `eqs` is modified.
+
 NOTE: This assumes that the substitution in `state` does not introduce new incidence,
 and that `𝑠neighbors(state.structure.graph, ieq)` after substitution is a subset of its value
 before substitution.
 """
 function __substitute_and_update_incidence!(
         eqs::Vector{Equation}, original_eqs::Vector{Equation}, state::TearingState,
-        eqs_to_substitute, subrules::AbstractDict{SymbolicT, SymbolicT}
+        eqs_to_substitute, subrules::AbstractDict{SymbolicT, SymbolicT}; check_residuals = false
     )
     (; fullvars, sys, structure) = state
     (; graph, solvable_graph) = structure
@@ -219,12 +222,11 @@ function __substitute_and_update_incidence!(
     ir = get_irstructure(sys)
     subber = SU.IRSubstituter{true}(ir, subrules)
     new_vars = SU.IRStructureSearchBuffer(ir, Set{SymbolicT}())
-    for e in eqs_to_substitute
-        olde = eqs[e]
+    new_rows = Vector{Vector{Int}}(undef, length(eqs_to_substitute))
+    for (i, e) in enumerate(eqs_to_substitute)
         # Double substitute to handle unscalarized array variables. First one
         # substitutes `x` to `[x[1], x[2]]`. The second substitutes `x[1]` and `x[2]`.
         eqs[e] = subber(subber(eqs[e]))
-        original_eqs[e] = subber(subber(original_eqs[e]))
         # Substitution can drop vars beyond the one substituted: zero
         # substitution annihilates multiplicative cofactors (`v*w` with `v→0`
         # also removes `w`); alias substitution can cancel the target
@@ -237,6 +239,13 @@ function __substitute_and_update_incidence!(
             v_idx -> fullvars[v_idx] in new_vars || split_indexed_var(fullvars[v_idx])[1] in new_vars,
             𝑠neighbors(graph, e)
         )
+        if check_residuals && isempty(new_row) && !SU._iszero(eqs[e].rhs - eqs[e].lhs)
+            return false
+        end
+        new_rows[i] = new_row
+    end
+    for (e, new_row) in zip(eqs_to_substitute, new_rows)
+        original_eqs[e] = subber(subber(original_eqs[e]))
         BipartiteGraphs.set_neighbors!(graph, e, new_row)
         if solvable_graph !== nothing
             filter!(v -> Graphs.has_edge(solvable_graph, BipartiteEdge(e, v)), new_row)
@@ -244,7 +253,7 @@ function __substitute_and_update_incidence!(
         end
     end
 
-    return nothing
+    return true
 end
 
 """
@@ -585,7 +594,8 @@ function eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixCLI
     (; sys, fullvars, structure, original_eqs) = state
     (; var_to_diff, graph) = structure
     diff_to_var = invview(var_to_diff)
-    zero_vars, zero_eqs, eqs_to_substitute, protected_vars, protected_eqs = __eliminate_zero_variables!(state, mm)
+    reduced_mm, zero_vars, zero_eqs, eqs_to_substitute, protected_vars, protected_eqs =
+        __find_zero_variables(state, mm)
     isempty(zero_vars) && return mm, false
 
     # Zero variables that are actually eliminated (not protected by irreducibility).
@@ -617,6 +627,9 @@ function eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixCLI
     # `t = 0` and not `tspan[1]`.
     new_ps = SymbolicT[]
     _guesses = copy(get_guesses(sys))
+    new_observed = Equation[]
+    analytical_derivatives = empty(state.analytical_derivatives)
+    param_derivative_map = empty(state.param_derivative_map)
     for v in zero_vars
         sym = fullvars[v]
         ttsym = StateSelection.is_only_discrete(structure) ? sym : default_toterm(sym)
@@ -627,7 +640,7 @@ function eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixCLI
         # their zero value into other equations (via `subrules`), but do not eliminate them,
         # mark them observed, or analytically integrate their antiderivatives.
         v in protected_vars && continue
-        push!(state.additional_observed, ttsym ~ Symbolics.COMMON_ZERO)
+        push!(new_observed, ttsym ~ Symbolics.COMMON_ZERO)
         # Also need to handle corresponding integrated forms
         ∫var = diff_to_var[v]
         # If this is already the lowest order derivative, do nothing
@@ -645,7 +658,7 @@ function eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixCLI
             ∫sym = fullvars[∫var]
             tt∫sym = default_toterm(∫sym)
             # This must still be specified to correctly populate `schedule.dummy_sub`.
-            state.analytical_derivatives[D(tt∫sym)] = Symbolics.COMMON_ZERO
+            analytical_derivatives[D(tt∫sym)] = Symbolics.COMMON_ZERO
             continue
         end
         rhs = Symbolics.COMMON_ZERO
@@ -660,13 +673,13 @@ function eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixCLI
             # This will populate `get_schedule(sys)` during reassembly. This allows us to
             # track derivative information even after eliminating it, and will add
             # `ttsym ~ rhs` as an initialization equation.
-            state.analytical_derivatives[D(ttsym)] = rhs
+            analytical_derivatives[D(ttsym)] = rhs
             # Reuse the parameter derivative mechanism for specifying derivatives of these
             # variables. This prevents us from having to substitute every equation where this
             # is present. It also allows the initial condition of the variable to be solved for
             # from initial conditions of other observed variables.
-            state.param_derivative_map[D(sym)] = rhs
-            state.param_derivative_map[D(ttsym)] = rhs
+            param_derivative_map[D(sym)] = rhs
+            param_derivative_map[D(ttsym)] = rhs
 
             # This pattern generates the Horner form of the polynomial. We know all
             # `Initial` parameters will be present because `complete` adds `Initial`s
@@ -675,7 +688,7 @@ function eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixCLI
             analytic_integ[sym] = t0_param
             rhs = rhs * iv + t0_param
             push!(new_ps, t0_param)
-            push!(state.additional_observed, ttsym ~ rhs)
+            push!(new_observed, ttsym ~ rhs)
             _guesses[t0_param] = sym
 
             nbors = 𝑑neighbors(graph, ∫var)
@@ -692,11 +705,20 @@ function eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixCLI
         new_binds[p] = COMMON_MISSING
     end
 
+    __add_unscalarized_array_subs!(subrules)
+    # Consistency checking skips rows without incidences. Keep the original pivots
+    # and constraints if substituting them would hide a residual from that check.
+    __substitute_and_update_incidence!(
+        eqs, original_eqs, state, eqs_to_substitute, subrules; check_residuals = true
+    ) || return mm, false
+
+    append!(state.additional_observed, new_observed)
+    merge!(state.analytical_derivatives, analytical_derivatives)
+    merge!(state.param_derivative_map, param_derivative_map)
+    mm = reduced_mm
     __filter_mm_eqs!(!in(mm_eqs_to_rm), mm)
     append!(vars_to_rm, unprotected_zero_vars)
     append!(eqs_to_rm, setdiff(zero_eqs, protected_eqs))
-    __add_unscalarized_array_subs!(subrules)
-    __substitute_and_update_incidence!(eqs, original_eqs, state, eqs_to_substitute, subrules)
     # It's possible that after substitution some higher order derivatives are not present
     # anymore. For example, `D(x)` might only be present in an equation as `y * D(x)`, and
     # we just substituted `y => 0`. Without the following, this will result in `D(x)` not being
@@ -753,6 +775,7 @@ end
     $TYPEDSIGNATURES
 
 Helper for `eliminate_zero_variables!`. Returns:
+- `reduced_mm`: The candidate linear subsystem with zero variables removed.
 - `zero_vars`: A `Set{Int}` of variables identified to be identically zero.
 - `zero_eqs`: A `Set{Int}` of equations identifying such variables to be zero.
 - `eqs_to_substitute`: A `Set{Int}` of equations in `state` which contain variables
@@ -764,9 +787,9 @@ Helper for `eliminate_zero_variables!`. Returns:
 - `protected_eqs`: A `Set{Int}`, subset of `zero_eqs`, of the `var ~ 0` equations
   identifying variables in `protected_vars` to be zero. These must be retained.
 
-Also updates `mm` in-place to remove non-protected zero variables/equations.
+The input matrix is retained in case a candidate elimination would discard a constraint.
 """
-function __eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixCLIL)
+function __find_zero_variables(state::TearingState, mm::CLIL.SparseMatrixCLIL)
     (; graph, var_to_diff) = state.structure
     fullvars = state.fullvars
     diff_to_var = invview(var_to_diff)
@@ -794,6 +817,13 @@ function __eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixC
         isone(length(mm.row_cols[i])) && push!(queue, i)
     end
 
+    if !isempty(queue)
+        # Only the rows changed during discovery need new coefficient and column arrays.
+        mm = typeof(mm)(
+            mm.nparentrows, mm.ncols, copy(mm.nzrows), copy(mm.row_cols), copy(mm.row_vals)
+        )
+    end
+
     process_neighbors! = let graph = graph, nzrow_to_idx = nzrow_to_idx,
             eqs_to_substitute = eqs_to_substitute, queue = queue
         function __process_neighbors!(zvar::Int)
@@ -814,29 +844,15 @@ function __eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixC
         # Skip rows we already processed in case they show up twice
         eqidx in zero_eqs && continue
 
-        # If a row only contains one non-zero element, that element is also zero.
-        # We filter `rcol` and `rval` to remove any zero elements. This could be
-        # done in the `for nbor in nbors` loop below. However, it's possible we process
-        # two zero variables both present in the same row before processing that row.
-        # This approach avoids the row being processed by each of the two zero variables
-        # individually in their `nbors` loop. We delay removing all zero elements to
-        # the latest possible time to aggregate updates.
+        # A row with one remaining variable forces that variable to zero.
         rcol = mm.row_cols[row_i]
-        rval = mm.row_vals[row_i]
-        ptr = firstindex(rcol)
-        nnz = 0
-        for i in eachindex(rcol)
-            rcol[i] in zero_vars && continue
-            rcol[ptr] = rcol[i]
-            rval[ptr] = rval[i]
-            ptr = nextind(rcol, ptr)
-            nnz += 1
+        if any(in(zero_vars), rcol)
+            kept = findall(!in(zero_vars), rcol)
+            rcol = mm.row_cols[row_i] = rcol[kept]
+            mm.row_vals[row_i] = mm.row_vals[row_i][kept]
         end
-        resize!(rcol, nnz)
-        resize!(rval, nnz)
-        isone(nnz) || continue
-
-        zvar = rcol[1]
+        isone(length(rcol)) || continue
+        zvar = only(rcol)
 
         push!(zero_vars, zvar)
         push!(zero_eqs, eqidx)
@@ -877,7 +893,7 @@ function __eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixC
     eqs_to_remove = setdiff(zero_eqs, protected_eqs)
     isempty(eqs_to_remove) || __filter_mm_eqs!(!in(eqs_to_remove), mm)
 
-    return zero_vars, zero_eqs, eqs_to_substitute, protected_vars, protected_eqs
+    return mm, zero_vars, zero_eqs, eqs_to_substitute, protected_vars, protected_eqs
 end
 
 """
