@@ -3,11 +3,11 @@
 A sampled-data system contains both continuous-time and discrete-time components, such as a continuous-time plant model and a discrete-time control system. ModelingToolkit supports the modeling and simulation of sampled-data systems by means of *clocks*.
 
 !!! danger "Experimental"
-    
+
     The sampled-data interface is currently experimental and at any time subject to breaking changes **not** respecting semantic versioning.
 
 !!! note "Negative shifts"
-    
+
     The initial release of the sampled-data interface **only supports negative shifts**.
 
 A clock can be seen as an *event source*, i.e., when the clock ticks, an event is generated. In response to the event the discrete-time logic is executed, for example, a control signal is computed. For basic modeling of sampled-data systems, the user does not have to interact with clocks explicitly, instead, the modeling is performed using the operators
@@ -16,7 +16,7 @@ A clock can be seen as an *event source*, i.e., when the clock ticks, an event i
   - [`Hold`](@ref)
   - [`ShiftIndex`](@ref)
 
-When a continuous-time variable `x` is sampled using `xd = Sample(x, dt)`, the result is a discrete-time variable `xd` that is defined and updated whenever the clock ticks. `xd` is *only defined when the clock ticks*, which it does with an interval of `dt`. If `dt` is unspecified, the tick rate of the clock associated with `xd` is inferred from the context in which `xd` appears. Any variable taking part in the same equation as `xd` is inferred to belong to the same *discrete partition* as `xd`, i.e., belonging to the same clock. A system may contain multiple different discrete-time partitions, each with a unique clock. This allows for modeling of multi-rate systems and discrete-time processes located on different computers etc.
+When a continuous-time variable `x` is sampled using `xd = Sample(dt)(x)`, the result is a discrete-time variable `xd` that is defined and updated whenever the clock ticks. `xd` is *only defined when the clock ticks*, which it does with an interval of `dt`. If `dt` is unspecified, the tick rate of the clock associated with `xd` is inferred from the context in which `xd` appears. Any variable taking part in the same equation as `xd` is inferred to belong to the same *discrete partition* as `xd`, i.e., belonging to the same clock. A system may contain multiple different discrete-time partitions, each with a unique clock. This allows for modeling of multi-rate systems and discrete-time processes located on different computers etc.
 
 To make a discrete-time variable available to the continuous partition, the [`Hold`](@ref) operator is used. `xc = Hold(xd)` creates a continuous-time variable `xc` that is updated whenever the clock associated with `xd` ticks, and holds its value constant between ticks.
 
@@ -25,8 +25,10 @@ The operators [`Sample`](@ref) and [`Hold`](@ref) are thus providing the interfa
 The [`ShiftIndex`](@ref) operator is used to refer to past and future values of discrete-time variables. The example below illustrates its use, implementing the discrete-time system
 
 ```math
-x(k+1) = 0.5x(k) + u(k)
-y(k) = x(k)
+\begin{align}
+    x(k+1) &= 0.5x(k) + u(k) \\
+    y(k) &= x(k)
+\end{align}
 ```
 
 ```@example clocks
@@ -34,12 +36,12 @@ using ModelingToolkit
 using ModelingToolkit: t_nounits as t
 @variables x(t) y(t) u(t)
 dt = 0.1                # Sample interval
-clock = Clock(t, dt)    # A periodic clock with tick rate dt
+clock = Clock(dt)    # A periodic clock with tick rate dt
 k = ShiftIndex(clock)
 
 eqs = [
     x(k) ~ 0.5x(k - 1) + u(k - 1),
-    y ~ x
+    y ~ x,
 ]
 ```
 
@@ -64,7 +66,7 @@ An alternative and *equivalent* way of writing the same system is
 ```@example clocks
 eqs = [
     x(k + 1) ~ 0.5x(k) + u(k),
-    y(k) ~ x(k)
+    y(k) ~ x(k),
 ]
 ```
 
@@ -73,7 +75,7 @@ but the use of positive time shifts is not yet supported. Instead, we *shifted a
 ```@example clocks
 eqs = [
     x(k) ~ 0.5x(k - 1) + u(k),
-    y ~ x
+    y ~ x,
 ]
 ```
 
@@ -99,9 +101,9 @@ may thus be modeled as
 ```julia
 t = ModelingToolkit.t_nounits
 @variables y(t) [description = "Output"] u(t) [description = "Input"]
-k = ShiftIndex(Clock(t, dt))
+k = ShiftIndex(Clock(dt))
 eqs = [
-    a2 * y(k) + a1 * y(k - 1) + a0 * y(k - 2) ~ b2 * u(k) + b1 * u(k - 1) + b0 * u(k - 2)
+    a2 * y(k) + a1 * y(k - 1) + a0 * y(k - 2) ~ b2 * u(k) + b1 * u(k - 1) + b0 * u(k - 2),
 ]
 ```
 
@@ -128,10 +130,10 @@ requires specification of the initial condition for both `x(k-1)` and `x(k-2)`.
 Multi-rate systems are easy to model using multiple different clocks. The following set of equations is valid, and defines *two different discrete-time partitions*, each with its own clock:
 
 ```julia
-yd1 ~ Sample(t, dt1)(y)
-ud1 ~ kp * (Sample(t, dt1)(r) - yd1)
-yd2 ~ Sample(t, dt2)(y)
-ud2 ~ kp * (Sample(t, dt2)(r) - yd2)
+yd1 ~ Sample(dt1)(y)
+ud1 ~ kp * (Sample(dt1)(r) - yd1)
+yd2 ~ Sample(dt2)(y)
+ud2 ~ kp * (Sample(dt2)(r) - yd2)
 ```
 
 `yd1` and `ud1` belong to the same clock which ticks with an interval of `dt1`, while `yd2` and `ud2` belong to a different clock which ticks with an interval of `dt2`. The two clocks are *not synchronized*, i.e., they are not *guaranteed* to tick at the same point in time, even if one tick interval is a rational multiple of the other. Mechanisms for synchronization of clocks are not yet implemented.
@@ -148,42 +150,55 @@ using ModelingToolkit: t_nounits as t
 using ModelingToolkit: D_nounits as D
 dt = 0.5 # Sample interval
 @variables r(t)
-clock = Clock(t, dt)
+clock = Clock(dt)
 k = ShiftIndex(clock)
 
 function plant(; name)
-    @variables x(t)=1 u(t)=0 y(t)=0
-    D = Differential(t)
-    eqs = [D(x) ~ -x + u
-           y ~ x]
-    ODESystem(eqs, t; name = name)
+    @variables x(t) = 1 u(t) = 0 y(t) = 0
+    eqs = [
+        D(x) ~ -x + u
+        y ~ x
+    ]
+    return System(eqs, t; name)
 end
 
 function filt(; name) # Reference filter
-    @variables x(t)=0 u(t)=0 y(t)=0
+    @variables x(t) = 0 u(t) = 0 y(t) = 0
     a = 1 / exp(dt)
-    eqs = [x(k) ~ a * x(k - 1) + (1 - a) * u(k)
-           y ~ x]
-    ODESystem(eqs, t, name = name)
+    eqs = [
+        x(k) ~ a * x(k - 1) + (1 - a) * u(k)
+        y ~ x
+    ]
+    return System(eqs, t; name)
 end
 
 function controller(kp; name)
-    @variables y(t)=0 r(t)=0 ud(t)=0 yd(t)=0
+    @variables y(t) = 0 r(t) = 0 ud(t) = 0 yd(t) = 0
     @parameters kp = kp
-    eqs = [yd ~ Sample(y)
-           ud ~ kp * (r - yd)]
-    ODESystem(eqs, t; name = name)
+    eqs = [
+        yd ~ Sample(y)
+        ud ~ kp * (r - yd)
+    ]
+    return System(eqs, t; name)
 end
 
 @named f = filt()
 @named c = controller(1)
 @named p = plant()
 
-connections = [r ~ sin(t)          # reference signal
-               f.u ~ r             # reference to filter input
-               f.y ~ c.r           # filtered reference to controller reference
-               Hold(c.ud) ~ p.u    # controller output to plant input (zero-order-hold)
-               p.y ~ c.y]          # plant output to controller feedback
+connections = [
+    r ~ sin(t)          # reference signal
+    f.u ~ r             # reference to filter input
+    f.y ~ c.r           # filtered reference to controller reference
+    Hold(c.ud) ~ p.u    # controller output to plant input (zero-order-hold)
+    p.y ~ c.y           # plant output to controller feedback
+]
 
-@named cl = ODESystem(connections, t, systems = [f, c, p])
+@named cl = System(connections, t, systems = [f, c, p])
+```
+
+```@docs; canonical = false
+Sample
+Hold
+ShiftIndex
 ```
