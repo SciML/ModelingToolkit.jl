@@ -21,8 +21,10 @@ using ModelingToolkit # reexports Symbolics
 @independent_variables t
 @variables x(t) y(t) # Define variables
 D = Differential(t)
-eqs = [D(x) ~ y
-       D(y) ~ x] # Define an array of equations
+eqs = [
+    D(x) ~ y
+    D(y) ~ x
+] # Define an array of equations
 ```
 
 However, ModelingToolkit has many higher-level features which will make scripting ModelingToolkit systems more convenient.
@@ -49,7 +51,7 @@ eqs = [D(x) ~ (h - x) / τ] # create an array of equations
 # Perform the standard transformations and mark the model complete
 # Note: Complete models cannot be subsystems of other models!
 fol = mtkcompile(model)
-prob = ODEProblem(fol, [], (0.0, 10.0), [])
+prob = ODEProblem(fol, [], (0.0, 10.0))
 using OrdinaryDiffEq
 sol = solve(prob)
 
@@ -75,4 +77,4 @@ fol_model = System(eqs, t; name = namesym)
 
 ## Warning About Mutation
 
-Be advsied that it's never a good idea to mutate an `System`, or any `AbstractSystem`.
+Be advised that it's never a good idea to mutate an `System`, or any `AbstractSystem`.

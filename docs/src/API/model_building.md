@@ -13,8 +13,6 @@ ModelingToolkit.t_nounits
 ModelingToolkit.D_nounits
 ModelingToolkit.t
 ModelingToolkit.D
-ModelingToolkit.t_unitful
-ModelingToolkit.D_unitful
 ```
 
 Users are recommended to use the appropriate common definition in their models. The required
@@ -92,6 +90,7 @@ macro.
 connect
 domain_connect
 @connector
+Connection
 ```
 
 Connections can be expanded using `expand_connections`.
@@ -117,6 +116,13 @@ for more information.
 instream
 ```
 
+Connectors marked as 3D multibody frames carry a rotation matrix, from which the angular
+velocity of the frame can be computed.
+
+```@docs
+ModelingToolkit.get_w
+```
+
 ### System composition utilities
 
 ```@docs
@@ -139,9 +145,25 @@ flatten
 and also perform other optimizations. This is done via the `mtkcompile` function. Connection expansion
 and flattening are preprocessing steps of simplification.
 
+`structural_simplify` and `@mtkbuild` are the deprecated ModelingToolkit v9 spellings. They
+forward to `mtkcompile`/`@mtkcompile` after emitting a deprecation warning, and are
+documented here so that the warning has a target to look up.
+
 ```@docs
 mtkcompile
 @mtkcompile
+structural_simplify
+@mtkbuild
+```
+
+### Diagnostic output
+
+The `verbose` keyword of `mtkcompile`, of the problem constructors, and of other
+functions accepts an `MTKVerbosity`. See [Controlling verbosity](@ref) for examples.
+
+```@docs
+MTKVerbosity
+ModelingToolkitBase.MTKVerbosityCtx
 ```
 
 It is also possible (though not always advisable) to build numerical problems from systems without
@@ -152,6 +174,7 @@ calls `complete` internally.
 
 ```@docs
 complete
+@mtkcomplete
 ```
 
 ### Exploring the results of simplification
@@ -184,6 +207,7 @@ in the model. They compile to standard callbacks from `DiffEqCallbacks.jl`.
 ```@docs
 ModelingToolkit.SymbolicContinuousCallback
 ModelingToolkit.SymbolicDiscreteCallback
+ModelingToolkit.AssignmentAffect
 ```
 
 The affect functions for the above callbacks can be symbolic or user-defined functions.
@@ -192,6 +216,76 @@ section of the documentation. User-defined functions can be used via `Imperative
 
 ```@docs
 ModelingToolkit.ImperativeAffect
+```
+
+### Internal event helper
+
+```@docs
+ModelingToolkitBase.ZeroCrossing
+```
+
+### Running affects outside the integrator
+
+Some packages run the affects of a system's events somewhere other than the integrator they
+were compiled for, e.g. inside a GPU kernel that steps many trajectories, while keeping
+ModelingToolkit's event timing. The `affect_transform` keyword of the problem constructors
+is a function `(affect, event, sys; role) -> affect` that is applied to every compiled
+affect before it is put in its callback. `role` is one of `:affect`, `:affect_neg`,
+`:initialize` and `:finalize`, and the transform runs once per role even when an event uses
+the same affect for both edges. It runs only for the slots an event defines; a slot without
+an affect keeps the placeholder its callback uses (e.g. `EMPTY_AFFECT`), which callbacks
+recognize by identity. The problem passes `save_discretes` to `solve`. With a solver that
+supports it, `save_discretes = false` disables saving the discrete parameters that events
+update. JumpProcesses' `SSAStepper` ignores the stored option and rejects it when passed to
+`solve`.
+
+A compiled `ImperativeAffect` is a `FunctionalAffect`. `without_parameter_hooks` removes the
+integrator-only hooks from its setters, after which it reads and writes only through
+`state_values`, `parameter_values` and `current_time` of whatever it is called with
+in systems without delays. The readers returned by `functional_affect_parts` take
+`(u, p, t)` without delays or `(u, history, p, t)` on delay systems.
+
+```julia
+using ModelingToolkit, OrdinaryDiffEq
+using ModelingToolkit: t_nounits as t, D_nounits as D
+
+@variables x(t) = 1.0
+@discretes h(t) = 0.0
+tick = ModelingToolkit.ImperativeAffect(modified = (; h), observed = (; x)) do m, o, c, integ
+    (; h = m.h + 0.1 * o.x)
+end
+@mtkcompile sys = System(
+    [D(x) ~ -x + h], t;
+    discrete_events = [ModelingToolkit.SymbolicDiscreteCallback(0.1, tick; discrete_parameters = [h])]
+)
+
+stripped = []
+function strip_hooks(affect, event, sys; role)
+    affect isa ModelingToolkit.FunctionalAffect || return affect
+    push!(stripped, ModelingToolkit.without_parameter_hooks(affect))
+    return last(stripped)
+end
+prob = ODEProblem(sys, [], (0.0, 1.0); affect_transform = strip_hooks, save_discretes = false)
+isbits(only(stripped)) # true
+```
+
+```@docs
+ModelingToolkit.FunctionalAffect
+ModelingToolkit.without_parameter_hooks
+ModelingToolkit.functional_affect_parts
+ModelingToolkit.EMPTY_AFFECT
+```
+
+## Jump processes
+
+Systems can contain jumps, which are handled by
+[JumpProcesses.jl](https://docs.sciml.ai/JumpProcesses/stable/). The jump types of that
+package are used directly, with the exception of mass action jumps: symbolic rate
+expressions must already carry their combinatorial scaling, so ModelingToolkit provides a
+constructor that builds a `MassActionJump` without rescaling the rate.
+
+```@docs
+SymbolicMassActionJump
 ```
 
 ## Modelingtoolkitize
@@ -240,41 +334,14 @@ variables are only defined at points where the clock ticks.
 
 While ModelingToolkit is unable to simplify, compile and solve such systems on its own, it
 has the ability to represent them. Compilation strategies can be implemented independently
-on top of [`mtkcompile`](@ref) using the `additional_passes` functionality.
+on top of [`ModelingToolkitBase.mtkcompile`](@ref) using the `additional_passes` functionality.
 
 !!! warn
-    
+
     These operators are considered experimental API.
 
 ```@docs; canonical = false
 Sample
 Hold
 SampleTime
-```
-
-ModelingToolkit uses the clock definition in SciMLBase
-
-```@docs
-SciMLBase.TimeDomain
-SciMLBase.Clock
-SciMLBase.SolverStepClock
-SciMLBase.Continuous
-```
-
-### State machines
-
-While ModelingToolkit has the capability to represent state machines, it lacks the ability
-to compile and simulate them.
-
-!!! warn
-    
-    This functionality is considered experimental API
-
-```@docs
-initial_state
-transition
-activeState
-entry
-ticksInState
-timeInState
 ```

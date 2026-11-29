@@ -4,21 +4,20 @@ using ModelingToolkitStandardLibrary.Electrical
 using ModelingToolkitStandardLibrary.Mechanical.Rotational
 using ModelingToolkitStandardLibrary.Blocks
 using OrdinaryDiffEqDefault
+using CommonSolve: init
 using ModelingToolkit: t_nounits as t, D_nounits as D
 
 const SUITE = BenchmarkGroup()
 
-@mtkmodel DCMotor begin
-    @structural_parameters begin
-        R = 0.5
-        L = 4.5e-3
-        k = 0.5
-        J = 0.02
-        f = 0.01
-        V_step = 10
-        tau_L_step = -3
-    end
-    @components begin
+@component function DCMotor(; name)
+    R = 0.5
+    L = 4.5e-3
+    k = 0.5
+    J = 0.02
+    f = 0.01
+    V_step = 10
+    tau_L_step = -3
+    systems = @named begin
         ground = Ground()
         source = Voltage()
         voltage_step = Blocks.Step(height = V_step, start_time = 0)
@@ -31,7 +30,7 @@ const SUITE = BenchmarkGroup()
         inertia = Inertia(J = J)
         friction = Damper(d = f)
     end
-    @equations begin
+    eqs = [
         connect(fixed.flange, emf.support, friction.flange_b)
         connect(emf.flange, friction.flange_a, inertia.flange_a)
         connect(inertia.flange_b, load.flange)
@@ -41,7 +40,8 @@ const SUITE = BenchmarkGroup()
         connect(R1.n, L1.p)
         connect(L1.n, emf.p)
         connect(emf.n, source.n, ground.g)
-    end
+    ]
+    return System(eqs, t, [], []; name, systems)
 end
 
 @named model = DCMotor()
@@ -69,10 +69,26 @@ N = 25
 
 defval = collect(x) * collect(x)'
 @mtkcompile model = System(
-    [D(x) ~ x], t, [x], [A]; defaults = [A => defval], guesses = [A => fill(NaN, N, N)])
+    [D(x) ~ x], t, [x], [A]; initial_conditions = [A => defval], guesses = [A => fill(NaN, N, N)]
+)
 
 u0 = [x => rand(N)]
 prob = ODEProblem(model, u0, tspan)
 large_param_init["ODEProblem"] = @benchmarkable ODEProblem($model, $u0, $tspan)
 
 large_param_init["init"] = @benchmarkable init($prob)
+
+sparse_analytical_jacobian = SUITE["sparse_analytical_jacobian"]
+
+eqs = [D(x[i]) ~ prod(x[j] for j in 1:N if (i + j) % 3 == 0) for i in 1:N]
+@mtkcompile model = System(eqs, t)
+u0 = collect(x .=> 1.0)
+tspan = (0.0, 1.0)
+jac = true
+sparse = true
+prob = ODEProblem(model, u0, tspan; jac, sparse)
+out = similar(prob.f.jac_prototype)
+
+sparse_analytical_jacobian["ODEProblem"] = @benchmarkable ODEProblem($model, $u0, $tspan; jac, sparse)
+sparse_analytical_jacobian["f_oop"] = @benchmarkable $(prob.f.jac.f_oop)($(prob.u0), $(prob.p), $(first(tspan)))
+sparse_analytical_jacobian["f_iip"] = @benchmarkable $(prob.f.jac.f_iip)($out, $(prob.u0), $(prob.p), $(first(tspan)))
