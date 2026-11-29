@@ -1,8 +1,10 @@
+# Exercise discrete compiler handoff and postpasses through mtkcompile and structural_simplify.
 using ModelingToolkit, Test, SymbolicUtils
 import Graphs
 import ModelingToolkitTearing as MTKTearing
 import Symbolics
-using ModelingToolkit: D_nounits as D, t_nounits as t
+using Setfield: @set!
+using ModelingToolkit: D_nounits as D, t_nounits as t, SymbolicContinuousCallback, SymbolicDiscreteCallback
 
 struct CaptureDiscreteCompiler{F}
     capture::F
@@ -300,6 +302,77 @@ end
                 @test isequal(event.conditions, Symbolics.unwrap(expected_condition))
                 @test event.affect.affect == [y ~ 0.25]
                 @test any(isequal(st), inputs[1]) == keep_source
+            end
+            mtkcompile(sys; additional_passes = [compiler])
+            @test calls[] == 1
+        end
+    end
+end
+
+struct InstallClockCallbacks{F}
+    install::F
+end
+ModelingToolkit.discrete_compile_pass(::InstallClockCallbacks) = true
+(p::InstallClockCallbacks)(sys, partitions, inputs, ci, clocks) = p.install(sys, only(partitions).sys)
+
+@testset "Brownian assembly preserves discrete compiler callbacks and initialization" begin
+    @variables x(t) y(t)
+    @parameters p q
+    @brownians w
+    k = ShiftIndex(0.125)
+    @named mixed = System(
+        [D(y) ~ -p * y + q + 2w, x(k) ~ 1], t; initialization_eqs = [x(k) ~ SampleTime()],
+    )
+    compiler = InstallClockCallbacks() do sys, partition
+        init = initialization_equations(partition)
+        @test init == [x(k) ~ 0.125]
+        sys = set_defaults(sys, (p => 2q, y => 3.0))
+        @set! sys.guesses = merge(guesses(sys), Dict(Symbolics.unwrap(y) => 4.0))
+        @set! sys.initialization_eqs = init
+        @set! sys.discrete_events = [SymbolicDiscreteCallback([0.125] => [y ~ 1]; iv = t)]
+        @set! sys.continuous_events = [SymbolicContinuousCallback([y ~ 2], [y ~ 0]; iv = t)]
+        return sys
+    end
+    compiled = mtkcompile(mixed; additional_passes = [compiler])
+    @test map(event -> event.conditions, discrete_events(compiled)) == [[0.125]]
+    @test map(event -> event.conditions, continuous_events(compiled)) == [[y ~ 2]]
+    @test initialization_equations(compiled) == [x(k) ~ 0.125]
+    @test isequal(get(bindings(compiled), Symbolics.unwrap(p), nothing), Symbolics.unwrap(2q))
+    @test isequal(SymbolicUtils.unwrap_const(get(initial_conditions(compiled), Symbolics.unwrap(y), nothing)), 3.0)
+    @test isequal(SymbolicUtils.unwrap_const(get(guesses(compiled), Symbolics.unwrap(y), nothing)), 4.0)
+    @test map(SymbolicUtils.unwrap_const, ModelingToolkit.get_noise_eqs(compiled)) == [2;;]
+end
+
+# Accessing this metadata through the array interface would execute user code.
+struct ClockMetadataArray <: AbstractVector{Any}
+    stored::Any
+end
+Base.size(::ClockMetadataArray) = error("unexpected metadata access")
+Base.getindex(::ClockMetadataArray, ::Int) = error("unexpected metadata access")
+SymbolicUtils.unwrap(::ClockMetadataArray) = error("unexpected metadata access")
+
+@testset "SampleTime references in user metadata" begin
+    @variables x(t)
+    k = ShiftIndex(0.125)
+    st = SampleTime()
+    partial = Vector{Any}(undef, 2)
+    partial[2] = st
+    cycle = Any[nothing, st]
+    cycle[1] = cycle
+    for (label, payload, keep_source) in (
+            ("unassigned", Vector{Any}(undef, 1), false),
+            ("partially assigned", partial, true),
+            ("unassigned reference", Ref{Any}(), false),
+            ("cycle", cycle, true),
+            ("custom array", ClockMetadataArray(st), true),
+        )
+        @testset "$label" begin
+            @named sys = System([x(k) ~ x(k - 1) + st], t; metadata = [Int => payload])
+            calls = Ref(0)
+            compiler = CaptureDiscreteCompiler() do partitions, inputs, ci, clocks
+                calls[] += 1
+                @test any(isequal(st), only(inputs)) == keep_source
+                @test only(only(partitions).original_eqs) == (x(k) ~ x(k - 1) + 0.125)
             end
             mtkcompile(sys; additional_passes = [compiler])
             @test calls[] == 1
