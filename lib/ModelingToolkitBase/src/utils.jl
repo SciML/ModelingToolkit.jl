@@ -46,12 +46,12 @@ end
 """
     $(TYPEDSIGNATURES)
 
-Turn `x(t)` into `x`
+Turn `x(t)` into `x`, preserving calls to callable parameters and detiming their arguments.
 """
 function detime_dvs(op)
     return if !iscall(op)
         op
-    elseif issym(operation(op))
+    elseif issym(operation(op)) && !iscalledparameter(op)
         SSym(nameof(operation(op)); type = symtype(op), shape = SU.shape(op))
     else
         maketerm(

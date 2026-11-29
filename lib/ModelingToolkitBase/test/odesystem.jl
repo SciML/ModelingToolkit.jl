@@ -1826,3 +1826,63 @@ end
         @test aprob.f(aprob.du0, aprob.u0, aprob.p, 0.0) ≈ zeros(4) atol = 1.0e-12
     end
 end
+
+tgrad_opaque(x) = x^2
+@register_symbolic tgrad_opaque(x)
+
+@testset "`calculate_tgrad` with unresolved derivatives" begin
+    @variables u(t)
+    @parameters (fn::Function)(..)
+
+    @named opaque_sys = System([D(u) ~ tgrad_opaque(t) * u], t, [u], [])
+    opaque_sys = mtkcompile(opaque_sys)
+    @test isequal(calculate_tgrad(opaque_sys), [D(tgrad_opaque(t)) * u])
+    @test_throws Symbolics.DerivativeNotDefinedError ODEFunction(opaque_sys; tgrad = true)
+
+    @named compound_sys = System([D(u) ~ fn(t * u)], t, [u], [fn])
+    compound_sys = mtkcompile(compound_sys)
+    @test isequal(calculate_tgrad(compound_sys), [Differential(t * u)(fn(t * u)) * u])
+
+    @named multiarg_sys = System([D(u) ~ fn(t, u)], t, [u], [fn])
+    multiarg_sys = mtkcompile(multiarg_sys)
+    @test isequal(calculate_tgrad(multiarg_sys), [D(fn(t, u))])
+end
+
+@testset "`calculate_tgrad` with callable parameters" begin
+    @parameters (fn::Function)(..) c
+    @variables u(t)
+
+    @test isequal(ModelingToolkitBase.detime_dvs(unwrap(fn(c))), unwrap(fn(c)))
+
+    @named sys = System([D(u) ~ fn(c) * t + u], t, [u], [fn, c])
+    sys = mtkcompile(sys)
+    @test isequal(calculate_tgrad(sys), [fn(c)])
+    prob = ODEProblem(
+        sys, [u => 1.0, fn => (x -> 3x), c => 2.0], (0.0, 1.0); tgrad = true
+    )
+    @test prob.f.tgrad([1.5], prob.p, 0.4) ≈ [6.0]
+    fd = (prob.f([1.5], prob.p, 0.4 + 1.0e-6)[1] - prob.f([1.5], prob.p, 0.4 - 1.0e-6)[1]) /
+        2.0e-6
+    @test prob.f.tgrad([1.5], prob.p, 0.4)[1] ≈ fd rtol = 1.0e-6
+
+    @named sys2 = System([D(u) ~ fn(u)], t, [u], [fn])
+    sys2 = mtkcompile(sys2)
+    @test iszero(calculate_tgrad(sys2))
+    @test ModelingToolkitBase.isautonomous(sys2)
+
+    @named sys3 = System([D(u) ~ fn(t) * u], t, [u], [fn])
+    sys3 = mtkcompile(sys3)
+    @test_throws ["derivative", "sys3"] calculate_tgrad(sys3; throw_no_derivative = true)
+    @test_throws ArgumentError ODEFunction(sys3; tgrad = true)
+    @test isequal(calculate_tgrad(sys3), [D(fn(t)) * u])
+    @test !ModelingToolkitBase.isautonomous(sys3)
+
+    @named sys4 = System([D(u) ~ sin(t) * u], t, [u], [])
+    sys4 = mtkcompile(sys4)
+    @test isequal(calculate_tgrad(sys4), [cos(t) * u])
+    @test !ModelingToolkitBase.isautonomous(sys4)
+
+    @named sys5 = System([D(u) ~ u * t + sin(t)], t)
+    sys5 = mtkcompile(sys5)
+    @test isequal(calculate_tgrad(sys5), [u + cos(t)])
+end
