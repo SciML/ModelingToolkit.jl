@@ -12,8 +12,8 @@ rhs(eq) = simplify(eq.rhs)
         inputs = [u1, u2]
 
         eqs = D.(state) .~ [
-            -x1 + 2*x2 + u1,
-            x1*x2 - x2 + u1 + 2*u2
+            -x1 + 2 * x2 + u1,
+            x1 * x2 - x2 + u1 + 2 * u2,
         ]
 
         f, g = input_affine_form(eqs, inputs)
@@ -37,17 +37,17 @@ rhs(eq) = simplify(eq.rhs)
         L = 0.169
         m = 44.798
         Jg = 3.836
-        m0 = 52.710
+        m0 = 52.71
         J0 = 5.108
         Km = 2 * 1.262
         bt = 2 * 1.225
 
         # Dynamics of Segway in Euler-Lagrange form
-        Dq(q) = [m0 m*L*cos(q[2]); m*L*cos(q[2]) J0]
+        Dq(q) = [m0 m * L * cos(q[2]); m * L * cos(q[2]) J0]
         function H(q, q̇)
             return SA[
                 -m * L * sin(q[2]) * q̇[2] + bt * (q̇[1] - R * q̇[2]) / R,
-                -m * grav * L * sin(q[2]) - bt * (q̇[1] - R * q̇[2])
+                -m * grav * L * sin(q[2]) - bt * (q̇[1] - R * q̇[2]),
             ]
         end
         B(q) = SA[Km / R, -Km]
@@ -82,8 +82,8 @@ rhs(eq) = simplify(eq.rhs)
 
         for i in 1:10
             x_val = rand(length(x))
-            @test f2(x_val) ≈ f_seg(x_val) rtol=1e-10
-            @test g2(x_val) ≈ g_seg(x_val) rtol=1e-10
+            @test f2(x_val) ≈ f_seg(x_val) rtol = 1.0e-10
+            @test g2(x_val) ≈ g_seg(x_val) rtol = 1.0e-10
         end
     end
 
@@ -96,13 +96,13 @@ rhs(eq) = simplify(eq.rhs)
         eqs = D.(state) .~ [
             x2,
             x3,
-            -x1 - 2*x2 - x3 + u1 + 3*u2
+            -x1 - 2 * x2 - x3 + u1 + 3 * u2,
         ]
 
         f, g = input_affine_form(eqs, inputs)
 
         # Expected results
-        f_expected = [x2, x3, -x1 - 2*x2 - x3]
+        f_expected = [x2, x3, -x1 - 2 * x2 - x3]
         g_expected = [0 0; 0 0; 1 3]
 
         @test isequal(Symbolics.simplify.(f), Symbolics.simplify.(f_expected))
@@ -122,7 +122,7 @@ rhs(eq) = simplify(eq.rhs)
 
         eqs = D.(state) .~ [
             x2,
-            -sin(x1) - x2 + u
+            -sin(x1) - x2 + u,
         ]
 
         f, g = input_affine_form(eqs, inputs)
