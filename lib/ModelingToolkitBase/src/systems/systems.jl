@@ -228,23 +228,49 @@ function scalarized_vars(vars)
     return scal
 end
 
+function has_unmatched_model_variable(var, expr)
+    isvariable(var) || return false
+    parent, _ = split_indexed_var(var)
+    issym(parent) && return !SU.query(isequal(parent), expr)
+    iscall(parent) || return false
+    head = operation(parent)
+    issym(head) || return false
+    # A different index or argument can simplify to the same variable.
+    return !SU.query(x -> isequal(x, head) || (iscall(x) && isequal(operation(x), head)), expr)
+end
+
 function remove_constant_model_equations(sys::System)
     eqs = get_eqs(sys)
     retained = filter(eqs) do eq
+        isdiffeq(eq) && return true
         lhs, rhs = eq.lhs, eq.rhs
         symtype(lhs) <: Number && symtype(rhs) <: Number || return true
+        if isconst(lhs) && isconst(rhs)
+            unwrap_const(lhs) == unwrap_const(rhs) && return false
+            throw(ArgumentError(lazy"Inconsistent equation $eq has unequal numeric literals."))
+        end
         (hasderiv(eq) || hasshift(eq)) && return true
 
-        residual = simplify(rhs - lhs; simplify_fractions = false)
+        # A bare variable without a counterpart on the other side cannot cancel.
+        (has_unmatched_model_variable(lhs, rhs) || has_unmatched_model_variable(rhs, lhs)) && return true
+        residual = rhs - lhs
+        if !isconst(residual)
+            isvariable(residual) && return true
+            residual = simplify(residual; simplify_fractions = false)
+        end
         isconst(residual) || return true
         _iszero(residual) && return false
         throw(ArgumentError(lazy"Inconsistent equation $eq has nonzero constant residual $residual."))
     end
-    if length(retained) != length(eqs)
-        @set! sys.eqs = retained
+    systems = get_systems(sys)
+    retained_systems = isempty(systems) ? systems : map(remove_constant_model_equations, systems)
+    if length(retained) == length(eqs) && all(i -> retained_systems[i] === systems[i], eachindex(systems))
+        return sys
     end
-    if !isempty(get_systems(sys))
-        @set! sys.systems = map(remove_constant_model_equations, get_systems(sys))
+    @set! sys.eqs = retained
+    @set! sys.systems = retained_systems
+    if is_dde(sys) && SU.hasmetadata(sys, InferredDDECtx)
+        @set! sys.is_dde = _check_if_dde(retained, get_iv(sys), retained_systems)
     end
     return sys
 end
