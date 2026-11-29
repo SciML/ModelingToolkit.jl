@@ -1,3 +1,7 @@
+```@meta
+Draft = true
+```
+
 # Importing FMUs
 
 ModelingToolkit is able to import FMUs following the [FMI Standard](https://fmi-standard.org/) versions 2 and 3.
@@ -7,7 +11,7 @@ Events, non-floating-point variables and array variables are not supported. Addi
 time derivatives of FMU states/outputs is not supported.
 
 !!! danger "Experimental"
-    
+
     This functionality is currently experimental and subject to change without a breaking release of
     ModelingToolkit.jl.
 
@@ -31,7 +35,7 @@ Following are the variables in the FMU (both states and parameters):
 fmu.modelDescription.modelVariables
 ```
 
-Next, [`FMIComponent`](@ref) is used to import the FMU as an MTK component. We provide the FMI
+Next, [`FMIComponent`](@ref ModelingToolkit.FMIComponent) is used to import the FMU as an MTK component. We provide the FMI
 major version as a `Val` to the constructor, along with the loaded FMU and the type as keyword
 arguments.
 
@@ -43,7 +47,7 @@ Note how hierarchical names in the FMU (e.g. `mass.m` or `spring.f`) are turned 
 names, with `__` being the namespace separator (`mass__m` and `spring__f`).
 
 !!! note
-    
+
     Eventually we plan to reconstruct a hierarchical system structure mirroring the one indicated
     by the variables in the FMU. This would allow accessing the above mentioned variables as
     `model.mass.m` and `model.spring.f` instead of `model.mass__m` and `model.spring__f` respectively.
@@ -61,12 +65,12 @@ same reference, and hence refer to the same quantity. Correspondingly, there is 
 `mass__vˍt(t) ~ mass__a(t)` in the system.
 
 !!! note
-    
+
     Any variables and/or parameters that are not part of the FMU should be ignored, as ModelingToolkit
     creates them to manage the FMU. Unexpected usage of these variables/parameters can lead to errors.
 
 ```@example fmi
-defaults(model)
+initial_conditions(model)
 ```
 
 All parameters in the FMU are given a default equal to their start value, if present. Unknowns are not
@@ -76,7 +80,7 @@ initialization semantics.
 We can simulate this model like any other ModelingToolkit system.
 
 ```@repl fmi
-sys = structural_simplify(model)
+sys = mtkcompile(model)
 prob = ODEProblem(sys, [sys.mass__s => 0.5, sys.mass__v => 0.0], (0.0, 5.0))
 sol = solve(prob, Tsit5())
 ```
@@ -85,7 +89,7 @@ We can interpolate the solution object to obtain values at arbitrary time points
 just like a normal solution.
 
 ```@repl fmi
-sol(0.0:0.1:1.0; idxs = sys.mass_a)
+sol(0.0:0.1:1.0; idxs = sys.mass__a)
 ```
 
 FMUs following version 3 of the specification can be simulated with almost the same process. This time,
@@ -94,7 +98,10 @@ we will create a model from a CoSimulation FMU.
 ```@example fmi
 fmu = loadFMU("SpringPendulum1D", "Dymola", "2023x", "3.0"; type = :CS)
 @named inner = ModelingToolkit.FMIComponent(
-    Val(3); fmu, communication_step_size = 0.001, type = :CS)
+    Val(3); fmu, communication_step_size = 0.001, type = :CS,
+    reinitializealg = BrownFullBasicInit()
+)
+nothing # hide
 ```
 
 This FMU has fewer equations, partly due to missing aliasing variables and partly due to being a CS FMU.
@@ -104,11 +111,11 @@ constant until the next time the callback triggers. The periodic interval must b
 `communication_step_size` keyword argument. A smaller step size typically leads to less error but is
 more computationally expensive.
 
-This model alone does not have any differential variables, and calling `structural_simplify` will lead
-to an `ODESystem` with no unknowns.
+This model alone does not have any differential variables, and calling `mtkcompile` will lead
+to an `System` with no unknowns.
 
 ```@example fmi
-structural_simplify(inner)
+mtkcompile(inner)
 ```
 
 Simulating this model will cause the OrdinaryDiffEq integrator to immediately finish, and will not
@@ -116,7 +123,7 @@ trigger the callback. Thus, we wrap this system in a trivial system with a diffe
 
 ```@example fmi
 @variables x(t) = 1.0
-@mtkbuild sys = ODESystem([D(x) ~ x], t; systems = [inner])
+@mtkcompile sys = System([D(x) ~ x], t; systems = [inner])
 ```
 
 We can now simulate `sys`.
@@ -141,7 +148,8 @@ in the test suite of ModelingToolkit.jl.
 ```@example fmi
 fmu = loadFMU(
     joinpath(@__DIR__, "..", "..", "..", "test", "fmi", "fmus", "SimpleAdder.fmu");
-    type = :ME)
+    type = :ME
+)
 fmu.modelDescription.modelVariables
 ```
 
@@ -170,7 +178,9 @@ end
 `a` and `b` are inputs, `c` is a state, and `out` and `out2` are outputs of the component.
 
 ```@repl fmi
-@named adder = ModelingToolkit.FMIComponent(Val(2); fmu, type = :ME);
+@named adder = ModelingToolkit.FMIComponent(
+    Val(2); fmu, type = :ME, reinitializealg = BrownFullBasicInit()
+);
 isinput(adder.a)
 isinput(adder.b)
 isoutput(adder.out)
@@ -182,11 +192,14 @@ metadata. We can now use this component as a subcomponent of a larger system.
 
 ```@repl fmi
 @variables a(t) b(t) c(t) [guess = 1.0];
-@mtkbuild sys = ODESystem(
-    [adder.a ~ a, adder.b ~ b, D(a) ~ t,
-        D(b) ~ adder.out + adder.c, c^2 ~ adder.out + adder.value],
+@mtkcompile sys = System(
+    [
+        adder.a ~ a, adder.b ~ b, D(a) ~ t,
+        D(b) ~ adder.out + adder.c, c^2 ~ adder.out + adder.value,
+    ],
     t;
-    systems = [adder])
+    systems = [adder]
+)
 equations(sys)
 ```
 
@@ -196,8 +209,10 @@ FMUs in initialization to solve for initial states. As mentioned earlier, we can
 through an FMU. Thus, automatic differentiation has to be disabled for the solver.
 
 ```@example fmi
-prob = ODEProblem(sys, [sys.adder.c => 2.0, sys.a => 1.0, sys.b => 1.0],
-    (0.0, 1.0), [sys.adder.value => 2.0])
+prob = ODEProblem(
+    sys, [sys.adder.c => 2.0, sys.a => 1.0, sys.b => 1.0, sys.adder.value => 2.0],
+    (0.0, 1.0)
+)
 solve(prob, Rodas5P(autodiff = false))
 ```
 
@@ -211,16 +226,23 @@ callbacks - we can use a solver with automatic differentiation.
 ```@example fmi
 fmu = loadFMU(
     joinpath(@__DIR__, "..", "..", "..", "test", "fmi", "fmus", "SimpleAdder.fmu");
-    type = :CS)
+    type = :CS
+)
 @named adder = ModelingToolkit.FMIComponent(
-    Val(2); fmu, type = :CS, communication_step_size = 1e-3,
-    reinitializealg = BrownFullBasicInit())
-@mtkbuild sys = ODESystem(
-    [adder.a ~ a, adder.b ~ b, D(a) ~ t,
-        D(b) ~ adder.out + adder.c, c^2 ~ adder.out + adder.value],
+    Val(2); fmu, type = :CS, communication_step_size = 1.0e-3,
+    reinitializealg = BrownFullBasicInit()
+)
+@mtkcompile sys = System(
+    [
+        adder.a ~ a, adder.b ~ b, D(a) ~ t,
+        D(b) ~ adder.out + adder.c, c^2 ~ adder.out + adder.value,
+    ],
     t;
-    systems = [adder])
-prob = ODEProblem(sys, [sys.adder.c => 2.0, sys.a => 1.0, sys.b => 1.0],
-    (0.0, 1.0), [sys.adder.value => 2.0])
+    systems = [adder]
+)
+prob = ODEProblem(
+    sys, [sys.adder.c => 2.0, sys.a => 1.0, sys.b => 1.0, sys.adder.value => 2.0],
+    (0.0, 1.0)
+)
 solve(prob, Rodas5P())
 ```

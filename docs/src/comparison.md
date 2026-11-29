@@ -5,14 +5,14 @@
   - Both Modelica and ModelingToolkit.jl are acausal modeling languages.
   - Modelica is a language with many different implementations, such as
     [Dymola](https://www.3ds.com/products/catia/dymola/) and
-    [OpenModelica](https://openmodelica.org/), which have differing levels of
+    [OpenModelica](https://github.com/OpenModelica/OpenModelica), which have differing levels of
     performance and can give different results on the same model. Many of the
     commonly used Modelica compilers are not open-source. ModelingToolkit.jl
     is a language with a single canonical open-source implementation.
   - All current Modelica compiler implementations are fixed and not extendable
     by the users from the Modelica language itself. For example, the Dymola
-    compiler [shares its symbolic processing pipeline](https://www.claytex.com/tech-blog/model-translation-and-symbolic-manipulation/),
-    which is roughly equivalent to the `dae_index_lowering` and `structural_simplify`
+    compiler [shares its symbolic processing pipeline](https://blog.technia.com/en/mbse/model-translation-and-symbolic-manipulation/),
+    which is roughly equivalent to the `dae_index_lowering` and `mtkcompile`
     of ModelingToolkit.jl. ModelingToolkit.jl is an open and hackable transformation
     system which allows users to add new non-standard transformations and control
     the order of application.
@@ -87,10 +87,10 @@
     and thus the Julia expressions follow Julia semantics and can be manipulated
     using a computer algebra system (CAS).
   - Modia's compilation pipeline is similar to the
-    [Dymola symbolic processing pipeline](https://www.claytex.com/tech-blog/model-translation-and-symbolic-manipulation/)
+    [Dymola symbolic processing pipeline](https://blog.technia.com/en/mbse/model-translation-and-symbolic-manipulation/)
     with some improvements. ModelingToolkit.jl has an open transformation pipeline
     that allows for users to extend and reorder transformation passes, where
-    `structural_simplify` is an adaptation of the Modia.jl-improved alias elimination
+    `mtkcompile` is an adaptation of the Modia.jl-improved alias elimination
     and tearing algorithms.
   - Both Modia and ModelingToolkit generate `DAEProblem` and `ODEProblem` forms for
     solving with [DifferentialEquations.jl](https://docs.sciml.ai/DiffEqDocs/stable/).

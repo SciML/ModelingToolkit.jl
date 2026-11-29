@@ -1,82 +1,21 @@
-function System(eqs::AbstractVector{<:Equation}, iv, args...; name = nothing,
-        kw...)
-    ODESystem(eqs, iv, args...; name, kw..., checks = false)
-end
-
-const REPEATED_SIMPLIFICATION_MESSAGE = "Structural simplification cannot be applied to a completed system. Double simplification is not allowed."
-
-struct RepeatedStructuralSimplificationError <: Exception end
-
-function Base.showerror(io::IO, e::RepeatedStructuralSimplificationError)
-    print(io, REPEATED_SIMPLIFICATION_MESSAGE)
-end
-
-"""
-$(SIGNATURES)
-
-Structurally simplify algebraic equations in a system and compute the
-topological sort of the observed equations in `sys`.
-
-### Optional Arguments:
-+ optional argument `io` may take a tuple `(inputs, outputs)`. This will convert all `inputs` to parameters and allow them to be unconnected, i.e., simplification will allow models where `n_unknowns = n_equations - n_inputs`.
-
-### Optional Keyword Arguments:
-+ When `simplify=true`, the `simplify` function will be applied during the tearing process.
-+ `allow_symbolic=false`, `allow_parameter=true`, and `conservative=false` limit the coefficient types during tearing. In particular, `conservative=true` limits tearing to only solve for trivial linear systems where the coefficient has the absolute value of ``1``.
-+ `fully_determined=true` controls whether or not an error will be thrown if the number of equations don't match the number of inputs, outputs, and equations.
-"""
-function structural_simplify(
-        sys::AbstractSystem, io = nothing; additional_passes = [], simplify = false, split = true,
-        allow_symbolic = false, allow_parameter = true, conservative = false, fully_determined = true,
-        kwargs...)
-    isscheduled(sys) && throw(RepeatedStructuralSimplificationError())
-    newsys′ = __structural_simplify(sys, io; simplify,
-        allow_symbolic, allow_parameter, conservative, fully_determined,
-        kwargs...)
-    if newsys′ isa Tuple
-        @assert length(newsys′) == 2
-        newsys = newsys′[1]
-    else
-        newsys = newsys′
-    end
-    if newsys isa DiscreteSystem &&
-       any(eq -> symbolic_type(eq.lhs) == NotSymbolic(), equations(newsys))
-        error("""
-            Encountered algebraic equations when simplifying discrete system. Please construct \
-            an ImplicitDiscreteSystem instead.
-        """)
-    end
-    for pass in additional_passes
-        newsys = pass(newsys)
-    end
-    if newsys isa ODESystem || has_parent(newsys)
-        @set! newsys.parent = complete(sys; split = false, flatten = false)
-    end
-    newsys = complete(newsys; split)
-    if newsys′ isa Tuple
-        idxs = [parameter_index(newsys, i) for i in io[1]]
-        return newsys, idxs
-    else
-        return newsys
-    end
-end
-
-function __structural_simplify(sys::JumpSystem, args...; kwargs...)
-    return sys
-end
-
-function __structural_simplify(sys::SDESystem, args...; kwargs...)
-    return __structural_simplify(ODESystem(sys), args...; kwargs...)
-end
-
-function __structural_simplify(sys::AbstractSystem, io = nothing; simplify = false,
-        kwargs...)
-    sys = expand_connections(sys)
-    state = TearingState(sys)
+function MTKBase.__mtkcompile(
+        sys::System;
+        inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+        outputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+        disturbance_inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+        sort_eqs = true, verbose::MTKVerbosity = MTKVerbosity(),
+        kwargs...
+    )
+    sys, statemachines = extract_top_level_statemachines(sys)
+    sys, source_info = expand_connections(sys, Val(true))
+    sys = MTKBase.discover_maybe_zeros(sys)
+    sys, source_info = MTKBase.apply_limited_lowering(sys, source_info)
+    sys, source_info = MTKBase.expand_record_equations(sys, source_info; lower_arguments = true)
+    state = TearingState(sys, source_info; sort_eqs, defer_scalarization = true)
+    append!(state.statemachines, statemachines)
 
     @unpack structure, fullvars = state
     @unpack graph, var_to_diff, var_types = structure
-    eqs = equations(state)
     brown_vars = Int[]
     new_idxs = zeros(Int, length(var_types))
     idx = 0
@@ -88,13 +27,20 @@ function __structural_simplify(sys::AbstractSystem, io = nothing; simplify = fal
         end
     end
     if isempty(brown_vars)
-        return structural_simplify!(state, io; simplify, kwargs...)
+        return mtkcompile!(
+            state; inputs, outputs, disturbance_inputs, verbose, kwargs...
+        )
     else
         Is = Int[]
         Js = Int[]
-        vals = Num[]
-        new_eqs = copy(eqs)
-        dvar2eq = Dict{Any, Int}()
+        vals = SymbolicT[]
+        MTKTearing.scalarize_tearing_state_eqs!(state)
+        make_eqs_zero_equals!(state)
+        @unpack structure, fullvars = state
+        @unpack graph, var_to_diff, var_types = structure
+        new_eqs = copy(equations(state))
+        dvar2eq = Dict{SymbolicT, Int}()
+        eqs = equations(state)
         for (v, dv) in enumerate(var_to_diff)
             dv === nothing && continue
             deqs = 𝑑neighbors(graph, dv)
@@ -104,26 +50,32 @@ function __structural_simplify(sys::AbstractSystem, io = nothing; simplify = fal
             dvar2eq[fullvars[dv]] = only(deqs)
         end
         for (j, bj) in enumerate(brown_vars), i in 𝑑neighbors(graph, bj)
+
             push!(Is, i)
             push!(Js, j)
             eq = new_eqs[i]
             brown = fullvars[bj]
             (coeff, residual, islinear) = Symbolics.linear_expansion(eq, brown)
             islinear || error("$brown isn't linear in $eq")
-            new_eqs[i] = 0 ~ residual
+            new_eqs[i] = COMMON_ZERO ~ residual
             push!(vals, coeff)
         end
         g = Matrix(sparse(Is, Js, vals))
         sys = state.sys
         @set! sys.eqs = new_eqs
-        @set! sys.unknowns = [v
-                              for (i, v) in enumerate(fullvars)
-                              if !iszero(new_idxs[i]) &&
-                                 invview(var_to_diff)[i] === nothing]
-        # TODO: IO is not handled.
-        ode_sys = structural_simplify(sys, io; simplify, kwargs...)
+        @set! sys.unknowns = [
+            v
+                for (i, v) in enumerate(fullvars)
+                if !iszero(new_idxs[i]) &&
+                invview(var_to_diff)[i] === nothing
+        ]
+        # Analytically eliminating `D(x) = 0` causes problems for SDEs
+        ode_sys = mtkcompile(
+            sys; inputs, outputs, disturbance_inputs, eliminate_mm_zeros = false,
+            verbose, kwargs...
+        )
         eqs = equations(ode_sys)
-        sorted_g_rows = zeros(Num, length(eqs), size(g, 2))
+        sorted_g_rows = fill(COMMON_ZERO, length(eqs), size(g, 2))
         for (i, eq) in enumerate(eqs)
             dvar = eq.lhs
             # differential equations always precede algebraic equations
@@ -137,7 +89,7 @@ function __structural_simplify(sys::AbstractSystem, io = nothing; simplify = fal
         if sorted_g_rows isa AbstractMatrix && size(sorted_g_rows, 2) == 1
             # If there's only one brownian variable referenced across all the equations,
             # we get a Nx1 matrix of noise equations, which is a special case known as scalar noise
-            noise_eqs = sorted_g_rows[:, 1]
+            noise_eqs = reshape(sorted_g_rows[:, 1], (:, 1))
             is_scalar_noise = true
         elseif __num_isdiag_noise(sorted_g_rows)
             # If each column of the noise matrix has either 0 or 1 non-zero entry, then this is "diagonal noise".
@@ -150,29 +102,79 @@ function __structural_simplify(sys::AbstractSystem, io = nothing; simplify = fal
             is_scalar_noise = false
         end
 
-        noise_eqs = StructuralTransformations.tearing_substitute_expr(ode_sys, noise_eqs)
-        ssys = SDESystem(Vector{Equation}(full_equations(ode_sys)), noise_eqs,
-            get_iv(ode_sys), unknowns(ode_sys), parameters(ode_sys);
-            name = nameof(ode_sys), is_scalar_noise, observed = observed(ode_sys), defaults = defaults(sys),
-            parameter_dependencies = parameter_dependencies(sys), assertions = assertions(sys),
-            guesses = guesses(sys), initialization_eqs = initialization_equations(sys))
-        @set! ssys.tearing_state = get_tearing_state(ode_sys)
+        noise_eqs = substitute_observed(ode_sys, noise_eqs)
+        ssys = System(
+            Vector{Equation}(full_equations(ode_sys)),
+            get_iv(ode_sys), unknowns(ode_sys),
+            [parameters(ode_sys); collect(bound_parameters(ode_sys))]; noise_eqs,
+            name = nameof(ode_sys), observed = observed(ode_sys), bindings = bindings(sys),
+            initial_conditions = initial_conditions(sys),
+            assertions = assertions(sys),
+            guesses = guesses(sys), initialization_eqs = initialization_equations(sys),
+            continuous_events = continuous_events(sys),
+            discrete_events = discrete_events(sys),
+            gui_metadata = get_gui_metadata(sys),
+            tstops = symbolic_tstops(sys), tspan = get_tspan(sys)
+        )
+        diffcache_params = SU.getmetadata(
+            ode_sys, DiffCacheParams, Dict{SymbolicT, Int}()
+        )::Dict{SymbolicT, Int}
+        ssys = SU.setmetadata(ssys, DiffCacheParams, copy(diffcache_params))
+        # Reuse `LinearExpander` cache
+        linear_expansion_cache = check_mutable_cache(
+            ode_sys, LinearExpansionCache, LinearExpansionCacheT, nothing
+        )
+        if linear_expansion_cache !== nothing
+            store_to_mutable_cache!(ssys, LinearExpansionCache, linear_expansion_cache)
+        end
         return ssys
     end
+end
+
+function MTKBase.simplify_sde_system(
+        sys::System; verbose::MTKVerbosity = MTKVerbosity(), kwargs...
+    )
+    return __mtkcompile(sys; verbose, kwargs...)
 end
 
 """
     $(TYPEDSIGNATURES)
 
-Given a system that has been simplified via `structural_simplify`, return a `Dict` mapping
+Given a system that has been simplified via `mtkcompile`, return a `Dict` mapping
 variables of the system to equations that are used to solve for them. This includes
 observed variables.
+
+# Arguments
+
+- `sys`: a system returned by [`ModelingToolkitBase.mtkcompile`](@ref) or another simplification path that
+  records a tearing state.
 
 # Keyword Arguments
 
 - `rename_dummy_derivatives`: Whether to rename dummy derivative variable keys into their
   `Differential` forms. For example, this would turn the key `yˍt(t)` into
   `Differential(t)(y(t))`.
+
+# Returns
+
+A `Dict` mapping unknown or observed symbolic variables to the equations used to solve
+for them.
+
+# Examples
+
+```julia
+using ModelingToolkit
+using ModelingToolkit: t_nounits as t, D_nounits as D
+
+@variables x(t) = 1 y(t) = 0
+eqs = [D(x) ~ -x,
+       y ~ x + 1]
+@named sys = System(eqs, t)
+simplified = mtkcompile(sys)
+
+mapping = map_variables_to_equations(simplified)
+mapping[y]
+```
 """
 function map_variables_to_equations(sys::AbstractSystem; rename_dummy_derivatives = true)
     if !has_tearing_state(sys)
@@ -180,7 +182,7 @@ function map_variables_to_equations(sys::AbstractSystem; rename_dummy_derivative
     end
     ts = get_tearing_state(sys)
     if ts === nothing
-        throw(ArgumentError("`map_variables_to_equations` requires a simplified system. Call `structural_simplify` on the system before calling this function."))
+        throw(ArgumentError("`map_variables_to_equations` requires a simplified system. Call `mtkcompile` on the system before calling this function."))
     end
 
     dummy_sub = Dict()
@@ -198,11 +200,16 @@ function map_variables_to_equations(sys::AbstractSystem; rename_dummy_derivative
     end
 
     graph = ts.structure.graph
-    algvars = BitSet(findall(
-        Base.Fix1(StructuralTransformations.isalgvar, ts.structure), 1:ndsts(graph)))
-    algeqs = BitSet(findall(1:nsrcs(graph)) do eq
-        all(!Base.Fix1(isdervar, ts.structure), 𝑠neighbors(graph, eq))
-    end)
+    algvars = BitSet(
+        findall(
+            Base.Fix1(StateSelection.isalgvar, ts.structure), 1:ndsts(graph)
+        )
+    )
+    algeqs = BitSet(
+        findall(1:nsrcs(graph)) do eq
+            all(!Base.Fix1(StateSelection.isdervar, ts.structure), 𝑠neighbors(graph, eq))
+        end
+    )
     alge_var_eq_matching = complete(maximal_matching(graph, in(algeqs), in(algvars)))
     for (i, eq) in enumerate(alge_var_eq_matching)
         eq isa Unassigned && continue
@@ -214,3 +221,8 @@ function map_variables_to_equations(sys::AbstractSystem; rename_dummy_derivative
 
     return mapping
 end
+
+"""
+Mark whether an extra pass `p` can support compiling discrete systems.
+"""
+discrete_compile_pass(p) = false
