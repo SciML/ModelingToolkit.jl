@@ -237,9 +237,14 @@ end
         Equation[], τ, [], [];
         initial_conditions = [τ => 0.0, GlobalScope(p) => 3.0]
     )
-    @named outer = System(Equation[], τ; systems = [provider])
-    sys = ModelingToolkitBase.discover_globalscoped(outer)
-    @test isequal(parameters(sys), [value(p)])
+    for finalize in (complete, mtkcompile), root_iv in (τ, t)
+        @testset "$finalize with root independent variable $root_iv" begin
+            @named outer = System(Equation[], root_iv; systems = [provider])
+            sys = finalize(outer)
+            @test isequal(parameters(sys), [value(p)])
+            @test value(initial_conditions(sys)[value(τ)]) == 0.0
+        end
+    end
 end
 
 @testset "Sibling initializer order preserves global parameter discovery" begin

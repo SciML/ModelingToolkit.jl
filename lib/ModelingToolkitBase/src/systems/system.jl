@@ -1208,10 +1208,24 @@ function _check_if_dde(eqs::Vector{Equation}, iv::SymbolicT, subsystems::Vector{
     return false
 end
 
+function globalscoped_initial_parameter(k, iv, depth)
+    isequal(k, iv) && return nothing
+    arr, _ = split_indexed_var(k)
+    isparameter(arr) || return nothing
+    scope = getmetadata(arr, SymScope, LocalScope())::AllScopes
+    while scope isa ParentScope && depth > 0
+        scope = scope.parent::AllScopes
+        depth -= 1
+    end
+    return scope isa GlobalScope ? arr : nothing
+end
+
 function collect_globalscoped_initial_parameters!(parameters, sys::System, iv, depth = 0)
     # Equal initializer keys may have different scope metadata. Inspect the original
     # keys so discovery is independent of which key represents the merged value.
+    local_iv = get_iv(sys)
     for k in keys(get_initial_conditions(sys))
+        isequal(k, local_iv) && continue
         p = globalscoped_initial_parameter(k, iv, depth)
         p === nothing || push!(parameters, setmetadata(p, SymScope, LocalScope()))
     end
@@ -1246,12 +1260,20 @@ function collect_initial_conditions!(ics, namespaced, global_keys, sys, path, iv
     # Equal symbols can belong to different scopes. Apply every enclosing namespace
     # before inserting them into the same initializer map.
     empty!(namespaced)
+    local_iv = get_iv(sys)
+    foreign_iv = isequal(local_iv, iv) ? nothing : local_iv
     for (k, v) in get_initial_conditions(sys)
+        is_foreign_iv = isequal(k, foreign_iv)
         for (ancestor, cache, ivs) in Iterators.reverse(path)
             k = namespace_expr(k, ancestor; cache, ivs)
             v = namespace_expr(v, ancestor; cache, ivs)
         end
-        globalscoped_initial_parameter(k, iv, 0) === nothing || push!(global_keys, k)
+        if is_foreign_iv
+            # After flattening, only the root independent variable is available for discovery.
+            k = setmetadata(k, SymScope, LocalScope())
+        elseif globalscoped_initial_parameter(k, iv, 0) !== nothing
+            push!(global_keys, k)
+        end
         __unsafe_aad_setindex!(namespaced, v, k)
     end
     left_merge!(ics, namespaced)

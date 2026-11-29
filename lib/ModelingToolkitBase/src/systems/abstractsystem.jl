@@ -641,25 +641,7 @@ function discover_globalscoped(sys::AbstractSystem)
     return sys
 end
 
-function collect_globalscoped_initial_parameters!(parameters, sys::AbstractSystem, iv)
-    for k in keys(initial_conditions(sys))
-        p = globalscoped_initial_parameter(unwrap(k), iv, 0)
-        p === nothing || push!(parameters, setmetadata(p, SymScope, LocalScope()))
-    end
-    return nothing
-end
-
-function globalscoped_initial_parameter(k, iv, depth)
-    isequal(k, iv) && return nothing
-    arr, _ = split_indexed_var(k)
-    isparameter(arr) || return nothing
-    scope = getmetadata(arr, SymScope, LocalScope())::AllScopes
-    while scope isa ParentScope && depth > 0
-        scope = scope.parent::AllScopes
-        depth -= 1
-    end
-    return scope isa GlobalScope ? arr : nothing
-end
+collect_globalscoped_initial_parameters!(parameters, ::AbstractSystem, iv) = nothing
 
 """
 $(TYPEDSIGNATURES)
