@@ -1,3 +1,5 @@
+using Base.CoreLogging: NullLogger, with_logger
+
 function _can_validate_pde_elements(eq::Equation)
     lhs_shape = SU.shape(eq.lhs)
     rhs_shape = SU.shape(eq.rhs)
@@ -8,13 +10,15 @@ end
 
 function _check_pde_units(unit_type, eqs)
     try
-        return check_units(unit_type, eqs)
+        return with_logger(NullLogger()) do
+            check_units(unit_type, eqs)
+        end
     catch native_error
-        native_error isa ValidationError || rethrow()
-        if eqs isa Equation && _can_validate_pde_elements(eqs)
+        can_retry = native_error isa ValidationError
+        if can_retry && eqs isa Equation && _can_validate_pde_elements(eqs)
             return check_units(unit_type, vec(Symbolics.scalarize(eqs)))
         end
-        if eqs isa Vector && all(eq -> eq isa Equation, eqs) &&
+        if can_retry && eqs isa Vector && all(eq -> eq isa Equation, eqs) &&
                 any(_can_validate_pde_elements, eqs)
             # Identify which native equations need a fallback after a vector check fails.
             try
@@ -24,6 +28,8 @@ function _check_pde_units(unit_type, eqs)
                 rethrow(native_error)
             end
         end
+        # Emit diagnostics from a native rejection only once it is final.
+        check_units(unit_type, eqs)
         rethrow()
     end
 end
