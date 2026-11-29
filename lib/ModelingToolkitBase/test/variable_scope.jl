@@ -245,6 +245,17 @@ end
             @test value(initial_conditions(sys)[value(τ)]) == 0.0
         end
     end
+
+    @named group = System(Equation[], t; systems = [provider])
+    for finalize in (complete, mtkcompile), flatten_group in (false, true)
+        @testset "$finalize, flatten group first = $flatten_group" begin
+            subgroup = flatten_group ? flatten(group) : group
+            @named outer = System(Equation[], t; systems = [subgroup])
+            sys = finalize(outer)
+            @test isequal(parameters(sys), [value(p)])
+            @test value(initial_conditions(sys)[value(τ)]) == 0.0
+        end
+    end
 end
 
 @testset "Sibling initializer order preserves global parameter discovery" begin

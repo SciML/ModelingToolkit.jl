@@ -147,6 +147,7 @@ end
     ics = initial_conditions(parent)
     @test ics[p] == 1.0
     @test ics[MT.renamespace(child, q)] == 2.0
+    @test Set(MT.getname(k) for k in keys(ics)) == Set([:p, Symbol("child₊q")])
 end
 
 @testset "Toplevel accessors ignore subsystems" begin

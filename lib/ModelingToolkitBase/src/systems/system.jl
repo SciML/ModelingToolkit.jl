@@ -1208,10 +1208,13 @@ function _check_if_dde(eqs::Vector{Equation}, iv::SymbolicT, subsystems::Vector{
     return false
 end
 
+struct IndependentVariableInitializer end
+
 function globalscoped_initial_parameter(k, iv, depth)
     isequal(k, iv) && return nothing
     arr, _ = split_indexed_var(k)
     isparameter(arr) || return nothing
+    hasmetadata(arr, IndependentVariableInitializer) && return nothing
     scope = getmetadata(arr, SymScope, LocalScope())::AllScopes
     while scope isa ParentScope && depth > 0
         scope = scope.parent::AllScopes
@@ -1243,19 +1246,23 @@ function initial_conditions(sys::System)
     iv = get_iv(sys)
     path = Tuple{System, Base.IdDict{SymbolicT, SymbolicT}, Vector{SymbolicT}}[]
     namespaced = empty(ics)
+    iv_keys = SymbolicT[k for k in keys(ics) if hasmetadata(k, IndependentVariableInitializer)]
     global_keys = SymbolicT[k for k in keys(ics) if globalscoped_initial_parameter(k, iv, 0) !== nothing]
     for s in systems
-        collect_initial_conditions!(ics, namespaced, global_keys, s, path, iv)
+        collect_initial_conditions!(ics, namespaced, iv_keys, global_keys, s, path, iv)
     end
     # Compilation can flatten the system before discovering globals. Preserve the
-    # scope on each global key without changing the value selected by the merge.
+    # keys needed for discovery without changing the values selected by the merge.
+    for k in iv_keys
+        ics[k] = ics[k]
+    end
     for k in global_keys
         ics[k] = ics[k]
     end
     return ics
 end
 
-function collect_initial_conditions!(ics, namespaced, global_keys, sys, path, iv)
+function collect_initial_conditions!(ics, namespaced, iv_keys, global_keys, sys, path, iv)
     push!(path, (sys, Base.IdDict{SymbolicT, SymbolicT}(), independent_variables(sys)))
     # Equal symbols can belong to different scopes. Apply every enclosing namespace
     # before inserting them into the same initializer map.
@@ -1269,8 +1276,11 @@ function collect_initial_conditions!(ics, namespaced, global_keys, sys, path, iv
             v = namespace_expr(v, ancestor; cache, ivs)
         end
         if is_foreign_iv
-            # After flattening, only the root independent variable is available for discovery.
-            k = setmetadata(k, SymScope, LocalScope())
+            # Flattening removes the child whose independent variable this key represents.
+            k = setmetadata(k, IndependentVariableInitializer, true)
+        end
+        if hasmetadata(k, IndependentVariableInitializer)
+            push!(iv_keys, k)
         elseif globalscoped_initial_parameter(k, iv, 0) !== nothing
             push!(global_keys, k)
         end
@@ -1278,7 +1288,7 @@ function collect_initial_conditions!(ics, namespaced, global_keys, sys, path, iv
     end
     left_merge!(ics, namespaced)
     for s in get_systems(sys)
-        collect_initial_conditions!(ics, namespaced, global_keys, s, path, iv)
+        collect_initial_conditions!(ics, namespaced, iv_keys, global_keys, s, path, iv)
     end
     pop!(path)
     return nothing
