@@ -544,8 +544,14 @@ function _collapse_into!(decomposition::SCCDecomposition, i::Int, js)
         append!(decomposition.var_sccs[i], decomposition.var_sccs[j])
         append!(decomposition.eq_sccs[i], decomposition.eq_sccs[j])
     end
+    ic = get_index_cache(parent)
+    new_ic = if ic === nothing || isempty(js)
+        ic
+    else
+        subset_unknowns_observed(ic, parent, new_dvs, observables(parent))
+    end
     new_parent = decomposition.subsystems[i] = ConstructionBase.setproperties(
-        parent; eqs = new_eqs, unknowns = new_dvs,
+        parent; eqs = new_eqs, unknowns = new_dvs, index_cache = new_ic,
     )
     if cached_ab isa CachedLinearAb
         store_to_mutable_cache!(new_parent, CachedLinearAb, cached_ab)

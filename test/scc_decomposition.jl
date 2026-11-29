@@ -1,5 +1,6 @@
 using ModelingToolkit, Symbolics, Test
 using ModelingToolkit: t_nounits as t, D_nounits as D
+using SymbolicIndexingInterface: variable_index
 
 @variables x(t) a(t) b(t) c(t)
 @parameters p q
@@ -27,3 +28,20 @@ eqvars(i) = Set(Symbolics.get_variables(eqs[only(dec.eq_sccs[i])]))
 @test a in eqvars(1) && !(c in eqvars(1))
 @test c in eqvars(2) && a in eqvars(2)
 @test dec.islinear == [true, false]
+
+@testset "Symbolic indices of merged linear blocks" begin
+    @variables x(t) a(t) [irreducible = true] b(t) [irreducible = true]
+    @parameters p q
+    @named dae = System([D(x) ~ -x, 0 ~ a + x - p, 0 ~ b + 2x - q], t)
+    dae = mtkcompile(dae)
+
+    merged = only(ModelingToolkit.scc_decomposition(dae).subsystems)
+    @test Set(unknowns(merged)) == Set([a, b])
+    @test variable_index.(Ref(merged), unknowns(merged)) == [1, 2]
+
+    separate = ModelingToolkit.scc_decomposition(dae; merge_linear = false).subsystems
+    @test Set(only(unknowns(block)) for block in separate) == Set([a, b])
+    for block in separate
+        @test variable_index(block, only(unknowns(block))) == 1
+    end
+end
