@@ -61,8 +61,9 @@ end
     @variables x(t) y(t)
     compiled = mtkcompile(System([D(x) ~ -x, y ~ exp(log(y))], t; name = :domain))
     @test any(isequal(y), unknowns(compiled))
-    algebraic_index = findfirst(isequal(0 ~ exp(log(y)) - y), equations(compiled))
-    @test algebraic_index !== nothing
+    algebraic_rows = findall(!ModelingToolkitBase.hasderiv, equations(compiled))
+    @test length(algebraic_rows) == 1
+    algebraic_index = only(algebraic_rows)
 
     f = DAEFunction{false}(compiled)
     u = map(v -> isequal(v, y) ? 1.0 : 2.0, unknowns(compiled))
