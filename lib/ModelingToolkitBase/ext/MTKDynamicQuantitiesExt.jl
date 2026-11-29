@@ -178,11 +178,47 @@ function checked_unit_arithmetic(op, units::Tuple{Vararg{DQ.AbstractQuantity}}, 
     end
 end
 
+within_unit_exponent_bound(unit, bound) = false
+@inline function within_unit_exponent_bound(
+        unit::DQ.AbstractQuantity{T, DQ.Dimensions{DQ.FixedRational{Int32, N}}}, bound
+    ) where {T, N}
+    dims = DQ.dimension(unit)
+    numerators = ntuple(i -> getfield(dims, i).num, Val(fieldcount(typeof(dims))))
+    return all(n -> -bound <= n <= bound, numerators)
+end
+
 unit_operation(op, units) = op(units...)
-unit_operation(::typeof(/), units) = checked_unit_arithmetic(/, Tuple(units))
+function unit_operation(::typeof(/), units)
+    # The numerator bound keeps the difference in range regardless of sign.
+    bound = typemax(Int32) ÷ 2
+    if length(units) == 2 && all(unit -> within_unit_exponent_bound(unit, bound), units)
+        return /(units...)
+    end
+    return checked_unit_arithmetic(/, Tuple(units))
+end
+
 function unit_operation(::typeof(*), units)
     isempty(units) && return *()
+    # The bound covers all intermediate sums, including before cancellation.
+    bound = typemax(Int32) ÷ length(units)
+    if all(unit -> within_unit_exponent_bound(unit, bound), units)
+        return *(units...)
+    end
     return foldl((left, right) -> checked_unit_arithmetic(*, (left, right)), units)
+end
+
+unit_power(base, power) = checked_unit_arithmetic(^, (base,), power)
+@inline function unit_power(
+        base::DQ.AbstractQuantity{T, DQ.Dimensions{DQ.FixedRational{Int32, N}}},
+        power::Union{Int, Rational{Int}, Float64}
+    ) where {T, N}
+    power_bound = 32
+    bound = typemax(Int32) ÷ power_bound
+    # Converting a fractional power to FixedRational also scales it by N.
+    if N <= bound && -power_bound <= power <= power_bound && within_unit_exponent_bound(base, bound)
+        return base^power
+    end
+    return checked_unit_arithmetic(^, (base,), power)
 end
 
 function MTK.get_unit(op, args) # Fallback
@@ -261,7 +297,7 @@ function MTK.get_unit(x::SymbolicT)
         if base == unitless
             unitless
         else
-            isconst(pargs[2]) ? checked_unit_arithmetic(^, (base,), unwrap_const(pargs[2])) : (1 * base)^pargs[2]
+            isconst(pargs[2]) ? unit_power(base, unwrap_const(pargs[2])) : (1 * base)^pargs[2]
         end
     elseif iscall(x)
         op = operation(x)
