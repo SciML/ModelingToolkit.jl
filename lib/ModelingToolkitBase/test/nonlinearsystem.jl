@@ -867,3 +867,50 @@ end
     @test msol[z] ≈ sol[z]
     @test msol[w] ≈ sol[w]
 end
+
+if @isdefined(ModelingToolkit)
+    @testset "Standalone nonlinear initialization and seeds" begin
+        @testset "Missing parameter inferred from an observed initial value: $Problem" for Problem in [
+                NonlinearProblem, NonlinearLeastSquaresProblem,
+            ]
+            @variables x y
+            @parameters p = missing [guess = 0.0]
+            @mtkcompile sys = System([x^3 ~ x, p ~ x + y])
+            prob = Problem(sys, [x => 1.0, y => 1.0])
+            sol = solve(prob)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol.ps[p] ≈ 2.0
+        end
+
+        @testset "Conflicting explicit initialization equation: $Problem" for Problem in [
+                NonlinearProblem, NonlinearLeastSquaresProblem,
+            ]
+            @variables x
+            @mtkcompile sys = System([x^2 ~ 4]; initialization_eqs = [Initial(x)^2 ~ 3])
+            prob = Problem(sys, [x => 1.0])
+            @test solve(prob).retcode == SciMLBase.ReturnCode.InitialFailure
+        end
+
+        @testset "Lorenz equilibrium from retained seeds" begin
+            @variables x = 8.0 y = 0.0 z = 25.0
+            @parameters σ = 10.0 ρ = 26.0 β = 8 / 3
+            eqs = [
+                0 ~ σ * (y - x),
+                0 ~ x * (ρ - z) - y,
+                0 ~ x * y - β * z,
+            ]
+            @mtkcompile sys = System(eqs, [x, y, z], [σ, ρ, β])
+            prob = NonlinearProblem(sys, [])
+            @test !any(isequal(value(y)), unknowns(sys))
+            seeds = Dict(value(x) => 8.0, value(y) => 0.0, value(z) => 25.0)
+            @test prob.u0 == [seeds[v] for v in unknowns(sys)]
+            data = prob.f.initialization_data
+            @test data === nothing || isempty(equations(data.initializeprob.f.sys))
+
+            sol = solve(prob, NewtonRaphson())
+            @test SciMLBase.successful_retcode(sol)
+            equilibrium_xy = sqrt(200 / 3)
+            @test sol[[x, y, z]] ≈ [equilibrium_xy, equilibrium_xy, 25.0]
+        end
+    end
+end
