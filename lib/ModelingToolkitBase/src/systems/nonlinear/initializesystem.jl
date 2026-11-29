@@ -429,6 +429,11 @@ function generate_initializesystem_timeindependent(
     vs = Set{SymbolicT}()
     allpars = as_atomic_array_set(parameters(sys; initial_parameters = true))
     union!(allpars, bound_parameters(sys))
+    missing_ps = AtomicArraySet{OrderedDict{SymbolicT, Nothing}}()
+    for p in init_vars_set
+        get(op, p, get(binds, p, COMMON_NOTHING)) === COMMON_MISSING || continue
+        push!(missing_ps, p)
+    end
     initialization_eqs = filter(initialization_eqs) do eq
         empty!(vs)
         SU.search_variables!(vs, eq; is_atomic = OperatorIsAtomic{Initial}())
@@ -437,13 +442,30 @@ function generate_initializesystem_timeindependent(
         if !isempty(non_params)
             throw(UnknownsInTimeIndependentInitializationError(eq, non_params))
         end
-        filter!(x -> iscall(x) && isinitial(x), vs)
-        return issubset(vs, valid_initial_parameters)
-        invalid_initials = setdiff(vs, valid_initial_parameters)
-        return isempty(invalid_initials)
+        all(v -> !isinitial(v) || v in valid_initial_parameters, vs) || return false
+        for v in vs
+            delete!(missing_ps, first(split_indexed_var(v)))
+        end
+        return true
     end
 
     append!(eqs_ics, initialization_eqs)
+
+    # Use observed initial values to infer missing parameters left to solve
+    # after choosing the active explicit initialization equations.
+    if !isempty(missing_ps)
+        subber = get_ir_info(_sys).obs_subber
+        for eq in trueobs
+            lhs = Initial(eq.lhs)
+            contains_possibly_indexed_element(valid_initial_parameters, lhs) || continue
+            rhs = initialvars_subber(subber(eq.rhs))
+            empty!(vs)
+            SU.search_variables!(vs, rhs; is_atomic = OperatorIsAtomic{Initial}())
+            any(Base.Fix1(contains_possibly_indexed_element, missing_ps), vs) || continue
+            all(v -> contains_possibly_indexed_element(isinitial(v) ? valid_initial_parameters : allpars, v), vs) || continue
+            push!(eqs_ics, lhs ~ rhs)
+        end
+    end
 
     vars = collect(init_vars_set)
     pars = collect(init_ps)
