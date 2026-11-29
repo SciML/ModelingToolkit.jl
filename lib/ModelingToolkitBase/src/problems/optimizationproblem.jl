@@ -84,7 +84,7 @@ function SciMLBase.OptimizationFunction{iip}(
         hess = _hess,
         hess_prototype = hess_prototype,
         constraint_fields...,
-        expr = obj_expr,
+        expr = E ? QuoteNode(obj_expr) : obj_expr,
         observed = observedfun,
     )
 
