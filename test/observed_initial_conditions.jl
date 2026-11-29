@@ -46,6 +46,27 @@ using Test
         end
     end
 
+    @testset "Indexed observation aliases" begin
+        @variables a(t)[1:2]
+        @named array_model = System(
+            [D(x) ~ -x], t, [x], []; observed = [a ~ [3x, 4x]], guesses = [x => 0.5]
+        )
+        array_sys = complete(array_model)
+        for (i, supplied, expected_x) in ((1, 3.0, 1.0), (2, 8.0, 2.0))
+            @testset "Single assignment at index $i" begin
+                prob = ODEProblem(array_sys, [array_model.a[i] => supplied], span)
+                sol = solve(prob, Tsit5())
+                @test SciMLBase.successful_retcode(sol)
+                @test sol(0.0; idxs = x) ≈ expected_x
+                @test sol(0.0; idxs = a) ≈ [3expected_x, 4expected_x]
+            end
+        end
+        @testset "Conflicting assignments" begin
+            op = [a[1] => 3.0, array_model.a[1] => 4.0]
+            @test_throws ["duplicate entries", string(a[1])] ODEProblem(array_sys, op, span)
+        end
+    end
+
     @testset "Observation alias" begin
         @test !any(isequal(y), unknowns(sys))
         @test !isequal(namespaced_y, y)
