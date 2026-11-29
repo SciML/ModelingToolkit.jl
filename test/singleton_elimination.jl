@@ -1,5 +1,5 @@
 using ModelingToolkit, Test
-using OrdinaryDiffEqTsit5: Tsit5, solve
+using OrdinaryDiffEqTsit5: Tsit5
 using ModelingToolkit: D_nounits as D, t_nounits as t, unwrap, SU, StateSelection
 
 function residuals(sys, values)
@@ -71,6 +71,16 @@ end
         sys = mtkcompile(raw)
         @test all(iszero, residuals(sys, Dict(x => 0)))
         @test any(!iszero, residuals(sys, Dict(x => 1)))
+
+        for (name, identity) in ((:identity, abs(t)^2 - t^2), (:parameter_identity, p^2 - abs(p)^2))
+            @testset "$name" begin
+                raw = System([0 ~ 2x, 0 ~ 3x + identity], t; name)
+                sys = mtkcompile(raw)
+                @test isempty(equations(sys))
+                @test isempty(unknowns(sys))
+                @test isequal(observed(sys), [x ~ 0])
+            end
+        end
     end
 end
 
