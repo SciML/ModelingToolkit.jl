@@ -12,7 +12,9 @@ where:
 - `g(x)` is the input matrix
 
 # Arguments
-- `eqs`: Vector of symbolic equations representing the system dynamics
+- `eqs`: Vector of explicit differential equations `D(state) ~ rhs`. Each left-hand
+  side must be a standalone derivative of a state variable, and each right-hand side
+  must be free of derivatives.
 - `inputs`: Vector of input/control variables
 
 # Returns
@@ -22,6 +24,7 @@ where:
 # Example
 ```julia
 using ModelingToolkit, Symbolics
+using ModelingToolkit: D_nounits as D
 
 @variables x1 x2 u1 u2
 state  = [x1, x2]
@@ -38,13 +41,22 @@ f, g = input_affine_form(eqs, inputs)
 ```
 
 # Notes
-The function assumes that the equations are affine in the inputs. If the equations
-are nonlinear in the inputs, an error is thrown.
+The equations must be jointly affine in `inputs`. An error is thrown if an equation
+is unsupported or if the drift or gain depends on any of the selected inputs.
 """
 function input_affine_form(eqs, inputs)
-    any(is_alg_equation, eqs) && error("All equations must be differential equations.")
-    rhs = Symbolics.SymbolicT[eq.rhs for eq in eqs]
-    g, f, flag = Symbolics.linear_expansion(rhs, convert(Vector{Num}, inputs))
+    for eq in eqs
+        isdifferential(eq.lhs) && isvariable(only(arguments(eq.lhs))) && !hasderiv(eq.rhs) ||
+            error("Expected an explicit differential equation `D(state) ~ rhs`, got $eq.")
+    end
+
+    rhs = SymbolicT[eq.rhs for eq in eqs]
+    inputs = convert(Vector{Num}, inputs)
+    g, f, flag = Symbolics.linear_expansion(rhs, inputs)
+    flag || ((g, f, flag) = Symbolics.linear_expansion(simplify.(rhs; expand = true), inputs))
     flag || error("The system is not affine in the inputs.")
+    for entry in Iterators.flatten((f, g)), input in inputs
+        SU.query(isequal(unwrap(input)), entry) && error("The system is not affine in the inputs.")
+    end
     return Num.(f), Num.(g)
 end
