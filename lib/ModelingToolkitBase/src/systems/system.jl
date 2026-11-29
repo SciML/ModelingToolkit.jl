@@ -470,13 +470,16 @@ function unwrap_vars(vars::AbstractArray)
     return result
 end
 
-defsdict(x::SymmapT) = x
-defsdict(x::Vector{Any}) = isempty(x) ? SymmapT() : defsdict(Dict(x))
+defsdict(x::SymmapT, resolve_symbol = identity) = x
+function defsdict(x::Vector{Any}, resolve_symbol = identity)
+    return isempty(x) ? SymmapT() : defsdict(Dict(x), resolve_symbol)
+end
 
-function defsdict(x::Union{AbstractDict, AbstractArray{<:Pair}})
+function defsdict(x::Union{AbstractDict, AbstractArray{<:Pair}}, resolve_symbol = identity)
     result = SymmapT()
     for (k, v) in x
         k = unwrap(k)
+        k isa Symbol && (k = resolve_symbol(k))
         # This is where a user's own map enters the system, so it gets the strict check:
         # a projection of a composite is not a key, whether that composite is an array or
         # a record. A `SymmapT` passes through the method above instead, which is how
@@ -487,19 +490,39 @@ function defsdict(x::Union{AbstractDict, AbstractArray{<:Pair}})
     return result
 end
 
-function defsdict(
-        x::Union{AbstractDict, AbstractArray{<:Pair}}, var_to_name::Dict{Symbol, SymbolicT}
-    )
-    result = SymmapT()
-    for (k, v) in x
-        k_unwrapped = unwrap(k)
-        if k_unwrapped isa Symbol
-            k_unwrapped = get(var_to_name, k_unwrapped, k_unwrapped)
+function resolve_system_keyword_key(key::Symbol, local_names, systems, system_name)
+    local_var = get(local_names, key, nothing)
+    local_var === nothing || return local_var
+
+    key_name = string(key)
+    path = split(key_name, (NAMESPACE_SEPARATOR, '.'); limit = 2)
+    if length(path) == 2
+        child_name = Symbol(first(path))
+        index = findfirst(sys -> nameof(sys) === child_name, systems)
+        if index !== nothing
+            child = systems[index]
+            # Use the same relative path lookup as set_defaults, then namespace into the parent.
+            var = unwrap(_set_defaults_resolve_name(child, last(path)))
+            var isa SymbolicT && return renamespace(child, var)
         end
-        validate_given_atomic_array_key(k_unwrapped)
-        result[k_unwrapped] = SU.Const{VartypeT}(v)
+    else
+        candidates = Set{Symbol}()
+        suffix = string(NAMESPACE_SEPARATOR, key)
+        for child in systems
+            for var in Iterators.flatten((unknowns(child), parameters(child), observables(child)))
+                var = first(split_field_access(var))
+                hasname(var) || continue
+                name = getname(var)
+                name === key || endswith(string(name), suffix) || continue
+                push!(candidates, renamespace(child, name))
+            end
+        end
+        if !isempty(candidates)
+            names = join(sort!(collect(candidates)), ", ")
+            throw(ArgumentError("System $system_name has no local variable named $key. Use a qualified name from $names."))
+        end
     end
-    return result
+    throw(ArgumentError("System $system_name does not have a variable named $key."))
 end
 
 as_atomicmap(::Type{T}, x::AtomicMapT{T}) where {T} = x
@@ -658,12 +681,19 @@ function System(
     end
     var_to_name = Dict{Symbol, SymbolicT}()
 
-    # Populate var_to_name early so defsdict can resolve Symbol keys (e.g. :X => 1.0)
-    collect_var_to_name!(var_to_name, dvs)
-    collect_var_to_name!(var_to_name, ps)
-    bindings = defsdict(bindings, var_to_name)
-    initial_conditions = defsdict(initial_conditions, var_to_name)
-    guesses = defsdict(guesses, var_to_name)
+    resolve_key = let dvs = dvs, ps = ps, systems = systems
+        function (key)
+            if isempty(var_to_name)
+                collect_var_to_name!(var_to_name, dvs)
+                collect_var_to_name!(var_to_name, ps)
+                collect_var_to_name!(var_to_name, SymbolicT[eq.lhs for eq in observed])
+            end
+            return resolve_system_keyword_key(key, var_to_name, systems, name)
+        end
+    end
+    bindings = defsdict(bindings, resolve_key)
+    initial_conditions = defsdict(initial_conditions, resolve_key)
+    guesses = defsdict(guesses, resolve_key)
     all_dvs = as_atomic_array_set(dvs)
     if iv === nothing
         for k in keys(bindings)
