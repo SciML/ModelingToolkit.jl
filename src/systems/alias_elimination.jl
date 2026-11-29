@@ -222,11 +222,7 @@ function __substitute_and_update_incidence!(
     ir = get_irstructure(sys)
     subber = SU.IRSubstituter{true}(ir, subrules)
     new_vars = SU.IRStructureSearchBuffer(ir, Set{SymbolicT}())
-    new_rows = Vector{Vector{Int}}(undef, length(eqs_to_substitute))
-    for (i, e) in enumerate(eqs_to_substitute)
-        # Double substitute to handle unscalarized array variables. First one
-        # substitutes `x` to `[x[1], x[2]]`. The second substitutes `x[1]` and `x[2]`.
-        eqs[e] = subber(subber(eqs[e]))
+    function substituted_neighbors(e)
         # Substitution can drop vars beyond the one substituted: zero
         # substitution annihilates multiplicative cofactors (`v*w` with `v→0`
         # also removes `w`); alias substitution can cancel the target
@@ -235,11 +231,35 @@ function __substitute_and_update_incidence!(
         # prune the row to entries actually present in the simplified RHS.
         empty!(new_vars)
         SU.search_variables!(new_vars, eqs[e])
-        new_row = filter(
+        return filter(
             v_idx -> fullvars[v_idx] in new_vars || split_indexed_var(fullvars[v_idx])[1] in new_vars,
             𝑠neighbors(graph, e)
         )
-        if check_residuals && isempty(new_row)
+    end
+    function update_incidence!(e, new_row)
+        BipartiteGraphs.set_neighbors!(graph, e, new_row)
+        if solvable_graph !== nothing
+            filter!(v -> Graphs.has_edge(solvable_graph, BipartiteEdge(e, v)), new_row)
+            BipartiteGraphs.set_neighbors!(solvable_graph, e, new_row)
+        end
+        return nothing
+    end
+
+    # Double substitution handles an unscalarized array and then its elements.
+    if !check_residuals
+        for e in eqs_to_substitute
+            eqs[e] = subber(subber(eqs[e]))
+            original_eqs[e] = subber(subber(original_eqs[e]))
+            update_incidence!(e, substituted_neighbors(e))
+        end
+        return true
+    end
+
+    new_rows = Vector{Vector{Int}}(undef, length(eqs_to_substitute))
+    for (i, e) in enumerate(eqs_to_substitute)
+        eqs[e] = subber(subber(eqs[e]))
+        new_row = substituted_neighbors(e)
+        if isempty(new_row)
             residual = eqs[e].rhs - eqs[e].lhs
             # Proving the residual zero must not assume that any denominator is nonzero.
             if !SU._iszero(residual) && !SU._iszero(SU.simplify(residual; simplify_fractions = false))
@@ -250,11 +270,7 @@ function __substitute_and_update_incidence!(
     end
     for (e, new_row) in zip(eqs_to_substitute, new_rows)
         original_eqs[e] = subber(subber(original_eqs[e]))
-        BipartiteGraphs.set_neighbors!(graph, e, new_row)
-        if solvable_graph !== nothing
-            filter!(v -> Graphs.has_edge(solvable_graph, BipartiteEdge(e, v)), new_row)
-            BipartiteGraphs.set_neighbors!(solvable_graph, e, new_row)
-        end
+        update_incidence!(e, new_row)
     end
 
     return true
