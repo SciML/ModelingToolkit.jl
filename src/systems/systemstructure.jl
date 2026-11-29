@@ -136,7 +136,7 @@ function mtkcompile!(
         outputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
         disturbance_inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
         verbose::MTKVerbosity = MTKVerbosity(),
-        kwargs...
+        discrete_compiler_passes = nothing, kwargs...
     )
     if !is_time_dependent(state.sys)
         MTKTearing.scalarize_tearing_state_eqs!(state)
@@ -151,7 +151,7 @@ function mtkcompile!(
     # if it's continuous keep going, if not then error unless given trait impl in additional passes
     ci = MTKTearing.ClockInference(state)
     ci = MTKTearing.infer_clocks!(ci)
-    additional_passes = get(kwargs, :additional_passes, nothing)
+    additional_passes = isnothing(discrete_compiler_passes) ? get(kwargs, :additional_passes, nothing) : discrete_compiler_passes
     if any(c -> c isa SciMLBase.PeriodicClock && c.dt !== nothing, ci.all_clocks) &&
             additional_passes !== nothing && any(discrete_compile_pass, additional_passes)
         ci = substitute_sample_time!(ci)

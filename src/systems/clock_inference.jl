@@ -26,6 +26,12 @@ function MTKTearing.output_timedomain(::Hold, _::MTKTearing.IOTimeDomainArgsT = 
     return ContinuousClock()
 end
 
+function is_uninitialized_sample_time(term)
+    iscall(term) || return false
+    op = operation(term)
+    return op isa SampleTime && op.init === nothing
+end
+
 substitute_sample_time(eq::Equation, clock::TimeDomain, resolved) = eq
 
 function substitute_sample_time(eq::Equation, clock::SciMLBase.PeriodicClock, resolved)
@@ -33,9 +39,7 @@ function substitute_sample_time(eq::Equation, clock::SciMLBase.PeriodicClock, re
     dt === nothing && return eq
     rules = Dict{SymbolicT, SymbolicT}()
     for term in SU.search_variables(eq)
-        iscall(term) || continue
-        op = operation(term)
-        if op isa SampleTime && op.init === nothing
+        if is_uninitialized_sample_time(term)
             rules[term] = Symbolics.SConst(dt)
         end
     end
@@ -136,17 +140,25 @@ function substitute_sample_time_content(sys, ci, resolved)
     )
 end
 
+# Metadata types can overload property access even on the type itself.
+function is_core_storage_type(T)
+    return T isa DataType && getfield(getfield(T, :name), :module) === Core
+end
+
 # Look at model contents, including callback wrappers and structured values, without
 # following derived caches or the archival parent system.
 function retain_sample_time_references!(removable, value, seen)
     isempty(removable) && return nothing
-    value = unwrap(value)
-    (isbits(value) || value isa Union{Module, Type, AbstractString, Symbol}) && return nothing
+    value isa Union{Module, Type, AbstractString, Symbol} && return nothing
+    core_storage = is_core_storage_type(typeof(value))
+    core_storage && isbitstype(typeof(value)) && return nothing
     value in seen && return nothing
     push!(seen, value)
     if value isa SymbolicT
         SU.query(value) do term
-            delete!(removable, term)
+            if is_uninitialized_sample_time(term)
+                delete!(removable, term)
+            end
             if SU.isconst(term)
                 retain_sample_time_references!(removable, SU.unwrap_const(term), seen)
             else
@@ -165,18 +177,30 @@ function retain_sample_time_references!(removable, value, seen)
         end
         for var in get_unknowns(value)
             # A declaration of the source itself does not constitute a use.
-            var in removable || retain_sample_time_references!(removable, var, seen)
+            is_uninitialized_sample_time(var) && var in removable && continue
+            retain_sample_time_references!(removable, var, seen)
         end
         for (key, entry) in getfield(value, :metadata)
             key === MutableCacheKey || retain_sample_time_references!(removable, entry, seen)
         end
-    elseif value isa Union{AbstractArray, AbstractDict, AbstractSet}
-        isbitstype(eltype(value)) && return nothing
+    elseif value isa Array || (
+            core_storage && applicable(isassigned, value, 1) &&
+                applicable(length, value)
+        )
+        # Arrays and other built-in indexed storage can contain unassigned references.
+        T = eltype(value)
+        is_core_storage_type(T) && isbitstype(T) && return nothing
+        for i in 1:length(value)
+            isassigned(value, i) || continue
+            retain_sample_time_references!(removable, value[i], seen)
+        end
+    elseif value isa Union{Dict, Set, IdDict}
         for entry in value
             retain_sample_time_references!(removable, entry, seen)
         end
     else
-        for i in 1:fieldcount(typeof(value))
+        # Inspect stored fields of custom containers without invoking their accessors.
+        for i in 1:nfields(value)
             isdefined(value, i) || continue
             retain_sample_time_references!(removable, getfield(value, i), seen)
         end

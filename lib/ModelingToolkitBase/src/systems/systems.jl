@@ -142,12 +142,8 @@ unknowns(csys)  # [x(t)]
 observed(csys)  # [y(t) ~ 2x(t)]
 ```
 """
-function mtkcompile(sys::System; kwargs...)
-    return _mtkcompile_and_complete(sys, true; kwargs...)
-end
-
-function _mtkcompile_and_complete(
-        sys::System, run_postpasses::Bool; additional_passes = (),
+function mtkcompile(
+        sys::System; additional_passes = (),
         inputs = SymbolicT[], outputs = SymbolicT[],
         disturbance_inputs = SymbolicT[],
         split = true, homotopy = true, verbose = nothing,
@@ -180,10 +176,8 @@ function _mtkcompile_and_complete(
     # Diagnostics that have no `verbose` keyword (passes, `remake`, ...) read this value
     # with `_system_verbosity`.
     newsys = _set_system_verbosity(newsys, verbose)
-    if run_postpasses
-        for pass in additional_passes
-            newsys = pass(newsys)
-        end
+    for pass in additional_passes
+        newsys = pass(newsys)
     end
     # a pass can return a system without this metadata
     newsys = _set_system_verbosity(newsys, verbose)
