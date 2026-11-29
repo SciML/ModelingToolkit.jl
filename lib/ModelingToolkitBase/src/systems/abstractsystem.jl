@@ -625,7 +625,7 @@ function discover_globalscoped(sys::AbstractSystem)
     # A `GlobalScope`d parameter can be given an initial condition by one subsystem and
     # not be used in any equation. It is still a parameter of the root system, and leaving
     # it out would leave its initial condition referring to a parameter that doesn't exist.
-    collect_globalscoped_initial_parameters!(newparams, sys, 0)
+    collect_globalscoped_initial_parameters!(newparams, sys, iv)
     setdiff!(newunknowns, observables(sys))
     # Find parameters that were discovered scalarized, and add the array instead.
     # We can push to the set while iterating over it because it is an `OrderedSet`
@@ -641,20 +641,16 @@ function discover_globalscoped(sys::AbstractSystem)
     return sys
 end
 
-function collect_globalscoped_initial_parameters!(parameters, sys, depth)
-    # Equal initializer keys may have different scope metadata. Inspect the original
-    # keys so discovery is independent of which key represents the merged value.
-    for k in keys(get_initial_conditions(sys))
-        p = globalscoped_initial_parameter(k, depth)
+function collect_globalscoped_initial_parameters!(parameters, sys::AbstractSystem, iv)
+    for k in keys(initial_conditions(sys))
+        p = globalscoped_initial_parameter(unwrap(k), iv, 0)
         p === nothing || push!(parameters, setmetadata(p, SymScope, LocalScope()))
-    end
-    for s in get_systems(sys)
-        collect_globalscoped_initial_parameters!(parameters, s, depth + 1)
     end
     return nothing
 end
 
-function globalscoped_initial_parameter(k, depth)
+function globalscoped_initial_parameter(k, iv, depth)
+    isequal(k, iv) && return nothing
     arr, _ = split_indexed_var(k)
     isparameter(arr) || return nothing
     scope = getmetadata(arr, SymScope, LocalScope())::AllScopes
@@ -1868,43 +1864,10 @@ function initial_conditions(sys::AbstractSystem)
     ics = get_initial_conditions(sys)
     isempty(systems) && return ics
     ics = copy(ics)
-    path = Tuple{AbstractSystem, Base.IdDict{SymbolicT, SymbolicT}, Vector{SymbolicT}}[]
-    namespaced = empty(ics)
-    global_keys = SymbolicT[k for k in keys(ics) if globalscoped_initial_parameter(k, 0) !== nothing]
     for s in systems
-        collect_initial_conditions!(ics, namespaced, global_keys, s, path)
-    end
-    # Compilation can flatten the system before discovering globals. Preserve the
-    # scope on each global key without changing the value selected by the merge.
-    for k in global_keys
-        ics[k] = ics[k]
+        left_merge!(ics, namespace_expr(initial_conditions(s), s))
     end
     return ics
-end
-
-function collect_initial_conditions!(ics, namespaced, global_keys, sys, path)
-    push!(path, (sys, Base.IdDict{SymbolicT, SymbolicT}(), independent_variables(sys)))
-    # Equal symbols can belong to different scopes. Apply every enclosing namespace
-    # before inserting them into the same initializer map.
-    empty!(namespaced)
-    for (k, v) in get_initial_conditions(sys)
-        for (ancestor, cache, ivs) in Iterators.reverse(path)
-            k = namespace_expr(k, ancestor; cache, ivs)
-            v = namespace_expr(v, ancestor; cache, ivs)
-        end
-        globalscoped_initial_parameter(k, 0) === nothing || push!(global_keys, k)
-        if namespaced isa AtomicArrayDict
-            __unsafe_aad_setindex!(namespaced, v, k)
-        else
-            namespaced[k] = v
-        end
-    end
-    left_merge!(ics, namespaced)
-    for s in get_systems(sys)
-        collect_initial_conditions!(ics, namespaced, global_keys, s, path)
-    end
-    pop!(path)
-    return nothing
 end
 
 """

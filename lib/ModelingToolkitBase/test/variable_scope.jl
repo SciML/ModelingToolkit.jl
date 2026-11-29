@@ -218,16 +218,28 @@ end
     for finalize in (complete, mtkcompile), override_local in (false, true)
         @testset "$finalize, local override = $override_local" begin
             sys = finalize(outer)
-            op = override_local ? [local_p => 5.0] : []
+            op = override_local ? [local_p => 11.0] : []
             prob = ODEProblem(sys, op, (0.0, 1.0))
             @test prob.ps[global_p] == 3.0
-            @test prob.ps[local_p] == 5.0
+            @test prob.ps[local_p] == (override_local ? 11.0 : 5.0)
             @test prob.u0 == [7.0]
             du = similar(prob.u0)
             prob.f(du, prob.u0, prob.p, 0.0)
             @test du == [-7.0]
         end
     end
+end
+
+@testset "Global initializer discovery excludes the independent variable" begin
+    @independent_variables τ
+    @parameters p
+    @named provider = System(
+        Equation[], τ, [], [];
+        initial_conditions = [τ => 0.0, GlobalScope(p) => 3.0]
+    )
+    @named outer = System(Equation[], τ; systems = [provider])
+    sys = ModelingToolkitBase.discover_globalscoped(outer)
+    @test isequal(parameters(sys), [value(p)])
 end
 
 @testset "Sibling initializer order preserves global parameter discovery" begin
