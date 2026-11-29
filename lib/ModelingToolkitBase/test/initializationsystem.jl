@@ -9,7 +9,7 @@ using ModelingToolkitBase: t_nounits as t, D_nounits as D, observed
 using DynamicQuantities
 using DiffEqBase: BrownFullBasicInit, DEVerbosity
 import DiffEqNoiseProcess
-using LinearSolve: OpenBLASLUFactorization
+using LinearSolve: LinearVerbosity, OpenBLASLUFactorization
 using Logging: Info
 using ModelingToolkitBase: SCCNonlinearSolve, SciMLLogging
 using Setfield: @set!
@@ -2559,20 +2559,24 @@ end
     @test SciMLBase.successful_retcode(sol)
     @test sol[x] ≈ 0.5
 
-    verbose = MTKVerbosity(initialization_verbosity = SciMLLogging.Detailed())
-    diagnostic = make_problem(3.0; verbose)
-    for (outer, expected) in (
-            (diagnostic, [0.5, 0.5]),
-            (SciMLBase.remake(diagnostic; p = [k => 5.0]), [0.25, 0.75]),
-        )
-        u0, _, success = @test_logs (:info, r"BLAS LU factorization .* completed successfully") min_level = Info SciMLBase.get_initial_values(
-            outer, outer, outer.f, SciMLBase.OverrideInit(), Val(true);
-            nlsolve_alg = alg, abstol = 1.0e-8, reltol = 1.0e-8
-        )
-        @test success
-        @test sort(u0) ≈ expected
+    custom = LinearVerbosity(; preset = SciMLLogging.None(), blas_success = SciMLLogging.WarnLevel)
+    for (initialization_verbosity, level) in ((SciMLLogging.Detailed(), :info), (custom, :warn))
+        verbose = MTKVerbosity(; initialization_verbosity)
+        diagnostic = make_problem(3.0; verbose)
+        for (outer, expected_x, expected_y) in (
+                (diagnostic, 0.5, 0.5),
+                (SciMLBase.remake(diagnostic; p = [k => 5.0]), 0.75, 0.25),
+            )
+            u0, _, success = @test_logs (level, r"BLAS LU factorization .* completed successfully") min_level = Info SciMLBase.get_initial_values(
+                outer, outer, outer.f, SciMLBase.OverrideInit(), Val(true);
+                nlsolve_alg = alg, abstol = 1.0e-8, reltol = 1.0e-8
+            )
+            @test success
+            @test u0[variable_index(outer, x)] ≈ expected_x
+            @test u0[variable_index(outer, y)] ≈ expected_y
+        end
+        @test_logs min_level = Info solve(initprob(diagnostic), alg; verbose = SciMLLogging.None())
     end
-    @test_logs min_level = Info solve(initprob(diagnostic), alg; verbose = SciMLLogging.None())
 
     for singular in (
             make_problem(1.0), make_problem(1.0; verbose = DEVerbosity(SciMLLogging.None())),
@@ -2581,6 +2585,12 @@ end
         failed = @test_logs (:warn, r"Solver failed") min_level = Info solve(initprob(singular), alg)
         @test failed.retcode == SciMLBase.ReturnCode.Failure
     end
+
+    direct = ModelingToolkitBase.InitializationProblem(
+        sys, 0.0, [k => 1.0]; guesses = [x => 1.0, y => 1.0], verbose = custom
+    )
+    failed = @test_logs min_level = Info solve(direct, alg)
+    @test failed.retcode == SciMLBase.ReturnCode.Failure
 end
 
 @testset "Output arrays from constant RHS under ForwardDiff" begin
