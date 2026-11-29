@@ -544,6 +544,14 @@ function SymbolicIndexingInterface.set_parameter!(
         p.initials[idx] = val
     else
         i, j, k... = idx
+        if portion isa SciMLStructures.Discrete && !isempty(k)
+            buffer = p.discrete[i]
+            parameter = buffer[j]
+            if parameter isa StaticArray && !ArrayInterface.ismutable(typeof(parameter))
+                buffer[j] = Base.setindex(parameter, val, k...)
+                return nothing
+            end
+        end
         if portion isa SciMLStructures.Discrete
             if isempty(k)
                 if validate_size && size(val) !== size(p.discrete[i][j])

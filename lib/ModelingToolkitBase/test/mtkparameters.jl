@@ -577,6 +577,35 @@ end
     end
 end
 
+@testset "Indexed callback updates on a remade static ODE" begin
+    @variables x(t) = 1.0
+    @parameters k = 2.0
+    @discretes g(t)[1:2] = [1.0, 3.0]
+    event = ModelingToolkitBase.SymbolicDiscreteCallback(
+        [0.4], [g[1] ~ Pre(g[1]) + 1]; discrete_parameters = [g]
+    )
+    @mtkcompile sys = System(
+        [D(x) ~ -k * (g[1] + g[2]) * x], t, [x], [k, g]; discrete_events = [event]
+    )
+    static_buffer(x) = SVector{length(x)}(x)
+    prob = ODEProblem{false}(
+        sys, [], (0.0, 1.0); u0_constructor = static_buffer, p_constructor = static_buffer
+    )
+    newp = setp_oop(sys, k)(prob.p, 1.5)
+    remade = remake(prob; p = newp, lazy_initialization = true)
+    @test getp(sys, g)(remade) isa SVector
+    integ = init(remade, Tsit5(); abstol = 1.0e-11, reltol = 1.0e-11)
+    solve!(integ)
+    @test SciMLBase.successful_retcode(integ.sol)
+    @test typeof(SciMLBase.unwrap_parameters(integ.p)) ===
+        typeof(SciMLBase.unwrap_parameters(remade.p))
+    @test getp(sys, g)(integ) isa SVector
+    @test getp(sys, g)(integ) == SA[2.0, 3.0]
+    @test getp(sys, g)(remade) == SA[1.0, 3.0]
+    @test integ.sol.ps[g] == [SA[1.0, 3.0], SA[2.0, 3.0]]
+    @test integ.sol[x][end] ≈ exp(-1.5 * (4 * 0.4 + 5 * 0.6)) rtol = 1.0e-8
+end
+
 @testset "`anyeltypedual`" begin
     @variables x(t)
     @parameters p
