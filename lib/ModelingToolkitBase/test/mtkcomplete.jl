@@ -1,5 +1,5 @@
 using ModelingToolkitBase
-using ModelingToolkitBase: t_nounits as t, D_nounits as D, iscomplete
+using ModelingToolkitBase: t_nounits as t, D_nounits as D, iscomplete, get_parent, get_systems
 using SymbolicIndexingInterface: variable_index
 
 @testset "@mtkcomplete creates a named, complete system" begin
@@ -100,4 +100,36 @@ end
     @test isequal(equations(model), [eq])
     @test variable_index(model, x) == 1
     @test variable_index(model, added₊x) === nothing
+end
+
+@testset "Completion preserves shared subsystem identity" begin
+    depth = 16
+    originals = [System(Equation[], t; name = :leaf)]
+    for level in 1:depth
+        child = last(originals)
+        push!(originals, System(Equation[], t; name = Symbol(:layer, level), systems = [child], parent = child))
+    end
+
+    completed = complete(last(originals); flatten = false)
+    pending = [completed]
+    seen = Set{UInt}()
+    shared = true
+    while !isempty(pending)
+        sys = pop!(pending)
+        id = objectid(sys)
+        id in seen && continue
+        push!(seen, id)
+
+        children = get_systems(sys)
+        parent = get_parent(sys)
+        if parent !== nothing
+            shared &= only(children) === parent
+            push!(pending, parent)
+        end
+        append!(pending, children)
+    end
+
+    @test length(seen) == depth + 1
+    @test shared
+    @test all(sys -> objectid(sys) ∉ seen, originals)
 end
