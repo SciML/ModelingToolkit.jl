@@ -36,6 +36,11 @@ if hasfield(MTKB.Symbolics.CodegenFunctionOptions, :eager_scalar_writes)
         @test run_expr(iip, J, u, p, 0.0) === J
         @test J == Jref
 
+        overlapping = view(nonzeros(J), 1:n)
+        overlapping .= u
+        @test run_expr(iip, J, overlapping, p, 0.0) === J
+        @test J == Jref
+
         # The pattern of the output is checked before anything is written.
         checked = jac(; sparse = true, checkbounds = true)[2]
         @test uses_arraymaker(checked)

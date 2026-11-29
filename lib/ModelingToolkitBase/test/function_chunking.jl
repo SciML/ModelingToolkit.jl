@@ -34,6 +34,9 @@ function count_helpers(ex)
 end
 expect_chunked(ex) = count_helpers(ex) > 1
 
+# The helper calls anywhere in `ex`.
+count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(count_helpers_nested, ex.args; init = 0) : 0
+
 n = 200
 sys = ring_system(n)
 rhss = [eq.rhs for eq in equations(sys)]
@@ -108,6 +111,40 @@ end
     du_prob = zeros(nbig)
     prob.f(du_prob, ubig, prob.p, 0.0)
     @test du_prob == expected
+
+    @testset "in-place-only RHS" begin
+        _, only_iip = MTKB.generate_rhs(bigsys; expression = Val{true}, iip_config = (false, true))
+        @test expect_chunked(only_iip)
+        oop, iip = MTKB.generate_rhs(bigsys; expression = Val{false}, iip_config = (false, true))
+        fill!(du, NaN)
+        @test iip(du, ubig, pbig, 0.0) === du
+        @test du == expected
+        @test_throws MTKB.Symbolics.FunctionUnimplementedError oop(ubig, pbig, 0.0)
+    end
+
+    @testset "automatic sparse Jacobian with overlapping state" begin
+        state = sin.(1:nbig)
+        rows = collect(1:nbig)
+        prev = mod1.(rows .- 1, nbig)
+        next = mod1.(rows .+ 1, nbig)
+        delta = state[prev] .- 2 .* state .+ state[next]
+        denom = 1 .+ state .^ 2
+        neighbor = 2 * 0.7 .* delta ./ denom
+        diagonal = -2 .* neighbor .- 2 * 0.7 .* state .* delta .^ 2 ./ denom .^ 2
+        analytical = sparse([rows; rows; rows], [prev; rows; next], [neighbor; diagonal; neighbor])
+
+        _, jac_iip = MTKB.generate_jacobian(bigsys; sparse = true, expression = Val{true})
+        @test count_helpers_nested(jac_iip) > 1
+        J = similar(MTKB.W_sparsity(bigsys), Float64)
+        fill!(nonzeros(J), NaN)
+        @test run_expr(jac_iip, J, state, pbig, 0.0) === J
+        @test J ≈ analytical
+
+        overlapping = view(nonzeros(J), 1:nbig)
+        overlapping .= state
+        @test run_expr(jac_iip, J, overlapping, pbig, 0.0) === J
+        @test J ≈ analytical
+    end
 end
 
 @testset "aliased output still works without chunking; chunked with separate buffers is bitwise equal" begin
@@ -197,9 +234,6 @@ end
     @test count_helpers(build_rhs(sys, rhss; chunk_size = 1, output_type = Array)[1]) > 1
 end
 
-# The helper calls anywhere in `ex`.
-count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(count_helpers_nested, ex.args; init = 0) : 0
-
 @testset "sparse Jacobian" begin
     jac_exprs(; kwargs...) = MTKB.generate_jacobian(sys; sparse = true, expression = Val{true}, kwargs...)
     oop_ref, iip_ref = jac_exprs(; chunk_size = 0)
@@ -251,7 +285,7 @@ count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(co
 
     # Asked for the in-place function only, a chunked build does not generate the other one.
     only_iip = build_rhs(
-        sys, rhss; chunk_size = 300,
+        sys, rhss; chunk_size = 300, require_chunking = true,
         codegen_function_options = MTKB.GeneratedFunctionOptions(; expression = Val{true}).codegen |>
             c -> MTKB.setproperties(c, (; iip_config = (false, true)))
     )

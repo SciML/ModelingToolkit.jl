@@ -966,6 +966,7 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
     helper_iip_config = (vcat_oop, true)
     oop_helpers = Expr[]
     iip_helpers = Expr[]
+    oop = nothing
     for range in chunk_ranges
         helper_opts = setproperties(
             opts, (;
@@ -982,8 +983,8 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
     iip = _call_chunks(iip_helpers, true)
     iip === nothing && return nothing
     if !want_oop
-        # only the in-place function was asked for
-        return nothing, iip
+        # The helper's disabled out-of-place stub has the same arity as the whole function.
+        return (opts.require_chunking ? nothing : oop), iip
     elseif vcat_oop
         oop = _call_chunks(oop_helpers, false)
     else
