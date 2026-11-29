@@ -228,6 +228,27 @@ function scalarized_vars(vars)
     return scal
 end
 
+function remove_constant_model_equations(sys::System)
+    eqs = get_eqs(sys)
+    retained = filter(eqs) do eq
+        lhs, rhs = eq.lhs, eq.rhs
+        symtype(lhs) <: Number && symtype(rhs) <: Number || return true
+        (hasderiv(eq) || hasshift(eq)) && return true
+
+        residual = simplify(rhs - lhs; simplify_fractions = false)
+        isconst(residual) || return true
+        _iszero(residual) && return false
+        throw(ArgumentError(lazy"Inconsistent equation $eq has nonzero constant residual $residual."))
+    end
+    if length(retained) != length(eqs)
+        @set! sys.eqs = retained
+    end
+    if !isempty(get_systems(sys))
+        @set! sys.systems = map(remove_constant_model_equations, get_systems(sys))
+    end
+    return sys
+end
+
 function _mtkcompile(
         sys::AbstractSystem; verbose::MTKVerbosity = DEFAULT_MTK_VERBOSE, kwargs...
     )
@@ -250,6 +271,9 @@ function _mtkcompile(
     # For non-jump systems, convert noise_eqs to brownians for simplification
     if has_noise_eqs(sys) && get_noise_eqs(sys) !== nothing
         sys = noise_to_brownians(sys; names = :αₘₜₖ)
+    end
+    if is_time_dependent(sys)
+        sys = remove_constant_model_equations(sys)
     end
     if !has_some_equations(sys) && !is_time_dependent(sys) && !_iszero(cost(sys))
         return simplify_optimization_system(sys; verbose, kwargs...)::System
