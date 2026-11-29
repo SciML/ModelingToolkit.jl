@@ -55,6 +55,16 @@ function SciMLBase.DiscreteFunction{iip, spec}(
     return maybe_codegen_scimlfn(Val{E}, DiscreteFunction{iip, spec}, args; kwargs...)
 end
 
+function try_exact_discrete_time_conversion(::Type{T}, time) where {T}
+    try
+        converted = T(time)
+        return converted == time && convert(typeof(time), converted) == time ? converted : nothing
+    catch err
+        err isa Union{InexactError, OverflowError, MethodError} || rethrow()
+        return nothing
+    end
+end
+
 """$(problem_docstring(SciMLBase.DiscreteProblem, DiscreteFunction, true))"""
 @fallback_iip_specialize function SciMLBase.DiscreteProblem{iip, spec}(
         sys::System, op, tspan = default_tspan(sys);
@@ -63,13 +73,22 @@ end
     check_complete(sys, DiscreteProblem)
     check_compatibility && check_compatible_system(DiscreteProblem, sys)
 
-    # The solver converts a stored dt to the time type of the problem.
+    # The solver converts a stored dt to the span's common time type.
     dt = get(kwargs, :dt, nothing)
     if dt isa Real && symbolic_type(dt) isa NotSymbolic &&
             tspan isa Union{Tuple, AbstractVector} && length(tspan) == 2 &&
             all(t -> t isa Real && !(t isa AbstractFloat) && symbolic_type(t) isa NotSymbolic, tspan)
-        t0, tf, _ = promote(first(tspan), last(tspan), dt)
-        tspan = (t0, tf)
+        t0, tf = first(tspan), last(tspan)
+        time_type = promote_type(typeof(t0), typeof(tf))
+        if try_exact_discrete_time_conversion(time_type, dt) === nothing
+            widened_type = promote_type(time_type, typeof(dt))
+            widened_start = try_exact_discrete_time_conversion(widened_type, t0)
+            widened_end = try_exact_discrete_time_conversion(widened_type, tf)
+            if isconcretetype(widened_type) && widened_start !== nothing && widened_end !== nothing &&
+                    try_exact_discrete_time_conversion(widened_type, dt) !== nothing
+                tspan = (widened_start, widened_end)
+            end
+        end
     end
 
     _iip = resolve_iip(iip, op)

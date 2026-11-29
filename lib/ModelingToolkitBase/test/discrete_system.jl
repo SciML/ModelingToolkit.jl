@@ -108,23 +108,42 @@ sol_map = solve(prob_map, FunctionMap());
 @test sol_map[S] isa Vector
 @test sol_map[S(k - 1)] isa Vector
 
-@testset "Fractional discrete step with integer or floating-point endpoints" begin
+@testset "Discrete step time types" begin
     @variables x(t)
-    @parameters h
     k = ShiftIndex(t)
     @mtkcompile doubling = System([x(k) ~ 2x(k - 1)], t)
     # The recurrence is evaluated once to initialize x at the start of the span.
     history = [x(k - 1) => 0.5]
-    parameter_values = Dict(h => 0.25)
     expected_times = [0.0, 0.25, 0.5, 0.75, 1.0]
     expected_values = [1, 2, 4, 8, 16]
 
-    for (period_source, dt) in (("literal", 0.25), ("parameter", parameter_values[h]))
-        @testset "$period_source period, tspan = $tspan" for tspan in ((0.0, 1.0), (0, 1))
-            sol = solve(DiscreteProblem(doubling, history, tspan; dt), FunctionMap())
-            @test sol.t == expected_times
-            @test sol[x] == expected_values
-        end
+    @testset "Fractional step, tspan = $tspan" for tspan in ((0.0, 1.0), (0, 1), [0, 1])
+        sol = solve(DiscreteProblem(doubling, history, tspan; dt = 0.25), FunctionMap())
+        @test sol.t == expected_times
+        @test sol[x] == expected_values
+    end
+
+    @testset "Unsigned step with a negative endpoint" begin
+        prob = DiscreteProblem(doubling, history, (-1, 1); dt = UInt(1))
+        @test prob.tspan === (-1, 1)
+        sol = solve(prob, FunctionMap())
+        @test sol.t == [-1, 0, 1]
+        @test sol[x] == [1, 2, 4]
+    end
+
+    @testset "Integral floating-point step with large integer endpoints" begin
+        tspan = (9_007_199_254_740_992, 9_007_199_254_740_993)
+        prob = DiscreteProblem(doubling, history, tspan; dt = 1.0)
+        @test prob.tspan === tspan
+        sol = solve(prob, FunctionMap())
+        @test sol.t == [9_007_199_254_740_992, 9_007_199_254_740_993]
+        @test sol[x] == [1, 2]
+    end
+
+    @testset "Widening would round an endpoint" begin
+        tspan = (9_007_199_254_740_992, 9_007_199_254_740_993)
+        prob = DiscreteProblem(doubling, history, tspan; dt = 0.25)
+        @test prob.tspan === tspan
     end
 
     sol = solve(DiscreteProblem(doubling, history, (0, 1)), FunctionMap())
