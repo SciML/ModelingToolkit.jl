@@ -1,298 +1,281 @@
-# Composing Ordinary Differential Equations
+# [Getting Started with ModelingToolkit.jl](@id getting_started)
 
-This is an introductory example for the usage of ModelingToolkit (MTK).
-It illustrates the basic user-facing functionality by means of some
-examples of Ordinary Differential Equations (ODE). Some references to
-more specific documentation are given at appropriate places.
+This is an introductory tutorial for ModelingToolkit (MTK). We will demonstrate
+the basics of the package by demonstrating how to define and simulate simple
+Ordinary Differential Equation (ODE) systems.
+
+## Installing ModelingToolkit
+
+To install ModelingToolkit, use the Julia package manager. This can be done as follows:
+
+```julia
+using Pkg
+Pkg.add("ModelingToolkit")
+```
 
 ## Copy-Pastable Simplified Example
 
-A much deeper tutorial with forcing functions and sparse Jacobians is all below.
-But if you want to just see some code and run, here's an example:
+A much deeper tutorial with forcing functions and sparse Jacobians is below.
+But if you want to just see some code and run it, here's an example:
 
-```julia
+```@example first-mtkmodel
 using ModelingToolkit
+using ModelingToolkit: t_nounits as t, D_nounits as D
 
-@variables t x(t) RHS(t)  # independent and dependent variables
-@parameters τ       # parameters
-D = Differential(t) # define an operator for the differentiation w.r.t. time
+@parameters τ = 3.0 # parameters
+@variables x(t) = 0.0 # dependent variables
+eqs = [D(x) ~ (1 - x) / τ]
 
-# your first ODE, consisting of a single equation, indicated by ~
-@named fol_separate = ODESystem([ RHS  ~ (1 - x)/τ,
-                                  D(x) ~ RHS ])
+@named fol_model = System(eqs, t)
 
-using DifferentialEquations: solve
-using Plots: plot
-
-prob = ODEProblem(structural_simplify(fol_separate), [x => 0.0], (0.0,10.0), [τ => 3.0])
+using OrdinaryDiffEq
+fol = mtkcompile(fol_model)
+prob = ODEProblem(fol, [], (0.0, 10.0))
 sol = solve(prob)
-plot(sol, vars=[x,RHS])
-```
 
-![Simulation result of first-order lag element, with right-hand side](https://user-images.githubusercontent.com/13935112/111958403-7e8d3e00-8aed-11eb-9d18-08b5180a59f9.png)
+using Plots
+plot(sol)
+```
 
 Now let's start digging into MTK!
 
 ## Your very first ODE
 
 Let us start with a minimal example. The system to be modelled is a
-
 first-order lag element:
 
 ```math
 \dot{x} = \frac{f(t) - x(t)}{\tau}
 ```
 
-Here, ``t`` is the independent variable (time), ``x(t)`` is the (scalar) state
-variable, ``f(t)`` is an external forcing function, and ``\tau`` is a constant
-parameter. In MTK, this system can be modelled as follows. For simplicity, we
-first set the forcing function to a constant value.
+Here, ``t`` is the independent variable (time), ``x(t)`` is the (scalar) unknown
+variable, ``f(t)`` is an external forcing function, and ``\tau`` is a
+parameter.
+In MTK, this system can be modelled as follows. For simplicity, we
+first set the forcing function to a time-independent value ``1``.
 
-```julia
+```@example ode2
 using ModelingToolkit
+using ModelingToolkit: t_nounits as t, D_nounits as D
 
-@variables t x(t)  # independent and dependent variables
-@parameters τ       # parameters
-D = Differential(t) # define an operator for the differentiation w.r.t. time
+@parameters τ = 3.0 # parameters and their values
+@variables x(t) = 0.0 # dependent variables and their initial conditions
+eqs = [D(x) ~ (1 - x) / τ]
 
-# your first ODE, consisting of a single equation, indicated by ~
-@named fol_model = ODESystem(D(x) ~ (1 - x)/τ)
-      # Model fol_model with 1 equations
-      # States (1):
-      #   x(t)
-      # Parameters (1):
-      #   τ
+@named fol_model = System(eqs, t)
+fol = mtkcompile(fol_model)
 ```
 
 Note that equations in MTK use the tilde character (`~`) as equality sign.
-Also note that the `@named` macro simply ensures that the symbolic name
-matches the name in the REPL. If omitted, you can directly set the `name` keyword.
 
-After construction of the ODE, you can solve it using [DifferentialEquations.jl](https://diffeq.sciml.ai/):
+`mtkcompile` transforms the `System` into a simplified form ready for numerical solving.
 
-```julia
-using DifferentialEquations
+After construction of the ODE, you can solve it using [OrdinaryDiffEq.jl](https://docs.sciml.ai/DiffEqDocs/stable/):
+
+```@example ode2
+using OrdinaryDiffEq
 using Plots
 
-prob = ODEProblem(fol_model, [x => 0.0], (0.0,10.0), [τ => 3.0])
+prob = ODEProblem(fol, [], (0.0, 10.0))
 plot(solve(prob))
 ```
 
-![Simulation result of first-order lag element](https://user-images.githubusercontent.com/13935112/111958369-703f2200-8aed-11eb-8bb4-0abe9652e850.png)
+The parameter values are determined using the right hand side of the expressions in `@parameters`,
+and similarly initial conditions are determined using the right hand side of the expressions in `@variables`.
 
-The initial state and the parameter values are specified using a mapping
-from the actual symbolic elements to their values, represented as an array
-of `Pair`s, which are constructed using the `=>` operator.
+## Using different values for parameters and initial conditions
+
+If you want to simulate the same model,
+but with different values for the parameters and initial conditions than the default values,
+you can overwrite them at the `ODEProblem` level:
+
+```@example ode2
+prob = ODEProblem(fol, [fol.x => 0.5, fol.τ => 1 / 3], (0.0, 10.0))
+plot(solve(prob))
+```
+
+Here, the second argument of `ODEProblem` is an array of `Pairs`.
+The left hand side of each Pair is the parameter or variable you want to overwrite,
+and the right hand side is the value to overwrite it with.
+Note that variables and parameters must be referred to with their namespaced form (e.g., `fol.τ`).
 
 ## Algebraic relations and structural simplification
 
 You could separate the calculation of the right-hand side, by introducing an
 intermediate variable `RHS`:
 
-```julia
-@variables RHS(t)
-@named fol_separate = ODESystem([ RHS  ~ (1 - x)/τ,
-                                  D(x) ~ RHS ])
-      # Model fol_separate with 2 equations
-      # States (2):
-      #   x(t)
-      #   RHS(t)
-      # Parameters (1):
-      #   τ
+```@example ode2
+using ModelingToolkit
+using ModelingToolkit: t_nounits as t, D_nounits as D
+
+@parameters τ = 3.0 # parameters and their values
+@variables x(t) = 0.0 RHS(t) # dependent variables and their initial conditions
+eqs = [
+    RHS ~ (1 - x) / τ
+    D(x) ~ RHS
+]
+
+@named fol_model = System(eqs, t)
+fol = mtkcompile(fol_model)
 ```
 
-To directly solve this system, you would have to create a Differential-Algebraic
-Equation (DAE) problem, since besides the differential equation, there is an
-additional algebraic equation now. However, this DAE system can obviously be
-transformed into the single ODE we used in the first example above. MTK achieves
-this by means of structural simplification:
+If you copy this block of code to your REPL, you will not see the above LaTeX equations.
+Instead, you can look at the equations by using the `equations` function:
 
-```julia
-fol_simplified = structural_simplify(fol_separate)
-
-equations(fol_simplified)
-      # 1-element Array{Equation,1}:
-      #  Differential(t)(x(t)) ~ (τ^-1)*(1 - x(t))
-
-equations(fol_simplified) == equations(fol_model)
-      # true
+```@example ode2
+equations(fol)
 ```
 
-You can extract the equations from a system using `equations` (and, in the same
-way, `states` and `parameters`). The simplified equation is exactly the same
-as the original one, so the simulation performance will also be the same.
-However, there is one difference. MTK does keep track of the eliminated
-algebraic variables as "observables" (see
-[Observables and Variable Elimination](@ref)).
-That means, MTK still knows how to calculate them out of the information available
+Notice that there is only one equation in this system, `Differential(t)(x(t)) ~ RHS(t)`.
+The other equation was removed from the system and was transformed into an `observed`
+variable. Observed equations are variables that can be computed on-demand but are not
+necessary for the solution of the system, and thus MTK tracks them separately.
+For this reason, we also did not need to specify an initial condition for `RHS`.
+You can check the observed equations via the `observed` function:
+
+```@example ode2
+observed(fol)
+```
+
+For more information on this process, see [`observables`](@ref observables).
+
+MTK still knows how to calculate them out of the information available
 in a simulation result. The intermediate variable `RHS` therefore can be plotted
-along with the state variable. Note that this has to be requested explicitly,
-though:
+along with the unknown variable. Note that this has to be requested explicitly:
 
-```julia
-prob = ODEProblem(fol_simplified, [x => 0.0], (0.0,10.0), [τ => 3.0])
+```@example ode2
+prob = ODEProblem(fol, [], (0.0, 10.0))
 sol = solve(prob)
-plot(sol, vars=[x, RHS])
+plot(sol, idxs = [fol.x, fol.RHS])
 ```
 
-![Simulation result of first-order lag element, with right-hand side](https://user-images.githubusercontent.com/13935112/111958403-7e8d3e00-8aed-11eb-9d18-08b5180a59f9.png)
+## Named Indexing of Solutions
 
-Note that similarly the indexing of the solution works via the names, and so
-`sol[x]` gives the timeseries for `x`, `sol[x,2:10]` gives the 2nd through 10th
-values of `x` matching `sol.t`, etc. Note that this works even for variables
-which have been eliminated, and thus `sol[RHS]` retrieves the values of `RHS`.
+Note that the indexing of the solution also works via the symbol, and so to get
+the time series for `x`, you would do:
+
+```@example ode2
+sol[fol.x]
+```
+
+or to get the second value in the time series for `x`:
+
+```@example ode2
+sol[fol.x, 2]
+```
+
+Similarly, the time series for `RHS` can be retrieved using the same symbolic indexing:
+
+```@example ode2
+sol[fol.RHS]
+```
 
 ## Specifying a time-variable forcing function
 
 What if the forcing function (the "external input") ``f(t)`` is not constant?
 Obviously, one could use an explicit, symbolic function of time:
 
-```julia
-@variables f(t)
-@named fol_variable_f = ODESystem([f ~ sin(t), D(x) ~ (f - x)/τ])
+```@example ode2
+@parameters τ = 3.0 # parameters and their values
+@variables x(t) = 0.0 f(t) # dependent variables and their initial conditions
+eqs = [
+    f ~ sin(t)
+    D(x) ~ (f - x) / τ
+]
+
+@named fol_model = System(eqs, t)
+fol_variable_f = mtkcompile(fol_model)
 ```
 
-But often there is time-series data, such as measurement data from an experiment,
-we want to embed as data in the simulation of a PDE, or as a forcing function on
-the right-hand side of an ODE -- is it is the case here. For this, MTK allows to
-"register" arbitrary Julia functions, which are excluded from symbolic
-transformations but are just used as-is. So, you could, for example, interpolate
-a given time series using
-[DataInterpolations.jl](https://github.com/PumasAI/DataInterpolations.jl). Here,
-we illustrate this option by a simple lookup ("zero-order hold") of a vector
+However, this function might not be available in an explicit form.
+Instead, the function might be provided as time-series data.
+MTK handles this situation by allowing us to "register" arbitrary Julia functions,
+which are excluded from symbolic transformations and thus used as-is.
+For example, you could interpolate given the time-series using
+[DataInterpolations.jl](https://docs.sciml.ai/DataInterpolations/stable/). Here,
+we illustrate this option with a simple lookup ("zero-order hold") of a vector
 of random values:
 
-```julia
+```@example ode2
 value_vector = randn(10)
-f_fun(t) = t >= 10 ? value_vector[end] : value_vector[Int(floor(t))+1]
-@register f_fun(t)
+f_fun(t) = t >= 10 ? value_vector[end] : value_vector[Int(floor(t)) + 1]
+@register_symbolic f_fun(t)
 
-@named fol_external_f = ODESystem([f ~ f_fun(t), D(x) ~ (f - x)/τ])
-prob = ODEProblem(structural_simplify(fol_external_f), [x => 0.0], (0.0,10.0), [τ => 0.75])
+@parameters τ = 0.75 # parameters and their values
+@variables x(t) = 0.0 f(t) # dependent variables and their initial conditions
+eqs = [
+    f ~ f_fun(t)
+    D(x) ~ (f - x) / τ
+]
 
-sol = solve(prob)
-plot(sol, vars=[x,f])
+@named fol_model = System(eqs, t)
+fol_external_f = mtkcompile(fol_model)
 ```
 
-![Simulation result of first-order lag element, step-wise forcing function](https://user-images.githubusercontent.com/13935112/111958424-83ea8880-8aed-11eb-8f42-489f4b44c3bc.png)
+```@example ode2
+prob = ODEProblem(fol_external_f, [], (0.0, 10.0))
+sol = solve(prob)
+plot(sol, idxs = [fol_external_f.x, fol_external_f.f])
+```
 
 ## Building component-based, hierarchical models
 
 Working with simple one-equation systems is already fun, but composing more
-complex systems from simple ones is even more fun. Best practice for such a
-"modeling framework" could be to use factory functions for model components:
+complex systems from simple ones is even more fun. The best practice for such a
+"modeling framework" is to define reusable component systems and compose them:
 
-```julia
-function fol_factory(separate=false;name)
-    @parameters τ
-    @variables t x(t) f(t) RHS(t)
-
-    eqs = separate ? [RHS ~ (f - x)/τ,
-                      D(x) ~ RHS] :
-                      D(x) ~(f - x)/τ
-
-    ODESystem(eqs;name)
+```@example ode2
+# Define a reusable component function that creates a first-order lag system
+function FOLComponent(; name, τ = 1.0, x0 = 0.0)
+    @parameters τ = τ
+    @variables x(t) = x0 f(t) RHS(t)
+    eqs = [
+        RHS ~ f
+        D(x) ~ (RHS - x) / τ
+    ]
+    return System(eqs, t, [x, f, RHS], [τ]; name)
 end
+
+# Create two instances of the component with different parameters
+@named fol_1 = FOLComponent(τ = 2.0, x0 = -0.5)
+@named fol_2 = FOLComponent(τ = 4.0, x0 = 1.0)
+
+# Connect them: fol_1 has constant input, fol_2 uses fol_1's output
+connection_eqs = [
+    fol_1.f ~ 1.5
+    fol_2.f ~ fol_1.x
+]
+
+@named connected_model = System(connection_eqs, t, [], []; systems = [fol_1, fol_2])
+connected = mtkcompile(connected_model)
 ```
 
-Such a factory can then used to instantiate the same component multiple times,
-but allows for customization:
+Here the total model consists of two of the same submodels (components),
+but with a different input function, parameter values and initial conditions.
+The first model has a constant input, and the second model uses the state `x` of the first system as an input.
+To avoid having to type the same differential equation multiple times,
+we define the submodel in a function that returns a `System`.
+We then reuse this function twice to create the component systems.
+The inputs of two submodels then still have to be specified in connection equations.
 
-```julia
-@named fol_1 = fol_factory()
-@named fol_2 = fol_factory(true) # has observable RHS
-```
-
-Now, these two components can be used as subsystems of a parent system, i.e.
-one level higher in the model hierarchy. The connections between the components
-again are just algebraic relations:
-
-```julia
-connections = [ fol_1.f ~ 1.5,
-                fol_2.f ~ fol_1.x ]
-
-connected = compose(ODESystem(connections,name=:connected), fol_1, fol_2)
-      # Model connected with 5 equations
-      # States (5):
-      #   fol_1₊f(t)
-      #   fol_2₊f(t)
-      #   fol_1₊x(t)
-      #   fol_2₊x(t)
-      # ⋮
-      # Parameters (2):
-      #   fol_1₊τ
-      #   fol_2₊τ
-```
-
-All equations, variables and parameters are collected, but the structure of the
-hierarchical model is still preserved. That is, you can still get information about
+All equations, variables, and parameters are collected, but the structure of the
+hierarchical model is still preserved. This means you can still get information about
 `fol_1` by addressing it by `connected.fol_1`, or its parameter by
-`connected.fol_1.τ`. Before simulation, we again eliminate the algebraic
-variables and connection equations from the system using structural
-simplification:
+`connected.fol_1.τ`.
 
-```julia
-connected_simp = structural_simplify(connected)
-      # Model connected with 2 equations
-      # States (2):
-      #   fol_1₊x(t)
-      #   fol_2₊x(t)
-      # Parameters (2):
-      #   fol_1₊τ
-      #   fol_2₊τ
-      # Incidence matrix:
-      #   [1, 1]  =  ×
-      #   [2, 1]  =  ×
-      #   [2, 2]  =  ×
-      #   [1, 3]  =  ×
-      #   [2, 4]  =  ×
-
-equations(connected_simp)
-      # 2-element Array{Equation,1}:
-      #  Differential(t)(fol_1₊x(t)) ~ (fol_1₊τ^-1)*(1.5 - fol_1₊x(t))
-      #  Differential(t)(fol_2₊x(t)) ~ (fol_2₊τ^-1)*(fol_1₊x(t) - fol_2₊x(t))
-```
-
-As expected, only the two state-derivative equations remain,
+As expected, only the two equations with the derivatives of unknowns remain,
 as if you had manually eliminated as many variables as possible from the equations.
-As mentioned above, the hierarchical structure is preserved though. So the
-initial state and the parameter values can be specified accordingly when
+Some observed variables are not expanded unless `full_equations` is used.
+As mentioned above, the hierarchical structure is preserved. So, the
+initial unknown and the parameter values can be specified accordingly when
 building the `ODEProblem`:
 
-```julia
-u0 = [ fol_1.x => -0.5,
-       fol_2.x => 1.0 ]
-
-p = [ fol_1.τ => 2.0,
-      fol_2.τ => 4.0 ]
-
-prob = ODEProblem(connected_simp, u0, (0.0,10.0), p)
+```@example ode2
+prob = ODEProblem(connected, [], (0.0, 10.0))
 plot(solve(prob))
 ```
 
-![Simulation of connected system (two first-order lag elements in series)](https://user-images.githubusercontent.com/13935112/111958439-877e0f80-8aed-11eb-9074-9d35458459a4.png)
-
 More on this topic may be found in [Composing Models and Building Reusable Components](@ref acausal).
-
-## Defaults
-
-Often it is a good idea to specify reasonable values for the initial state and the
-parameters of a model component. Then, these do not have to be explicitly specified when constructing the `ODEProblem`.
-
-```julia
-function unitstep_fol_factory(;name)
-    @parameters τ
-    @variables t x(t)
-    ODESystem(D(x) ~ (1 - x)/τ; name, defaults=Dict(x=>0.0, τ=>1.0))
-end
-
-ODEProblem(unitstep_fol_factory(name=:fol),[],(0.0,5.0),[]) |> solve
-```
-
-Note that the defaults can be functions of the other variables, which is then
-resolved at the time of the problem construction. Of course, the factory
-function could accept additional arguments to optionally specify the initial
-state or parameter values, etc.
 
 ## Symbolic and sparse derivatives
 
@@ -304,56 +287,61 @@ over time using an ODE solver.
 
 By default, analytical derivatives and sparse matrices, e.g. for the Jacobian, the
 matrix of first partial derivatives, are not used. Let's benchmark this (`prob`
-still is the problem using the `connected_simp` system above):
+still is the problem using the `connected` system above):
 
-```julia
+```@example ode2
 using BenchmarkTools
-
-@btime solve($prob, Rodas4());
-      # 251.300 μs (873 allocations: 31.18 KiB)
+using OrdinaryDiffEqRosenbrock: Rodas4
+@btime solve(prob, Rodas4());
+nothing # hide
 ```
 
 Now have MTK provide sparse, analytical derivatives to the solver. This has to
 be specified during the construction of the `ODEProblem`:
 
-```julia
-prob_an = ODEProblem(connected_simp, u0, (0.0,10.0), p; jac=true, sparse=true)
-
-@btime solve($prob_an, Rodas4());
-      # 142.899 μs (1297 allocations: 83.96 KiB)
+```@example ode2
+prob_an = ODEProblem(connected, [], (0.0, 10.0); jac = true)
+@btime solve(prob_an, Rodas4());
+nothing # hide
 ```
 
-The speedup is significant. For this small dense model (3 of 4 entries are
-populated), using sparse matrices is counterproductive in terms of required
+```@example ode2
+prob_sparse = ODEProblem(connected, [], (0.0, 10.0); jac = true, sparse = true)
+@btime solve(prob_sparse, Rodas4());
+nothing # hide
+```
+
+The speedup using the analytical Jacobian is significant.
+For this small dense model (3 of 4 entries populated),
+using sparse matrices is counterproductive in terms of required
 memory allocations. For large, hierarchically built models, which tend to be
-sparse, speedup and the reduction of memory allocation can be expected to be
-substantial. In addition, these problem builders allow for automatic parallelism
-using the structural information. For more information, see the
-[ODESystem](@ref ODESystem) page.
+sparse, speedup and the reduction of memory allocation can also be expected to be
+substantial. In addition, these problem builders allow for automatic parallelism by
+exploiting the structural information. For more information, see the
+[System](@ref System) page.
 
 ## Notes and pointers how to go on
 
 Here are some notes that may be helpful during your initial steps with MTK:
 
-* Sometimes, the symbolic engine within MTK is not able to correctly identify the
-  independent variable (e.g. time) out of all variables. In such a case, you
-  usually get an error that some variable(s) is "missing from variable map". In
-  most cases, it is then sufficient to specify the independent variable as second
-  argument to `ODESystem`, e.g. `ODESystem(eqs, t)`.
-* A completely macro-free usage of MTK is possible and is discussed in a
-  separate tutorial. This is for package developers, since the macros are only
-  essential for automatic symbolic naming for modelers.
-* Vector-valued parameters and variables are possible. A cleaner, more
-  consistent treatment of these is work in progress, though. Once finished,
-  this introductory tutorial will also cover this feature.
+  - For high-level component-based modeling with convenient macros like `@mtkmodel`, see the
+    [ModelingToolkit Language Tutorial](@ref mtk_language) which covers `@mtkmodel` and `@connector`.
+  - The approach shown in this tutorial using direct `System` construction is useful when you
+    need to programmatically generate systems. For more details, check out
+    the [Programmatically Generating and Scripting Systems Tutorial](@ref programmatically).
+  - Vector-valued parameters and variables are possible. A cleaner, more
+    consistent treatment of these is still a work in progress, however. Once finished,
+    this introductory tutorial will also cover this feature.
 
 Where to go next?
 
-* Not sure how MTK relates to similar tools and packages? Read
-  [Comparison of ModelingToolkit vs Equation-Based Modeling Languages](@ref).
-* Depending on what you want to do with MTK, have a look at some of the other
-  **Symbolic Modeling Tutorials**.
-* If you want to automatically convert an existing function to a symbolic
-  representation, you might go through the **ModelingToolkitize Tutorials**.
-* To learn more about the inner workings of MTK, consider the sections under
-  **Basics** and **System Types**.
+  - Not sure how MTK relates to similar tools and packages? Read
+    [Comparison of ModelingToolkit vs Equation-Based and Block Modeling Languages](@ref).
+  - For a more detailed explanation of `@mtkmodel` checkout
+    [Defining components with `@mtkmodel` and connectors with `@connectors`](@ref mtk_language)
+  - Depending on what you want to do with MTK, have a look at some of the other
+    **Symbolic Modeling Tutorials**.
+  - If you want to automatically convert an existing function to a symbolic
+    representation, you might go through the **ModelingToolkitize Tutorials**.
+  - To learn more about the inner workings of MTK, consider the sections under
+    **Basics** and **System Types**.

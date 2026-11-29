@@ -1,187 +1,209 @@
-function tearing_sub(expr, dict, s)
-    expr = ModelingToolkit.fixpoint_sub(expr, dict)
-    s ? simplify(expr) : expr
+"""
+    $TYPEDEF
+
+Tearing algorithm for stationary (no independent variable) systems. Behaves like the
+underlying `tearing_alg` (default `StateSelection.DummyDerivativeTearing()`), except that every strongly connected component with more than
+`max_linear_scc_tearing` equations, all of which are linear in the component's own unknowns, is
+left untorn. Tearing such a block (for example the interior of a discretized Laplace
+equation) selects a few iteration variables and expresses the rest by a recursion whose
+conditioning degrades exponentially with the block size, whereas the untorn block is a linear
+system the nonlinear solver handles directly.
+
+The underlying algorithm `tearing_alg` is called as `tearing_alg(structure, dummy_derivatives; mm)`
+and may be any `StateSelection.TearingAlgorithm`.
+"""
+struct LinearBlockTearing{S <: TearingState, T <: StateSelection.TearingAlgorithm} <:
+    StateSelection.TearingAlgorithm
+    state::S
+    max_linear_scc_tearing::Int
+    tearing_alg::T
 end
 
-function tearing_reassemble(sys; simplify=false)
-    s = structure(sys)
-    @unpack fullvars, partitions, var_eq_matching, graph, scc = s
-    eqs = equations(sys)
-
-    ### extract partition information
-    rhss = []
-    solvars = []
-    ns, nd = nsrcs(graph), ndsts(graph)
-    active_eqs  = trues(ns)
-    active_vars = trues(nd)
-    rvar2reqs = Vector{Vector{Int}}(undef, nd)
-    for (ith_scc, partition) in enumerate(partitions)
-        @unpack e_solved, v_solved, e_residual, v_residual = partition
-        for ii in eachindex(e_solved)
-            ieq = e_solved[ii]; ns -= 1
-            iv = v_solved[ii]; nd -= 1
-            rvar2reqs[iv] = e_solved
-
-            active_eqs[ieq] = false
-            active_vars[iv] = false
-
-            eq = eqs[ieq]
-            var = fullvars[iv]
-            rhs = value(solve_for(eq, var; simplify=simplify, check=false))
-            # if we don't simplify the rhs and the `eq` is not solved properly
-            (!simplify && occursin(rhs, var)) && (rhs = SymbolicUtils.polynormalize(rhs))
-            # Since we know `eq` is linear wrt `var`, so the round off must be a
-            # linear term. We can correct the round off error by a linear
-            # correction.
-            rhs -= expand_derivatives(Differential(var)(rhs))*var
-            @assert !(var in vars(rhs)) """
-            When solving
-            $eq
-            $var remainded in
-            $rhs.
-            """
-            push!(rhss, rhs)
-            push!(solvars, var)
-        end
-        # DEBUG:
-        #@show ith_scc solvars .~ rhss
-        #Main._nlsys[] = eqs[e_solved], fullvars[v_solved]
-        #ModelingToolkit.topsort_equations(solvars .~ rhss, fullvars)
-        #empty!(solvars); empty!(rhss)
-    end
-
-    ### update SCC
-    eq_reidx = Vector{Int}(undef, nsrcs(graph))
-    idx = 0
-    for (i, active) in enumerate(active_eqs)
-        eq_reidx[i] = active ? (idx += 1) : -1
-    end
-
-    rmidxs = Int[]
-    newscc = Vector{Int}[]; sizehint!(newscc, length(scc))
-    for component′ in newscc
-        component = copy(component′)
-        for (idx, eq) in enumerate(component)
-            if active_eqs[eq]
-                component[idx] = eq_reidx[eq]
-            else
-                push!(rmidxs, idx)
-            end
-        end
-        push!(newscc, component)
-        deleteat!(component, rmidxs)
-        empty!(rmidxs)
-    end
-
-    ### update graph
-    var_reidx = Vector{Int}(undef, ndsts(graph))
-    idx = 0
-    for (i, active) in enumerate(active_vars)
-        var_reidx[i] = active ? (idx += 1) : -1
-    end
-
-    newgraph = BipartiteGraph(ns, nd, Val(false))
-
-
-    ### update equations
-    odestats = []
-    for idx in eachindex(fullvars); isdervar(s, idx) && continue
-        push!(odestats, fullvars[idx])
-    end
-    newstates = setdiff(odestats, solvars)
-    varidxmap = Dict(newstates .=> 1:length(newstates))
-    neweqs = Vector{Equation}(undef, ns)
-    newalgeqs = falses(ns)
-
-    dict = Dict(value.(solvars) .=> value.(rhss))
-
-    visited = falses(ndsts(graph))
-    for ieq in Iterators.flatten(scc); active_eqs[ieq] || continue
-        eq = eqs[ieq]
-        ridx = eq_reidx[ieq]
-
-        fill!(visited, false)
-        compact_graph!(newgraph, graph, visited, ieq, ridx, rvar2reqs, var_reidx, active_vars)
-
-        if isdiffeq(eq)
-            neweqs[ridx] = eq.lhs ~ tearing_sub(eq.rhs, dict, simplify)
-        else
-            newalgeqs[ridx] = true
-            if !(eq.lhs isa Number && eq.lhs == 0)
-                eq = 0 ~ eq.rhs - eq.lhs
-            end
-            rhs = tearing_sub(eq.rhs, dict, simplify)
-            if rhs isa Symbolic
-                neweqs[ridx] = 0 ~ rhs
-            else # a number
-                if abs(rhs) > 100eps(float(rhs))
-                    @warn "The equation $eq is not consistent. It simplifed to 0 == $rhs."
-                end
-                neweqs[ridx] = 0 ~ fullvars[invview(var_eq_matching)[ieq]]
-            end
-        end
-    end
-
-    ### update partitions
-    newpartitions = similar(partitions, 0)
-    emptyintvec = Int[]
-    for (ii, partition) in enumerate(partitions)
-        @unpack e_residual, v_residual = partition
-        isempty(v_residual) && continue
-        new_e_residual = similar(e_residual)
-        new_v_residual = similar(v_residual)
-        for ii in eachindex(e_residual)
-            new_e_residual[ii] = eq_reidx[ e_residual[ii]]
-            new_v_residual[ii] = var_reidx[v_residual[ii]]
-        end
-        # `emptyintvec` is aliased to save memory
-        # We need them for type stability
-        newpart = SystemPartition(emptyintvec, emptyintvec, new_e_residual, new_v_residual)
-        push!(newpartitions, newpart)
-    end
-
-    obseqs = solvars .~ rhss
-
-    @set! s.graph = newgraph
-    @set! s.scc = newscc
-    @set! s.fullvars = fullvars[active_vars]
-    @set! s.vartype = s.vartype[active_vars]
-    @set! s.partitions = newpartitions
-    @set! s.algeqs = newalgeqs
-
-    @set! sys.structure = s
-    @set! sys.eqs = neweqs
-    @set! sys.states = newstates
-    @set! sys.observed = [observed(sys); obseqs]
-    return sys
+function LinearBlockTearing(state::TearingState, max_linear_scc_tearing::Int)
+    return LinearBlockTearing(
+        state, max_linear_scc_tearing, StateSelection.DummyDerivativeTearing()
+    )
 end
 
-# removes the solved equations and variables
-function compact_graph!(newgraph, graph, visited, eq, req, rvar2reqs, var_reidx, active_vars)
-    for ivar in 𝑠neighbors(graph, eq)
-        # Note that we need to check `ii` against the rhs states to make
-        # sure we don't run in circles.
-        visited[ivar] && continue
-        visited[ivar] = true
-
-        if active_vars[ivar]
-            add_edge!(newgraph, req, var_reidx[ivar])
-        else
-            # If a state is reduced, then we go to the rhs and collect
-            # its states.
-            for ieq in rvar2reqs[ivar]
-                compact_graph!(newgraph, graph, visited, ieq, req, rvar2reqs, var_reidx, active_vars)
-            end
-        end
+function (alg::LinearBlockTearing)(structure, dummy_derivatives = ())
+    (; state, max_linear_scc_tearing, tearing_alg) = alg
+    mm = state.mm
+    big_linear_vars, big_linear_eqs = large_linear_sccs(state, structure, max_linear_scc_tearing)
+    if !isempty(big_linear_vars) && mm !== nothing
+        # Without its rows in `mm`, the tearing algorithm does not triangularize these blocks.
+        keep = findall(!in(big_linear_eqs), mm.nzrows)
+        mm = typeof(mm)(
+            mm.nparentrows, mm.ncols, mm.nzrows[keep], mm.row_cols[keep], mm.row_vals[keep]
+        )
     end
-    return nothing
+    tearing_result, extra = tearing_alg(structure, dummy_derivatives; mm)
+    # A block with no matched variable is solved all at once by the nonlinear solver.
+    for v in big_linear_vars
+        tearing_result.var_eq_matching[v] = unassigned
+    end
+    return tearing_result, extra
 end
 
 """
-    tearing(sys; simplify=false)
+    $(TYPEDSIGNATURES)
+
+Return the variables and equations of the strongly connected components of more than
+`max_size` equations that are all linear in the component's variables. The components are
+those the tearing algorithm sees, namely of a maximal matching of the structural graph.
+"""
+function large_linear_sccs(state::TearingState, structure, max_size::Int)
+    (; graph) = structure
+    big_linear_vars = BitSet()
+    big_linear_eqs = BitSet()
+    matching = complete(maximal_matching(graph), ModelingToolkit.nsrcs(graph))
+    scc_vars = BitSet()
+    scc_symbols = Set{SymbolicT}()
+    for scc in StateSelection.find_var_sccs(graph, matching)
+        length(scc) > max_size || continue
+        empty!(scc_vars)
+        empty!(scc_symbols)
+        for v in scc
+            push!(scc_vars, v)
+            push!(scc_symbols, state.fullvars[v])
+        end
+        all(v -> matching[v] isa Int && is_linear_in(state, graph, matching[v], scc_vars, scc_symbols), scc) || continue
+        union!(big_linear_vars, scc)
+        union!(big_linear_eqs, matching[v] for v in scc)
+    end
+    return big_linear_vars, big_linear_eqs
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Check whether equation `ieq` is linear in the variables `scc_vars` it is incident on, with
+coefficients that do not depend on any of them. This follows `calculate_A_b`: incidence comes
+from `graph`, each variable is expanded with the cached `get_linear_expander_for!`, and
+`scc_symbols`, the symbolic form of `scc_vars`, is searched for in each coefficient.
+"""
+function is_linear_in(
+        state::TearingState, graph, ieq::Int, scc_vars::BitSet, scc_symbols::Set{SymbolicT}
+    )
+    eq = equations(state)[ieq]
+    expr = SU._iszero(eq.lhs) ? eq.rhs : eq.rhs - eq.lhs
+    query_predicate = in(scc_symbols)
+    for v in filter(in(scc_vars), 𝑠neighbors(graph, ieq))
+        coeff, expr, islinear = MTKBase.get_linear_expander_for!(state.sys, state.fullvars[v], true)(expr)
+        islinear || return false
+        SU.isconst(coeff) && continue
+        # A coefficient containing an unknown of the block makes the equation nonlinear.
+        SU.query(query_predicate, coeff) && return false
+    end
+    return true
+end
+
+function tearing(
+        state::TearingState;
+        tearing_alg::StateSelection.TearingAlgorithm = StateSelection.DummyDerivativeTearing(),
+        kwargs...
+    )
+    state.structure.solvable_graph === nothing && StateSelection.find_solvables!(state; kwargs...)
+    StateSelection.complete!(state.structure)
+    return tearing_alg(state.structure)
+end
+
+"""
+    tearing(sys)
 
 Tear the nonlinear equations in system. When `simplify=true`, we simplify the
-new residual residual equations after tearing. End users are encouraged to call [`structural_simplify`](@ref)
+new residual equations after tearing. End users are encouraged to call [`ModelingToolkitBase.mtkcompile`](@ref)
 instead, which calls this function internally.
 """
-tearing(sys; simplify=false) = tearing_reassemble(tear_graph(algebraic_equations_scc(sys)); simplify=simplify)
+function tearing(
+        sys::AbstractSystem, state = TearingState(sys);
+        reassemble_alg::ReassembleAlgorithm = DefaultReassembleAlgorithm(),
+        fully_determined = true,
+        # Not forwarded: StateSelection and MTKTearing do not accept `verbose`.
+        verbose::MTKVerbosity = MTKVerbosity(),
+        kwargs...
+    )
+    tearing_result, extras = tearing(state; kwargs...)
+    return invalidate_cache!(reassemble_alg(state, tearing_result, state.mm; fully_determined, kwargs...))
+end
+
+function safe_isinteger(@nospecialize(x::Number))
+    if x isa Int64
+        return typemin(Int) <= x <= typemax(Int)
+    elseif x isa Int32
+        return true
+    elseif x isa BigInt
+        return typemin(Int) <= x <= typemax(Int)
+    elseif x isa Float64
+        return isinteger(x) && typemin(Int) <= x <= typemax(Int)
+    elseif x isa Float32
+        return isinteger(x) && typemin(Int) <= x <= typemax(Int)
+    elseif x isa BigFloat
+        return isinteger(x) && typemin(Int) <= x <= typemax(Int)
+    elseif x isa Rational{Int64}
+        return isinteger(x) && typemin(Int) <= x <= typemax(Int)
+    elseif x isa Rational{Int32}
+        return isinteger(x) && typemin(Int) <= x <= typemax(Int)
+    elseif x isa Rational{BigInt}
+        return isinteger(x) && typemin(Int) <= x <= typemax(Int)
+    else
+        return isinteger(x)::Bool && (typemin(Int) <= x)::Bool && (x <= typemax(Int))::Bool
+    end
+end
+
+"""
+    dummy_derivative(sys)
+
+Perform index reduction and use the dummy derivative technique to ensure that
+the system is balanced.
+
+For systems without an independent variable, strongly connected components of more than
+`max_linear_scc_tearing` (default 16) equations that are all linear in their own unknowns
+are not torn, see `LinearBlockTearing`. Pass `max_linear_scc_tearing = typemax(Int)` to
+tear them as before. The algorithm used for the remaining equations is the keyword
+`tearing_alg` (default `StateSelection.DummyDerivativeTearing()`); it is only used for systems
+without an independent variable.
+"""
+function dummy_derivative(
+        sys, state = TearingState(sys);
+        reassemble_alg::ReassembleAlgorithm = DefaultReassembleAlgorithm(),
+        fully_determined = true, max_linear_scc_tearing::Int = 16,
+        tearing_alg::StateSelection.TearingAlgorithm = StateSelection.DummyDerivativeTearing(),
+        # Not forwarded: StateSelection and MTKTearing do not accept `verbose`.
+        verbose::MTKVerbosity = MTKVerbosity(),
+        kwargs...
+    )
+    jac = let state = state
+        (eqs, vars) -> begin
+            symeqs = equations(state)[eqs]
+            _J = Symbolics.jacobian((x -> x.rhs).(symeqs), state.fullvars[vars])
+            J = similar(_J, Int)
+            for i in eachindex(_J)
+                el = _J[i]
+                Moshi.Match.@match el begin
+                    BSImpl.Const(; val) && if val isa Number end => begin
+                        safe_isinteger(val)|| return nothing
+                        J[i] = convert(Int, val)::Int
+                    end
+                    _ => return nothing
+                end
+            end
+            return J
+        end
+    end
+    state_priority = Base.Fix1(getindex, state.structure.state_priorities)
+    tearing_result, extras = if get_iv(sys) === nothing
+        # `dummy_derivative_graph!(state, jac)` does not forward a tearing algorithm, so
+        # replicate its preamble.
+        state.structure.solvable_graph === nothing && find_solvables!(state; kwargs...)
+        StateSelection.complete!(state.structure)
+        var_eq_matching = complete(StateSelection.pantelides!(state; kwargs...))
+        StateSelection.dummy_derivative_graph!(
+            state.structure, var_eq_matching, jac, state_priority, Val(false);
+            tearing_alg = LinearBlockTearing(state, max_linear_scc_tearing, tearing_alg),
+            mm = StateSelection.get_mm(state)
+        )
+    else
+        StateSelection.dummy_derivative_graph!(state, jac; state_priority, kwargs...)
+    end
+    return reassemble_alg(state, tearing_result, state.mm; fully_determined, kwargs...)
+end
