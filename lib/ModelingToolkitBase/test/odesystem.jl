@@ -36,6 +36,33 @@ using DiffEqBase: isinplace
     end
 end
 
+@testset "Mixed-precision literal residuals" begin
+    @variables x(t)
+    decay = D(x) ~ -x
+    exact = Int64(2)^53
+    rounded = Float64(exact)
+    sys = System([decay, exact ~ rounded], t; name = :decay)
+    @test isequal(equations(mtkcompile(sys)), [decay])
+
+    for eq in ((exact + 1) ~ rounded, rounded ~ (exact + 1))
+        sys = System([decay, eq], t; name = :decay)
+        @test_throws "Inconsistent equation" mtkcompile(sys)
+    end
+end
+
+@testset "Removing a delayed identity from an ODE" begin
+    @variables x(..)
+    decay = D(x(t)) ~ -x(t)
+    identity_eq = x(t - 1) ~ x(t - 1)
+    sys = System([decay, identity_eq], t; name = :decay)
+    @test ModelingToolkitBase.is_dde(sys)
+    compiled = mtkcompile(sys)
+    @test isequal(equations(compiled), [decay])
+    @test !ModelingToolkitBase.is_dde(compiled)
+    prob = ODEProblem(compiled, [x(t) => 2.0], (0.0, 1.0))
+    @test prob.f(prob.u0, prob.p, 0.0) == [-2.0]
+end
+
 missing_guess_value = if @isdefined(ModelingToolkit)
     MissingGuessValue.Error()
 else
