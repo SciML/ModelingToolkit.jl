@@ -64,3 +64,40 @@ end
     @test variable_index(compiled, x) == 1
     @test variable_index(compiled, added₊x) === nothing
 end
+
+@testset "Retained subsystem vectors after $operation" for (operation, finish) in (
+        ("flattened completion", sys -> complete(sys; flatten = true)),
+        ("hierarchical completion", sys -> complete(sys; flatten = false)),
+        ("compilation", mtkcompile),
+    )
+    @variables x(t) added₊x(t) child₊x(t) child₊added₊x(t)
+    eq = D(x) ~ -2x
+    added = System([eq], t; name = :added)
+
+    children = System[]
+    model = finish(System([eq], t; name = :model, systems = children))
+    push!(children, added)
+    @test propertynames(model) == [:x, :t]
+    @test isequal(equations(model), [eq])
+    @test variable_index(model, x) == 1
+    @test variable_index(model, added₊x) === nothing
+
+    grandchildren = System[]
+    child = System([eq], t; name = :child, systems = grandchildren)
+    model = finish(System(Equation[], t; name = :model, systems = [child]))
+    push!(grandchildren, added)
+    @test propertynames(model) == [:child, :t]
+    @test propertynames(model.child) == [:x, :t]
+    @test isequal(equations(model), [D(child₊x) ~ -2child₊x])
+    @test variable_index(model, child₊x) == 1
+    @test variable_index(model, child₊added₊x) === nothing
+
+    root_children = System[]
+    root = System([eq], t; name = :root, systems = root_children)
+    model = finish(System([eq], t; name = :model, parent = root))
+    push!(root_children, added)
+    @test propertynames(model) == [:x, :t]
+    @test isequal(equations(model), [eq])
+    @test variable_index(model, x) == 1
+    @test variable_index(model, added₊x) === nothing
+end
