@@ -16,6 +16,26 @@ using Symbolics
 using Symbolics: unwrap
 using DiffEqBase: isinplace
 
+@testset "Constant algebraic residuals" begin
+    @variables x(t)
+    @parameters p
+    decay = D(x) ~ -x
+
+    sys = mtkcompile(System([decay], t; name = :decay))
+    prob = ODEProblem(sys, [x => 2.0], (0.0, 1.0))
+    @test prob.f(prob.u0, prob.p, 0.0) == [-2.0]
+
+    for identity_eq in (0 ~ 0, x ~ x, p ~ p)
+        sys = System([decay, identity_eq], t; name = :decay)
+        @test isequal(equations(mtkcompile(sys)), [decay])
+    end
+
+    for inconsistent_eq in (0 ~ 1, x ~ x + 1)
+        sys = System([decay, inconsistent_eq], t; name = :decay)
+        @test_throws "Inconsistent equation" mtkcompile(sys)
+    end
+end
+
 missing_guess_value = if @isdefined(ModelingToolkit)
     MissingGuessValue.Error()
 else
