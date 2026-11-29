@@ -57,3 +57,17 @@ using Test
         @test conflict.retcode == SciMLBase.ReturnCode.InitialFailure
     end
 end
+
+@testset "Canonical state takes precedence over an observation alias" begin
+    @variables x(t) y(t)
+    child = System([D(y) ~ -y], t; name = :shared, initial_conditions = [y => 1.0])
+    parent = System([D(x) ~ -x, y ~ x], t; name = :shared, systems = [child])
+    @test isequal(parent.y, child.y)
+    span = (0.0, 1.0)
+    sys = mtkcompile(parent)
+    prob = ODEProblem(sys, [x => 1.0, child.y => 3.0], span)
+    @test prob.u0 == [1.0, 3.0]
+    sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol(0.5; idxs = child.y) ≈ 3 * exp(-0.5)
+end
