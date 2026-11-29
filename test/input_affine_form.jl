@@ -4,6 +4,9 @@ using Symbolics
 using Symbolics.DomainSets: ClosedInterval
 using StaticArrays
 
+array_total(a::AbstractVector) = sum(a)
+@register_symbolic array_total(a::AbstractVector)
+
 rhs(eq) = simplify(eq.rhs)
 
 @testset "input_affine_form" begin
@@ -174,11 +177,17 @@ rhs(eq) = simplify(eq.rhs)
     end
 
     @testset "Indexed inputs" begin
-        @variables x U[1:2] i::Int
+        @variables x U[1:3] i::Int
         inputs = [U[1]]
         @test_throws "The system is not affine in the inputs" input_affine_form(
             [D(x) ~ ifelse(Num(U[i]) > 0, U[1], 0)], inputs
         )
+
+        for array in (U, U[1:2])
+            @test_throws "The system is not affine in the inputs" input_affine_form(
+                [D(x) ~ ifelse(array_total(array) > 0, U[1], 0)], inputs
+            )
+        end
 
         f, g = input_affine_form([D(x) ~ U[2] + U[1]], inputs)
         @test isequal(f, [U[2]])
@@ -186,7 +195,10 @@ rhs(eq) = simplify(eq.rhs)
     end
 
     @testset "Integral bounds" begin
-        @variables x u s
+        @variables x y u s
+        @test_throws "Expected an explicit differential equation" input_affine_form(
+            [D(x) ~ Integral(s in ClosedInterval(0, D(y)))(s)], Num[]
+        )
         @test_throws "The system is not affine in the inputs" input_affine_form(
             [D(x) ~ Integral(s in ClosedInterval(0, u^2))(s)], [u]
         )

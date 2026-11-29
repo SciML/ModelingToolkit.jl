@@ -46,15 +46,17 @@ f, g = input_affine_form(eqs, inputs)
 The equations must be jointly affine in `inputs`. The check is conservative.
 Symbolics must be able to extract a drift and gain free of the selected inputs.
 An expression can be rejected even if it is mathematically affine.
-An unresolved index can alias a selected element of the same array. The check
-examines integral bounds and rejects operators whose stored data are opaque to it.
+A whole array, slice, or unresolved index can alias a selected element of the same array.
+Only terms the check can prove derivative-free on the right-hand side and input-free
+in the drift and gain are accepted, including dependencies in operator data.
 The decomposition is valid on the original expression's domain, since simplification
 may cancel removable singularities.
 """
 function input_affine_form(eqs, inputs)
     eqs = scalarize_array_equations(collect(Equation, eqs))
     for eq in eqs
-        isdifferential(eq.lhs) && isvariable(only(arguments(eq.lhs))) && !hasderiv(eq.rhs) ||
+        isdifferential(eq.lhs) && isvariable(only(arguments(eq.lhs))) &&
+            affine_term_is_clear(eq.rhs, ()) === true ||
             error("Expected an explicit differential equation `D(state) ~ rhs`, got $eq.")
     end
     all(isvariable, inputs) || throw(ArgumentError("Expected symbolic input variables."))
@@ -64,37 +66,72 @@ function input_affine_form(eqs, inputs)
     g, f, flag = Symbolics.linear_expansion(rhs, inputs)
     flag || ((g, f, flag) = Symbolics.linear_expansion(simplify.(rhs; expand = true), inputs))
     flag || error("The system is not affine in the inputs.")
-    for entry in Iterators.flatten((f, g)), input in inputs
-        affine_input_occurs(entry, unwrap(input)) && error("The system is not affine in the inputs.")
-    end
+    selected = unwrap.(inputs)
+    all(entry -> affine_term_is_clear(entry, selected) === true, Iterators.flatten((f, g))) ||
+        error("The system is not affine in the inputs.")
     return Num.(f), Num.(g)
 end
 
-function affine_input_occurs(expr, input::SymbolicT)
-    return SU.query(unwrap(expr)) do node
-        isequal(node, input) && return true
-        node isa SymbolicT && iscall(node) || return false
+# Return true for a proven absence, false for a derivative or input, and missing
+# when the expression has no supported traversal. Both callers require true.
+function affine_term_is_clear(expr, inputs, indices = ())
+    node = unwrap_const(unwrap(expr))
+    clear(child) = affine_term_is_clear(child, inputs)
 
-        op = operation(node)
-        if op === getindex
-            iscall(input) && operation(input) === getindex || return false
-            args, input_args = arguments(node), arguments(input)
-            isequal(first(args), first(input_args)) || return false
-            fixed_index = index -> unwrap_const(index) isa Integer
-            return !(
-                all(fixed_index, Iterators.drop(args, 1)) &&
-                    all(fixed_index, Iterators.drop(input_args, 1))
-            )
-        elseif op isa Integral
-            domain = op.domain.domain
-            domain isa AnyInterval || return true
-            return affine_input_occurs(op.domain.variables, input) ||
-                any(bound -> affine_input_occurs(bound, input), IntervalSets.endpoints(domain))
-        elseif op isa SymbolicT
-            return affine_input_occurs(op, input)
+    if node isa SymbolicT
+        for input in inputs
+            isequal(node, input) && return false
+            if iscall(input) && operation(input) === getindex
+                input_args = arguments(input)
+                if isequal(node, first(input_args)) && !disjoint_affine_indices(indices, @view(input_args[2:end]))
+                    return false
+                end
+            end
         end
-
-        # SU.query visits the arguments. Other operator instance data are opaque.
-        return !(op isa Type) && fieldcount(typeof(op)) > 0
+        return Moshi.Match.@match node begin
+            BSImpl.Sym() => true
+            BSImpl.Term(; f, args) => begin
+                if f === getindex
+                    # The parent may itself depend on another input, even at a disjoint index.
+                    indices = @view args[2:end]
+                    affine_term_is_clear(first(args), inputs, indices) & all(clear, indices)
+                else
+                    all(clear, Iterators.flatten(((f,), args)))
+                end
+            end
+            BSImpl.AddMul(; coeff, dict) => all(clear, Iterators.flatten(((coeff,), keys(dict), values(dict))))
+            BSImpl.Div(; num, den) => all(clear, (num, den))
+            # A slice has both an indexing expression and an optional equivalent call.
+            BSImpl.ArrayOp(; output_idx, expr, reduce, term, ranges) => all(
+                clear, Iterators.flatten((output_idx, (expr, reduce, term), keys(ranges), values(ranges)))
+            )
+            BSImpl.ArrayMaker(; regions, values) => all(clear, Iterators.flatten((Iterators.flatten(regions), values)))
+            _ => missing
+        end
+    elseif node isa Integral
+        domain = node.domain.domain
+        domain isa AnyInterval || return missing
+        return all(clear, (node.domain.variables, IntervalSets.endpoints(domain)...))
+    elseif node isa Differential
+        return false
+    elseif node isa Function && Base.issingletontype(typeof(node)) && isempty(typeof(node).parameters)
+        return true
+    elseif node isa Union{Tuple, Array}
+        return all(clear, node)
+    elseif node isa Union{Number, AbstractRange{<:Integer}} && isbits(node)
+        return true
+    elseif node isa Union{BigInt, BigFloat, Nothing, Colon}
+        return true
+    elseif node isa Rational
+        return all(clear, (numerator(node), denominator(node)))
+    elseif node isa Complex
+        return all(clear, (real(node), imag(node)))
     end
+    return missing
+end
+
+function disjoint_affine_indices(indices, selected)
+    length(indices) == length(selected) || return false
+    all(i -> unwrap_const(i) isa Integer, Iterators.flatten((indices, selected))) || return false
+    return any(i -> unwrap_const(indices[i]) != unwrap_const(selected[i]), eachindex(indices))
 end
