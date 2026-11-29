@@ -48,6 +48,8 @@ if hasfield(Method, :compile)
     println("method-local minimum compilation: ", method.compile == 3)
 end
 println("first build seconds: ", first_build.time)
-println("first build compilation seconds: ", first_build.compile_time)
+if hasproperty(first_build, :compile_time)
+    println("first build compilation seconds: ", first_build.compile_time)
+end
 println("warm build seconds (minimum of 10): ", minimum(b -> b.time, warm_builds))
 println("maximum analytical readout error: ", max_error)
