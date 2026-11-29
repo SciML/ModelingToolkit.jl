@@ -7,7 +7,10 @@ using StateSelection: bareiss
 using Symbolics: Num
 
 function ModelingToolkit.buckingham_pi(variables)
+    variables isa Union{AbstractVector, Tuple} ||
+        throw(ArgumentError("buckingham_pi expects a vector or tuple of scalar symbolic variables"))
     isempty(variables) && return Num[]
+    variables = collect(variables)
 
     units = get_unit.(variables)
     dimensions = dimension.(units)
