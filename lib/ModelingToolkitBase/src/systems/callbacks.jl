@@ -611,6 +611,15 @@ struct SymbolicDiscreteCallback <: AbstractCallback
 end
 
 function SymbolicDiscreteCallback(
+        conditions, affect, initialize, finalize, reinitializealg, initialize_save_discretes
+    )
+    return SymbolicDiscreteCallback(
+        conditions, affect, initialize, finalize, reinitializealg,
+        initialize_save_discretes, (true, true)
+    )
+end
+
+function SymbolicDiscreteCallback(
         condition::Union{SymbolicT, Number, Vector{<:Number}, SciMLBase.TimeDomain},
         affect = nothing; initialize = nothing, finalize = nothing,
         reinitializealg = nothing, initialize_save_discretes = true,

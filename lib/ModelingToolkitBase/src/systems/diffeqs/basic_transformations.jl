@@ -1134,8 +1134,10 @@ function respecialize(sys::AbstractSystem, mapping; all = false)
         )
     end
     @set! sys.discrete_events = map(get_discrete_events(sys)) do dev
+        condition = dev.conditions isa SciMLBase.TimeDomain ?
+            dev.conditions : map(substituter, dev.conditions)
         SymbolicDiscreteCallback(
-            map(substituter, dev.conditions), substituter(dev.affect),
+            condition, substituter(dev.affect),
             substituter(dev.initialize), substituter(dev.finalize), dev.reinitializealg,
             dev.initialize_save_discretes, dev.save_positions
         )

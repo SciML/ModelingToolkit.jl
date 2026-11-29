@@ -6,7 +6,7 @@ using ModelingToolkitBase: SymbolicContinuousCallback,
     SymbolicDiscreteCallback,
     t_nounits as t,
     D_nounits as D,
-    affects, affect_negs, system, observed, AffectSystem
+    affects, affect_negs, system, observed, discrete_events, AffectSystem
 import DiffEqNoiseProcess
 using Symbolics
 using Symbolics: unwrap
@@ -2715,4 +2715,16 @@ end
     modes = Dict(cb_default => :default, cb_nosave => :nosave)
     @test modes[cb_explicit] === :default
     @test modes[cb_nosave] === :nosave
+
+    cb_positional = SymbolicDiscreteCallback(0.1, nothing, nothing, nothing, SciMLBase.NoInit(), false)
+    @test cb_positional.initialize_save_discretes === false
+    @test cb_positional.save_positions == (true, true)
+
+    clock = SciMLBase.Clock(0.25; phase = 0.125)
+    cb_clock = SymbolicDiscreteCallback(clock; initialize_save_discretes = false, save_positions = (false, true))
+    @named clock_sys = System([D(x) ~ -x], t; discrete_events = [cb_clock])
+    rebuilt = only(discrete_events(respecialize(complete(clock_sys))))
+    @test rebuilt.conditions === clock
+    @test rebuilt.initialize_save_discretes === false
+    @test rebuilt.save_positions == (false, true)
 end
