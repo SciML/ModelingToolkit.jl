@@ -222,6 +222,13 @@ end
                 finally
                     finalize!(integrator)
                 end
+
+                prob = ODEProblem(sys, [x => 0.5], (1.0, 1.15))
+                try
+                    @test prob.u0 == [0.5]
+                finally
+                    finalize!(SamplingIntegrator(prob.u0, prob.p, 1.0))
+                end
             end
         end
     end

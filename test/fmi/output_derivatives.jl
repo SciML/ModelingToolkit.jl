@@ -1,6 +1,6 @@
 using ModelingToolkit: FMIComponent, build_function, equations, iscall, operation, arguments, value
 using ModelingToolkit: System, MTKParameters, @variables, mtkcompile, unknowns,
-    generate_rhs, expand_derivatives, Differential
+    generate_rhs, expand_derivatives, Differential, ODEProblem
 using ModelingToolkit: t_nounits as t, D_nounits as D
 import ModelingToolkit
 import FMIImport as FMI

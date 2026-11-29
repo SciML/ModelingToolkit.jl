@@ -1133,6 +1133,14 @@ function initial_outputs_and_derivatives(fn, wrapper, states, inputs, params, t,
     return [outputs; samples]
 end
 
+@register_array_symbolic initial_outputs_and_derivatives(
+    fn::Any, wrapper::Any, states::AbstractVector, inputs::AbstractVector,
+    params::AbstractVector, t, nsamples::Int
+) begin
+    eltype = Float64
+    ndims = 1
+end
+
 # Each output's samples are scalar arguments so Symbolics can traverse the call.
 function getOutputDerivative(wrapper, var, order, time, samples...)
     return SymbolicUtils.term(
