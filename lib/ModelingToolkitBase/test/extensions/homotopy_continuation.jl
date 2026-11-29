@@ -29,6 +29,48 @@ function solve_allroots_closest(prob)
     end
 end
 
+@testset "Polynomial transformation reports unmatched terms and unknowns" begin
+    @variables x y
+    @named mixed = System([0 ~ x + sin(x)], [x], [])
+    @named unused = System([0 ~ x^2 - 4], [x, y], [])
+    for (label, sys, reason, value, op) in (
+            ("term", mixed, MTK.UnmatchedTerms, sin(x), [x => 0.0]),
+            ("unknown", unused, MTK.UnmatchedUnknowns, y, [x => 0.0, y => 0.0]),
+        )
+        @testset "$label" begin
+            completed = complete(sys)
+            result = MTK.PolynomialTransformation(completed)
+            @test result isa MTK.NotPolynomialError
+            @test result.transformation_err isa reason
+            @test isequal(result.transformation_err.unmatched, [MTK.unwrap(value)])
+            @test_throws MTK.NotPolynomialError HomotopyContinuationProblem(completed, op)
+        end
+    end
+end
+
+@testset "Polynomial transformation recovers prerequisite stages first" begin
+    @variables x y z
+    @named sys = System([y^2 ~ 4, exp(x + y) ~ 2, exp(z + y) ~ 3], [x, y, z], [])
+    sys = complete(sys)
+    transformation = MTK.PolynomialTransformation(sys)
+    @test transformation.stage_dependencies == [Int[], [1], [1]]
+    stages = transformation.solve_stages
+    @test isequal(stages[1].var, MTK.unwrap(y))
+    @test Set(stage.var for stage in stages[2:end]) == Set(MTK.unwrap.([x, z]))
+
+    prob = HomotopyContinuationProblem(sys, [x => 0.0, y => 1.0, z => 0.0])
+    for yroot in (-2.0, 2.0)
+        @test only(prob.f.unpolynomialize([2.0, yroot, 3.0], prob.p)) ≈
+            [log(2) - yroot, yroot, log(3) - yroot]
+    end
+
+    sol = solve(prob, allrootsalg; seed = 0x00012345)
+    @test sol.converged
+    roots = sort!([candidate.u for candidate in sol.u]; by = u -> u[2])
+    expected = [[log(2) - yroot, yroot, log(3) - yroot] for yroot in (-2.0, 2.0)]
+    @test roots ≈ expected
+end
+
 @testset "No parameters" begin
     @variables x y z
     eqs = [
