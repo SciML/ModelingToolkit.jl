@@ -423,25 +423,34 @@ end
     # Keep y in the comparison so the SCC caches the observed value itself.
     # For real y, the threshold is exactly `limit`.
     threshold = ifelse(y^2 >= 0, limit, exact)
-    eqs = [
-        0 ~ x^3 + x - p, cached ~ ifelse(x > 0, exact, 0.5),
-        0 ~ y^2 - ifelse(cached > threshold, 4, 9),
-    ]
-    @mtkcompile sys = System(eqs)
-    for (parameter, root, expected) in ((2.0, 2, exact), (-2.0, 3, 0.5))
-        op = [x => sign(parameter), y => 2.5, p => parameter]
-        prob = SCCNonlinearProblem(sys, op)
-        @test length(prob.probs) == 2
-        sol = solve(prob, NewtonRaphson())
-        @test SciMLBase.successful_retcode(sol)
-        @test sol[y] ≈ root
-        @test any(prob.p.caches) do buf
-            any(i -> isassigned(buf, i) && buf[i] === expected, eachindex(buf))
-        end
+    conditionals = (
+        ("ifelse", ifelse),
+        ("ifelse_eager", Symbolics.ifelse_eager),
+        ("ifelse_branching", Symbolics.ifelse_branching),
+        ("abs(ifelse(...))", (cond, a, b) -> abs(ifelse(cond, -a, b))),
+    )
+    @testset "$label" for (label, conditional) in conditionals
+        value = Symbolics.wrap(conditional(unwrap(x > 0), exact, 0.5))
+        eqs = [
+            0 ~ x^3 + x - p, cached ~ value,
+            0 ~ y^2 - ifelse(cached > threshold, 4, 9),
+        ]
+        @mtkcompile sys = System(eqs)
+        for (parameter, root, expected) in ((2.0, 2, exact), (-2.0, 3, 0.5))
+            op = [x => sign(parameter), y => 2.5, p => parameter]
+            prob = SCCNonlinearProblem(sys, op)
+            @test length(prob.probs) == 2
+            sol = solve(prob, NewtonRaphson())
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[y] ≈ root
+            @test any(prob.p.caches) do buf
+                any(i -> isassigned(buf, i) && buf[i] === expected, eachindex(buf))
+            end
 
-        uncached_sol = solve(NonlinearProblem(sys, op), NewtonRaphson())
-        @test SciMLBase.successful_retcode(uncached_sol)
-        @test uncached_sol[y] ≈ root
+            uncached_sol = solve(NonlinearProblem(sys, op), NewtonRaphson())
+            @test SciMLBase.successful_retcode(uncached_sol)
+            @test uncached_sol[y] ≈ root
+        end
     end
 
     @variables z(t) x(t) [irreducible = true] y(t) [irreducible = true] cached(t)
@@ -865,6 +874,45 @@ end
     @test sol[u2] ≈ exp(sol[u1]) atol = 1.0e-8
     @test sol[u3]^2 + sol[u3] ≈ sol[u2] atol = 1.0e-8
     @test sol[u4] ≈ sin(sol[u3]) + sol[u1] atol = 1.0e-8
+end
+
+@testset "Linear SCC state cache" begin
+    @variables begin
+        x, [irreducible = true]
+        y, [irreducible = true]
+        z, [irreducible = true]
+        w, [irreducible = true]
+    end
+    four_blocks = [
+        0 ~ 2 - x^3 - x,
+        0 ~ ifelse(x > 0, x, 0.5) - y^2,
+        0 ~ ifelse(y > 0, 4.0, 9.0) - z^2,
+        0 ~ 2 - z * w,
+    ]
+    homogeneous_cache = [
+        0 ~ 2 - x^3 - x,
+        0 ~ ifelse(x > 0, 4.0, 9.0) - z^2,
+        0 ~ 2 - z * w,
+    ]
+    cases = (
+        ("four-block model", [x, y, z, w], four_blocks, [1.0, 1.0, 2.0, 1.0]),
+        ("homogeneous conditional", [x, z, w], homogeneous_cache, [1.0, 2.0, 1.0]),
+    )
+    @testset "$label with persistent prefix = $persistent" for (label, vars, eqs, roots) in cases, persistent in (false, true)
+        @named model = System(eqs)
+        if persistent
+            model, _ = ModelingToolkitBase.add_diffcache(model, 5)
+        end
+        sys = mtkcompile(model)
+        prob = SCCNonlinearProblem(sys, vars .=> (0.9 .* roots))
+        @test length(prob.probs) == length(vars)
+        @test last(prob.probs) isa LinearProblem
+        @test length(ModelingToolkit.get_index_cache(sys).caches_buffer_sizes) == Int(persistent)
+        @test count(buf -> eltype(buf) === Float64, prob.p.caches) == 2
+        sol = solve(prob, NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol)
+        @test [sol[var] for var in vars] ≈ roots
+    end
 end
 
 @testset "SCC cache buffers are zero-initialized, not `undef`" begin

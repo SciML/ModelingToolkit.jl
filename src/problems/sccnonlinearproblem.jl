@@ -13,6 +13,13 @@ const SCCCacheVarsExprsElT = Dict{TypeT, Vector{SymbolicT}}
 
 const SCC_EXPLICITFUN_CACHE_OUT = unwrap(only(@parameters __outₘₜₖ::Vector{Vector{Any}}))
 
+function scc_cache_offset(sys::AbstractSystem)
+    # SCC buffers follow the persistent DiffCache buffers in p.caches.
+    has_index_cache(sys) || return 0
+    ic = get_index_cache(sys)
+    return ic === nothing ? 0 : length(ic.caches_buffer_sizes)
+end
+
 function CacheWriter(
         sys::AbstractSystem, buffer_types::Vector{TypeT},
         exprs::SCCCacheVarsExprsElT, solsyms, opts::GeneratedFunctionOptions;
@@ -20,12 +27,7 @@ function CacheWriter(
     )
     (; eval_expression, eval_module) = opts
     rps = reorder_parameters(sys)  # 1 arg to use the cached version
-    # The SCC cache buffers sit after the persistent `DiffCache` buffers in `p.caches`.
-    cache_offset = if has_index_cache(sys) && get_index_cache(sys) !== nothing
-        length(get_index_cache(sys).caches_buffer_sizes)
-    else
-        0
-    end
+    cache_offset = scc_cache_offset(sys)
     cache_writes = SymbolicT[]
     for (i, T) in enumerate(buffer_types)
         regions = SU.RegionsT()
@@ -90,9 +92,12 @@ end
     return nothing
 end
 
-function __explicitfun_copy_states(@nospecialize(p), sols)
-    buffer_idx = findfirst(Base.Fix2(==, eltype(sols[1].u)) ∘ eltype, p.caches)::Int
-    buffer = p.caches[buffer_idx]::Vector{eltype(sols[1].u)}
+struct SCCStateCacheWriter
+    buffer_index::Int
+end
+
+function (writer::SCCStateCacheWriter)(@nospecialize(p), sols)
+    buffer = p.caches[writer.buffer_index]::Vector{eltype(sols[1].u)}
     __explicitfun_copy_states_helper(buffer, sols)
     return nothing
 end
@@ -327,7 +332,13 @@ end
 
 function scc_cache_type(expr::SymbolicT)
     T = symtype(expr)
-    iscall(expr) && operation(expr) === ifelse || return T
+    iscall(expr) || return T
+    op = operation(expr)
+    if op === abs
+        # Taking the magnitude can retain the selected branch's integer type.
+        return scc_cache_type(only(arguments(expr))) === Any ? Any : T
+    end
+    (op === ifelse || op === SU.ifelse_eager || op === SU.ifelse_branching) || return T
     _, if_true, if_false = arguments(expr)
     # The symbolic type is promoted, but the generated conditional returns the selected
     # branch as-is. Use storage that preserves either branch's value.
@@ -652,7 +663,7 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
     )
     op = calculate_op_from_u0_p(sys, u0, p)
 
-    explicitfuns = Union{Returns{Nothing}, CacheWriter{Any}, typeof(__explicitfun_copy_states)}[]
+    explicitfuns = Union{Returns{Nothing}, CacheWriter{Any}, SCCStateCacheWriter}[]
     nlfuns = []
     decomposition = SCCDecomposition(sys, var_sccs, eq_sccs; combine_sccs)
 
@@ -689,6 +700,9 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
         end
     end
 
+    # Locate the Real group before allocation maps it to the states' element type.
+    state_cache_index = findfirst(isequal(Real), decomposition.cachetypes)
+    cache_offset = scc_cache_offset(sys)
     for i in eachindex(decomposition.subsystems)
         cachevars = decomposition.scc_cachevars[i]
         cacheexprs = decomposition.scc_cacheexprs[i]
@@ -696,7 +710,7 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
         if isempty(cachevars)
             push!(explicitfuns, Returns(nothing))
         elseif decomposition.islinear[i]
-            push!(explicitfuns, __explicitfun_copy_states)
+            push!(explicitfuns, SCCStateCacheWriter(cache_offset + (state_cache_index::Int)))
         else
             solsyms = view.((dvs,), view(decomposition.var_sccs, 1:(i - 1)))
             push!(
