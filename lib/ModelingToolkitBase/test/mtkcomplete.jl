@@ -133,3 +133,56 @@ end
     @test shared
     @test all(sys -> objectid(sys) ∉ seen, originals)
 end
+
+@testset "Subsystem snapshots preserve cycles" begin
+    @variables x(t) leaf₊x(t) branch₊leaf₊x(t) added₊x(t)
+    eq = D(x) ~ -2x
+    added = System([eq], t; name = :added)
+
+    @testset "$operation at depth $depth" for (operation, finish) in (
+                ("hierarchical completion", sys -> complete(sys; flatten = false)),
+                ("flattened completion", complete),
+                ("compilation", mtkcompile),
+            ), depth in (1, 2)
+        children = System[]
+        root = System(Equation[], t; name = :root, systems = children)
+        leaf = System([eq], t; name = :leaf, parent = root)
+        if depth == 1
+            push!(children, leaf)
+            state = leaf₊x
+            names = [:leaf, :t]
+        else
+            push!(children, System(Equation[], t; name = :branch, systems = [leaf]))
+            state = branch₊leaf₊x
+            names = [:branch, :t]
+        end
+
+        model = finish(root)
+        push!(children, added)
+
+        @test propertynames(model) == names
+        @test isequal(equations(model), [D(state) ~ -2state])
+        @test variable_index(model, state) == 1
+        @test variable_index(model, added₊x) === nothing
+
+        hierarchy = model
+        while (parent = get_parent(hierarchy)) !== nothing
+            hierarchy = parent
+        end
+        copied_leaf = hierarchy
+        for _ in 1:depth
+            copied_leaf = only(get_systems(copied_leaf))
+        end
+        @test get_parent(copied_leaf) === hierarchy
+    end
+
+    @testset "Self-referencing child vector" begin
+        children = System[]
+        root = System(Equation[], t; name = :root, systems = children)
+        push!(children, root)
+
+        snapshot = ModelingToolkitBase.copy_subsystem_collections(root)
+        push!(children, added)
+        @test only(get_systems(snapshot)) === snapshot
+    end
+end
