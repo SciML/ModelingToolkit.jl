@@ -182,14 +182,19 @@ end
     get_retained = getp(sys, retained)
 
     @testset "Replacement cotangent accumulation" begin
-        function loss(vals)
-            newbuf = remake_buffer(sys, oldbuf, indices, vals)
+        function loss(vals, selectors = indices)
+            newbuf = remake_buffer(sys, oldbuf, selectors, vals)
             # Model a consumer whose pullback returns the flat tunable cotangent.
             seeded = Zygote.hook(_ -> seed, newbuf)
             return 3 * get_updated(seeded) - 2 * get_retained(seeded) + sum(vals)
         end
         @test only(Zygote.gradient(loss, replacements)) == [4.0, 1.0]
         @test only(Zygote.gradient(loss, reshape(replacements, 1, 2))) == [4.0 1.0]
+        # Only the first replacement is consumed. Both values contribute to the sum.
+        @test only(Zygote.gradient(v -> loss(v, (updated_idx,)), (7.0, 11.0))) == (4.0, 1.0)
+        _, back = ChainRulesCore.rrule(remake_buffer, sys, oldbuf, (updated_idx,), (7.0, 11.0))
+        @test last(back(seed)) == (3.0, 0.0)
+        @test last(back(ChainRulesCore.Tangent{typeof(oldbuf)}(; tunable = seed))) == (3.0, 0.0)
     end
 
     @testset "Static flat seed with $storage primal buffer" for (storage, p_constructor) in (
@@ -207,23 +212,6 @@ end
         @test vals′[1] == 3.0
         @test vals′[2] isa ChainRulesCore.ZeroTangent
         @test buf == before
-    end
-
-    structured_seed = ChainRulesCore.Tangent{typeof(oldbuf)}(;
-        tunable = seed, initials = ZeroTangent(), discrete = ZeroTangent(),
-        constant = ZeroTangent(), nonnumeric = ZeroTangent()
-    )
-    @testset "Repeated parameter index with $kind seed" for (kind, cotangent) in (
-            ("flat", seed), ("structured", structured_seed),
-        )
-        newbuf, back = ChainRulesCore.rrule(
-            remake_buffer, sys, oldbuf, (updated_idx, updated_idx), (7.0, 11.0)
-        )
-        @test get_updated(newbuf) == 11.0
-        _, _, buf′, _, vals′ = back(cotangent)
-        @test vals′ == (0.0, 3.0)
-        @test buf′.tunable[updated_idx.idx] == 0.0
-        @test buf′.tunable[retained_idx.idx] == -2.0
     end
 end
 

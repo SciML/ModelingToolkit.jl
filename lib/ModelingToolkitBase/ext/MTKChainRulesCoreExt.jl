@@ -115,16 +115,21 @@ function selected_tangents(
     end
 end
 
-remake_value_tangents(f, vals::Tuple, idxs) = map(f, Tuple(idxs), vals)
+function remake_value_tangents(f, vals::Tuple, idxs)
+    # Keep each tuple position inferable, including replacements with no selector.
+    slots = ntuple(Val(length(vals))) do i
+        get(idxs, firstindex(idxs) + (i - 1), nothing)
+    end
+    return map(f, vals, slots)
+end
 
 function remake_value_tangents(f, vals::AbstractArray, idxs)
     positions = LinearIndices(vals)
-    first_position = isempty(vals) ? 1 : first(positions)
     if vals isa MTK.StaticArray
         positions = MTK.similar_type(vals, Int)(positions)
     end
     return map(vals, positions) do val, i
-        f(get(idxs, i - first_position + 1, nothing), val)
+        f(val, get(idxs, firstindex(idxs) + (i - firstindex(vals)), nothing))
     end
 end
 
@@ -152,19 +157,7 @@ function ChainRulesCore.rrule(
     const_idxs = subset_idxs(idxs, SciMLStructures.Constants(), oldbuf.constant)
     nn_idxs = subset_idxs(idxs, NONNUMERIC_PORTION, oldbuf.nonnumeric)
 
-    # The primal writes normalized indices in order. An exact slot has one final writer.
-    ordered_idxs = idxs isa AbstractArray ? vec(collect(idxs)) : idxs
-    seen = Set{Tuple{Any, Any}}()
-    value_idxs = reverse(
-        map(reverse(ordered_idxs)) do idx
-            slot = (idx.portion, idx.idx)
-            slot in seen && return nothing
-            push!(seen, slot)
-            return idx
-        end
-    )
-
-    pullback = let value_idxs = value_idxs
+    pullback = let idxs = idxs
         function remake_buffer_pullback(buf′)
             buf′ = unthunk(buf′)
             f′ = NoTangent()
@@ -177,7 +170,7 @@ function ChainRulesCore.rrule(
                     tunable = ChainRulesCore.ProjectTo(oldbuf.tunable)(tunable)
                 end
                 initials = discrete = constant = nonnumeric = NoTangent()
-                vals′ = remake_value_tangents(vals, value_idxs) do i, val
+                vals′ = remake_value_tangents(vals, idxs) do val, i
                     i === nothing && return zero_tangent(val)
                     i.portion isa SciMLStructures.Tunable ? buf′[i.idx] : ZeroTangent()
                 end
@@ -187,7 +180,7 @@ function ChainRulesCore.rrule(
                 discrete = selected_tangents(buf′.discrete, disc_idxs)
                 constant = selected_tangents(buf′.constant, const_idxs)
                 nonnumeric = selected_tangents(buf′.nonnumeric, nn_idxs)
-                vals′ = remake_value_tangents(vals, value_idxs) do i, val
+                vals′ = remake_value_tangents(vals, idxs) do val, i
                     i === nothing ? zero_tangent(val) : MTK._ducktyped_parameter_values(buf′, i)
                 end
             end
