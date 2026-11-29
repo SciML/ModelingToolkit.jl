@@ -182,15 +182,18 @@ function mtkcompile(
     end
     # a pass can return a system without this metadata
     newsys = _set_system_verbosity(newsys, verbose)
-    @set! newsys.parent = copy_subsystem_collections(original, toggle_namespacing(sys, false))
+    replacement = original => toggle_namespacing(sys, false)
+    @set! newsys.parent = newsys isa System ? original : copy_subsystem_collections(original, replacement)
     # Record the choice so systems derived from `newsys` (initialization system, event
     # affect systems) are compiled with the same `homotopy` setting.
     if !homotopy
         newsys = setmetadata(newsys, HomotopyCtx, false)
     end
     # Singular systems may end up with parameter-only equations, which shouldn't error on `complete`
-    newsys = complete(newsys; split, allow_parameter_eqs = true)
-    return newsys
+    if newsys isa System
+        return _complete(newsys, replacement; split, allow_parameter_eqs = true)
+    end
+    return complete(newsys; split, allow_parameter_eqs = true)
 end
 
 """

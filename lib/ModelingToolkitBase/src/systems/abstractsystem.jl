@@ -668,9 +668,17 @@ function complete(
         sys::T; split = true, flatten = true, add_initial_parameters = true,
         allow_parameter_eqs = false
     ) where {T <: AbstractSystem}
+    return _complete(sys, nothing; split, flatten, add_initial_parameters, allow_parameter_eqs)
+end
+
+function _complete(
+        sys::T, replacement::Union{Nothing, Pair{T, T}};
+        split = true, flatten = true, add_initial_parameters = true, allow_parameter_eqs = false
+    ) where {T <: AbstractSystem}
     original = sys
     if flatten && sys isa System && get_parent(sys) !== nothing
-        sys = copy_subsystem_collections(sys)
+        sys = replacement === nothing ? copy_subsystem_collections(sys) :
+            copy_subsystem_collections(sys, replacement)
     end
     sys = discover_globalscoped(sys)
 
@@ -778,7 +786,7 @@ function complete(
     if isdefined(sys, :complete)
         @set! sys.complete = true
     end
-    return !flatten && original isa System ? copy_subsystem_collections(original, sys) : sys
+    return !flatten && original isa System ? copy_subsystem_collections(original, original => sys) : sys
 end
 
 """

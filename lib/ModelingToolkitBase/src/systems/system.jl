@@ -1241,14 +1241,15 @@ function _check_if_dde(eqs::Vector{Equation}, iv::SymbolicT, subsystems::Vector{
 end
 
 # Keep the hierarchy while detaching the vectors that determine its structure.
-# A replacement root supplies updated fields while back-references use the input identity.
-function copy_subsystem_collections(sys::System, root::System = sys)
+# A replacement supplies updated fields without changing how incoming edges identify the node.
+function copy_subsystem_collections(sys::System, replacement::Pair{System, System} = sys => sys)
+    source, updated = replacement
     copies = IdDict{System, System}()
     pending = System[sys]
     while !isempty(pending)
         node = pop!(pending)
         haskey(copies, node) && continue
-        template = node === sys ? root : node
+        template = node === source ? updated : node
         parent = get_parent(template)
         parent_copy = parent === nothing ? nothing : get(copies, parent, nothing)
         if parent !== nothing && parent_copy === nothing
@@ -1264,7 +1265,7 @@ function copy_subsystem_collections(sys::System, root::System = sys)
 
     # All nodes exist before wiring edges that can close a cycle.
     for (node, snapshot) in copies
-        template = node === sys ? root : node
+        template = node === source ? updated : node
         for child in get_systems(template)
             push!(get_systems(snapshot), copies[child])
         end
