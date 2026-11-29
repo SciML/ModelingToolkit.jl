@@ -3,15 +3,17 @@
 ModelingToolkit uses [Symbolics.jl](https://docs.sciml.ai/Symbolics/stable/) for the symbolic
 manipulation infrastructure. In fact, the `@variables` macro is defined in Symbolics.jl. In
 addition to `@variables`, ModelingToolkit defines `@parameters`, `@independent_variables`,
-`@constants` and `@brownians`. These macros function identically to `@variables` but allow
-ModelingToolkit to attach additional metadata.
+`@constants`, `@brownians`, `@poissonians` and `@discretes`. These macros function identically
+to `@variables` but allow ModelingToolkit to attach additional metadata.
 
 ```@docs
-Symbolics.@variables
 @independent_variables
 @parameters
 @constants
 @brownians
+@brownian
+@poissonians
+@discretes
 ```
 
 Symbolic variables can have metadata attached to them. The defaults and guesses assigned
@@ -38,6 +40,13 @@ of systems, and specifically the section on [bindings and initial conditions](@r
 ModelingToolkit.hasdefault
 ModelingToolkit.getdefault
 ModelingToolkit.setdefault
+```
+
+The defaults of a system that has already been constructed are updated with `set_defaults`,
+which applies the same binding/initial condition semantics to an existing system.
+
+```@docs
+set_defaults
 ```
 
 ## Variable descriptions
@@ -197,7 +206,6 @@ getnominal(x[1])
 hasnominal
 getnominal
 setnominal
-ModelingToolkit.VariableNominal
 ```
 
 ## Guess
@@ -214,6 +222,7 @@ getguess(u)
 ```@docs
 hasguess
 getguess
+ModelingToolkitBase.setguess
 ```
 
 When a system is constructed, the guesses of the involved variables are stored in a `Dict`
@@ -251,7 +260,7 @@ ModelingToolkit.isconstant
 ```
 
 !!! note
-    
+
     [`@constants`](@ref) is a convenient way to create `@parameters` with `tunable = false`
     metadata
 
@@ -330,6 +339,24 @@ ModelingToolkit.MTKVariableTypeCtx
 ModelingToolkit.isparameter
 ```
 
+The `@parameters`, `@brownians` and `@poissonians` macros set this metadata on the variables
+they declare. The same can be done to an existing symbolic variable, which is useful when
+generating variables programmatically.
+
+```@docs
+ModelingToolkitBase.toparam
+ModelingToolkitBase.tovar
+ModelingToolkitBase.tobrownian
+ModelingToolkitBase.topoissonian
+```
+
+A poissonian also stores its rate expression as metadata, which can be queried with
+`getpoissonianrate`.
+
+```@docs
+ModelingToolkitBase.getpoissonianrate
+```
+
 ## Miscellaneous metadata
 
 User-defined metadata can be added using the `misc` metadata. This can be queried
@@ -361,11 +388,13 @@ For systems that contain parameters with metadata like described above, have som
 In the example below, we define a system with tunable parameters and extract bounds vectors
 
 ```@example metadata
-@variables x(t)=0 u(t)=0 [input=true] y(t)=0 [output=true]
+@variables x(t) = 0 u(t) = 0 [input = true] y(t) = 0 [output = true]
 @parameters T [tunable = true, bounds = (0, Inf)]
 @parameters k [tunable = true, bounds = (0, Inf)]
-eqs = [D(x) ~ (-x + k * u) / T # A first-order system with time constant T and gain k
-       y ~ x]
+eqs = [
+    D(x) ~ (-x + k * u) / T # A first-order system with time constant T and gain k
+    y ~ x
+]
 sys = System(eqs, t, name = :tunable_first_order)
 ```
 
@@ -392,12 +421,14 @@ ModelingToolkit.dump_parameters
 ## Symbolic operators
 
 ModelingToolkit makes heavy use of "operators". These are custom functions that are applied
-to symbolic variables. The most common operator is the `Differential` operator, defined in
-Symbolics.jl.
+to symbolic variables. The most common operator is the
+[Differential operator](https://docs.sciml.ai/Symbolics/stable/manual/derivatives/), defined
+in Symbolics.jl.
 
-```@docs
-Symbolics.Differential
-```
+With Symbolics.jl 7.49 or later, ModelingToolkit and ModelingToolkitBase also re-export
+`Curl`, `Divergence`, `Grad`, `Laplacian`, and `NormalDerivative`.
+See the [Symbolics.jl derivative reference](https://docs.sciml.ai/Symbolics/stable/manual/derivatives/)
+for their definitions and examples.
 
 ModelingToolkit also defines a plethora of custom operators.
 
@@ -422,12 +453,11 @@ system happen at discrete intervals on a clock. While ModelingToolkit cannot yet
 such systems, it has the capability to represent them.
 
 !!! warn
-    
+
     These operators are considered experimental API.
 
 ```@docs
 Sample
 Hold
 SampleTime
-sampletime
 ```

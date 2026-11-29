@@ -2,6 +2,7 @@
 # The call to Link(; m = 0.2, l = 10, I = 1, g = -9.807) hangs forever on Julia v1.6
 using LinearAlgebra
 using ModelingToolkit
+import ModelingToolkitTearing as MTKTearing
 using ModelingToolkitStandardLibrary
 using ModelingToolkitStandardLibrary.Blocks
 using ModelingToolkitStandardLibrary.Mechanical.MultiBody2D
@@ -12,11 +13,13 @@ import NonlinearSolve
 using Setfield: @set
 
 using ControlSystemsMTK
+using ControlSystemsBase
 using ControlSystemsMTK.ControlSystemsBase: sminreal, minreal, poles
+using OrdinaryDiffEq
 connect = ModelingToolkit.connect
 
 function rm_bindings(sys)
-    @set sys.bindings = empty(bindings(sys))
+    return @set sys.bindings = empty(bindings(sys))
 end
 
 @independent_variables t
@@ -41,7 +44,7 @@ lin_inputs = [force.f.u]
 # => nothing to remove extra defaults
 op = Dict(
     cart.v => 0, link1.A => -pi / 2, link1.dA => 0, force.f.u => 0,
-    link1.x1 => nothing, link1.y1 => nothing, link1.x2 => nothing, link1.x_cm => nothing
+    link1.x1 => nothing, link1.y1 => nothing, link1.x2 => nothing, link1.x_cm => 0
 )
 guesses = [link1.fx1 => 0]
 @info "named_ss"
@@ -61,7 +64,8 @@ ps = poles(G)
 
 lin_fun, ssys = ModelingToolkit.linearization_function(
     model, lin_inputs, lin_outputs, allow_symbolic = true, op = op,
-    zero_dummy_der = false, guesses = guesses
+    zero_dummy_der = false, guesses = guesses,
+    reassemble_alg = MTKTearing.DefaultReassembleAlgorithm(; inline_linear_sccs = false)
 );
 lsys, = ModelingToolkit.linearize(ssys, lin_fun; op, allow_input_derivatives = true);
 lsyss,
@@ -70,11 +74,11 @@ lsyss,
     allow_input_derivatives = true, allow_symbolic = true,
 )
 
+integ = init(lin_fun.prob, Rodas5P())
+
 lsyss2 = (;
-    A = lin_fun.prob[lsyss.A], B = lin_fun.prob[lsyss.B],
-    C = lin_fun.prob[lsyss.C], D = lin_fun.prob[lsyss.D],
+    A = integ[lsyss.A], B = integ[lsyss.B],
+    C = integ[lsyss.C], D = integ[lsyss.D],
 )
-@test lsyss2.A ≈ lsys.A
-@test lsyss2.B ≈ lsys.B
-@test lsyss2.C ≈ lsys.C
-@test lsyss2.D ≈ lsys.D
+
+@test tf(ss(lsyss2...)) ≈ tf(ss(lsys...)) atol = 1.0e-8

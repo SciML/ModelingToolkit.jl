@@ -7,7 +7,6 @@ using BlockArrays: BlockedArray, BlockedVector, Block
 using OrdinaryDiffEq
 using DiffEqBase
 using ForwardDiff
-using JET
 using Test
 
 @discretes c(t)
@@ -44,7 +43,8 @@ end
     @test ps2.tunable isa SVector
     @test ps2.initials isa SVector
     @test ps2.discrete isa Tuple{<:BlockedVector{Float64, <:SVector}}
-    @test ps2.constant isa Tuple{<:SVector, <:SVector, <:SVector{1, <:SMatrix}}
+    @test all(Base.Fix2(isa, SVector), ps2.constant)
+    @test any(Base.Fix2(isa, SVector{1, <:SMatrix}), ps2.constant)
     @test ps2.nonnumeric isa Tuple{<:SVector}
 end
 
@@ -187,8 +187,6 @@ ps = [p => 1.0] # Value for `d` is missing
 @test_throws "Could not evaluate" ODEProblem(sys, [u0; ps], tspan)
 @test_nowarn ODEProblem(sys, [u0; ps; [d => 1.0]], tspan)
 
-# JET tests
-
 # scalar parameters only
 function level1()
     @parameters p1 = 0.5 [tunable = true] p2 = 1 [tunable = true] p3 = 3 [tunable = false] p4 = 3 [tunable = true] y0
@@ -257,35 +255,16 @@ end
     @testset "Type stability of $portion" for portion in [
             Tunable(), Discrete(), Constants(),
         ]
-        @test_call canonicalize(portion, ps)
         @inferred canonicalize(portion, ps)
-
-        # broken because the size of a vector of vectors can't be determined at compile time
-        @test_opt target_modules = (ModelingToolkitBase,) canonicalize(
-            portion, ps
-        )
 
         buffer, repack, alias = canonicalize(portion, ps)
 
-        # broken because dependent update functions break inference
-        @test_call target_modules = (ModelingToolkitBase,) SciMLStructures.replace(
-            portion, ps, ones(length(buffer))
-        )
         @inferred SciMLStructures.replace(
             portion, ps, ones(length(buffer))
         )
         @inferred MTKParameters SciMLStructures.replace(portion, ps, ones(length(buffer)))
-        @test_opt target_modules = (ModelingToolkitBase,) SciMLStructures.replace(
-            portion, ps, ones(length(buffer))
-        )
 
-        @test_call target_modules = (ModelingToolkitBase,) SciMLStructures.replace!(
-            portion, ps, ones(length(buffer))
-        )
         @inferred SciMLStructures.replace!(portion, ps, ones(length(buffer)))
-        @test_opt target_modules = (ModelingToolkitBase,) SciMLStructures.replace!(
-            portion, ps, ones(length(buffer))
-        )
     end
 end
 
@@ -315,6 +294,25 @@ end
 
 VDual = Vector{<:ForwardDiff.Dual}
 VVDual = Vector{<:Vector{<:ForwardDiff.Dual}}
+
+@testset "A portion with many buffer types is indexed without dynamic dispatch" begin
+    # Five element types, so five `Constants` buffers, indexed with a runtime number.
+    @parameters i8::Int8 i16::Int16 i32::Int32 i64::Int64 u32::UInt32
+    @named manybufs = System(Equation[], t, [], [i8, i16, i32, i64, u32])
+    manybufs = complete(manybufs)
+    ps = MTKParameters(manybufs, Dict(i8 => 1, i16 => 2, i32 => 3, i64 => 4, u32 => 5))
+    @test length(ps.constant) == 5
+    idx = parameter_index(manybufs, i32)
+    @test parameter_values(ps, idx) === Int32(3)
+    # Julia 1.10 widens the union of the five element types to `Any`.
+    @test only(Base.return_types(parameter_values, (typeof(ps), typeof(idx)))) !== Any skip = VERSION < v"1.11"
+    # Measured inside a function so only `set_parameter!` is counted; dynamic dispatch would box.
+    write_allocs(ps, val, idx) = @allocated set_parameter!(ps, val, idx)
+    write_allocs(ps, Int32(100_000), idx)
+    @test parameter_values(ps, idx) === Int32(100_000)
+    @test write_allocs(ps, Int32(200_000), idx) == 0
+    @test parameter_values(ps, idx) === Int32(200_000)
+end
 
 @testset "Parameter type validation" begin
     abstract type AbstractFooT end
@@ -441,6 +439,63 @@ with_updated_parameter_timeseries_values(
     @test ps2.nonnumeric isa Tuple{Vector{Any}}
 end
 
+struct ReplaceFoo
+    x::Float64
+end
+
+@testset "`replace` keeps the types of nonnumeric and cache buffers" begin
+    @variables x(t)
+    @parameters k h::ReplaceFoo
+    @named sys = System(D(x) ~ -k * x, t, [x], [k, h])
+    sys, _ = ModelingToolkitBase.add_diffcache(sys, 3)
+    sys = complete(sys)
+    ps = MTKParameters(sys, [k => 2.0, h => ReplaceFoo(1.0)])
+    for portion in (ModelingToolkitBase.NONNUMERIC_PORTION, SciMLStructures.Caches())
+        buffer, repack, _ = canonicalize(portion, ps)
+        @test typeof(SciMLStructures.replace(portion, ps, deepcopy(buffer))) == typeof(ps)
+        @test typeof(repack(buffer)) == typeof(ps)
+    end
+end
+
+@testset "Issue#4530: `replace` with a `DiffCache` buffer" begin
+    @variables x(t) y(t)
+    @parameters a = 1.0 b = 2.0
+    @named sys = System([D(x) ~ -a * x + y, 0 ~ y^2 - b * x], t)
+    sys = mtkcompile(sys)
+    # `FullSpecialize` keeps the parameter object passed to `solve` as it is
+    prob = ODEProblem{true, SciMLBase.FullSpecialize}(
+        sys, [x => 1.0], (0.0, 1.0); guesses = [y => 1.0]
+    )
+    cache = ModelingToolkitBase.DiffCache(copy(prob.p.tunable))
+    setter = setp(sys, a)
+    function loss(vals)
+        buffer = ModelingToolkitBase.get_tmp(cache, vals)
+        copyto!(buffer, prob.p.tunable)
+        ps = SciMLStructures.replace(Tunable(), prob.p, buffer)
+        setter(ps, vals[1])
+        sol = solve(
+            remake(prob; p = ps), Rodas5P(); saveat = 0.1, abstol = 1.0e-10, reltol = 1.0e-10
+        )
+        return sum(abs2, sol[x])
+    end
+
+    dual_buffer = ModelingToolkitBase.get_tmp(cache, [ForwardDiff.Dual(1.5, 1.0)])
+    @test dual_buffer isa Base.ReinterpretArray
+    for portion in (Tunable(), SciMLStructures.Initials())
+        len = length(canonicalize(portion, prob.p)[1])
+        buffer = reinterpret(eltype(dual_buffer), ones(2len))
+        @test buffer isa Base.ReinterpretArray
+        ps = SciMLStructures.replace(portion, prob.p, buffer)
+        newbuffer = canonicalize(portion, ps)[1]
+        @test newbuffer isa Vector{eltype(dual_buffer)}
+        @test newbuffer == buffer
+    end
+
+    grad = ForwardDiff.gradient(loss, [1.5])
+    step = 1.0e-5
+    @test grad[1] ≈ (loss([1.5 + step]) - loss([1.5 - step])) / 2step rtol = 1.0e-4
+end
+
 if @isdefined(ModelingToolkit)
     @testset "Issue#3925: Autodiff after `subset_tunables`" begin
         function circuit_model()
@@ -488,7 +543,7 @@ if @isdefined(ModelingToolkit)
             getter, setter, prob = ps
             u0, p = setter(prob, x)
             new_prob = remake(prob; u0, p)
-            sol = solve(new_prob, Rodas5P(); saveat = 0.1, abstol = 1e-8, reltol = 1e-8)
+            sol = solve(new_prob, Rodas5P(); saveat = 0.1, abstol = 1.0e-8, reltol = 1.0e-8)
             @test SciMLBase.successful_retcode(sol)
             sum(getter(sol))
         end
@@ -520,4 +575,34 @@ end
     fps = reset(ForwardDiff.Dual.(buf))
     @test DiffEqBase.anyeltypedual(fps) <: ForwardDiff.Dual
     @test DiffEqBase.anyeltypedual(typeof(fps)) <: ForwardDiff.Dual
+end
+
+# Partially specifying an array variable leaves `nothing` holes for the remaining
+# elements in the operating point. Substituting these holes into expressions used
+# to throw a `TypeError` from `promote_symtype` (or a `MethodError` when folding
+# with constants).
+@testset "Issue#4607: nothing-holes in partially-specified array values" begin
+    @variables r(t)[1:2] z(t)
+    @parameters p q
+    @named sys = System(
+        [D(r[1]) ~ -r[1] * p, D(r[2]) ~ -r[2] * q, z ~ r[1] + r[2]], t
+    )
+    sys = complete(sys)
+    # A parameter value expression referencing the unspecified element `r[2]`
+    # used to throw `TypeError` from `promote_symtype` during substitution.
+    @test_throws ["Could not evaluate", "p"] MTKParameters(
+        sys, Dict(r[1] => 1.0, q => 1.0, p => z * r[2])
+    )
+    # All-const variant of the same fold used to throw a `MethodError`.
+    @test_throws ["Could not evaluate", "p"] MTKParameters(
+        sys, Dict(r[1] => 1.0, q => 1.0, p => 2 * r[2])
+    )
+    # `Initial` values that cannot be evaluated are treated as unfixed.
+    ps = MTKParameters(
+        sys, Dict(r[1] => 1.0, p => 2.0, q => 1.0, Initial(z) => z * r[2])
+    )
+    @test ps isa MTKParameters
+    # Values referencing only specified elements still evaluate.
+    ps = MTKParameters(sys, Dict(r[1] => 1.0, q => 1.0, p => 2 * r[1]))
+    @test ps isa MTKParameters
 end

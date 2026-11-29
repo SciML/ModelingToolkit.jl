@@ -45,17 +45,17 @@ struct ObservableRecordFromSolution{S, T}
         # Gets the (base) substitution values for observables.
         subs_vals_obs = [
             obs.lhs => substitute(
-                    obs.rhs,
-                    [subs_vals_states; subs_vals_params]
-                )
+                obs.rhs,
+                [subs_vals_states; subs_vals_params]
+            )
                 for obs in observed(nsys)
         ]
         # Sometimes observables depend on other observables, hence we make a second update to this vector.
         subs_vals_obs = [
             obs.lhs => substitute(
-                    obs.rhs,
-                    [subs_vals_states; subs_vals_params; subs_vals_obs]
-                )
+                obs.rhs,
+                [subs_vals_states; subs_vals_params; subs_vals_obs]
+            )
                 for obs in observed(nsys)
         ]
         # During the bifurcation process, the value of some states, parameters, and observables may vary (and are calculated in each step). Those that are not are stored in this vector
@@ -135,6 +135,8 @@ function BifurcationKit.BifurcationProblem(
     # Converts the input state guess.
     u0_bif = ModelingToolkitBase.to_varmap(u0_bif, unknowns(nsys))
     ps = ModelingToolkitBase.to_varmap(ps, ModelingToolkitBase.get_ps(nsys))
+    bif_par = ModelingToolkitBase.symbol_to_symbolic(nsys, bif_par)
+    plot_var = ModelingToolkitBase.symbol_to_symbolic(nsys, plot_var)
     op = merge(u0_bif, ps)
     f, u0_bif_vals, p_vals = ModelingToolkitBase.process_SciMLProblem(
         ModelingToolkitBase.EmptySciMLFunction{true}, nsys, op; build_initializeprob = true

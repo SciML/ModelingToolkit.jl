@@ -34,8 +34,8 @@ s1 = Num(SSym(:s; type = Real, shape = ShapeVecT()))
 @test ModelingToolkitBase.isparameter(s)
 @test ModelingToolkitBase.isparameter(σ)
 
-@test @macroexpand(@parameters x, y, z(t)) == @macroexpand(@parameters x y z(t))
-@test @macroexpand(@variables x, y, z(t)) == @macroexpand(@variables x y z(t))
+@test repr(@macroexpand(@parameters x, y, z(t))) == repr(@macroexpand(@parameters x y z(t)))
+@test repr(@macroexpand(@variables x, y, z(t))) == repr(@macroexpand(@variables x y z(t)))
 
 # Test array expressions
 @parameters begin
@@ -64,18 +64,18 @@ vals = [1, 2, 3, 4]
 
 u = u"m^3/s"
 @variables begin
-    x = [1, 2], [connect = Flow, unit = u]
+    x[1:2] = [1, 2], [connect = Flow, unit = u]
     y = 2
 end
 
-@test getmetadata(x, VariableDefaultValue) == [1, 2]
+@test ModelingToolkitBase.getdefault(x) == [1, 2]
 @test getmetadata(x, VariableConnectType) == Flow
 @test getmetadata(x, VariableUnit) == u
 @test getmetadata(y, VariableDefaultValue) === 2
 
-@variables x = [1, 2] [connect = Flow, unit = u] y = 2
+@variables x[1:2] = [1, 2] [connect = Flow, unit = u] y = 2
 
-@test getmetadata(x, VariableDefaultValue) == [1, 2]
+@test ModelingToolkitBase.getdefault(x) == [1, 2]
 @test getmetadata(x, VariableConnectType) == Flow
 @test getmetadata(x, VariableUnit) == u
 @test getmetadata(y, VariableDefaultValue) === 2

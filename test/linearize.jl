@@ -1,7 +1,9 @@
 using ModelingToolkit, ADTypes, Test
+import SciMLLogging
 using NonlinearSolve
 using Symbolics: value
 using CommonSolve: solve
+using SymbolicIndexingInterface
 
 # Test reorder_unknowns
 # sys = ssrand(1,1,4);
@@ -126,10 +128,10 @@ function compare_matrices(reference, value)
     @assert size(reference.A) == (2, 2) "This testing function is only valid for `2x2` systems"
     @test isapprox(reference.C, value.C) || isapprox(reverse(reference.C), value.C)
     colorder = isapprox(reference.C, value.C) ? [1, 2] : [2, 1]
-    @test isapprox(reference.B, value.B) || isapprox(reverse(reference.B), value.B)
+    @test isapprox(reference.B, value.B) || isapprox(reference.B[[2, 1], :], value.B)
     roworder = isapprox(reference.B, value.B) ? [1, 2] : [2, 1]
     @test isapprox(reference.D, value.D)
-    @test isapprox(reference.A[roworder, colorder], value.A)
+    return @test isapprox(reference.A[roworder, colorder], value.A)
 end
 lsys, ssys = linearize(cl, [f.u], [p.x])
 lsys2, ssys = linearize(cl, [f.u], [p.x]; autodiff = AutoFiniteDiff())
@@ -145,7 +147,7 @@ lsyss, ssys = ModelingToolkit.linearize_symbolic(cl, [f.u], [p.x])
 _substituter(M, sys) = value.(ModelingToolkit.fixpoint_sub(M, ModelingToolkit.initial_conditions_and_guesses(sys); fold = Val(true)))
 lsys_m = (;
     A = _substituter(lsyss.A, cl), B = _substituter(lsyss.B, cl),
-    C = _substituter(lsyss.C, cl), D = _substituter(lsyss.D, cl)
+    C = _substituter(lsyss.C, cl), D = _substituter(lsyss.D, cl),
 )
 compare_matrices(lsys, lsys_m)
 ##
@@ -164,10 +166,8 @@ lsys,
 )
 @unpack int, der = pid
 
-@test lsys.A == [0 0; 0 -10]
-@test lsys.B == [2 -2; 10 -10]
-@test lsys.C == [400 -4000]
-@test lsys.D == [4400 -4400]
+refmats = (; A = [0 0; 0 -10], B = [2 -2; 10 -10], C = [400 -4000], D = [4400 -4400])
+compare_matrices(refmats, lsys)
 
 lsyss0,
     ssys2 = ModelingToolkit.linearize_symbolic(
@@ -176,17 +176,14 @@ lsyss0,
 )
 lsyss = (;
     A = _substituter(lsyss0.A, pid), B = _substituter(lsyss0.B, pid),
-    C = _substituter(lsyss0.C, pid), D = _substituter(lsyss0.D, pid)
+    C = _substituter(lsyss0.C, pid), D = _substituter(lsyss0.D, pid),
 )
 compare_matrices(lsys, lsyss)
 
 # Test with the reverse desired unknown order as well to verify that similarity transform and reoreder_unknowns really works
 lsys = ModelingToolkit.reorder_unknowns(lsys, unknowns(ssys), reverse(unknowns(ssys)))
 
-@test lsys.A == [-10 0; 0 0]
-@test lsys.B == [10 -10; 2 -2]
-@test lsys.C == [-4000 400]
-@test lsys.D == [4400 -4400]
+compare_matrices(refmats, lsys)
 
 ## Test that there is a warning when input is misspecified
 @test_throws ["inputs provided to `mtkcompile`", "not found"] linearize(
@@ -309,7 +306,10 @@ closed_loop = System(
     ]
 )
 
-@test_nowarn linearize(closed_loop, :r, :y; warn_empty_op = false)
+@test_nowarn linearize(
+    closed_loop, :r, :y;
+    verbose = MTKVerbosity(empty_operating_point = SciMLLogging.Silent)
+)
 
 # https://discourse.julialang.org/t/mtk-change-in-linearize/115760/3
 @component function Tank_noi(; name, ρ = 1, A = 5, K = 5, h_ς = 3)
@@ -378,7 +378,8 @@ end
     @named sys = System(eqs, t; initial_conditions = [p => 1.0])
     sys = complete(sys)
     @test_throws ModelingToolkit.MissingGuessError linearize(
-        sys, [x], []; op = Dict(x => 1.0), allow_input_derivatives = true
+        sys, [x], []; op = Dict(x => 1.0), allow_input_derivatives = true,
+        missing_guess_value = MissingGuessValue.Error()
     )
     @test_nowarn linearize(
         sys, [x], []; op = Dict(x => 1.0), guesses = Dict(y => 1.0),
@@ -399,7 +400,133 @@ end
     @named tank_noi = Tank_noi()
     @unpack md_i, h, m = tank_noi
     m_ss = 2.4000000003229878
-    @test_warn ["empty operating point", "warn_empty_op"] linearize(
+    @test_warn ["empty operating point", "empty_operating_point"] linearize(
         tank_noi, [md_i], [h]; p = [md_i => 1.0, m => m_ss]
     )
+end
+
+@testset "Issue#4694: `setsym` on a variable `x` also updates `Initial(x)`" begin
+    @parameters a = 1.0
+    @variables x(t) = 1.0 u(t) = 0.0 [input = true]
+    @named sys = System([D(x) ~ -a * x^3 + u], t, [x, u], [a])
+    sys = complete(sys)
+    # Reference: a full rebuild at (x=2, a=3) gives A = -3*3*2^2 = -36.
+    Afresh(xv, av) = linearize(sys, [sys.u], [sys.x]; op = Dict(sys.x => xv, sys.a => av))[1].A[1]
+    @test Afresh(2.0, 3.0) ≈ -36.0
+    build() = LinearizationProblem(
+        linearization_function(sys, [sys.u], [sys.x]; op = Dict(sys.x => 1.0, sys.a => 1.0))[1], 0.0
+    )
+    A(lp) = solve(lp)[1].A[1]
+    ix = Initial(sys.x)
+    lp = build(); setsym(lp, [sys.x, sys.a])(lp, [2.0, 3.0])
+    @test A(lp) ≈ -36.0
+    lp = build(); setu(lp, sys.x)(lp, 2.0); setp(lp, sys.a)(lp, 3.0)
+    @test A(lp) ≈ -36.0
+    lp = build(); setsym(lp, [ix, sys.a])(lp, [2.0, 3.0])
+    @test A(lp) ≈ -36.0
+    lp = build(); setp(lp, [ix, sys.a])(lp, [2.0, 3.0])
+    @test A(lp) ≈ -36.0
+end
+
+@testset "Issue#4830: Loop opening variables can be given a `missing` value in `op`" begin
+    @component function FirstOrder(; name, k = 1.0)
+        @variables begin
+            u(t), [input = true]
+            x(t) = 0.0
+            y(t), [output = true]
+        end
+        @parameters k = k
+        System([D(x) ~ -x + k * u, y ~ x], t; name)
+    end
+    @named P = FirstOrder(k = 1.0)
+    @named C = FirstOrder(k = -2.0)
+    eqs = [connect(P.y, :y, C.u), connect(C.y, :u, P.u)]
+    @named sys = System(eqs, t; systems = [P, C])
+    csys = complete(sys) # for operating-point key access only
+
+    m1, _ = ModelingToolkit.linearize(sys, :u, :y; loop_openings = [:y], op = Dict(csys.C.u => 0.0))
+    m2, _ = ModelingToolkit.linearize(sys, :u, :y; loop_openings = [:y], op = Dict(csys.C.u => missing))
+    @test m1.A ≈ m2.A
+    @test m1.B ≈ m2.B
+    @test m1.C ≈ m2.C
+    @test m1.D ≈ m2.D
+
+    # The same analysis point as input and output is ambiguous between the sensitivity
+    # function and the complementary sensitivity function.
+    @test_throws "get_sensitivity` or `get_comp_sensitivity" linearize(
+        sys, :u, :u; op = Dict(csys.P.x => 0.0, csys.C.x => 0.0)
+    )
+    @test_throws ArgumentError linearization_function(sys, [:u, :y], [:u])
+
+    # Loop openings also apply when the inputs and outputs are variables.
+    op = Dict(csys.P.x => 0.0, csys.C.x => 0.0)
+    m_closed, _ = linearize(sys, [], [csys.P.y]; op)
+    m_open, _ = linearize(sys, [], [csys.P.y]; loop_openings = [:u], op)
+    m_open_ap, _ = linearize(sys, :u, :y; loop_openings = [:u], op)
+    @test m_closed.A ≈ [-1.0 1.0; -2.0 -1.0]
+    # With the connection to `P.u` removed, the state of `C` does not affect `P`.
+    @test m_open.A ≈ [-1.0 0.0; -2.0 -1.0]
+    @test m_open.A ≈ m_open_ap.A
+end
+
+@testset "Linearization without inputs" begin
+    @variables x(t) y(t)
+    @named sys0 = System([D(x) ~ -x^2, y ~ 2x], t)
+    for autodiff in (AutoForwardDiff(), AutoFiniteDiff())
+        lsys, _ = linearize(sys0, [], [y]; op = Dict(x => 1.0), autodiff)
+        @test lsys.A ≈ [-2.0;;]
+        @test size(lsys.B) == (1, 0)
+        @test lsys.C == [2.0;;]
+        @test size(lsys.D) == (1, 0)
+    end
+    # A model without unknowns and inputs
+    @named sys1 = System([y ~ 2.0 + 0 * t], t)
+    lsys, _ = linearize(sys1, [], [y])
+    @test size(lsys.A) == (0, 0)
+    @test size(lsys.B) == (0, 0)
+    @test size(lsys.C) == (1, 0)
+    @test size(lsys.D) == (1, 0)
+end
+
+@testset "Input Jacobians use initialized inputs" begin
+    @variables x(t) = 1.0 u(t) [input = true] y(t) [output = true]
+    @named sys = System([D(x) ~ -x + u^2, y ~ x], t)
+    op = Dict(y => 4.0, D(x) => 0.0, u => missing, x => nothing)
+    mats, _, extras = linearize(
+        sys, [u], [y]; op, guesses = Dict(u => 1.0, x => 1.0),
+        initialization_abstol = 1.0e-12, initialization_reltol = 1.0e-12
+    )
+    @test mats.A ≈ [-1.0;;]
+    @test mats.B ≈ [4.0;;] atol = 1.0e-10
+    @test extras.x ≈ [4.0]
+end
+
+@testset "Input Jacobians without unknowns use supplied inputs" begin
+    @variables u(t) [input = true] y(t) [output = true]
+    @named sys = System([y ~ u^2], t)
+    linfun, _ = linearization_function(sys, [u], [y]; op = Dict(u => 3.0))
+    @test only(linfun(nothing, [u => 5.0], 0.0).h_u) ≈ 10.0
+end
+
+@testset "Operating point with values for some elements of an array variable" begin
+    import OrdinaryDiffEqDefault
+    @variables x(t)[1:2] u(t) [input = true] y(t) [output = true]
+    @named sys = System([D(x[1]) ~ -x[1] + u^2, x[2] ~ 2x[1], y ~ x[2]^2], t)
+    # Only `x[1]` is an unknown of the compiled system; `x[2]` is observed.
+    mats, _, extras = linearize(sys, [u], [y]; op = Dict(x[1] => 3.0, u => 2.0))
+    @test mats.A ≈ [-1.0;;]
+    @test mats.B ≈ [4.0;;]
+    @test mats.C ≈ [24.0;;]
+    @test extras.x ≈ [3.0]
+
+    ssys = mtkcompile(sys; inputs = [u], outputs = [y])
+    prob = ODEProblem(ssys, [x[1] => 1.0, u => 2.0], (0.0, 1.0))
+    sol = solve(prob)
+    x1 = sol(1.0; idxs = x[1])
+    mats, _, extras = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, 1.0))
+    @test mats.C ≈ [8x1;;] rtol = 1.0e-4
+    @test extras.x ≈ [x1] rtol = 1.0e-4
+    ress, _, extrass = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, [0.5, 1.0]))
+    @test ress[1].C ≈ [8sol(0.5; idxs = x[1]);;] rtol = 1.0e-4
+    @test ress[2].C ≈ [8x1;;] rtol = 1.0e-4
 end
