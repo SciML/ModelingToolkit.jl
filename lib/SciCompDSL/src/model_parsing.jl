@@ -1524,61 +1524,51 @@ function component_arg!(a, x, varexpr, kwargs; override_name = x, default = x, s
     return localname
 end
 
-function component_applicable(component, args...)
-    # Model forwards all calls to the generated constructor, which defines the actual signature.
-    constructor = component isa Model ? component.f : component
-    return applicable(constructor, args...)
-end
+# A bare symbol is keyword shorthand unless an explicit keyword already supplies its name.
+is_positional_component_arg(x, keyword_names) = x in keyword_names
 
-function component_args!(a, b, varexpr, kwargs; index_name = nothing)
-    parameters = canonicalize_call_keywords!(b)
+function component_args!(a, call, varexpr, kwargs; index_name = nothing)
+    length(call.args) == 1 && return
+    # Julia stores semicolon keywords first in the call AST. Emit them after comma keywords.
+    has_semicolon = Meta.isexpr(call.args[2], :parameters)
+    semicolon_args = has_semicolon ? call.args[2].args : ()
+    args = call.args[(has_semicolon ? 3 : 2):end]
     keyword_names = Set{Symbol}()
-    for (i, arg) in enumerate(parameters.args)
+    for arg in Iterators.flatten((args, semicolon_args))
+        Meta.isexpr(arg, :kw) && push!(keyword_names, Symbol(arg.args[1]))
+    end
+    union!(keyword_names, (kw for kw in semicolon_args if kw isa Symbol))
+    reserved = union(keyword_names, (arg for arg in args if arg isa Symbol))
+
+    parameters = Expr(:parameters)
+    resize!(call.args, 1)
+    push!(call.args, parameters)
+    function add_keyword!(arg, index)
         x, localname = MLStyle.@match arg begin
             x::Symbol || Expr(:kw, x) => (x, component_arg!(a, x, varexpr, kwargs; shorthand = true))
-            Expr(:kw, x, y) => (x, component_arg!(a, x, varexpr, kwargs; default = y, index_name))
+            Expr(:kw, x, y) => (x, component_arg!(a, x, varexpr, kwargs; default = y, index_name = index))
             _ => error("Could not parse $arg of component $a")
         end
-        parameters.args[i] = Expr(:kw, x, localname)
-        push!(keyword_names, Symbol(x))
+        push!(parameters.args, Expr(:kw, x, localname))
+        return
     end
 
-    length(b.args) == 2 && return _named
-    positional = @view b.args[3:end]
-    for arg in positional
-        arg isa Symbol || error("Could not parse $arg of component $a")
-    end
-
-    reserved = union(keyword_names, positional)
-    used = copy(keyword_names)
-    legacy_parameters = deepcopy(parameters)
-    can_forward_keywords = true
-    for (i, x) in enumerate(positional)
-        override_name = x
-        if x in used
-            # Keep the original override for the named argument or earlier position.
-            can_forward_keywords = false
-            override_name = Symbol(x, :__positional)
+    for arg in args
+        if arg isa Symbol && is_positional_component_arg(arg, keyword_names)
+            override_name = Symbol(arg, :__positional)
             while override_name in reserved
                 override_name = Symbol(override_name, :_)
             end
             push!(reserved, override_name)
+            push!(call.args, component_arg!(a, arg, varexpr, kwargs; override_name, shorthand = true))
+        else
+            # Comma assignments index array overrides before passing the keyword.
+            add_keyword!(arg, index_name)
         end
-        push!(used, override_name)
-        localname = component_arg!(a, x, varexpr, kwargs; override_name, shorthand = true)
-        positional[i] = localname
-        push!(legacy_parameters.args, Expr(:kw, x, localname))
     end
-    can_forward_keywords || return _named
-
-    legacy_call = Expr(:call, b.args[1], legacy_parameters)
-    return function (name, call, runtime = false)
-        # A bare symbol was historically shorthand for a keyword. Check positional
-        # dispatch before calling the constructor so errors from its body propagate.
-        test = Expr(:call, component_applicable, call.args[1])
-        append!(test.args, @view call.args[3:end])
-        return Expr(:if, test, _named(name, call, runtime), _named(name, legacy_call, runtime))
-    end
+    # Semicolon overrides are shared by all array elements.
+    foreach(kw -> add_keyword!(kw, nothing), semicolon_args)
+    return
 end
 
 model_name(name, range) = Symbol.(name, :_, collect(range))
@@ -1604,9 +1594,9 @@ function _parse_components!(body, kwargs)
             push!(comps, [a, b.args[1], d])
             b = deepcopy(b)
 
-            named = component_args!(a, b, array_varexpr, kwargs; index_name = c)
+            component_args!(a, b, array_varexpr, kwargs; index_name = c)
 
-            expr = _named_idxs(a, d, :($c -> $b); extra_args = array_varexpr, named)
+            expr = _named_idxs(a, d, :($c -> $b); extra_args = array_varexpr)
         end
         Expr(
             :(=),
@@ -1639,18 +1629,18 @@ function _parse_components!(body, kwargs)
             push!(comps, [a, b.args[end].args[1], d])
             b = deepcopy(b)
 
-            named = component_args!(a, b.args[end], array_varexpr, kwargs; index_name = c)
+            component_args!(a, b.args[end], array_varexpr, kwargs; index_name = c)
 
-            expr = _named_idxs(a, d, :($c -> $(b.args[end])); extra_args = array_varexpr, named)
+            expr = _named_idxs(a, d, :($c -> $(b.args[end])); extra_args = array_varexpr)
         end
         Expr(:(=), a, b) => begin
             arg = deepcopy(arg)
             b = deepcopy(arg.args[2])
 
-            named = component_args!(a, b, varexpr, kwargs)
+            component_args!(a, b, varexpr, kwargs)
 
             arg.args[2] = b
-            expr = single_named_expr(arg; named)
+            expr = :(@named $arg)
             push!(comp_names, a)
             if (isa(b.args[1], Symbol) || Meta.isexpr(b.args[1], :.))
                 push!(comps, [a, b.args[1]])

@@ -2871,33 +2871,32 @@ function varname_sanitization!(expr::Expr)
     end
 end
 
-function canonicalize_call_keywords!(call::Expr)
-    args = call.args
-    parameters = if length(args) >= 2 && Meta.isexpr(args[2], :parameters)
-        popat!(args, 2)
-    else
-        Expr(:parameters)
-    end
-    # Comma keywords precede semicolon keywords in a Julia call.
-    comma_index = 1
-    filter!(args) do arg
-        if Meta.isexpr(arg, :kw)
-            insert!(parameters.args, comma_index, arg)
-            comma_index += 1
-            return false
-        end
-        return true
-    end
-    insert!(args, 2, parameters)
-    return parameters
-end
-
 function _named(name, call, runtime = false)
+    has_kw = false
     call isa Expr || throw(Meta.ParseError("The rhs must be an Expr. Got $call."))
-    kws = canonicalize_call_keywords!(call).args
+    if length(call.args) >= 2 && call.args[2] isa Expr
+        # canonicalize to use `:parameters`
+        if call.args[2].head === :kw
+            call = Expr(call.head, call.args[1], Expr(:parameters, call.args[2:end]...))
+            has_kw = true
+        elseif call.args[2].head === :parameters
+            has_kw = true
+        end
+    end
+
     varname_fix!(call)
 
+    if !has_kw
+        param = Expr(:parameters)
+        if length(call.args) == 1
+            push!(call.args, param)
+        else
+            insert!(call.args, 2, param)
+        end
+    end
+
     is_sys_construction = gensym("###__is_system_construction###")
+    kws = call.args[2].args
     for (i, kw) in enumerate(kws)
         if Meta.isexpr(kw, (:(=), :kw))
             kw.args[2] = :(
@@ -2920,7 +2919,7 @@ function _named(name, call, runtime = false)
     end
 end
 
-function _named_idxs(name::Symbol, idxs, call; extra_args = "", named = _named)
+function _named_idxs(name::Symbol, idxs, call; extra_args = "")
     if call.head !== :->
         throw(ArgumentError("Not an anonymous function"))
     end
@@ -2929,7 +2928,7 @@ function _named_idxs(name::Symbol, idxs, call; extra_args = "", named = _named)
     end
     sym, ex = call.args
     ex = Base.Cartesian.poplinenum(ex)
-    ex = named(:(Symbol($(Meta.quot(name)), :_, $sym)), ex, true)
+    ex = _named(:(Symbol($(Meta.quot(name)), :_, $sym)), ex, true)
     ex = Base.Cartesian.poplinenum(ex)
     return :(
         $name = map(
@@ -2945,20 +2944,20 @@ function setname(x, name)
     return @set x.name = name
 end
 
-function single_named_expr(expr; named = _named)
+function single_named_expr(expr)
     name, call = split_assign(expr)
     return if Meta.isexpr(name, :ref)
         name, idxs = name.args
         check_name(name)
         var = gensym(name)
         ex = quote
-            $var = $(named(name, call))
+            $var = $(_named(name, call))
             $name = map(i -> $setname($var, Symbol($(Meta.quot(name)), :_, i)), $idxs)
         end
         ex
     else
         check_name(name)
-        :($name = $(named(name, call)))
+        :($name = $(_named(name, call)))
     end
 end
 

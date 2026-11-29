@@ -447,7 +447,7 @@ end
     end
 
     @testset "Comma and semicolon keyword scope" begin
-        Child(positional; name, gain) = Collision(positional; name, x = gain)
+        Child(; name, x, gain) = Collision(x; name, x = gain)
 
         @mtkmodel ScopeParent begin
             @structural_parameters begin
@@ -459,6 +459,8 @@ end
             @components begin
                 comma = Child(x, gain = g)
                 semicolon = Child(x; gain = g)
+                mixed_comma = Collision(x, x = g)
+                mixed_semicolon = Collision(x; x = g)
             end
         end
 
@@ -470,11 +472,84 @@ end
             @test getmetadata(gain, SymScope) == ParentScope(LocalScope())
         end
 
-        @named parent = ScopeParent(comma.x = 11, semicolon.x = 11, comma.gain = 17, semicolon.gain = 17)
+        @named parent = ScopeParent(
+            comma.x = 11, semicolon.x = 11, comma.gain = 17, semicolon.gain = 17,
+            mixed_comma.x__positional = 11, mixed_semicolon.x__positional = 11,
+            mixed_comma.x = 17, mixed_semicolon.x = 17
+        )
         for child in get_systems(parent)
             @test getdefault(child.positional_value) == 11
             @test getdefault(child.keyword_value) == 17
         end
+    end
+
+    @testset "Overloaded keyword shorthand" begin
+        Tagged(; name, x) = Collision(0; name, x)
+        Tagged(x; name, mode) = Collision(mode; name, x)
+
+        @mtkmodel TaggedParent begin
+            @structural_parameters begin
+                x = 2
+            end
+            @components begin
+                child = Tagged(x)
+            end
+        end
+        @named parent = TaggedParent()
+        @test getdefault(parent.child.keyword_value) == 2
+    end
+
+    @testset "Overloaded shorthand preserves parent scope" begin
+        Scoped(; name, x) = Collision(0; name, x)
+        Scoped(x; name) = Collision(1; name, x)
+        @mtkmodel ScopedParent begin
+            @parameters begin
+                x
+            end
+            @components begin
+                child = Scoped(x)
+            end
+        end
+        @named parent = ScopedParent()
+        @test getdefault(parent.child.positional_value) == 0
+        binding = getdefault(parent.child.keyword_value)
+        @test isequal(binding, only(get_ps(parent)))
+        @test getmetadata(binding, SymScope) == ParentScope(LocalScope())
+    end
+
+    @testset "Component array keyword overrides" begin
+        function VectorChild(; name, x::Vector)
+            @parameters received[1:length(x)] = x
+            return System(Equation[], t, [], [received]; name)
+        end
+        function ScalarChild(; name, x::Int)
+            @parameters received = x
+            return System(Equation[], t, [], [received]; name)
+        end
+
+        @mtkmodel ArrayParent begin
+            @components begin
+                child = [VectorChild(; x = [i, i + 1]) for i in 1:2]
+                loop = for i in 1:2
+                    VectorChild(; x = [i, i + 1])
+                end
+                shared = [ScalarChild(; x = i) for i in 1:2]
+                indexed = for i in 1:2
+                    ScalarChild(x = i)
+                end
+                vectors = [VectorChild(x = [i, i + 1]) for i in 1:2]
+            end
+        end
+
+        values(parent) = [getdefault(sys.received) for sys in get_systems(parent)]
+        @named parent = ArrayParent()
+        @test values(parent) == [[1, 2], [2, 3], [1, 2], [2, 3], 1, 2, 1, 2, [1, 2], [2, 3]]
+
+        @named parent = ArrayParent(
+            child.x = [11, 12], loop.x = [21, 22], shared.x = 7,
+            indexed.x = [8, 9], vectors.x = [[31, 32], [41, 42]]
+        )
+        @test values(parent) == [[11, 12], [11, 12], [21, 22], [21, 22], 7, 7, 8, 9, [31, 32], [41, 42]]
     end
 
     @testset "Legacy keyword shorthand" begin
