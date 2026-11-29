@@ -150,9 +150,18 @@ rhs(eq) = simplify(eq.rhs)
         @test_throws "The system is not affine in the inputs" input_affine_form([D(x) ~ ifelse(u > 0, u, 0)], [u])
         @test_throws "The system is not affine in the inputs" input_affine_form([D(x) ~ ifelse(u > 0, 1, -1)], [u])
 
-        # Symbolics leaves input-dependent gains for these complementary branches.
+        # These complementary branches sum to u if Symbolics can simplify them.
         branches = ifelse(u > 0, u, 0) + ifelse(u > 0, 0, u)
-        @test_throws "The system is not affine in the inputs" input_affine_form([D(x) ~ branches], [u])
+        result = try
+            input_affine_form([D(x) ~ branches], [u])
+        catch err
+            err
+        end
+        if result isa Exception
+            @test result == ErrorException("The system is not affine in the inputs.")
+        else
+            @test isequal(result, ([0], ones(Int, 1, 1)))
+        end
 
         f, g = input_affine_form([D(x) ~ ifelse(x > 0, u, 0)], [u])
         @test iszero(only(f))
