@@ -116,4 +116,9 @@ end
     @testset "Empty input" begin
         @test isempty(ModelingToolkit.buckingham_pi(Num[]))
     end
+
+    @testset "Independent dimensions" begin
+        variables = @variables x [unit = us"m"] t [unit = us"s"]
+        @test isempty(ModelingToolkit.buckingham_pi(variables))
+    end
 end
