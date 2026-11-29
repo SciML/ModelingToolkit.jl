@@ -1242,7 +1242,12 @@ end
 
 # Keep the hierarchy while detaching the vectors that determine its structure.
 function copy_subsystem_collections(sys::System)
-    return @set sys.systems = map(copy_subsystem_collections, get_systems(sys))
+    systems = map(copy_subsystem_collections, get_systems(sys))
+    parent = get_parent(sys)
+    if parent !== nothing
+        parent = copy_subsystem_collections(parent)
+    end
+    return setproperties(sys, (; systems, parent))
 end
 
 """

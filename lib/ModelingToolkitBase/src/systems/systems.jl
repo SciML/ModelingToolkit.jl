@@ -181,7 +181,8 @@ function mtkcompile(
     end
     # a pass can return a system without this metadata
     newsys = _set_system_verbosity(newsys, verbose)
-    @set! newsys.parent = toggle_namespacing(copy_subsystem_collections(sys), false)
+    # Completion below snapshots the retained parent hierarchy.
+    @set! newsys.parent = toggle_namespacing(sys, false)
     # Record the choice so systems derived from `newsys` (initialization system, event
     # affect systems) are compiled with the same `homotopy` setting.
     if !homotopy
