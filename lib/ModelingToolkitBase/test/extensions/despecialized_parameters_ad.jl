@@ -38,12 +38,13 @@ end
     sys = mtkcompile(
         System(
             [D(x) ~ -c * x * d], t, [x], [c, d];
+            name = :discrete_parameter_reconstruction_ad,
             initial_conditions = [x => 1.0], discrete_events = [ev]
         )
     )
 
     for specialize in (
-            SciMLBase.AutoDespecialize, SciMLBase.AutoSpecialize, SciMLBase.FullSpecialize
+            SciMLBase.AutoDespecialize, SciMLBase.AutoSpecialize, SciMLBase.FullSpecialize,
         )
         prob = ODEProblem{true, specialize}(sys, [], (0.0, 1.0))
 
@@ -61,4 +62,27 @@ end
         @test ForwardDiff.derivative(terminal_value_u0, 1.0) ≈
             exp(-1.5 * 2.0) rtol = 1.0e-6
     end
+end
+
+@testset "discrete reconstruction respects the declared float type" begin
+    @parameters a = 1.0 + 2.0^-25
+    @discretes d(t)::Float32
+    @variables x(t)
+    ev = SymbolicDiscreteCallback(
+        0.5 => [d ~ ifelse(Pre(d) > 1, 3, 1)]; discrete_parameters = [d]
+    )
+    sys = mtkcompile(
+        System(
+            [D(x) ~ -d * x], t, [x], [a, d]; name = :typed_discrete_reconstruction,
+            bindings = [d => a], initial_conditions = [x => 1.0], discrete_events = [ev]
+        )
+    )
+    prob = ODEProblem(sys, [], (0.0, 1.0))
+    sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.t[end] == 1.0
+    @test first(sol.ps[d]) === 1.0f0
+    @test last(sol.ps[d]) === 1.0f0
+    @test sol[x][end] ≈ exp(-1.0) rtol = 1.0e-8
 end
