@@ -644,8 +644,15 @@ function _is_exact_float_promotion(::Type{T1}, ::Type{T2}) where {T1, T2}
     return T1 <: HardwareFloat && T2 <: HardwareFloat
 end
 
-# If `keep_untouched`, the narrowed type is promoted with the type of every untouched old value, when both are hardware floats or dense arrays of the same dimension, so
-# that none of them is converted (and possibly rounded) into a narrower type. This is for the
+# Whether converting `val` to `type` (see `_is_exact_float_promotion`) keeps every entry.
+_converts_exactly(::Type{T}, val::Number) where {T <: Number} = isequal(convert(T, val), val)
+function _converts_exactly(::Type{<:AbstractArray{T}}, val::AbstractArray) where {T}
+    return all(x -> isequal(convert(T, x), x), val)
+end
+
+# If `keep_untouched`, the narrowed type is promoted with the type of an untouched old value that
+# would round when converted to it, when both are hardware floats or dense arrays of the same
+# dimension, so that no untouched value is rounded. Otherwise the narrowed type is kept. This is for the
 # constants buffer, whose entries are whole parameters. `tunable`, `initials` and `discrete` are
 # flat numeric vectors consumed as one array by solvers and keep the narrowed type.
 function narrow_buffer_type_and_fallback_undefs(
@@ -664,6 +671,7 @@ function narrow_buffer_type_and_fallback_undefs(
             typeof(oldbuf[i]) <: type && continue
             # Only widening between hardware floats is exact (not integers, nor BigFloat at a low precision); integer replacements keep the narrowed type.
             _is_exact_float_promotion(type, typeof(oldbuf[i])) || continue
+            _converts_exactly(type, oldbuf[i]) && continue
             promoted = promote_type(type, typeof(oldbuf[i]))
             isconcretetype(promoted) && (type = promoted)
         end

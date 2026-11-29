@@ -647,21 +647,42 @@ end
     end
     @test getp(bsys, b2)(newps) == 1 + eps(Float64)
     # different array wrappers are not promoted (that would give an abstract buffer type)
-    # Base copies the untouched matrix into the `Diagonal{Float32}` buffer, which needs
-    # `convert(Diagonal{Float32}, ::Matrix{Float64})`; Julia 1.10 does not define it.
-    diag_convertible = try
-        convert(Diagonal{Float32, Vector{Float32}}, Matrix(1.0I, 2, 2))
-        true
-    catch
-        false
-    end
-    if diag_convertible
-        @parameters D1[1:2, 1:2]::Float64 [tunable = false] D2[1:2, 1:2]::Float64 [tunable = false]
-        @named dsys = System([D(x) ~ sum(D1) + sum(D2)], t)
-        dsys = complete(dsys)
-        ps = MTKParameters(dsys, [D1 => Matrix(1.0I, 2, 2), D2 => Matrix(1.0I, 2, 2), x => 1.0])
-        newps = remake_buffer(dsys, ps, [D2], Any[Diagonal(ones(Float32, 2))])
-        @test all(isconcretetype ∘ eltype, newps.constant)
-        @test getp(dsys, D1)(newps) == Matrix(1.0I, 2, 2)
-    end
+    @parameters D1[1:2, 1:2]::Float64 [tunable = false] D2[1:2, 1:2]::Float64 [tunable = false]
+    @named dsys = System([D(x) ~ sum(D1) + sum(D2)], t)
+    dsys = complete(dsys)
+    ps = MTKParameters(dsys, [D1 => ones(2, 2), D2 => ones(2, 2), x => 1.0])
+    ps = remake_buffer(
+        dsys, ps, [D1, D2], Any[Diagonal([1.0, 2.0]), Diagonal([3.0, 4.0])]
+    )
+    @test getp(dsys, D1)(ps) isa Diagonal{Float64}
+    newps = remake_buffer(dsys, ps, [D2], Any[Float32[5 6; 7 8]])
+    @test all(isconcretetype ∘ eltype, newps.constant)
+    @test getp(dsys, D1)(newps) == [1 0; 0 2]
+    @test getp(dsys, D2)(newps) isa Matrix{Float32}
+    @test getp(dsys, D2)(newps) == Float32[5 6; 7 8]
+end
+
+@testset "`remake_buffer` keeps the replacement width when untouched constants fit" begin
+    @parameters A[1:2]::Float64 [tunable = false] B[1:2]::Float64 [tunable = false]
+    @parameters M[1:2, 1:2]::Float64 [tunable = false] N[1:2, 1:2]::Float64 [tunable = false]
+    @parameters s1::Float64 [tunable = false] s2::Float64 [tunable = false]
+    @variables x(t)
+    @mtkcompile sys = System([D(x) ~ sum(B) - first(B) + sum(A)], t)
+    prob = ODEProblem(sys, [x => 0.0, A => zeros(2), B => ones(2)], (0.0, 1.0))
+    newps = remake_buffer(sys, parameter_values(prob), [B], Any[Float32[2^24, 1]])
+    @test getp(sys, B)(newps) isa Vector{Float32}
+    @test getp(sys, A)(newps) == zeros(2)
+    du = [NaN]
+    prob.f(du, [0.0], newps, 0.0)
+    @test du[1] == 0.0 # computed in Float32, as when only `B` is stored
+
+    @named msys = System([D(x) ~ sum(M) + sum(N) + s1 + s2], t)
+    msys = complete(msys)
+    ps = MTKParameters(msys, [M => ones(2, 2), N => ones(2, 2), s1 => 1.0, s2 => 1.0, x => 1.0])
+    newps = remake_buffer(msys, ps, [N], Any[fill(2.0f0, 2, 2)])
+    @test getp(msys, N)(newps) isa Matrix{Float32}
+    @test getp(msys, M)(newps) == ones(2, 2)
+    newps = remake_buffer(msys, ps, [s2], Any[2.0f0])
+    @test getp(msys, s2)(newps) isa Float32
+    @test getp(msys, s1)(newps) == 1.0
 end
