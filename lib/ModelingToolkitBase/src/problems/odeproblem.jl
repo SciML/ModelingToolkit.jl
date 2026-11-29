@@ -165,13 +165,43 @@ function ode_operating_point_preprocess(sys, op)
 end
 
 function normalize_ode_observed_keys(sys, op)
-    (op === nothing || isempty(op) || isempty(observed(sys))) && return op
+    (op === nothing || isempty(op)) && return op
+    obs = observed(sys)
+    isempty(obs) && return op
+
+    observed_keys = Set(eq.lhs for eq in obs)
+    symbols = is_split(sys) ? nothing : all_symbols(sys)
+    symbol_index = if symbols === nothing
+        get_index_cache(sys).symbol_to_variable
+    else
+        index = Dict{Symbol, SymbolicT}()
+        for sym in symbols
+            hasname(sym) || continue
+            key = iscall(sym) && operation(sym) === getindex ? first(arguments(sym)) : sym
+            get!(index, getname(sym), key)
+        end
+        index
+    end
     namespace_map = get_namespace_map(sys)
+    canonical_keys = Ref{Union{Nothing, Set{SymbolicT}}}(nothing)
+
     return Iterators.map(op) do (key, value)
         k = recursive_unwrap(key)
-        canonical = k isa Symbol ? symbol_to_symbolic(sys, k) : get(namespace_map, k, k)
-        # Resolve aliases before the operating point checks for duplicate keys.
-        return (has_observed_with_lhs(sys, canonical) ? canonical : key) => value
+        if k isa Symbol
+            resolved = get(symbol_index, k, nothing)
+            return (resolved in observed_keys ? resolved : key) => value
+        end
+        k in observed_keys && return k => value
+        resolved = get(namespace_map, k, nothing)
+        resolved in observed_keys || return key => value
+
+        # An observation alias can coincide with a canonical key from a subsystem.
+        exact_keys = canonical_keys[]
+        if exact_keys === nothing
+            exact_keys = Set(symbols === nothing ? all_symbols(sys) : symbols)
+            canonical_keys[] = exact_keys
+        end
+        return (k in exact_keys ? key : resolved) => value
     end
 end
 
