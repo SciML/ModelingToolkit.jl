@@ -471,11 +471,7 @@ function unwrap_vars(vars::AbstractArray)
 end
 
 defsdict(x::SymmapT, resolve_symbol = identity) = x
-function defsdict(x::Vector{Any}, resolve_symbol = identity)
-    return isempty(x) ? SymmapT() : defsdict(Dict(x), resolve_symbol)
-end
-
-function defsdict(x::Union{AbstractDict, AbstractArray{<:Pair}}, resolve_symbol = identity)
+function defsdict(x::Union{AbstractDict, AbstractArray{<:Pair}, Vector{Any}}, resolve_symbol = identity)
     result = SymmapT()
     for (k, v) in x
         k = unwrap(k)
@@ -485,37 +481,66 @@ function defsdict(x::Union{AbstractDict, AbstractArray{<:Pair}}, resolve_symbol 
         # a record. A `SymmapT` passes through the method above instead, which is how
         # initialization hands back maps keyed on the leaves `Initial` is defined for.
         validate_given_atomic_array_key(k)
-        result[k] = SU.Const{VartypeT}(v)
+        value = SU.Const{VartypeT}(v)
+        previous = get(result, k, nothing)
+        if previous === nothing
+            result[k] = value
+        elseif !isequal(previous, value)
+            throw(ArgumentError("Conflicting values for $k in a System keyword map."))
+        end
     end
     return result
+end
+
+function system_keyword_variables(sys::System)
+    vars = Iterators.flatten((get_unknowns(sys), get_ps(sys), (eq.lhs for eq in get_observed(sys))))
+    return (first(split_field_access(var)) for var in vars)
+end
+
+function resolve_qualified_system_keyword_key(systems, child_name::Symbol, path::AbstractString)
+    index = findfirst(sys -> nameof(sys) === child_name, systems)
+    index === nothing && return nothing
+    child = systems[index]
+    name = Symbol(path)
+    for var in system_keyword_variables(child)
+        if hasname(var) && getname(var) === name
+            return namespace_expr(var, child)
+        end
+    end
+
+    segments = split(path, (NAMESPACE_SEPARATOR, '.'); limit = 2)
+    length(segments) == 2 || return nothing
+    var = resolve_qualified_system_keyword_key(get_systems(child), Symbol(first(segments)), last(segments))
+    # Apply the scope at each boundary, since a variable can skip an enclosing namespace.
+    return var === nothing ? nothing : namespace_expr(var, child)
+end
+
+function collect_system_keyword_paths!(paths, sys::System, key::Symbol, suffix, prefix = nameof(sys))
+    for var in system_keyword_variables(sys)
+        hasname(var) || continue
+        name = getname(var)
+        name === key || endswith(string(name), suffix) || continue
+        push!(paths, renamespace(prefix, name))
+    end
+    for child in get_systems(sys)
+        collect_system_keyword_paths!(paths, child, key, suffix, renamespace(prefix, nameof(child)))
+    end
+    return nothing
 end
 
 function resolve_system_keyword_key(key::Symbol, local_names, systems, system_name)
     local_var = get(local_names, key, nothing)
     local_var === nothing || return local_var
 
-    key_name = string(key)
-    path = split(key_name, (NAMESPACE_SEPARATOR, '.'); limit = 2)
+    path = split(string(key), (NAMESPACE_SEPARATOR, '.'); limit = 2)
     if length(path) == 2
-        child_name = Symbol(first(path))
-        index = findfirst(sys -> nameof(sys) === child_name, systems)
-        if index !== nothing
-            child = systems[index]
-            # Use the same relative path lookup as set_defaults, then namespace into the parent.
-            var = unwrap(_set_defaults_resolve_name(child, last(path)))
-            var isa SymbolicT && return renamespace(child, var)
-        end
+        var = resolve_qualified_system_keyword_key(systems, Symbol(first(path)), last(path))
+        var === nothing || return var
     else
         candidates = Set{Symbol}()
         suffix = string(NAMESPACE_SEPARATOR, key)
         for child in systems
-            for var in Iterators.flatten((unknowns(child), parameters(child), observables(child)))
-                var = first(split_field_access(var))
-                hasname(var) || continue
-                name = getname(var)
-                name === key || endswith(string(name), suffix) || continue
-                push!(candidates, renamespace(child, name))
-            end
+            collect_system_keyword_paths!(candidates, child, key, suffix)
         end
         if !isempty(candidates)
             names = join(sort!(collect(candidates)), ", ")
@@ -587,6 +612,12 @@ instead.
 
 All other keyword arguments are named identically to the corresponding fields in
 [`System`](@ref).
+
+The `initial_conditions`, `guesses`, and `bindings` maps accept symbolic keys and `Symbol`
+names. Names refer to unknowns, parameters, or observed left-hand sides. An unqualified
+name refers to a variable at this system's level. Use `.` or `₊` to qualify the path to a
+subsystem variable. The variable's scope determines its resulting name. Multiple entries
+that resolve to the same variable must have equal values.
 
 # Returns
 
