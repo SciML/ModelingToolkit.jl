@@ -43,15 +43,58 @@ function substitute_sample_time(eq::Equation, clock::SciMLBase.PeriodicClock, re
     return substitute(eq, rules)
 end
 
+function refresh_sample_time_incidence!(ts, eqs, rewritten)
+    isempty(rewritten) && return nothing
+    (; graph, solvable_graph) = ts.structure
+    # With deferred array scalarization, the initial graph has no incidence rows yet.
+    rows = iszero(Graphs.ne(graph)) ? eachindex(eqs) : rewritten
+    var_indices = Dict{SymbolicT, Vector{Int}}(v => [i] for (i, v) in enumerate(ts.fullvars))
+    for (i, v) in enumerate(ts.fullvars)
+        arr, isidx = split_indexed_var(v)
+        isidx && push!(get!(Vector{Int}, var_indices, arr), i)
+    end
+    vars = Set{SymbolicT}()
+    neighbors = BitSet()
+    for i in rows
+        empty!(vars)
+        empty!(neighbors)
+        SU.search_variables!(vars, eqs[i]; is_atomic = in(keys(var_indices)))
+        for v in vars
+            union!(neighbors, var_indices[v])
+        end
+        BipartiteGraphs.set_neighbors!(graph, i, collect(neighbors))
+        if solvable_graph !== nothing
+            surviving = filter(in(neighbors), 𝑠neighbors(solvable_graph, i))
+            BipartiteGraphs.set_neighbors!(solvable_graph, i, surviving)
+        end
+    end
+    return nothing
+end
+
 function substitute_sample_time!(ci::MTKTearing.ClockInference{TearingState})
     (; ts, eq_domain, init_eq_domain) = ci
     resolved = Set{SymbolicT}()
     eqs = get_eqs(ts.sys)
-    eqs .= substitute_sample_time.(eqs, eq_domain, Ref(resolved))
+    rewritten = Int[]
+    for i in eachindex(eqs)
+        eq = substitute_sample_time(eqs[i], eq_domain[i], resolved)
+        isequal(eq, eqs[i]) && continue
+        eqs[i] = eq
+        push!(rewritten, i)
+    end
     ts.original_eqs .= substitute_sample_time.(ts.original_eqs, eq_domain, Ref(resolved))
     sys = ts.sys
     init_eqs = substitute_sample_time.(initialization_equations(sys), init_eq_domain, Ref(resolved))
     isempty(resolved) && return ci
+    refresh_sample_time_incidence!(ts, eqs, rewritten)
+
+    # A boundary expression such as Hold(st) can still use a substituted SampleTime.
+    # Search beneath operators before removing the source from the discrete partition.
+    live = Set{SymbolicT}()
+    for remaining_eqs in (eqs, ts.original_eqs, init_eqs, observed(sys), ts.additional_observed, ts.extra_eqs)
+        SU.search_variables!(live, remaining_eqs; is_atomic = in(resolved))
+    end
+    setdiff!(resolved, live)
     @set! sys.initialization_eqs = init_eqs
     @set! sys.unknowns = filter(!in(resolved), get_unknowns(sys))
     ts.sys = sys
