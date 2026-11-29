@@ -1,0 +1,228 @@
+const MTKBase = ModelingToolkit.ModelingToolkitBase
+const SII = MTKBase.SymbolicIndexingInterface
+
+# Supply the value-provider methods used by the compiled callback without a solver.
+mutable struct SamplingIntegrator{P}
+    u::Vector{Float64}
+    p::P
+    t::Float64
+end
+SII.state_values(integrator::SamplingIntegrator) = integrator.u
+SII.parameter_values(integrator::SamplingIntegrator) = integrator.p
+SII.current_time(integrator::SamplingIntegrator) = integrator.t
+
+const NATIVE_CALLS = Ref(0)
+const NATIVE_WRITES = Ref(0)
+const NATIVE_INPUT = Ref(0.0)
+const COMMUNICATION_POINT = Ref(0.0)
+const SAMPLED_POINTS = Float64[]
+
+function mock_ok(args...)
+    NATIVE_CALLS[] += 1
+    return FMI.fmi2StatusOK
+end
+function mock_instantiate(args...)
+    NATIVE_CALLS[] += 1
+    return Ptr{Cvoid}(1)
+end
+function mock_free(_)
+    NATIVE_CALLS[] += 1
+    return nothing
+end
+function mock_init(_, _, _, start, _, _)
+    COMMUNICATION_POINT[] = start
+    return mock_ok()
+end
+function mock_set_real(_, refs, nrefs, values)
+    NATIVE_WRITES[] += 1
+    for i in 1:nrefs
+        unsafe_load(refs, i) == 19 && (NATIVE_INPUT[] = unsafe_load(values, i))
+    end
+    return mock_ok()
+end
+mock_set_float64(instance, refs, nrefs, values, _) = mock_set_real(instance, refs, nrefs, values)
+
+function mock_get_real(_, refs, nrefs, values)
+    nrefs == 1 && unsafe_load(refs) == 17 || return FMI.fmi2StatusError
+    unsafe_store!(values, 1.0)
+    return mock_ok()
+end
+mock_get_float64(instance, refs, nrefs, values, _) = mock_get_real(instance, refs, nrefs, values)
+
+function mock_get_derivative(_, refs, nrefs, orders, values)
+    nrefs == 1 && unsafe_load(refs) == 17 && unsafe_load(orders) == 1 || return FMI.fmi2StatusError
+    push!(SAMPLED_POINTS, COMMUNICATION_POINT[])
+    unsafe_store!(values, NATIVE_INPUT[])
+    return mock_ok()
+end
+function mock_get_derivative_fmi3(instance, refs, nrefs, orders, values, _)
+    return mock_get_derivative(instance, refs, nrefs, orders, values)
+end
+
+function mock_step(_, start, dt, _)
+    COMMUNICATION_POINT[] = start + dt
+    return mock_ok()
+end
+function mock_step_fmi3(instance, start, dt, set_state, _, _, _, last_successful)
+    unsafe_store!(last_successful, start + dt)
+    return mock_step(instance, start, dt, set_state)
+end
+
+function install_mock_output!(fmu::FMI.FMU2)
+    fmu.cGetReal = @cfunction(
+        mock_get_real, FMI.fmi2Status,
+        (FMI.fmi2Component, Ptr{FMI.fmi2ValueReference}, Csize_t, Ptr{FMI.fmi2Real})
+    )
+    return fmu
+end
+
+function install_mock_output!(fmu::FMI.FMU3)
+    fmu.cGetFloat64 = @cfunction(
+        mock_get_float64, FMI.fmi3Status,
+        (FMI.fmi3Instance, Ptr{FMI.fmi3ValueReference}, Csize_t, Ptr{FMI.fmi3Float64}, Csize_t)
+    )
+    return fmu
+end
+
+function install_sampling_mock!(fmu::FMI.FMU2)
+    fmu.type = FMI.fmi2TypeCoSimulation
+    fmu.fmuResourceLocation = ""
+    fmu.executionConfig = deepcopy(fmu.executionConfig)
+    fmu.executionConfig.externalCallbacks = false
+    fmu.cInstantiate = @cfunction(
+        mock_instantiate, FMI.fmi2Component,
+        (
+            FMI.fmi2String, FMI.fmi2Type, FMI.fmi2String, FMI.fmi2String,
+            Ptr{FMI.fmi2CallbackFunctions}, FMI.fmi2Boolean, FMI.fmi2Boolean,
+        )
+    )
+    fmu.cSetupExperiment = @cfunction(
+        mock_init, FMI.fmi2Status,
+        (FMI.fmi2Component, FMI.fmi2Boolean, FMI.fmi2Real, FMI.fmi2Real, FMI.fmi2Boolean, FMI.fmi2Real)
+    )
+    fmu.cEnterInitializationMode = @cfunction(mock_ok, FMI.fmi2Status, (FMI.fmi2Component,))
+    fmu.cExitInitializationMode = fmu.cEnterInitializationMode
+    fmu.cTerminate = fmu.cEnterInitializationMode
+    fmu.cFreeInstance = @cfunction(mock_free, Cvoid, (FMI.fmi2Component,))
+    fmu.cSetReal = @cfunction(
+        mock_set_real, FMI.fmi2Status,
+        (FMI.fmi2Component, Ptr{FMI.fmi2ValueReference}, Csize_t, Ptr{FMI.fmi2Real})
+    )
+    install_mock_output!(fmu)
+    fmu.cGetRealOutputDerivatives = @cfunction(
+        mock_get_derivative, FMI.fmi2Status,
+        (FMI.fmi2Component, Ptr{FMI.fmi2ValueReference}, Csize_t, Ptr{FMI.fmi2Integer}, Ptr{FMI.fmi2Real})
+    )
+    fmu.cDoStep = @cfunction(
+        mock_step, FMI.fmi2Status, (FMI.fmi2Component, FMI.fmi2Real, FMI.fmi2Real, FMI.fmi2Boolean)
+    )
+    return fmu
+end
+
+function install_sampling_mock!(fmu::FMI.FMU3)
+    fmu.type = FMI.fmi3TypeCoSimulation
+    fmu.fmuResourceLocation = ""
+    fmu.cInstantiateCoSimulation = @cfunction(
+        mock_instantiate, FMI.fmi3Instance,
+        (
+            FMI.fmi3String, FMI.fmi3String, FMI.fmi3String, FMI.fmi3Boolean, FMI.fmi3Boolean,
+            FMI.fmi3Boolean, FMI.fmi3Boolean, Ptr{FMI.fmi3ValueReference}, Csize_t,
+            FMI.fmi3InstanceEnvironment, Ptr{Cvoid}, Ptr{Cvoid},
+        )
+    )
+    fmu.cEnterInitializationMode = @cfunction(
+        mock_init, FMI.fmi3Status,
+        (FMI.fmi3Instance, FMI.fmi3Boolean, FMI.fmi3Float64, FMI.fmi3Float64, FMI.fmi3Boolean, FMI.fmi3Float64)
+    )
+    fmu.cExitInitializationMode = @cfunction(mock_ok, FMI.fmi3Status, (FMI.fmi3Instance,))
+    fmu.cTerminate = fmu.cExitInitializationMode
+    fmu.cFreeInstance = @cfunction(mock_free, Cvoid, (FMI.fmi3Instance,))
+    fmu.cSetFloat64 = @cfunction(
+        mock_set_float64, FMI.fmi3Status,
+        (FMI.fmi3Instance, Ptr{FMI.fmi3ValueReference}, Csize_t, Ptr{FMI.fmi3Float64}, Csize_t)
+    )
+    install_mock_output!(fmu)
+    fmu.cGetOutputDerivatives = @cfunction(
+        mock_get_derivative_fmi3, FMI.fmi3Status,
+        (
+            FMI.fmi3Instance, Ptr{FMI.fmi3ValueReference}, Csize_t,
+            Ptr{FMI.fmi3Int32}, Ptr{FMI.fmi3Float64}, Csize_t,
+        )
+    )
+    fmu.cDoStep = @cfunction(
+        mock_step_fmi3, FMI.fmi3Status,
+        (
+            FMI.fmi3Instance, FMI.fmi3Float64, FMI.fmi3Float64, FMI.fmi3Boolean,
+            Ptr{FMI.fmi3Boolean}, Ptr{FMI.fmi3Boolean}, Ptr{FMI.fmi3Boolean}, Ptr{FMI.fmi3Float64},
+        )
+    )
+    return fmu
+end
+
+@testset "CoSimulation sampling regressions" begin
+    @testset "Held CoSimulation outputs" begin
+        @testset "FMI $version, maximum $maximum_order" for version in (2, 3), maximum_order in (nothing, 0)
+            mktempdir() do dir
+                fmu = cubic_fmu(Val(version), joinpath(dir, "modelDescription.xml"))
+                fmu.modelDescription.coSimulation.maxOutputDerivativeOrder = maximum_order
+                component = FMIComponent(Val(version); fmu, type = :CS, name = :cubic, communication_step_size = 0.1)
+                @variables x(t)
+                sys = mtkcompile(System([D(x) ~ x + D(component.y)], t; systems = [component], name = :parent))
+                p = MTKParameters(sys, [component.__mtk_internal_o => [1.0], x => 0.5]; t0 = 1.0)
+                rhs = generate_rhs(sys; expression = Val{false}, wrap_gfw = Val{true})
+                @test only(rhs([0.5], p, 1.0)) ≈ 0.5
+            end
+        end
+    end
+
+    @testset "CoSimulation derivative sampling" begin
+        @testset "FMI $version" for version in (2, 3)
+            mktempdir() do dir
+                empty!(SAMPLED_POINTS)
+                fmu = install_sampling_mock!(cubic_fmu(Val(version), joinpath(dir, "modelDescription.xml"); with_input = true))
+                fmu.modelDescription.coSimulation.maxOutputDerivativeOrder = 1
+                component = FMIComponent(
+                    Val(version); fmu, type = :CS, name = :cubic, communication_step_size = 0.1, stop_time = 2.0
+                )
+                @variables x(t)
+                sys = mtkcompile(
+                    System(
+                        [D(x) ~ D(component.y), component.u ~ 2.0 + 60.0 * (t - 1.0)],
+                        t; systems = [component], name = :parent
+                    )
+                )
+                callback = only(ModelingToolkit.discrete_events(sys))
+                initialize = MTKBase.without_parameter_hooks(MTKBase.compile_functional_affect(callback.initialize, sys))
+                step! = MTKBase.without_parameter_hooks(MTKBase.compile_functional_affect(callback.affect, sys))
+                finalize! = MTKBase.without_parameter_hooks(MTKBase.compile_functional_affect(callback.finalize, sys))
+
+                parameters_at_start = [component.__mtk_internal_o => [1.0], x => 0.5]
+                for (name, parameter) in zip(callback.initialize.mod_syms, callback.initialize.modified)
+                    if name === :output_derivatives
+                        push!(parameters_at_start, parameter => [0.0])
+                    end
+                end
+                p = MTKParameters(sys, parameters_at_start; t0 = 1.0)
+                rhs = generate_rhs(sys; expression = Val{false}, wrap_gfw = Val{true})
+                integrator = SamplingIntegrator([0.5], p, 1.0)
+                initialize(integrator)
+                try
+                    @test SAMPLED_POINTS ≈ [1.0]
+                    counts = (NATIVE_CALLS[], NATIVE_WRITES[])
+                    @test only(rhs(integrator.u, p, 1.0)) ≈ 2.0
+                    @test only(rhs(integrator.u, p, 1.05)) ≈ 2.0
+                    @test (NATIVE_CALLS[], NATIVE_WRITES[]) == counts
+
+                    integrator.t = 1.1
+                    step!(integrator)
+                    @test SAMPLED_POINTS ≈ [1.0, 1.1]
+                    counts = (NATIVE_CALLS[], NATIVE_WRITES[])
+                    @test only(rhs(integrator.u, p, 1.15)) ≈ 8.0
+                    @test (NATIVE_CALLS[], NATIVE_WRITES[]) == counts
+                finally
+                    finalize!(integrator)
+                end
+            end
+        end
+    end
+end
