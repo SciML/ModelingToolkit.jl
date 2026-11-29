@@ -34,6 +34,18 @@ end
     @test only(prob.f(prob.u0, prob.p, 0.0)) == 29.0
 end
 
+@testset "Repeated explicit tunable inputs" begin
+    @variables x(t) u(t)::Float64 v(t)::Float32 w(t)::Float64
+    @named sys = ODESystem([D(x) ~ 2u + 3v + 5w], t)
+
+    ssys, idxs = structural_simplify(sys, ([w, v, u, w], []))
+    prob = ODEProblem(ssys, [x => 0.0, w => 3.0, v => 5.0f0, u => 7.0], (0.0, 1.0))
+    @test idxs[1].idx < idxs[2].idx < idxs[3].idx
+    @test idxs[1] == idxs[4]
+    @test [prob.p[idx] for idx in idxs] == [3.0, 5.0, 7.0, 3.0]
+    @test only(prob.f(prob.u0, prob.p, 0.0)) == 44.0
+end
+
 @variables xx(t) some_input(t) [input = true]
 eqs = [D(xx) ~ some_input]
 @named model = ODESystem(eqs, t)
