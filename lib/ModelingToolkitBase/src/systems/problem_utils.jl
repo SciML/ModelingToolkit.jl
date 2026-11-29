@@ -2410,9 +2410,11 @@ function SciMLProblemOptions(
         verbosity, warn_cyclic_dependency, :warn_cyclic_dependency,
         :SciMLProblemOptions, :cyclic_dependency => WarnLevel
     )
+    default_linear_initialization_verbosity =
+        !(verbose isa Union{MTKVerbosity, AbstractVerbosityPreset, Bool})
     return SciMLProblemOptions{E}(
         fn_opts, floatT, u0Type, u0_eltype, build_initializeprob, implicit_dae, guesses,
-        verbosity, verbose === nothing, initialization_eqs, fully_determined,
+        verbosity, default_linear_initialization_verbosity, initialization_eqs, fully_determined,
         check_initialization_units, tofloat, u0_constructor, p_constructor, check_length,
         symbolic_u0, circular_dependency_max_cycle_length,
         circular_dependency_max_cycles, initsys_mtkcompile_kwargs, substitution_limit,
