@@ -1022,27 +1022,38 @@ else
     - `eq2affect`: maps condition equation index → affect index
     - `affects`: vector of compiled positive-edge affect callables (entries may be `nothing`)
     - `affect_negs`: vector of compiled negative-edge affect callables (entries may be `nothing`)
+    - `clock_partitions`: callback clock partitions used to identify the batch at save time
     """
-    struct VectorAffect{E2A, AFFS, NAFFS}
+    struct VectorAffect{E2A, AFFS, NAFFS, C}
         eq2affect::E2A
         affects::AFFS
         affect_negs::NAFFS
+        clock_partitions::C
     end
 
     function (va::VectorAffect)(integ, evts)
         applied = false
+        skipped = nothing
         for (i, evt) in enumerate(evts)
-            if evt == 1
-                f = va.affects[va.eq2affect[i]]
-                (f === nothing || f === EMPTY_AFFECT) && continue
-                f(integ)
-                applied = true
+            f = if evt == 1
+                va.affects[va.eq2affect[i]]
             elseif evt == -1
-                f = va.affect_negs[va.eq2affect[i]]
-                (f === nothing || f === EMPTY_AFFECT) && continue
-                f(integ)
-                applied = true
+                va.affect_negs[va.eq2affect[i]]
+            else
+                continue
             end
+            (f === nothing || f === EMPTY_AFFECT) && continue
+            result = f(integ)
+            if va.clock_partitions isa AffectClockPartitions && result isa SkipAffectClockSave
+                skipped === nothing && (skipped = BitSet())
+                push!(skipped, i)
+            end
+            applied = true
+        end
+        # Record decisions after the whole batch. The solver saves the final values for
+        # every participating root after it has re-established consistency.
+        if va.clock_partitions isa AffectClockPartitions
+            record_skipped_clock_saves!(integ, va.clock_partitions, skipped)
         end
         # DiffEqBase assumes a non-`nothing` VectorContinuousCallback affect modifies
         # the integrator. Clear the flag when every triggered edge had no real affect so
@@ -1127,32 +1138,65 @@ end
 is_discrete(cb::AbstractCallback) = cb isa SymbolicDiscreteCallback
 is_discrete(cb::Vector{<:AbstractCallback}) = eltype(cb) isa SymbolicDiscreteCallback
 
-# Imperative affects decide whether to save from their return value. The callback
-# keeps all partitions for solver initialization, finalization, and inspection.
-struct AffectClockPartitions{Kind, T, A} <: AbstractVector{T}
+# Keep the full partition list for initialization, finalization, and inspection.
+struct AffectClockPartitions{Kind, T} <: AbstractVector{T}
     partitions::Vector{T}
-    automatic::A
 end
 
-function AffectClockPartitions{Kind}(partitions::Vector{T}, automatic::A = ()) where {Kind, T, A}
-    return AffectClockPartitions{Kind, T, A}(partitions, automatic)
+function AffectClockPartitions{Kind}(partitions::Vector{T}) where {Kind, T}
+    return AffectClockPartitions{Kind, T}(partitions)
 end
 
 Base.size(clocks::AffectClockPartitions) = size(clocks.partitions)
 Base.getindex(clocks::AffectClockPartitions, i::Int) = clocks.partitions[i]
 
+# DiffEqBase calls the affect and the post-event save synchronously on the same task.
+# Key by integrator so nested solves and concurrent use of a callback are independent.
+# A weak key covers cases where the solver never calls the save hook.
+const SKIPPED_AFFECT_CLOCK_SAVES = gensym(:skipped_affect_clock_saves)
+
+function record_skipped_clock_saves!(integ, clocks, skipped)
+    storage = task_local_storage()
+    if skipped === nothing
+        decisions = get(storage, SKIPPED_AFFECT_CLOCK_SAVES, nothing)
+        decisions === nothing || delete!(decisions, integ)
+    else
+        decisions = get!(WeakKeyDict{Any, Tuple{AffectClockPartitions, BitSet}}, storage, SKIPPED_AFFECT_CLOCK_SAVES)
+        decisions[integ] = (clocks, skipped)
+    end
+    return
+end
+
+function skip_affect_clock_save!(integ, clocks, i)
+    decisions = get(task_local_storage(), SKIPPED_AFFECT_CLOCK_SAVES, nothing)
+    decisions === nothing && return false
+    decision = get(decisions, integ, nothing)
+    decision === nothing && return false
+    owner, skipped = decision
+    (owner === clocks && i in skipped) || return false
+    delete!(skipped, i)
+    isempty(skipped) && delete!(decisions, integ)
+    return true
+end
+
+# Initialization and finalization use the solver's duplicate-skipping lifecycle save.
+# Only the post-event save consumes the result of the event affect.
 function SciMLBase.save_discretes!(
         integ::SciMLBase.DEIntegrator,
         cb::ContinuousCallback{F1, F2, F3, F4, F5, T, T2, T3, T4, I, R, C}; skip_duplicates = false
     ) where {F1, F2, F3, F4, F5, T, T2, T3, T4, I, R, C <: AffectClockPartitions{:continuous}}
-    return save_affect_clocks!(integ, skip_duplicates ? cb.saved_clock_partitions : (); skip_duplicates)
+    clocks = cb.saved_clock_partitions
+    !skip_duplicates && skip_affect_clock_save!(integ, clocks, 1) && return
+    return save_affect_clocks!(integ, clocks; skip_duplicates)
 end
 
 function SciMLBase.save_discretes!(
         integ::SciMLBase.DEIntegrator,
         cb::DiscreteCallback{F1, F2, F3, F4, F5, C}; skip_duplicates = false
     ) where {F1, F2, F3, F4, F5, C <: AffectClockPartitions{:discrete}}
-    return save_affect_clocks!(integ, skip_duplicates ? cb.saved_clock_partitions : (); skip_duplicates)
+    clocks = cb.saved_clock_partitions
+    !skip_duplicates && skip_affect_clock_save!(integ, clocks, 1) && return
+    return save_affect_clocks!(integ, clocks; skip_duplicates)
 end
 
 function SciMLBase.save_discretes!(
@@ -1161,34 +1205,29 @@ function SciMLBase.save_discretes!(
         skip_duplicates = false
     ) where {F1, F2, F4, F5, T, T2, T3, T4, I, R, C <: AffectClockPartitions{:vector}}
     clocks = cb.saved_clock_partitions
-    return save_affect_clocks!(integ, skip_duplicates ? clocks[i] : clocks.automatic[i]; skip_duplicates)
+    !skip_duplicates && skip_affect_clock_save!(integ, clocks, i) && return
+    return save_affect_clocks!(integ, clocks[i]; skip_duplicates)
 end
 
-function save_affect_clocks!(integ, partitions; skip_duplicates = false)
+function save_affect_clocks!(integ, partitions; skip_duplicates)
     for idx in partitions
         SciMLBase.save_discretes!(integ, idx; skip_duplicates)
     end
     return
 end
 
-function clock_saving_affect(affect, partitions)
+function track_affect_clock_save(affect, clocks)
     (affect === nothing || affect === EMPTY_AFFECT) && return affect
     return function (integ)
         result = affect(integ)
-        affect isa FunctionalAffect && isnothing(result) && return result
-        if !hasproperty(integ, :opts) || !hasproperty(integ.opts, :save_discretes) || integ.opts.save_discretes
-            save_affect_clocks!(integ, partitions)
-        end
+        skipped = result isa SkipAffectClockSave ? BitSet((1,)) : nothing
+        record_skipped_clock_saves!(integ, clocks, skipped)
         return result
     end
 end
 
-function manage_affect_clocks(affect, affect_neg, cb, partitions)
-    managed = !isempty(partitions) && (
-        cb.affect isa ImperativeAffect || (!is_discrete(cb) && cb.affect_neg isa ImperativeAffect)
-    )
-    managed || return affect, affect_neg, false
-    return clock_saving_affect(affect, partitions), clock_saving_affect(affect_neg, partitions), true
+function has_imperative_affect(cb)
+    return cb.affect isa ImperativeAffect || (!is_discrete(cb) && cb.affect_neg isa ImperativeAffect)
 end
 
 """
@@ -1306,7 +1345,9 @@ function generate_callback(
             initialize_save_discretes = cbs[1].initialize_save_discretes
         )
     else
-        affect = VectorAffect(eq2affect, compiled.affects, compiled.affect_negs)
+        affect = VectorAffect(
+            eq2affect, compiled.affects, compiled.affect_negs, compiled.saved_clock_partitions
+        )
         initialize = wrap_vector_optional_affect(compiled.inits, SciMLBase.INITIALIZE_DEFAULT)
         finalize = wrap_vector_optional_affect(compiled.finals, SciMLBase.FINALIZE_DEFAULT)
 
@@ -1343,18 +1384,14 @@ function compile_vector_callback_affects(cbs, sys, ic; kwargs...)
     inits = []
     finals = []
     saved_clock_partitions = Vector{Int}[]
-    automatic_clock_partitions = Vector{Int}[]
     any_managed = false
     for cb in cbs
         affect, affect_neg = compile_affect_pair(cb, sys; kwargs...)
         if ic !== nothing
             save_idxs = get(ic.callback_to_clocks, cb, Int[])
-            affect, affect_neg, managed = manage_affect_clocks(affect, affect_neg, cb, save_idxs)
-            any_managed |= managed
-            automatic = managed ? Int[] : save_idxs
+            any_managed |= !isempty(save_idxs) && has_imperative_affect(cb)
             for _ in flatten_equations(equations(cb))
                 push!(saved_clock_partitions, save_idxs)
-                push!(automatic_clock_partitions, automatic)
             end
         end
         push!(affects, affect)
@@ -1369,7 +1406,7 @@ function compile_vector_callback_affects(cbs, sys, ic; kwargs...)
         )
     end
     if any_managed
-        saved_clock_partitions = AffectClockPartitions{:vector}(saved_clock_partitions, automatic_clock_partitions)
+        saved_clock_partitions = AffectClockPartitions{:vector}(saved_clock_partitions)
     end
     return (; affects, affect_negs, inits, finals, saved_clock_partitions)
 end
@@ -1428,10 +1465,11 @@ function generate_callback(
     else
         ()
     end
-    affect, affect_neg, managed = manage_affect_clocks(affect, affect_neg, cb, saved_clock_partitions)
-    if managed
+    if !isempty(saved_clock_partitions) && has_imperative_affect(cb)
         kind = is_discrete(cb) ? :discrete : :continuous
         saved_clock_partitions = AffectClockPartitions{kind}(saved_clock_partitions)
+        affect = track_affect_clock_save(affect, saved_clock_partitions)
+        affect_neg = track_affect_clock_save(affect_neg, saved_clock_partitions)
     end
     if is_discrete(cb)
         if is_timed && conditions(cb) isa AbstractVector
