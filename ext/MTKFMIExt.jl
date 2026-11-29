@@ -108,6 +108,8 @@ end
 
 A component that wraps an FMU loaded via FMI.jl. The FMI version (2 or 3) should be
 provided as a `Val` to the function. Supports Model Exchange and CoSimulation FMUs.
+CoSimulation output derivatives are sampled at the FMU communication point, including when
+queried between communication points.
 All inputs, continuous variables and outputs must be `FMI.fmi2Real` or `FMI.fmi3Float64`.
 Does not support events or discrete variables in the FMU. Does not support automatic
 differentiation. Parameters of the FMU will have defaults corresponding to their initial
@@ -258,16 +260,21 @@ function MTK.FMIComponent(
     # create a parameter for the instance wrapper
     # this manages the creation and deallocation of FMU instances
     buffer_length = length(diffvars) + length(outputs)
-    if Ver == 2
-        @parameters (wrapper::FMI2InstanceWrapper)(..)[1:buffer_length] = FMI2InstanceWrapper(
+    _wrapper = if Ver == 2
+        FMI2InstanceWrapper(
             fmu, derivative_value_references, state_value_references, output_value_references,
             param_value_references, input_value_references, tolerance
         )
     else
-        @parameters (wrapper::FMI3InstanceWrapper)(..)[1:buffer_length] = FMI3InstanceWrapper(
-            fmu, derivative_value_references, state_value_references,
-            output_value_references, param_value_references, input_value_references
+        FMI3InstanceWrapper(
+            fmu, derivative_value_references, state_value_references, output_value_references,
+            param_value_references, input_value_references
         )
+    end
+    if type == :ME
+        @parameters (wrapper::typeof(_wrapper))(..)[1:buffer_length] = _wrapper
+    else
+        @parameters wrapper::typeof(_wrapper) = _wrapper
     end
 
     # any additional initialization equations for the system
@@ -304,25 +311,25 @@ function MTK.FMIComponent(
         else
             FMI3CSFunctor(state_value_references, output_value_references, Base.Ref{FMI.fmi3Float64}(something(stop_time, NaN)))
         end
-        @parameters (functor::(typeof(_functor)))(..)[1:(length(__mtk_internal_u) + length(__mtk_internal_o))] = _functor
+        @parameters (functor::typeof(_functor))(..) = _functor
         diffeqs = Equation[]
-        # for co-simulation, we need to ensure the output buffer is solved for
-        # during initialization
-        for (i, x) in enumerate(collect(__mtk_internal_o))
-            push!(
-                initialization_eqs,
-                x ~ functor(
-                    wrapper, __mtk_internal_u, __mtk_internal_x, __mtk_internal_p, t
-                )[i]
+        if !isempty(outputs)
+            # The initialization call returns an array, but the callable parameter is scalar.
+            initial_outputs = SymbolicUtils.term(
+                SymbolicUtils.unwrap(functor), wrapper, __mtk_internal_u,
+                __mtk_internal_x, __mtk_internal_p, t;
+                type = Vector{Float64}, shape = SymbolicUtils.shape(__mtk_internal_o)
             )
-            push!(
-                diffeqs,
-                D(x) ~ SymbolicUtils.term(
-                    getOutputDerivative, functor, wrapper, i, 1, __mtk_internal_u,
-                    __mtk_internal_x, __mtk_internal_p, t; type = Real,
-                    shape = SymbolicUtils.shape(t)
+            for (i, x) in enumerate(collect(__mtk_internal_o))
+                push!(initialization_eqs, x ~ initial_outputs[i])
+                push!(
+                    diffeqs,
+                    D(x) ~ getOutputDerivativeFromScalars(
+                        functor, wrapper, i, 1, t,
+                        __mtk_internal_u..., __mtk_internal_x..., __mtk_internal_p...
+                    )
                 )
-            )
+            end
         end
 
         # use `ImperativeAffect` for instance management here
@@ -973,15 +980,6 @@ function getOutputDerivative(
     return only(values)
 end
 
-# Only the explicit time argument contributes to the higher output derivative.
-Symbolics.@register_derivative getOutputDerivative(fn, w, var, order, states, inputs, params, time) i begin
-    i == 8 || return Symbolics.SConst(0)
-    return SymbolicUtils.term(
-        getOutputDerivative, fn, w, var, order + 1, states, inputs, params, time;
-        type = Real, shape = SymbolicUtils.shape(time)
-    )
-end
-
 """
     $(TYPEDSIGNATURES)
 
@@ -1119,6 +1117,33 @@ function getOutputDerivative(
         instance, [output_reference], Csize_t(1), orders, values, Csize_t(1)
     )
     return only(values)
+end
+
+# Scalarization can rebuild the symbolic call without dispatching to the native getter.
+function getOutputDerivativeFromScalars(fn, wrapper, var, order, time, values...)
+    return SymbolicUtils.term(
+        getOutputDerivativeFromScalars, fn, wrapper, var, order, time,
+        values...; type = Real, shape = SymbolicUtils.shape(time)
+    )
+end
+
+function getOutputDerivativeFromScalars(
+        fn::Union{FMI2CSFunctor, FMI3CSFunctor},
+        wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper}, var::Int, order::Integer,
+        time::Real, values::Real...
+    )
+    nstates = length(wrapper.state_value_references)
+    input_end = nstates + length(wrapper.input_value_references)
+    states = collect(Float64, values[1:nstates])
+    inputs = collect(Float64, values[(nstates + 1):input_end])
+    params = collect(Float64, values[(input_end + 1):end])
+    return getOutputDerivative(fn, wrapper, var, order, states, inputs, params, time)
+end
+
+# The FMU supplies the time derivative at the current communication point.
+Symbolics.@register_derivative getOutputDerivativeFromScalars(args...) i begin
+    i == 5 || return Symbolics.SConst(0)
+    return getOutputDerivativeFromScalars(args[1], args[2], args[3], args[4] + 1, args[5:end]...)
 end
 
 """
