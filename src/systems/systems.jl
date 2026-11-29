@@ -58,6 +58,10 @@ function structural_simplify(
     newsys = complete(newsys; split)
     if newsys′ isa Tuple
         idxs = [parameter_index(newsys, i) for i in io[1]]
+        # Only the tunable buffer has a defined order for inputs.
+        tunable_idxs = Iterators.flatten(
+            idx.idx for idx in idxs if idx isa ParameterIndex{SciMLStructures.Tunable})
+        @assert issorted(tunable_idxs)
         return newsys, idxs
     else
         return newsys

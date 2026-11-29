@@ -4,6 +4,36 @@ using ModelingToolkit: get_namespace, has_var, inputs, outputs, is_bound, bound_
                        ExtraVariablesSystemException
 using ModelingToolkit: t_nounits as t, D_nounits as D
 
+@testset "Input-annotated differential state" begin
+    @variables u(t) [input = true]
+    @parameters a
+    @named sys = ODESystem([D(u) ~ -a * u], t)
+
+    ssys = structural_simplify(sys)
+    @test isequal(inputs(ssys), [u])
+    @test isequal(unknowns(ssys), [u])
+    prob = ODEProblem(ssys, [u => 3.0, a => 2.0], (0.0, 1.0))
+    @test only(prob.f(prob.u0, prob.p, 0.0)) == -6.0
+end
+
+@testset "Explicit input order" begin
+    @variables x(t) u(t) v(t) n(t)::Int
+    @named sys = ODESystem([D(x) ~ 2u + 3v], t)
+    ssys, idxs = structural_simplify(sys, ([v, u], []))
+    prob = ODEProblem(ssys, [x => 0.0, v => 5.0, u => 7.0], (0.0, 1.0))
+    @test prob.p[idxs[1]] == 5.0
+    @test prob.p[idxs[2]] == 7.0
+    @test idxs[1].idx < idxs[2].idx
+    @test only(prob.f(prob.u0, prob.p, 0.0)) == 29.0
+
+    @named sys = ODESystem([D(x) ~ 2u + 3n], t)
+    ssys, idxs = structural_simplify(sys, ([n, u], []))
+    prob = ODEProblem(ssys, [x => 0.0, n => 5, u => 7.0], (0.0, 1.0))
+    @test prob.p[idxs[1]] === 5
+    @test prob.p[idxs[2]] === 7.0
+    @test only(prob.f(prob.u0, prob.p, 0.0)) == 29.0
+end
+
 @variables xx(t) some_input(t) [input = true]
 eqs = [D(xx) ~ some_input]
 @named model = ODESystem(eqs, t)
