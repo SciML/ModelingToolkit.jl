@@ -279,4 +279,38 @@ end
             [unknown_shape_eq, eq], bcs, domains, [z], [A, B, dvs...], ps; name = :mixed_shapes
         ).eqs, [unknown_shape_eq, eq]
     )
+
+    @testset "zero-length array equations" begin
+        @variables empty_metres[1:0] [unit = u"m"]
+        @variables empty_seconds[1:0] [unit = u"s"]
+        @variables empty_length[1:0] [unit = u"m"]
+        empty_bad = empty_metres ~ empty_seconds
+        empty_good = empty_metres ~ empty_length
+        empty_dvs = [empty_metres, empty_seconds]
+
+        @test_throws ModelingToolkitBase.ValidationError PDESystem(
+            empty_bad, Equation[], domains, [z], empty_dvs; name = :empty_single
+        )
+        @test_throws ModelingToolkitBase.ValidationError PDESystem(
+            [empty_bad], Equation[], domains, [z], empty_dvs; name = :empty_vector
+        )
+        @test isequal(
+            PDESystem(
+                empty_good, Equation[], domains, [z], [empty_metres, empty_length];
+                name = :empty_compatible
+            ).eqs, [empty_good]
+        )
+
+        @test_throws ModelingToolkitBase.ValidationError PDESystem(
+            [eq, empty_bad, unknown_shape_eq], bcs, domains, [z],
+            [dvs..., empty_dvs..., A, B], ps; name = :mixed_incompatible
+        )
+        mixed = [eq, empty_good, unknown_shape_eq]
+        @test isequal(
+            PDESystem(
+                mixed, bcs, domains, [z], [dvs..., empty_metres, empty_length, A, B], ps;
+                name = :mixed_compatible
+            ).eqs, mixed
+        )
+    end
 end
