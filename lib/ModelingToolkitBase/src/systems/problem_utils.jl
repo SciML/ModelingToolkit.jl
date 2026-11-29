@@ -2254,7 +2254,30 @@ function check_elementwise_missing_array_parameters(sys::AbstractSystem, op::Abs
     return
 end
 
-function build_operating_point(sys::AbstractSystem, op; fast_path = false)
+function check_partial_initial_arrays(op::SymmapT)
+    for (k, v) in op
+        Symbolics.isarraysymbolic(v) && isinitial(k) || continue
+        (is_numeric_const_array(v) || !symbolic_has_known_size(v)) && continue
+        indices = SU.stable_eachindex(v)
+        supplied = count(indices) do i
+            value = v[i]
+            return value !== COMMON_NOTHING && value !== COMMON_SENTINEL
+        end
+        0 < supplied < length(indices) || continue
+        throw(
+            ArgumentError(
+                "Partial `Initial` array override for `$k` is unsupported with split " *
+                    "parameter storage. Supply the entire array or set initial conditions " *
+                    "with `u0`, `guesses`, or `initialization_eqs`."
+            )
+        )
+    end
+    return
+end
+
+function build_operating_point(
+        sys::AbstractSystem, op; fast_path = false, validate_initial_arrays = false
+    )
     if !fast_path
         op = operating_point_preprocess(sys, op)
     end
@@ -2265,6 +2288,9 @@ function build_operating_point(sys::AbstractSystem, op; fast_path = false)
     op = Dict{SymbolicT, SymbolicT}(op)
     check_elementwise_missing_array_parameters(sys, op)
     op = as_atomic_dict_with_defaults(op, COMMON_NOTHING)
+    # Check the user map after combining whole-array and indexed assignments
+    # and before merging model defaults into it.
+    validate_initial_arrays && check_partial_initial_arrays(op)
     ics = add_toterms(initial_conditions(sys); replace = is_discrete_system(sys))
     left_merge!(op, ics)
     map!(values(op)) do v
@@ -2768,13 +2794,10 @@ are in the keyword-based method.
 """
 Base.@nospecializeinfer function process_SciMLProblem(
         @nospecialize(constructor), sys::AbstractSystem, @nospecialize(op),
-        opts::SciMLProblemOptions; _generated_operating_point = false, kwargs...
+        opts::SciMLProblemOptions; kwargs...
     )
     u0Type = pType = typeof(op)
     op = operating_point_preprocess(sys, op)
-    if !opts.is_initializeprob && !_generated_operating_point
-        check_user_initial_overrides(sys, op; implicit_dae = opts.implicit_dae)
-    end
     floatT = calculate_float_type(op, u0Type)
     u0_eltype = something(opts.u0_eltype, floatT)
     u0_constructor = get_u0_constructor(opts.u0_constructor, u0Type, floatT, opts.symbolic_u0)
@@ -2786,7 +2809,7 @@ end
 
 function __process_SciMLProblem(
         @nospecialize(constructor), sys::AbstractSystem, op::AnyDict,
-        opts::SciMLProblemOptions; kwargs...
+        opts::SciMLProblemOptions; _generated_operating_point = false, kwargs...
     )
     (;
         fn_opts, floatT, u0Type, u0_eltype, build_initializeprob, implicit_dae, guesses,
@@ -2811,7 +2834,8 @@ function __process_SciMLProblem(
     accepts_array_equations(constructor) || check_array_equations(eqs)
     dvs = flat_unknowns(sys)
 
-    op = build_operating_point(sys, op; fast_path = true)
+    validate_initial_arrays = is_split(sys) && !is_initializeprob && !_generated_operating_point
+    op = build_operating_point(sys, op; fast_path = true, validate_initial_arrays)
 
     check_inputmap_keys(sys, op)
 
@@ -3414,47 +3438,4 @@ function get_p(sys::AbstractSystem, varmap; split = is_split(sys), kwargs...)
     else
         varmap_to_vars(op, parameters(sys; initial_parameters = true); kwargs...)
     end
-end
-
-"""
-    check_user_initial_overrides(sys, op; implicit_dae)
-
-Validate the supplied map before defaults and generated values enter it. Split
-parameter storage requires a complete value for an array-valued `Initial`.
-DAE construction also supports whole-value scalar `Initial` overrides.
-"""
-function check_user_initial_overrides(sys::AbstractSystem, op; implicit_dae)
-    split = is_split(sys)
-    checked_arrays = nothing
-    for k in keys(op)
-        k isa SymbolicT || continue
-        arr, indexed = split_indexed_var(k)
-        isinitial(arr) || continue
-        if indexed
-            split || continue
-            get(op, arr, nothing) === nothing || continue
-            checked_arrays = @something checked_arrays Set{SymbolicT}()
-            arr in checked_arrays && continue
-            if symbolic_has_known_size(arr) &&
-                    all(i -> get(op, arr[i], nothing) !== nothing, SU.stable_eachindex(arr))
-                push!(checked_arrays, arr)
-                continue
-            end
-            throw(
-                ArgumentError(
-                    "Partial `Initial` array override for `$arr` is unsupported with split " *
-                        "parameter storage. Supply the entire array or set initial conditions " *
-                        "with `u0`, `guesses`, or `initialization_eqs`."
-                )
-            )
-        end
-        (implicit_dae || Symbolics.isarraysymbolic(arr)) && continue
-        throw(
-            ArgumentError(
-                "`$k` cannot be passed to a problem constructor. Set initial conditions " *
-                    "with `u0`, `guesses`, or `initialization_eqs` instead."
-            )
-        )
-    end
-    return
 end

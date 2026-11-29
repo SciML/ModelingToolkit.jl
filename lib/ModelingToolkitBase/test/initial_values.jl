@@ -601,9 +601,14 @@ end
     partial = [op; Initial(x[1]) => 7.0]
 
     split_sys = complete(raw; split = true)
-    @test_throws "Partial `Initial` array override" DAEProblem(
-        split_sys, partial, (0.0, 1.0); build_initializeprob = false
-    )
+    for entries in (
+            partial, [partial; Initial(x[2]) => nothing],
+            [op; Initial(x) => [7.0, nothing]],
+        )
+        @test_throws "Partial `Initial` array override" DAEProblem(
+            split_sys, entries, (0.0, 1.0); build_initializeprob = false
+        )
+    end
     indexed = [partial; Initial(x[2]) => 8.0]
     for (sys, entries) in ((split_sys, indexed), (complete(raw; split = false), partial))
         prob = DAEProblem(sys, entries, (0.0, 1.0); build_initializeprob = false)
