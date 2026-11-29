@@ -173,3 +173,83 @@ end
     @test isequal(guesses(sys), Dict(x => SConst(0.5)))
     @test isequal(bindings(sys), Dict(d => 2p))
 end
+
+@testset "System keyword name resolution" begin
+    @variables x(t) solo(t) y(t) measured(t)
+    @parameters p gain
+    left = System(
+        [D(x) ~ -gain * x, D(solo) ~ 0], t, [x, solo], [gain];
+        name = :left, observed = [measured ~ solo]
+    )
+    right = System([D(x) ~ -x], t; name = :right)
+    branch = System(Equation[], t; name = :branch, systems = [left, right])
+    parent_system(; kwargs...) = System(
+        [D(x) ~ -p * x], t, [x], [p];
+        name = :parent, systems = [branch], observed = [y ~ x], kwargs...
+    )
+    left_x = Symbol("branch₊left₊x")
+    right_x = Symbol("branch₊right₊x")
+    left_gain = Symbol("branch₊left₊gain")
+    left_measured = Symbol("branch₊left₊measured")
+
+    for (keyword, read_map) in ((:initial_conditions, initial_conditions), (:guesses, guesses), (:bindings, bindings))
+        @testset "$keyword" begin
+            with_keyword(entries) = parent_system(; keyword => entries)
+            nested_only(entries) = System(Equation[], t; name = :parent, systems = [branch], keyword => entries)
+
+            @testset "Local and qualified names" begin
+                @test isequal(read_map(with_keyword([:p => 2.0])), Dict(p => SConst(2.0)))
+                entries = [left_x => 3.0, right_x => 4.0, left_gain => 5.0]
+                expected = Dict(branch.left.x => SConst(3.0), branch.right.x => SConst(4.0), branch.left.gain => SConst(5.0))
+                @test isequal(read_map(with_keyword(entries)), expected)
+                @test isequal(read_map(with_keyword([:x => 6.0])), Dict(x => SConst(6.0)))
+            end
+
+            @testset "Child-only and unknown names" begin
+                @test_throws ArgumentError with_keyword([:solo => 1.0])
+                @test_throws ["solo", "branch₊left₊solo"] with_keyword([:solo => 1.0])
+                @test_throws ArgumentError nested_only([:x => 1.0])
+                @test_throws ["branch₊left₊x", "branch₊right₊x"] nested_only([:x => 1.0])
+                @test_throws ArgumentError with_keyword([:unknown_name => 1.0])
+                @test_throws ArgumentError with_keyword([Symbol("branch₊left₊unknown_name") => 1.0])
+            end
+
+            @testset "Observable names" begin
+                by_name = read_map(with_keyword([:y => 3.0]))
+                @test isequal(by_name, Dict(y => SConst(3.0)))
+                @test isequal(by_name, read_map(with_keyword([y => 3.0])))
+                @test isequal(read_map(with_keyword([left_measured => 4.0])), Dict(branch.left.measured => SConst(4.0)))
+            end
+
+            @testset "Pair vectors and canonical maps" begin
+                @test isempty(read_map(with_keyword(Any[])))
+                @test isequal(read_map(with_keyword(Any[branch.left.x => 7.0])), Dict(branch.left.x => SConst(7.0)))
+                @test isequal(read_map(with_keyword(Any[left_x => 8.0])), Dict(branch.left.x => SConst(8.0)))
+
+                canonical = ModelingToolkitBase.SymmapT()
+                variable = ModelingToolkitBase.unwrap(x)
+                canonical[variable] = SConst(9.0)
+                sys = with_keyword(canonical)
+                @test isequal(read_map(sys)[x], SConst(9.0))
+                canonical[variable] = SConst(11.0)
+                @test isequal(read_map(sys)[x], SConst(11.0))
+            end
+        end
+    end
+end
+
+@testset "Qualified keyword names reach a compiled ODEProblem" begin
+    @variables x(t)
+    @parameters p
+    leaf = System([D(x) ~ -p * x], t; name = :leaf)
+    branch = System(Equation[], t; name = :branch, systems = [leaf])
+    sys = System(
+        Equation[], t; name = :parent, systems = [branch],
+        initial_conditions = [Symbol("branch₊leaf₊x") => 3.0],
+        bindings = [Symbol("branch₊leaf₊p") => 2.0]
+    )
+    prob = ODEProblem(mtkcompile(sys), [], (0.0, 1.0))
+    @test only(prob.u0) ≈ 3.0
+    sol = solve(prob, Tsit5(); abstol = 1.0e-9, reltol = 1.0e-9)
+    @test only(sol.u[end]) ≈ 3exp(-2) rtol = 1.0e-7
+end
