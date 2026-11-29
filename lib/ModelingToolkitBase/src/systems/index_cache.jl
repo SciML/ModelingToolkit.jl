@@ -511,20 +511,10 @@ function parse_callbacks_for_discretes!(sys::AbstractSystem, events::Vector, dis
             if affect isa AffectSystem
                 union!(discs, discretes(affect))
             elseif affect isa ImperativeAffect
-                syms = SymbolicT[]
-                for sym in modified(affect)
-                    sym = unwrap(sym)
-                    if sym isa SymbolicT
-                        push!(syms, sym)
-                    elseif sym isa AbstractArray
-                        append!(syms, Iterators.map(unwrap, sym))
-                    elseif sym isa Union{NamedTuple, Tuple}
-                        continue
-                    else
+                foreach_modified_leaf(modified(affect)) do sym
+                    if !(sym isa SymbolicT)
                         error("Unhandled case in `ImperativeAffect`. Please open an issue in ModelingToolkit.jl")
                     end
-                end
-                for sym in syms
                     if is_parameter(sys, sym)
                         push!(discs, sym)
                     else

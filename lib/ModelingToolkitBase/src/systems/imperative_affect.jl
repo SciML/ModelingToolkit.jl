@@ -99,15 +99,23 @@ func(f::ImperativeAffect) = f.f
 context(a::ImperativeAffect) = a.ctx
 observed(a::ImperativeAffect) = a.obs
 observed_syms(a::ImperativeAffect) = a.obs_syms
+
+function foreach_modified_leaf(f, expr)
+    value = unwrap(expr)
+    if value isa Union{NamedTuple, Tuple, AbstractArray}
+        for child in value
+            foreach_modified_leaf(f, child)
+        end
+    else
+        f(value)
+    end
+    return
+end
+
 function discretes(a::ImperativeAffect)
     discs = SymbolicT[]
-    for val in a.modified
-        val = unwrap(val)
-        if val isa SymbolicT
-            isparameter(val) && push!(discs, val)
-        elseif val isa AbstractArray
-            append!(discs, filter(isparameter, map(unwrap, val)))
-        end
+    foreach_modified_leaf(modified(a)) do sym
+        sym isa SymbolicT && isparameter(sym) && push!(discs, sym)
     end
     return discs
 end

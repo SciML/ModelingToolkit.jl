@@ -2656,3 +2656,38 @@ end
     sol = solve(prob, Tsit5())
     @test SciMLBase.successful_retcode(sol)
 end
+
+@testset "ImperativeAffect with no modified variables" begin
+    @variables x(t)
+    for returned in ((;), (; x = 10.0))
+        calls = Ref(0)
+        affect = ModelingToolkitBase.ImperativeAffect(modified = (;)) do _, _, _, _
+            calls[] += 1
+            return returned
+        end
+        @mtkcompile sys = System([D(x) ~ 1], t; discrete_events = [[1.0] => affect])
+        prob = ODEProblem(sys, [x => 0.0], (0.0, 2.0))
+        if isempty(returned)
+            sol = solve(prob, Tsit5())
+            @test sol[x, end] ≈ 2.0
+        else
+            @test_throws "Tried to write back to x" solve(prob, Tsit5())
+        end
+        @test calls[] == 1
+    end
+end
+
+@testset "Nested discrete parameter in ImperativeAffect" begin
+    @variables x(t)
+    @discretes p(t)
+    affect = ModelingToolkitBase.ImperativeAffect(modified = (; group = (; p))) do _, _, _, _
+        return (; group = (; p = 2.0))
+    end
+    @mtkcompile sys = System([D(x) ~ p], t; discrete_events = [[1.0] => affect])
+    @test is_timeseries_parameter(sys, p)
+
+    prob = ODEProblem(sys, [x => 0.0, p => 1.0], (0.0, 2.0))
+    sol = solve(prob, Tsit5())
+    @test sol.ps[p] == [1.0, 2.0]
+    @test sol[x, end] ≈ 3.0
+end
