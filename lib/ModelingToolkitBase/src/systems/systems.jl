@@ -238,6 +238,8 @@ function remove_constant_model_equations(sys::System)
         if isconst(lhs) && isconst(rhs)
             left, right = unwrap_const(lhs), unwrap_const(rhs)
             left isa Number && right isa Number || return true
+            isfinite(left) && isfinite(right) ||
+                throw(ArgumentError(lazy"Equation $eq has a non-finite constant."))
             (isequal(lhs, rhs) || left == right) && return false
             throw(ArgumentError(lazy"Inconsistent equation $eq has unequal numeric literals."))
         end
