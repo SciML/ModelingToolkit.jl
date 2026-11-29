@@ -24,6 +24,7 @@ using ModelingToolkitBase: t_nounits as t, D_nounits as D
         @test !domain([1.0], metadata_limited.p, 0.0)
         @test domain([prevfloat(0.0)], metadata_limited.p, 0.0)
         @test domain([nextfloat(1.0)], metadata_limited.p, 0.0)
+        @test domain([NaN], metadata_limited.p, 0.0)
 
         unchecked = ODEProblem(bounded, [x => 0.0], (0.0, 2.0))
         sol = solve(unchecked, Tsit5())
@@ -46,13 +47,19 @@ using ModelingToolkitBase: t_nounits as t, D_nounits as D
         @test occursin("q(t) exceeded its upper bound 1.0 by 0.25", report)
     end
 
-    @testset "Bounds diagnostics identify elements of retained arrays" begin
-        @variables (x(t))[1:2] [bounds = (zeros(2), ones(2))]
+    @testset "Enforcement and diagnostics identify elements of retained arrays" begin
+        @variables (x(t))[1:2] [bounds = ([0.0, 2.0], [1.0, 3.0])]
         @named sys = System([D(x) ~ x], t)
         sys = complete(sys)
         @test length(unknowns(sys)) == 1
-        report = SciMLBase.diagnose_symbolic_instability(sys, [0.5, 1.25], [0.5, 0.5])
-        @test occursin("$(x[2]) exceeded its upper bound 1.0 by 0.25", report)
+        prob = ODEProblem(sys, [x => [0.5, 2.5]], (0.0, 1.0); enforce_bounds = true)
+        domain = prob.kwargs[:isoutofdomain]
+        @test !domain([0.5, 2.5], prob.p, 0.0)
+        @test domain([0.5, 3.25], prob.p, 0.0)
+        @test domain([1.25, 2.5], prob.p, 0.0)
+
+        report = SciMLBase.diagnose_symbolic_instability(sys, [0.5, 3.25], [0.5, 2.5])
+        @test occursin("$(x[2]) exceeded its upper bound 3.0 by 0.25", report)
         @test !occursin("$(x[1]) exceeded", report)
     end
 end

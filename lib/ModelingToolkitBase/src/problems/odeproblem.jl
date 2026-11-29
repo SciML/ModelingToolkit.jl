@@ -176,7 +176,7 @@ function build_bounds_isoutofdomain(sys, caller_predicate)
         offset = firstindex(u) - 1
         for (i, lo, hi) in indexed_bounds
             val = u[offset + i]
-            val isa Real && (val < lo || val > hi) && return true
+            val isa Real && (isnan(val) || val < lo || val > hi) && return true
         end
         return caller_predicate(u, p, t)
     end
@@ -227,7 +227,8 @@ end
 
 const ODE_BOUNDS_KWARGS = """
 - `enforce_bounds`: If `true`, reject adaptive trial steps that leave the
-  concrete real `bounds` intervals of real-valued state variables. An
+  concrete real `bounds` intervals of real-valued state variables. A `NaN` in a
+  bounded state also rejects the step. An
   `isoutofdomain` predicate passed to the constructor can also reject a step.
   Observed variables are skipped.
   This requires a solver that checks `isoutofdomain` during adaptive stepping and
