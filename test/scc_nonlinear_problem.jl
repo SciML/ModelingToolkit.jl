@@ -738,6 +738,70 @@ end
     end
 end
 
+function scc_diagnostic_domain(x)
+    x > 0 || throw(DomainError(x))
+    return log(x)
+end
+@register_symbolic scc_diagnostic_domain(x)
+
+@testset "SteadyStateProblem SCC lowering: output-only observation" begin
+    @variables x(t) = 0.9 z(t) = 0.5 y(t)
+    @mtkcompile sys = System(
+        [D(x) ~ x^3 + x + z - 3, D(z) ~ z^3 - x, y ~ scc_diagnostic_domain(x)], t
+    )
+    prob = SteadyStateProblem(sys, [])
+    prob = remake(prob; u0 = map(v -> isequal(v, unwrap(x)) ? -0.5 : 0.5, unknowns(sys)))
+    @test getu(prob, x)(prob) == -0.5
+    @test getu(prob, z)(prob) == 0.5
+    sccprob = SCCNonlinearProblem(prob)
+    @test sccprob isa SciMLBase.AbstractNonlinearProblem
+    sol = solve(sccprob, NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[[x, z, y]] ≈ [1.0, 1.0, 0.0] atol = 1.0e-8
+end
+
+@testset "SteadyStateProblem SCC lowering: partially used array" begin
+    @parameters k = 2.0
+    @variables q(t)[1:4]
+    @mtkcompile sys = System(
+        [D(q[1]) ~ q[1]^2 + q[2]^2 - k, D(q[2]) ~ q[1] - q[2], q[3] ~ q[1] + q[2]], t
+    )
+    prob = SteadyStateProblem(sys, [q[1] => 0.9, q[2] => 0.8])
+    prob = remake(prob; u0 = [q[1] => -0.9, q[2] => -0.8], p = [k => 8.0])
+    @test getu(prob, q[3])(prob) ≈ -1.7
+    sccprob = SCCNonlinearProblem(prob)
+    @test sccprob isa SciMLBase.AbstractNonlinearProblem
+    sol = solve(sccprob, NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[[q[1], q[2], q[3]]] ≈ [-2, -2, -4] atol = 1.0e-8
+end
+
+struct SCCSeedRecord
+    x::Real
+    y::Real
+end
+@symstruct SCCSeedRecord
+
+@testset "SteadyStateProblem SCC lowering: record field seeds" begin
+    @variables u(t) = 0.8 p(t)::SCCSeedRecord
+    @mtkcompile sys = System(
+        [D(u) ~ 1 - u^2, p.x^2 ~ 1, p.y^2 ~ 4], t;
+        initial_conditions = [p => SCCSeedRecord(0.8, 1.8)]
+    )
+    prob = SteadyStateProblem(sys, [])
+    u0 = map(unknowns(sys)) do var
+        isequal(var, unwrap(p.x)) && return -0.8
+        isequal(var, unwrap(p.y)) && return -1.8
+        return 0.8
+    end
+    prob = remake(prob; u0)
+    sccprob = SCCNonlinearProblem(prob)
+    @test getu(sccprob, [p.x, p.y])(sccprob) ≈ [-0.8, -1.8]
+    sol = solve(sccprob, NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[[p.x, p.y]] ≈ [-1.0, -2.0] atol = 1.0e-8
+end
+
 @testset "SteadyStateProblem SCC lowering: connectors, array unknowns and `Initial` values" begin
     # The lowering compiles `NonlinearSystem` of the unexpanded model, so the outer stream
     # connectors of `Wrapper` must keep their connector type.
