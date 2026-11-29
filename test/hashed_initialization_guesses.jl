@@ -279,18 +279,32 @@ end
         t, [s, downstream], []; initialization_eqs = [D(p) ~ 0, D(q) ~ 0, D(downstream) ~ 0],
         guesses = [downstream => 1.0]
     )
-    sys = mtkcompile(raw)
-    for opts in ((;), (; use_scc = false))
-        prob = ODEProblem(sys, [], (0.0, 1.0); opts...)
-        ip = prob.f.initialization_data.initializeprob
-        @test (ip isa SciMLBase.SCCNonlinearProblem) == isempty(opts)
-        blocks = isempty(opts) ? ip.probs : (ip,)
-        block = only(b for b in blocks if any(isequal(p), unknowns(b.f.sys)))
-        indices = Int[findfirst(isequal(v), unknowns(block.f.sys)) for v in (p, q)]
-        @test block.u0[indices] == expected
-        integrator = init(prob, FBDF(); abstol = 1.0e-10, reltol = 1.0e-10)
-        @test integrator[p] ≈ 0.8 atol = 1.0e-8
-        @test integrator[q] ≈ 0.2 atol = 1.0e-8
+    # On Julia 1.12+, Symbolics 7.47's generated getproperty cannot see its
+    # later-defined _literal_getproperty when diff2term lowers a record derivative.
+    floor_world_age = VERSION >= v"1.12" && pkgversion(Symbolics) == v"7.47.0" &&
+        pkgversion(SU) == v"4.55.0"
+    sys = try
+        mtkcompile(raw)
+    catch err
+        floor_world_age && err isa UndefVarError && err.var === :_literal_getproperty &&
+            isdefined(err, :scope) && err.scope === Symbolics || rethrow()
+        nothing
+    end
+    if floor_world_age && isnothing(sys)
+        @test_broken sys isa System
+    else
+        for opts in ((;), (; use_scc = false))
+            prob = ODEProblem(sys, [], (0.0, 1.0); opts...)
+            ip = prob.f.initialization_data.initializeprob
+            @test (ip isa SciMLBase.SCCNonlinearProblem) == isempty(opts)
+            blocks = isempty(opts) ? ip.probs : (ip,)
+            block = only(b for b in blocks if any(isequal(p), unknowns(b.f.sys)))
+            indices = Int[findfirst(isequal(v), unknowns(block.f.sys)) for v in (p, q)]
+            @test block.u0[indices] == expected
+            integrator = init(prob, FBDF(); abstol = 1.0e-10, reltol = 1.0e-10)
+            @test integrator[p] ≈ 0.8 atol = 1.0e-8
+            @test integrator[q] ≈ 0.2 atol = 1.0e-8
+        end
     end
 end
 
