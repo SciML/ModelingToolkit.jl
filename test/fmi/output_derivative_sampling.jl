@@ -4,14 +4,20 @@ const MTKBase = ModelingToolkit.ModelingToolkitBase
 const SII = MTKBase.SymbolicIndexingInterface
 
 # Supply the value-provider methods used by the compiled callback without a solver.
-mutable struct SamplingIntegrator{P}
+mutable struct SamplingIntegrator{P, F}
     u::Vector{Float64}
     p::P
     t::Float64
+    f::F
 end
 SII.state_values(integrator::SamplingIntegrator) = integrator.u
 SII.parameter_values(integrator::SamplingIntegrator) = integrator.p
 SII.current_time(integrator::SamplingIntegrator) = integrator.t
+
+function held_parameter(sys)
+    init = only(ModelingToolkit.discrete_events(sys)).initialize
+    return init.modified[findfirst(==(:output_derivatives), init.mod_syms)]
+end
 
 const NATIVE_CALLS = Ref(0)
 const NATIVE_WRITES = Ref(0)
@@ -47,7 +53,7 @@ mock_set_float64(instance, refs, nrefs, values, _) = mock_set_real(instance, ref
 function mock_get_real(_, refs, nrefs, values)
     for i in 1:nrefs
         ref = unsafe_load(refs, i)
-        ref in (17, 20) || return FMI.fmi2StatusError
+        ref in (17, 20, 21) || return FMI.fmi2StatusError
         unsafe_store!(values, ref == 17 ? 1.0 : 4.0, i)
     end
     return mock_ok()
@@ -202,14 +208,9 @@ end
                 finalize! = MTKBase.without_parameter_hooks(MTKBase.compile_functional_affect(callback.finalize, sys))
 
                 parameters_at_start = [component.__mtk_internal_o => [1.0], x => 0.5]
-                for (name, parameter) in zip(callback.initialize.mod_syms, callback.initialize.modified)
-                    if name === :output_derivatives
-                        push!(parameters_at_start, parameter => [0.0])
-                    end
-                end
                 p = MTKParameters(sys, parameters_at_start; t0 = 1.0)
                 rhs = generate_rhs(sys; expression = Val{false}, wrap_gfw = Val{true})
-                integrator = SamplingIntegrator([0.5], p, 1.0)
+                integrator = SamplingIntegrator([0.5], p, 1.0, (; sys))
                 initialize(integrator)
                 try
                     @test SAMPLED_POINTS ≈ [1.0]
@@ -232,7 +233,7 @@ end
                 try
                     @test prob.u0 == [0.5]
                 finally
-                    finalize!(SamplingIntegrator(prob.u0, prob.p, 1.0))
+                    finalize!(SamplingIntegrator(prob.u0, prob.p, 1.0, prob.f))
                 end
 
                 empty!(SAMPLED_POINTS)
@@ -264,7 +265,7 @@ end
         mktempdir() do dir
             for maximum_order in (UInt32(1), typemax(UInt32)), use_slope in (false, true)
                 empty!(SAMPLED_POINTS)
-                fmu = install_sampling_mock!(cubic_fmu(Val(version), joinpath(dir, "modelDescription.xml"); with_input = true))
+                fmu = install_sampling_mock!(cubic_fmu(Val(version), joinpath(dir, "modelDescription.xml"); with_input = true, unused_output = true))
                 fmu.modelDescription.coSimulation.maxOutputDerivativeOrder = maximum_order
                 component = FMIComponent(Val(version); fmu, type = :CS, name = :cubic, communication_step_size = 0.1, stop_time = 2.0)
                 @variables x(t)
@@ -274,6 +275,9 @@ end
                 @test sol.u[end][1] ≈ (use_slope ? 0.3 : 0.15)
                 expected = use_slope ? [1.0, 1.1] : Float64[]
                 @test SAMPLED_POINTS ≈ expected
+                frame = sol(1.1; idxs = held_parameter(sys))
+                @test length(frame.values) == Int(use_slope)
+                @test frame.refs == (use_slope ? UInt32[17] : UInt32[])
                 # An eager implementation must fail the small case before trying the large maximum.
                 isempty(expected) && !isempty(SAMPLED_POINTS) && return
             end
