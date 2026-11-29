@@ -3080,7 +3080,10 @@ end
 
 const _HAS_PER_METHOD_COMPILER_OPTIONS = hasfield(Method, :compile)
 
-function component_post_processing(__source__, expr, isconnector)
+function component_post_processing(__source__, expr, isconnector, option::Union{Nothing, QuoteNode} = nothing)
+    if option !== nothing && option.value !== :despecialize
+        throw(ArgumentError("expected :despecialize as the constructor compilation option"))
+    end
     @assert expr isa Expr && (
         expr.head == :function || (
             expr.head == :(=) &&
@@ -3099,24 +3102,21 @@ function component_post_processing(__source__, expr, isconnector)
     # outer constructor and the inner closure (where the symbolic build
     # actually happens). Keep inference enabled for callers and keep the
     # closure out of the caller's native code.
-    closure_call = if _HAS_PER_METHOD_COMPILER_OPTIONS
-        :(
-            (
-                () -> begin
-                    $Base.Experimental.@compiler_options compile = min
-                    $Base.@noinline
-                    $body
-                end
-            )()
-        )
+    despecialize = option !== nothing && _HAS_PER_METHOD_COMPILER_OPTIONS
+    closure_body = if despecialize
+        quote
+            $Base.Experimental.@compiler_options compile = min
+            $Base.@noinline
+            $body
+        end
     else
-        :((() -> $body)())
+        body
     end
 
     fexpr_block = quote
         function $fname($(args...))
             # we need to create a closure to escape explicit return in `body`.
-            res = $closure_call
+            res = (() -> $closure_body)()
             return if $isdefined(res, :gui_metadata) && $getfield(res, :gui_metadata) === nothing
                 __mtk_gui_name = $(Meta.quot(fname))
                 if $isconnector
@@ -3135,7 +3135,7 @@ function component_post_processing(__source__, expr, isconnector)
         end
     end
     func_expr = fexpr_block.args[end]
-    if _HAS_PER_METHOD_COMPILER_OPTIONS
+    if despecialize
         func_expr = :($Base.Experimental.@compiler_options compile = min $func_expr)
     end
 
@@ -3174,6 +3174,9 @@ Mark a system constructor function as building a component. For example,
 end
 ```
 
+Use `@component :despecialize function ... end` to opt a constructor into
+minimum compilation on Julia versions that support method-local compiler options.
+
 ModelingToolkitBase systems are either components or connectors. Components define dynamics of
 the model. Connectors are used to connect components together. See the
 [Model building reference](@ref model_building_api) section of the documentation for more
@@ -3183,6 +3186,10 @@ See also: [`@connector`](@ref).
 """
 macro component(expr)
     return esc(component_post_processing(__source__, expr, false))
+end
+
+macro component(option::QuoteNode, expr)
+    return esc(component_post_processing(__source__, expr, false, option))
 end
 
 """

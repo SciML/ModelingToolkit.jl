@@ -3,18 +3,25 @@ using ModelingToolkitBase: D_nounits as D, t_nounits as t
 using ModelingToolkitBase.SciMLBase: successful_retcode
 using OrdinaryDiffEqTsit5: Tsit5, solve
 
-@connector function DecayReadout(; name)
+macro constructor_compilation(declaration)
+    if "--despecialize" in ARGS
+        insert!(declaration.args, 3, QuoteNode(:despecialize))
+    end
+    return esc(declaration)
+end
+
+@constructor_compilation @connector function DecayReadout(; name)
     @variables y(t) [output = true]
     return System(Equation[], t, [y], []; name)
 end
 
-@component function Decay(rate::Float64; name, initial::Float64)
+@constructor_compilation @component function Decay(rate::Float64; name, initial::Float64)
     @named readout = DecayReadout()
     @variables x(t) = initial
     return System([D(x) ~ -rate * x, readout.y ~ x], t, [x], []; name, systems = [readout])
 end
 
-@component function DecayBank(count::Int; name)
+@constructor_compilation @component function DecayBank(count::Int; name)
     systems = [
         Decay(0.5 + i / 64; name = Symbol(:decay, i), initial = i / count)
             for i in 1:count
@@ -36,8 +43,8 @@ function verify_readouts(model, count)
     return max_error
 end
 
-# Run this file once per fresh process. invokelatest keeps constructor
-# compilation inside the measured call.
+# Run in separate fresh processes with and without --despecialize.
+# invokelatest keeps constructor compilation inside the measured call.
 count = 32
 first_build = @timed Base.invokelatest(DecayBank, count; name = :bank)
 warm_builds = [@timed(Base.invokelatest(DecayBank, count; name = :bank)) for _ in 1:10]
