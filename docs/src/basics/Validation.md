@@ -17,14 +17,16 @@ using ModelingToolkit, DynamicQuantities
 @parameters begin
     t, [unit = u"s"]
 end
-@variables(begin
-    x(t), [unit = u"m"],
-    g(t),
-    w(t), [unit = u"Hz"]
-end)
+@variables(
+    begin
+        x(t), [unit = u"m"],
+        g(t),
+        w(t), [unit = u"Hz"]
+    end
+)
 
 # Simultaneously set default value (use plain numbers, not quantities)
-@variables x=10 [unit = u"m"]
+@variables x = 10 [unit = u"m"]
 
 # Symbolic array: unit applies to all elements
 @variables x[1:3] [unit = u"m"]
@@ -36,15 +38,7 @@ Do not use `quantities` such as  `1u"s"`, `1/u"s"` or `u"1/s"` as these will res
 
 Unit validation of equations happens automatically when creating a system. However, for debugging purposes, one may wish to validate the equations directly using `validate`.
 
-```@docs
-ModelingToolkit.validate
-```
-
 Inside, `validate` uses `get_unit`, which may be directly applied to any term. Note that `validate` will not throw an error in the event of incompatible units, but `get_unit` will. If you would rather receive a warning instead of an error, use `safe_get_unit` which will yield `nothing` in the event of an error. Unit agreement is tested with `ModelingToolkit.equivalent(u1,u2)`.
-
-```@docs
-ModelingToolkit.get_unit
-```
 
 Example usage below. Note that `ModelingToolkit` does not force unit conversions to preferred units in the event of nonstandard combinations -- it merely checks that the equations are consistent.
 
@@ -54,8 +48,10 @@ using ModelingToolkit, DynamicQuantities
 @parameters τ [unit = u"ms"]
 @variables E(t) [unit = u"kJ"] P(t) [unit = u"MW"]
 D = Differential(t)
-eqs = [D(E) ~ P - E / τ,
-    0 ~ P]
+eqs = [
+    D(E) ~ P - E / τ,
+    0 ~ P,
+]
 ModelingToolkit.validate(eqs)
 ```
 
@@ -79,8 +75,10 @@ using ModelingToolkit, DynamicQuantities
 @parameters τ [unit = u"ms"]
 @variables E(t) [unit = u"J"] P(t) [unit = u"MW"]
 D = Differential(t)
-eqs = [D(E) ~ P - E / τ,
-    0 ~ P]
+eqs = [
+    D(E) ~ P - E / τ,
+    0 ~ P,
+]
 ModelingToolkit.validate(eqs) #Returns false while displaying a warning message
 ```
 
@@ -104,15 +102,16 @@ c = NewType(1)
 ModelingToolkit.get_unit(x::NewType) = ModelingToolkit.get_unit(x.f)
 function ModelingToolkit.get_unit(op::typeof(dummycomplex), args)
     argunits = ModelingToolkit.get_unit.(args)
-    ModelingToolkit.get_unit(-, args)
+    return ModelingToolkit.get_unit(-, args)
 end
 
-sts = @variables a(t)=0 [unit = u"cm"]
-ps = @parameters s=-1 [unit = u"cm"] c=c [unit = u"cm"]
+sts = @variables a(t) = 0 [unit = u"cm"]
+ps = @parameters s = -1 [unit = u"cm"] c = c [unit = u"cm"]
 eqs = [D(a) ~ dummycomplex(c, s);]
-sys = ODESystem(
-    eqs, t, [sts...;], [ps...;], name = :sys, checks = ~ModelingToolkit.CheckUnits)
-sys_simple = structural_simplify(sys)
+sys = System(
+    eqs, t, [sts...;], [ps...;], name = :sys, checks = ~ModelingToolkit.CheckUnits
+)
+sys_simple = mtkcompile(sys)
 ```
 
 ## `DynamicQuantities` Literals
@@ -155,7 +154,7 @@ future when `ModelingToolkit` is extended to support eliminating `DynamicQuantit
 
 ## Other Restrictions
 
-`Unitful` provides non-scalar units such as `dBm`, `°C`, etc. At this time, `ModelingToolkit` only supports scalar quantities. Additionally, angular degrees (`°`) are not supported because trigonometric functions will treat plain numerical values as radians, which would lead systems validated using degrees to behave erroneously when being solved.
+`DynamicQuantities` provides non-scalar units such as `°C`, etc. At this time, `ModelingToolkit` only supports scalar quantities. Additionally, angular degrees (`°`) are not supported because trigonometric functions will treat plain numerical values as radians, which would lead systems validated using degrees to behave erroneously when being solved.
 
 ## Troubleshooting & Gotchas
 
@@ -169,7 +168,7 @@ Parameter and initial condition values are supplied to problem constructors as p
 
 ```julia
 function remove_units(p::Dict)
-    Dict(k => Unitful.ustrip(ModelingToolkit.get_unit(k), v) for (k, v) in p)
+    return Dict(k => DynamicQuantities.ustrip(ModelingToolkit.get_unit(k), v) for (k, v) in p)
 end
 add_units(p::Dict) = Dict(k => v * ModelingToolkit.get_unit(k) for (k, v) in p)
 ```
