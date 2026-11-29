@@ -253,7 +253,11 @@ function generate_initializesystem_timevarying(
         initialization_eqs = [get_initialization_eqs(sys); initialization_eqs]
     end
     for eq in initialization_eqs
-        eq = subber(der_subber(expand_derivatives(eq)))
+        # Lower registered derivatives, including whole arrays, before expanding what's left.
+        eq = subber(der_subber(eq))
+        if recursive_hasoperator(Differential, eq)
+            eq = subber(der_subber(expand_derivatives(eq)))
+        end
         push!(eqs_ics, eq)
     end
     # TODO

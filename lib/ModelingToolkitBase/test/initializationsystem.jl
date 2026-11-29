@@ -924,6 +924,17 @@ end
     @test x0^2 + y0^2 ≈ 1.0
 end
 
+@testset "Whole-array derivative in initialization equations" begin
+    @variables u(t)[1:2]
+    eqs = [0 ~ D(u[i]) + u[i] for i in 1:2]
+    sys = complete(System(eqs, t, [u], []; name = :sys, initialization_eqs = [D(u) ~ [1.0, 2.0]]))
+    prob = DAEProblem(sys, [], (0.0, 1.0); build_initializeprob = true, guesses = [u => zeros(2)])
+    integ = init(prob, DFBDF())
+    @test SciMLBase.successful_retcode(SciMLBase.check_error(integ))
+    @test integ.du ≈ [1.0, 2.0]
+    @test integ[u] ≈ [-1.0, -2.0]
+end
+
 # https://github.com/SciML/ModelingToolkit.jl/issues/3049
 @testset "Derivatives in initialization guesses" begin
     for sign in [-1.0, +1.0]
