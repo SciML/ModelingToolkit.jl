@@ -228,47 +228,50 @@ function scalarized_vars(vars)
     return scal
 end
 
+function is_redundant_model_equation(eq::Equation, sys::System)
+    lhs, rhs = eq.lhs, eq.rhs
+    if isconst(lhs) && isconst(rhs)
+        left, right = unwrap_const(lhs), unwrap_const(rhs)
+        left isa Number && right isa Number || return false
+        isfinite(left) && isfinite(right) ||
+            throw(ArgumentError(lazy"Equation $eq has a non-finite constant."))
+        (isequal(lhs, rhs) || left == right) && return true
+        throw(ArgumentError(lazy"Inconsistent equation $eq has unequal numeric literals."))
+    end
+    # Only a bare scalar parameter can be discarded without evaluating an expression.
+    return issym(lhs) && isequal(lhs, rhs) && isparameter(lhs) && !is_array_equation(eq) &&
+        !isequal(lhs, get_iv(sys)) && any(isequal(lhs), get_ps(sys))
+end
+
 function remove_constant_model_equations(sys::System)
     eqs = get_eqs(sys)
-    iv = get_iv(sys)
-    model_variables = nothing
-    varsbuf = Set{SymbolicT}()
-    retained = filter(eqs) do eq
-        lhs, rhs = eq.lhs, eq.rhs
-        if isconst(lhs) && isconst(rhs)
-            left, right = unwrap_const(lhs), unwrap_const(rhs)
-            left isa Number && right isa Number || return true
-            isfinite(left) && isfinite(right) ||
-                throw(ArgumentError(lazy"Equation $eq has a non-finite constant."))
-            (isequal(lhs, rhs) || left == right) && return false
-            throw(ArgumentError(lazy"Inconsistent equation $eq has unequal numeric literals."))
-        end
-        isequal(lhs, rhs) || return true
-
-        if model_variables === nothing
-            model_variables = as_atomic_array_set(unknowns(sys))
-            foreach(Base.Fix1(push_as_atomic_array!, model_variables), observables(sys))
-            foreach(Base.Fix1(push_as_atomic_array!, model_variables), get_all_discretes_fast(sys))
-        end
-        empty!(varsbuf)
-        # Visit the arguments of parameter calls as well as their symbolic heads.
-        SU.search_variables!(
-            varsbuf, lhs; is_atomic = term -> begin
-                (isoperator(term, SU.Operator) || isdelay(term, iv) || isequal(term, DDE_HISTORY_FUN)) && return true
-                check_bindings_is_atomic(term) || return false
-                return !(isparameter(term) || isequal(term, iv)) ||
-                    contains_possibly_indexed_element(model_variables, term)
+    retained = eqs
+    for (i, eq) in pairs(eqs)
+        if is_redundant_model_equation(eq, sys)
+            if retained === eqs
+                retained = eqs[1:(i - 1)]
             end
-        )
-        return !isempty(varsbuf)
+        elseif retained !== eqs
+            push!(retained, eq)
+        end
     end
+    if retained !== eqs
+        @set! sys.eqs = retained
+    end
+
     systems = get_systems(sys)
-    retained_systems = isempty(systems) ? systems : map(remove_constant_model_equations, systems)
-    if length(retained) == length(eqs) && all(i -> retained_systems[i] === systems[i], eachindex(systems))
-        return sys
+    children = systems
+    for (i, child) in pairs(systems)
+        updated = remove_constant_model_equations(child)
+        updated === child && continue
+        if children === systems
+            children = copy(systems)
+        end
+        children[i] = updated
     end
-    @set! sys.eqs = retained
-    @set! sys.systems = retained_systems
+    if children !== systems
+        @set! sys.systems = children
+    end
     return sys
 end
 
