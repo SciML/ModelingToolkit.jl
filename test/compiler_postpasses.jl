@@ -1,4 +1,7 @@
 using ModelingToolkit, Test, SymbolicUtils
+import Graphs
+import ModelingToolkitTearing as MTKTearing
+import Symbolics
 using ModelingToolkit: D_nounits as D, t_nounits as t
 
 struct CaptureDiscreteCompiler{F}
@@ -8,7 +11,7 @@ end
 ModelingToolkit.discrete_compile_pass(::CaptureDiscreteCompiler) = true
 
 function (pass::CaptureDiscreteCompiler)(sys, partitions, inputs, ci, clocks)
-    pass.capture(partitions, clocks)
+    pass.capture(partitions, inputs, ci, clocks)
     return sys
 end
 
@@ -32,7 +35,7 @@ end
             eqs = reverse_order ? reverse(clocked_equations) : clocked_equations
             @named sys = System(hybrid ? [D(z) ~ -z; eqs] : eqs, t)
             calls = Ref(0)
-            pass = CaptureDiscreteCompiler() do partitions, clocks
+            pass = CaptureDiscreteCompiler() do partitions, inputs, ci, clocks
                 calls[] += 1
                 @test length(partitions) == 2
                 @test Dict(clocks[i] => only(equations(part)) for (i, part) in enumerate(partitions)) ==
@@ -52,7 +55,7 @@ end
     for eq in (x(fast) ~ y(slow) + SampleTime(), y(slow) ~ x(fast) + SampleTime())
         @named sys = System([eq], t)
         calls = Ref(0)
-        pass = CaptureDiscreteCompiler((partitions, clocks) -> (calls[] += 1))
+        pass = CaptureDiscreteCompiler((partitions, inputs, ci, clocks) -> (calls[] += 1))
         @test_throws r"ArgumentError: Found clock partition with multiple associated clocks\." structural_simplify(
             sys; additional_passes = [pass]
         )
@@ -79,4 +82,78 @@ end
             @test equations(compiled) == [D(x) ~ -x]
         end
     end
+end
+
+@testset "Mixed Brownian and discrete compilation" begin
+    @variables x(t) y(t)
+    @brownians w
+    k = ShiftIndex(0.125)
+    @named sys = System([D(y) ~ -y + 2w, x(k) ~ 1], t)
+    calls = Symbol[]
+    compiler = CaptureDiscreteCompiler() do partitions, inputs, ci, clocks
+        push!(calls, :compiler)
+        @test clocks[1] == Clock(0.125)
+        @test only(only(partitions).original_eqs) == (x(k) ~ 1)
+    end
+    function count_stochastic_pass(compiled)
+        push!(calls, :postpass)
+        noise = ModelingToolkit.get_noise_eqs(compiled)
+        @test noise !== nothing && map(SymbolicUtils.unwrap_const, noise) == [2;;]
+        return compiled
+    end
+    compiled = mtkcompile(sys; additional_passes = [compiler, count_stochastic_pass])
+    @test calls == [:compiler, :postpass]
+    @test equations(compiled) == [D(y) ~ -y]
+end
+
+@testset "SampleTime is removed from the discrete compiler inputs and structure" begin
+    @variables x(t) z(t)
+    k = ShiftIndex(0.125)
+    st = SampleTime()
+    sample = Sample(0.125)(z)
+    initialized_sample_time = SampleTime(; init = 0.0)
+    @named sys = System(
+        [D(z) ~ -z, x(k) ~ x(k - 1) + sample + st + initialized_sample_time], t;
+        initialization_eqs = [x(k) ~ SampleTime()],
+    )
+    calls = Ref(0)
+    compiler = CaptureDiscreteCompiler() do partitions, inputs, ci, clocks
+        calls[] += 1
+        @test clocks[1] == Clock(0.125)
+        part = only(partitions)
+        @test any(isequal(Symbolics.unwrap(sample)), inputs[1])
+        @test !any(isequal(st), inputs[1])
+        @test any(isequal(initialized_sample_time), inputs[1])
+        @test !any(isequal(st), part.fullvars)
+        graph = part.structure.graph
+        @test ModelingToolkit.ndsts(graph) == length(part.fullvars)
+        @test Set(part.fullvars[ModelingToolkit.𝑠neighbors(graph, 1)]) ==
+            Set(Symbolics.unwrap.((x(k), x(k + 1), sample, initialized_sample_time)))
+        @test !any(isequal(st), ci.ts.fullvars)
+        @test length(ci.var_domain) == length(ci.ts.fullvars)
+        vertex_indices = Set(
+            i for i in 1:(length(ci.ts.fullvars) + 1) if
+                Graphs.has_vertex(ci.inference_graph, MTKTearing.ClockVertex.Variable(i))
+        )
+        @test vertex_indices == Set(eachindex(ci.ts.fullvars))
+    end
+    structural_simplify(sys; additional_passes = [compiler])
+    @test calls[] == 1
+end
+
+@testset "SampleTime in discrete initialization equations" begin
+    @variables x(t) y(t)
+    fast, slow = ShiftIndex(0.125), ShiftIndex(0.25)
+    @named sys = System(
+        [x(fast) ~ x(fast - 1) + 1, y(slow) ~ y(slow - 1) + 1], t;
+        initialization_eqs = [y(slow) ~ SampleTime(), x(fast) ~ SampleTime()],
+    )
+    calls = Ref(0)
+    compiler = CaptureDiscreteCompiler() do partitions, inputs, ci, clocks
+        calls[] += 1
+        @test Dict(clocks[i] => only(initialization_equations(part.sys)) for (i, part) in enumerate(partitions)) ==
+            Dict(Clock(0.125) => (x(fast) ~ 0.125), Clock(0.25) => (y(slow) ~ 0.25))
+    end
+    mtkcompile(sys; additional_passes = [compiler])
+    @test calls[] == 1
 end
