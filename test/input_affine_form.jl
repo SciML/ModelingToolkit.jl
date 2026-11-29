@@ -1,6 +1,7 @@
 using ModelingToolkit, Test
 using ModelingToolkit: D_nounits as D, t_nounits as t
 using Symbolics
+using Symbolics.DomainSets: ClosedInterval
 using StaticArrays
 
 rhs(eq) = simplify(eq.rhs)
@@ -170,6 +171,30 @@ rhs(eq) = simplify(eq.rhs)
         f, g = input_affine_form([D(X) ~ Y * u], [u])
         @test isequal(f, [0, 0])
         @test isequal(g, reshape(y, 2, 1))
+    end
+
+    @testset "Indexed inputs" begin
+        @variables x U[1:2] i::Int
+        inputs = [U[1]]
+        @test_throws "The system is not affine in the inputs" input_affine_form(
+            [D(x) ~ ifelse(Num(U[i]) > 0, U[1], 0)], inputs
+        )
+
+        f, g = input_affine_form([D(x) ~ U[2] + U[1]], inputs)
+        @test isequal(f, [U[2]])
+        @test isequal(only(g), 1)
+    end
+
+    @testset "Integral bounds" begin
+        @variables x u s
+        @test_throws "The system is not affine in the inputs" input_affine_form(
+            [D(x) ~ Integral(s in ClosedInterval(0, u^2))(s)], [u]
+        )
+
+        integral = Integral(s in ClosedInterval(0, x))(s)
+        f, g = input_affine_form([D(x) ~ integral + u], [u])
+        @test isequal(f, [integral])
+        @test isequal(only(g), 1)
     end
 
     @testset "Symbolic inputs" begin

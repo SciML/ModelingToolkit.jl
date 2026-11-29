@@ -46,6 +46,10 @@ f, g = input_affine_form(eqs, inputs)
 The equations must be jointly affine in `inputs`. The check is conservative.
 Symbolics must be able to extract a drift and gain free of the selected inputs.
 An expression can be rejected even if it is mathematically affine.
+An unresolved index can alias a selected element of the same array. The check
+examines integral bounds and rejects operators whose stored data are opaque to it.
+The decomposition is valid on the original expression's domain, since simplification
+may cancel removable singularities.
 """
 function input_affine_form(eqs, inputs)
     eqs = scalarize_array_equations(collect(Equation, eqs))
@@ -61,7 +65,36 @@ function input_affine_form(eqs, inputs)
     flag || ((g, f, flag) = Symbolics.linear_expansion(simplify.(rhs; expand = true), inputs))
     flag || error("The system is not affine in the inputs.")
     for entry in Iterators.flatten((f, g)), input in inputs
-        SU.query(isequal(unwrap(input)), entry) && error("The system is not affine in the inputs.")
+        affine_input_occurs(entry, unwrap(input)) && error("The system is not affine in the inputs.")
     end
     return Num.(f), Num.(g)
+end
+
+function affine_input_occurs(expr, input::SymbolicT)
+    return SU.query(unwrap(expr)) do node
+        isequal(node, input) && return true
+        node isa SymbolicT && iscall(node) || return false
+
+        op = operation(node)
+        if op === getindex
+            iscall(input) && operation(input) === getindex || return false
+            args, input_args = arguments(node), arguments(input)
+            isequal(first(args), first(input_args)) || return false
+            fixed_index = index -> unwrap_const(index) isa Integer
+            return !(
+                all(fixed_index, Iterators.drop(args, 1)) &&
+                    all(fixed_index, Iterators.drop(input_args, 1))
+            )
+        elseif op isa Integral
+            domain = op.domain.domain
+            domain isa AnyInterval || return true
+            return affine_input_occurs(op.domain.variables, input) ||
+                any(bound -> affine_input_occurs(bound, input), IntervalSets.endpoints(domain))
+        elseif op isa SymbolicT
+            return affine_input_occurs(op, input)
+        end
+
+        # SU.query visits the arguments. Other operator instance data are opaque.
+        return !(op isa Type) && fieldcount(typeof(op)) > 0
+    end
 end
