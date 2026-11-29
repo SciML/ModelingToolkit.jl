@@ -108,14 +108,24 @@ struct PDESystem <: AbstractSystem
             description = "",
             name
         )
+        eqs = eqs isa Tuple ? collect(eqs) : eqs
         if checks == true || (checks & CheckUnits) > 0
-            u = __get_unit_type(dvs, ivs, ps)
-            check_units(u, eqs)
+            unit_inputs = map(input -> input isa Tuple ? collect(input) : input, (dvs, ivs, ps))
+            u = __get_unit_type(unit_inputs...)
+            if u !== nothing
+                unit_eqs = eqs isa Equation ? [eqs] : eqs
+                if unit_eqs isa Vector && all(eq -> eq isa Equation, unit_eqs)
+                    unit_eqs = scalarize_array_equations(convert(Vector{Equation}, unit_eqs))
+                end
+                check_units(u, unit_eqs)
+            end
         end
 
         eqs = eqs isa Vector ? eqs : [eqs]
+        absent_parameters = ps isa Union{Nothing, SciMLBase.NullParameters}
 
         if !isnothing(analytic)
+            analytic = analytic isa Tuple ? collect(analytic) : analytic
             analytic = analytic isa Vector ? analytic : [analytic]
             if length(analytic) != length(dvs)
                 throw(ArgumentError("The number of analytic solutions must match the number of dependent variables"))
@@ -124,7 +134,7 @@ struct PDESystem <: AbstractSystem
             if isnothing(analytic_func)
                 analytic_func = map(analytic) do eq
                     args = arguments(eq.lhs)
-                    p = ps isa SciMLBase.NullParameters ? [] :
+                    p = absent_parameters ? [] :
                         map(p -> p isa Pair ? first(p) : p, ps)
                     args = vcat(DestructuredArgs(p), args)
                     ex = Func(args, [], eq.rhs) |> toexpr
@@ -144,7 +154,7 @@ struct PDESystem <: AbstractSystem
         var_to_name = Dict{Symbol, SymbolicT}()
         dvs_vec = SymbolicT[unwrap(v) for v in dvs]
         collect_var_to_name!(var_to_name, dvs_vec)
-        if !(ps isa SciMLBase.NullParameters)
+        if !absent_parameters
             ps_vec = SymbolicT[unwrap(p) for p in ps]
             collect_var_to_name!(var_to_name, ps_vec)
         end
@@ -214,7 +224,7 @@ function Base.propertynames(sys::PDESystem; private = false)
             push!(names, getname(s))
         end
         ps = get_ps(sys)
-        if !(ps isa SciMLBase.NullParameters)
+        if !(ps isa Union{Nothing, SciMLBase.NullParameters})
             for s in ps
                 hasname(s) || continue
                 push!(names, getname(s))
