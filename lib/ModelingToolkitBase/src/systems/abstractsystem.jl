@@ -3078,7 +3078,7 @@ macro namespace(expr)
     return esc(_config(expr, true))
 end
 
-function assign_metadata!(sys, isconnector::Bool, __mtk_gui_name::Symbol, mod::Module)
+function assign_metadata!(sys, isconnector::Bool, __mtk_gui_name, mod::Module)
     if isdefined(sys, :gui_metadata) && getfield(sys, :gui_metadata) === nothing
         if isconnector
             Setfield.@set!(sys.connector_type = connector_type(sys))
