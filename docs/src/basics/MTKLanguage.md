@@ -186,6 +186,8 @@ One or more partial systems can be extended in a higher system with `@extend` st
   - The arguments in these subcomponents are promoted as keyword arguments as `subcomponent_name__argname` with `nothing` as default value.
   - Whenever components are created with `@named` macro, these can be accessed with `.` operator as `subcomponent_name.argname`
   - A bare symbol in a subcomponent call is keyword shorthand: `child = Shorthand(x)` passes `x = x` even if the constructor also accepts positional arguments. In `child = Collision(x; x = 3)`, the explicit keyword makes the bare `x` positional. Override the positional value with `child.x__positional` and the keyword with `child.x` (or `child__x__positional` and `child__x` when calling the parent constructor directly).
+    If the positional override name is already taken, the parser appends trailing underscores until it finds an unused name.
+    For `child = Collision(x; x = 3, x__positional = 4)`, use `child.x__positional_` for the positional value and `child.x__positional` for the explicit keyword of that name.
   - In a component array, `Child(; x = value)` passes a parent override of `x` to each child in full. Use `Child(x = value)` to pass the element at the loop index to each child. Both forms pass `x` as a keyword.
   - In the above example, as `k` of `model_a` isn't listed while defining the sub-component in `ModelC`, its default value can't be modified by users. While `k_array` can be set as:
 

@@ -1543,16 +1543,19 @@ function component_args!(a, call, varexpr, kwargs; index_name = nothing)
     parameters = Expr(:parameters)
     resize!(call.args, 1)
     push!(call.args, parameters)
-    function add_keyword!(arg, index)
+    function add_keyword!(arg, index, defaults)
         x, localname = MLStyle.@match arg begin
-            x::Symbol || Expr(:kw, x) => (x, component_arg!(a, x, varexpr, kwargs; shorthand = true))
-            Expr(:kw, x, y) => (x, component_arg!(a, x, varexpr, kwargs; default = y, index_name = index))
+            x::Symbol || Expr(:kw, x) => (x, component_arg!(a, x, defaults, kwargs; shorthand = true))
+            Expr(:kw, x, y) => (x, component_arg!(a, x, defaults, kwargs; default = y, index_name = index))
             _ => error("Could not parse $arg of component $a")
         end
         push!(parameters.args, Expr(:kw, x, localname))
         return
     end
 
+    # Evaluate semicolon defaults first, even though their keywords follow the comma keywords.
+    mixed = !isempty(args) && !isempty(semicolon_args)
+    comma_defaults = mixed ? Expr(:block) : varexpr
     for arg in args
         if arg isa Symbol && is_positional_component_arg(arg, keyword_names)
             override_name = Symbol(arg, :__positional)
@@ -1560,14 +1563,15 @@ function component_args!(a, call, varexpr, kwargs; index_name = nothing)
                 override_name = Symbol(override_name, :_)
             end
             push!(reserved, override_name)
-            push!(call.args, component_arg!(a, arg, varexpr, kwargs; override_name, shorthand = true))
+            push!(call.args, component_arg!(a, arg, comma_defaults, kwargs; override_name, shorthand = true))
         else
             # Comma assignments index array overrides before passing the keyword.
-            add_keyword!(arg, index_name)
+            add_keyword!(arg, index_name, comma_defaults)
         end
     end
     # Semicolon overrides are shared by all array elements.
-    foreach(kw -> add_keyword!(kw, nothing), semicolon_args)
+    foreach(kw -> add_keyword!(kw, nothing, varexpr), semicolon_args)
+    mixed && append!(varexpr.args, comma_defaults.args)
     return
 end
 

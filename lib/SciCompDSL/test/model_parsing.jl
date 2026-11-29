@@ -416,6 +416,31 @@ end
     @test getdefault(a.b.k) == 40
 end
 
+@testset "Component keyword default evaluation order" begin
+    function C(; name, a, b)
+        @parameters received_a = a received_b = b
+        return System(Equation[], t, [], [received_a, received_b]; name)
+    end
+
+    @mtkmodel OrderParent begin
+        @structural_parameters begin
+            queue
+            semicolon_queue
+            comma_queue
+        end
+        @components begin
+            mixed = C(a = popfirst!(queue); b = popfirst!(queue))
+            semicolon = C(; a = popfirst!(semicolon_queue), b = popfirst!(semicolon_queue))
+            comma = C(a = popfirst!(comma_queue), b = popfirst!(comma_queue))
+        end
+    end
+    @named parent = OrderParent(queue = [1, 2], semicolon_queue = [1, 2], comma_queue = [1, 2])
+    received(child) = (getdefault(child.received_a), getdefault(child.received_b))
+    @test received(parent.mixed) == (2, 1)
+    @test received(parent.semicolon) == (1, 2)
+    @test received(parent.comma) == (1, 2)
+end
+
 @testset "Positional and keyword subcomponent arguments" begin
     function Collision(positional; name, x)
         @parameters positional_value = positional keyword_value = x
@@ -444,6 +469,29 @@ end
 
         @named parent = CollisionParent(child.x = 17, comma.x = 17)
         @test constructor_values.(get_systems(parent)) == [(2, 17), (2, 17)]
+    end
+
+    @testset "Occupied positional override name" begin
+        function Occupied(positional; name, x, x__positional)
+            @parameters p = positional k = x other = x__positional
+            return System(Equation[], t, [], [p, k, other]; name)
+        end
+        @mtkmodel OccupiedParent begin
+            @structural_parameters begin
+                x = 2
+            end
+            @components begin
+                child = Occupied(x; x = 3, x__positional = 4)
+            end
+        end
+
+        received(child) = (getdefault(child.p), getdefault(child.k), getdefault(child.other))
+        @named parent = OccupiedParent(child.x__positional_ = 11)
+        @test received(parent.child) == (11, 3, 4)
+        @named parent = OccupiedParent(child.x = 17)
+        @test received(parent.child) == (2, 17, 4)
+        @named parent = OccupiedParent(child.x__positional = 19)
+        @test received(parent.child) == (2, 3, 19)
     end
 
     @testset "Comma and semicolon keyword scope" begin
