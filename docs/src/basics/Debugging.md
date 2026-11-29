@@ -151,6 +151,9 @@ as `MTKVerbosity(initialization_verbosity = SciMLLogging.Detailed())` or a Linea
 `linear_verbosity`. The ModelingToolkit diagnostics of the initialization problem use
 the toggles of the outer `MTKVerbosity`. The
 [`MTKVerbosity`](@ref) docstring lists the solver sub-specifiers for each problem family.
+When you pass an `MTKVerbosity`, its `initialization_verbosity` applies even if you
+set only another field such as `de_verbosity`. The standard `MTKVerbosity` uses
+`Minimal()` for that sub-specifier.
 If you call `InitializationProblem` directly, a preset, a `Bool`, or a solver specifier
 in `verbose` is the solver verbosity of the problem that it returns.
 

@@ -2586,6 +2586,11 @@ end
         @test failed.retcode == SciMLBase.ReturnCode.Failure
     end
 
+    verbose = MTKVerbosity(de_verbosity = DEVerbosity(SciMLLogging.None()))
+    singular = initprob(make_problem(1.0; verbose))
+    failed = @test_logs (:warn, r"BLAS/LAPACK .*Matrix is singular") min_level = Info solve(singular, alg)
+    @test failed.retcode == SciMLBase.ReturnCode.Failure
+
     direct = ModelingToolkitBase.InitializationProblem(
         sys, 0.0, [k => 1.0]; guesses = [x => 1.0, y => 1.0], verbose = custom
     )
