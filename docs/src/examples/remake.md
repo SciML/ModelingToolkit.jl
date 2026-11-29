@@ -159,11 +159,12 @@ In the following code snippet the positions of parameters can be matched:
 
 ```@example Remake
 x_template = canonicalize(Tunable(), odeprob.p)[1]
+positions = collect(eachindex(x_template))
 prob_ind = remake(
-    odeprob; p = replace(Tunable(), parameter_values(odeprob), eachindex(x_template))
+    odeprob; p = replace(Tunable(), parameter_values(odeprob), positions)
 )
 par_opt = [δ, α, γ, β]
-pos_opt = prob_ind.ps[par_opt]
+pos_opt = Int.(prob_ind.ps[par_opt])
 pos_par = zeros(Int, length(x_template))
 for (i, pos) in pairs(pos_opt)
     pos_par[pos] = i
