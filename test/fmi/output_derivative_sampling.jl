@@ -284,3 +284,46 @@ end
         end
     end
 end
+
+function cubic_solver_component(version, dir)
+    fmu = cubic_fmu(Val(version), joinpath(dir, "modelDescription.xml"))
+    getter = version == 2 ? :cGetRealOutputDerivatives : :cGetOutputDerivatives
+    cubic_getter = getproperty(fmu, getter)
+    install_sampling_mock!(fmu)
+    setproperty!(fmu, getter, cubic_getter)
+    return FMIComponent(Val(version); fmu, type = :CS, name = :cubic, communication_step_size = 0.1, stop_time = 2.0)
+end
+
+@testset "Namespaced copies of a CoSimulation component" begin
+    @testset "FMI $version, second copy order $order" for version in (2, 3), order in (0, 2)
+        mktempdir() do dir
+            c = cubic_solver_component(version, dir)
+            left = System(ModelingToolkit.Equation[], t; systems = [c], name = :left)
+            right = System(ModelingToolkit.Equation[], t; systems = [c], name = :right)
+            @variables x(t) z(t)
+            slope = order == 0 ? right.cubic.y : D(D(right.cubic.y))
+            sys = mtkcompile(System([D(x) ~ D(left.cubic.y), D(z) ~ slope], t; systems = [left, right], name = :parent))
+            empty!(CUBIC_BATCHES)
+            prob = ODEProblem(sys, [x => 0.0, z => 0.0], (1.0, 1.05))
+            sol = ModelingToolkit.solve(prob, Tsit5())
+            @test sol[x][end] ≈ 0.15
+            @test sol[z][end] ≈ (order == 0 ? 0.05 : 0.3)
+            @test sort(only.(CUBIC_BATCHES)) == (order == 0 ? [1] : [1, 2])
+        end
+    end
+end
+
+@testset "Batched CoSimulation derivative orders" begin
+    @testset "FMI $version" for version in (2, 3)
+        mktempdir() do dir
+            c = cubic_solver_component(version, dir)
+            @variables x(t) z(t)
+            sys = mtkcompile(System([D(x) ~ D(c.y), D(z) ~ D(D(c.y))], t; systems = [c], name = :parent))
+            empty!(CUBIC_BATCHES)
+            sol = ModelingToolkit.solve(ODEProblem(sys, [x => 0.0, z => 0.0], (1.0, 1.05)), Tsit5())
+            @test sort(only(CUBIC_BATCHES)) == [1, 2]
+            @test sol[x][end] ≈ 0.15
+            @test sol[z][end] ≈ 0.3
+        end
+    end
+end

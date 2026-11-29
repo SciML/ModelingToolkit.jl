@@ -7,24 +7,25 @@ import FMIImport as FMI
 using Test
 
 const CUBIC_DERIVATIVE_CALLS = Ref(0)
+const CUBIC_BATCHES = Vector{Int32}[]
 
 # Native entry points for y = t^3, sampled at the communication point t = 1.
 function cubic_output_derivative(_, refs, nrefs, orders, values)
-    nrefs == 1 && unsafe_load(refs) == 17 || return FMI.fmi2StatusError
-    CUBIC_DERIVATIVE_CALLS[] += 1
-    order = unsafe_load(orders)
-    if order == 1
-        unsafe_store!(values, 3.0)
-    elseif order == 2
-        unsafe_store!(values, 6.0)
-    else
-        return FMI.fmi2StatusError
+    batch = Int32[]
+    for i in 1:nrefs
+        unsafe_load(refs, i) == 17 || return FMI.fmi2StatusError
+        order = unsafe_load(orders, i)
+        order in (1, 2) || return FMI.fmi2StatusError
+        push!(batch, order)
+        unsafe_store!(values, order == 1 ? 3.0 : 6.0, i)
     end
+    push!(CUBIC_BATCHES, batch)
+    CUBIC_DERIVATIVE_CALLS[] += 1
     return FMI.fmi2StatusOK
 end
 
 function cubic_output_derivative_fmi3(instance, refs, nrefs, orders, values, nvalues)
-    nvalues == 1 || return FMI.fmi3StatusError
+    nvalues == nrefs || return FMI.fmi3StatusError
     return cubic_output_derivative(instance, refs, nrefs, orders, values)
 end
 
