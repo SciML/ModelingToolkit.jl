@@ -2771,17 +2771,29 @@ end
         @test sol.ps[y] == [1.0, 2.0]
     end
 
-    @testset "forwarding transform preserves history for $result" for (result, history) in (
-            (nothing, [1.0]), ((;), [1.0, 1.0]),
-        )
+    forward(aff, event, sys; role) = integ -> aff(integ)
+    function discard_result(aff, event, sys; role)
+        return function (integ)
+            aff(integ)
+            return nothing
+        end
+    end
+    @testset "$kind event, $transform, user returned $result" for kind in (:continuous, :discrete),
+            transform in (forward, discard_result), (result, history) in (
+                (nothing, [1.0]), ((;), [1.0, 1.0]),
+            )
         calls = Ref(0)
         affect = ModelingToolkitBase.ImperativeAffect(modified = (; y)) do m, o, ctx, integ
             calls[] += 1
             return result
         end
-        forward(aff, event, sys; role) = integ -> aff(integ)
-        @mtkcompile sys = System([D(x) ~ y], t; continuous_events = [[x ~ 0.5] => affect])
-        sol = solve(ODEProblem(sys, [], (0.0, 1.0); affect_transform = forward), Tsit5())
+        events = if kind === :discrete
+            (; discrete_events = [SymbolicDiscreteCallback([0.5], affect)])
+        else
+            (; continuous_events = [[x ~ 0.5] => affect])
+        end
+        @mtkcompile sys = System([D(x) ~ y], t; events...)
+        sol = solve(ODEProblem(sys, [], (0.0, 1.0); affect_transform = transform), Tsit5())
         @test SciMLBase.successful_retcode(sol)
         @test calls[] == 1
         @test sol[x][end] ≈ 1.0
@@ -2804,6 +2816,12 @@ end
         return stripped
     end
     @mtkcompile sys = System([D(x) ~ y], t, [x], [y, gain]; continuous_events = [[x ~ 0.5] => affect])
+    device_prob = ODEProblem(
+        sys, [], (0.0, 1.0); affect_transform = strip_hooks, save_discretes = false
+    )
+    cb = get_callback(device_prob)
+    @test isbits(cb.affect!)
+    @test isbits(cb.affect_neg!)
     sol = solve(ODEProblem(sys, [], (0.0, 1.0); affect_transform = strip_hooks), Tsit5())
     @test SciMLBase.successful_retcode(sol)
     @test sol[x][end] ≈ 2.0
