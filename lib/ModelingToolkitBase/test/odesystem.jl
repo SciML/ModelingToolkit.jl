@@ -14,7 +14,7 @@ using ModelingToolkitBase: value
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 using Symbolics
 using Symbolics: unwrap
-using DiffEqBase: isinplace
+using DiffEqBase: DAEFunction, DDEFunction, isinplace
 
 @testset "Constant algebraic residuals" begin
     @variables x(t)
@@ -25,15 +25,13 @@ using DiffEqBase: isinplace
     prob = ODEProblem(sys, [x => 2.0], (0.0, 1.0))
     @test prob.f(prob.u0, prob.p, 0.0) == [-2.0]
 
-    for identity_eq in (0 ~ 0, x ~ x, p ~ p)
+    for identity_eq in (0 ~ 0, p ~ p)
         sys = System([decay, identity_eq], t; name = :decay)
         @test isequal(equations(mtkcompile(sys)), [decay])
     end
 
-    for inconsistent_eq in (0 ~ 1, x ~ x + 1)
-        sys = System([decay, inconsistent_eq], t; name = :decay)
-        @test_throws "Inconsistent equation" mtkcompile(sys)
-    end
+    sys = System([decay, 0 ~ 1], t; name = :decay)
+    @test_throws "Inconsistent equation" mtkcompile(sys)
 end
 
 @testset "Mixed-precision literal residuals" begin
@@ -50,17 +48,44 @@ end
     end
 end
 
-@testset "Removing a delayed identity from an ODE" begin
-    @variables x(..)
-    decay = D(x(t)) ~ -x(t)
-    identity_eq = x(t - 1) ~ x(t - 1)
-    sys = System([decay, identity_eq], t; name = :decay)
-    @test ModelingToolkitBase.is_dde(sys)
+@testset "Domain-constraining algebraic equation" begin
+    @variables x(t) y(t)
+    compiled = mtkcompile(System([D(x) ~ -x, y ~ exp(log(y))], t; name = :domain))
+    @test any(isequal(y), unknowns(compiled))
+    algebraic_index = findfirst(isequal(0 ~ exp(log(y)) - y), equations(compiled))
+    @test algebraic_index !== nothing
+
+    f = DAEFunction{false}(compiled)
+    u = map(v -> isequal(v, y) ? 1.0 : 2.0, unknowns(compiled))
+    du = map(v -> isequal(v, x) ? -2.0 : 0.0, unknowns(compiled))
+    @test f(du, u, nothing, 0.0)[algebraic_index] == 0.0
+    u[variable_index(compiled, y)] = -1.0
+    @test isnan(f(du, u, nothing, 0.0)[algebraic_index])
+end
+
+@testset "Observed delay with a redundant algebraic equation" begin
+    @variables x(..) y(t) z(t)
+    term = y + x(t - 1)
+    sys = System(
+        [D(x(t)) ~ -x(t), term ~ term], t; name = :delayed_observable,
+        observed = [z ~ x(t - 1)]
+    )
     compiled = mtkcompile(sys)
-    @test isequal(equations(compiled), [decay])
-    @test !ModelingToolkitBase.is_dde(compiled)
-    prob = ODEProblem(compiled, [x(t) => 2.0], (0.0, 1.0))
-    @test prob.f(prob.u0, prob.p, 0.0) == [-2.0]
+    @test isequal(ModelingToolkitBase.observed(compiled), [z ~ x(t - 1)])
+    f = DDEFunction{false}(compiled)
+    history(p, τ) = [4.0 + τ]
+    @test f.observed(z, [2.0], history, nothing, 0.0) == 3.0
+end
+
+@testset "Explicit delay status in a composed system" begin
+    @variables x(..) y(t)
+    term = y + x(t - 1)
+    child = System([D(x(t)) ~ -x(t), term ~ term], t; name = :child)
+    parent = System(Equation[], t; name = :parent, is_dde = true)
+    compiled = mtkcompile(compose(parent, [child]))
+    f = DDEFunction{false}(compiled)
+    history(p, τ) = [4.0 + τ]
+    @test first(f([2.0], history, nothing, 0.0)) == -2.0
 end
 
 missing_guess_value = if @isdefined(ModelingToolkit)
