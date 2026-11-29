@@ -4,7 +4,7 @@ Ordinary differential equations are commonly used for modeling real-world proces
 
 We will start by illustrating **local identifiability** in which a parameter is known up to _finitely many values_, and then proceed to determining **global identifiability**, that is, which parameters can be identified _uniquely_.
 
-The package has a standalone data structure for ordinary differential equations, but is also compatible with `ODESystem` type from `ModelingToolkit.jl`.
+The package has a standalone data structure for ordinary differential equations, but is also compatible with `System` type from `ModelingToolkit.jl`.
 
 ## Local Identifiability
 
@@ -22,69 +22,52 @@ y_2 = x_5\end{cases}$$
 
 This model describes the biohydrogenation[^1] process[^2] with unknown initial conditions.
 
-### Using the `ODESystem` object
+### Using the `System` object
 
 To define the ode system in Julia, we use `ModelingToolkit.jl`.
 
 We first define the parameters, variables, differential equations and the output equations.
 
-```@example SI
+```julia
 using StructuralIdentifiability, ModelingToolkit
+using ModelingToolkit: t_nounits as t, D_nounits as D
 
-@variables t
-D = Differential(t)
+@variables x4(t) x5(t) x6(t) x7(t) y1(t) [output = true] y2(t) [output = true]
+@parameters k5 k6 k7 k8 k9 k10
 
-@mtkmodel Biohydrogenation begin
-    @variables begin
-        x4(t)
-        x5(t)
-        x6(t)
-        x7(t)
-        y1(t), [output = true]
-        y2(t), [output = true]
-    end
-    @parameters begin
-        k5
-        k6
-        k7
-        k8
-        k9
-        k10
-    end
-    # define equations
-    @equations begin
-        D(x4) ~ -k5 * x4 / (k6 + x4)
-        D(x5) ~ k5 * x4 / (k6 + x4) - k7 * x5 / (k8 + x5 + x6)
-        D(x6) ~ k7 * x5 / (k8 + x5 + x6) - k9 * x6 * (k10 - x6) / k10
-        D(x7) ~ k9 * x6 * (k10 - x6) / k10
-        y1 ~ x4
-        y2 ~ x5
-    end
-end
+eqs = [
+    D(x4) ~ -k5 * x4 / (k6 + x4)
+    D(x5) ~ k5 * x4 / (k6 + x4) - k7 * x5 / (k8 + x5 + x6)
+    D(x6) ~ k7 * x5 / (k8 + x5 + x6) - k9 * x6 * (k10 - x6) / k10
+    D(x7) ~ k9 * x6 * (k10 - x6) / k10
+    y1 ~ x4
+    y2 ~ x5
+]
 
-# define the system
-@named de = Biohydrogenation()
-de = complete(de)
+@named de_model = System(eqs, t)
+de = mtkcompile(de_model)
 ```
 
 After that, we are ready to check the system for local identifiability:
 
-```@example SI
+```julia
 # query local identifiability
 # we pass the ode-system
-local_id_all = assess_local_identifiability(de, p = 0.99)
+local_id_all = assess_local_identifiability(de, prob_threshold = 0.99)
 ```
 
-We can see that all states (except $x_7$) and all parameters are locally identifiable with probability 0.99.
+We can see that all unknowns (except $x_7$) and all parameters are locally identifiable with probability 0.99.
 
 Let's try to check specific parameters and their combinations
 
-```@example SI
+```julia
 to_check = [de.k5, de.k7, de.k10 / de.k9, de.k5 + de.k6]
-local_id_some = assess_local_identifiability(de, funcs_to_check = to_check, p = 0.99)
+local_id_some = assess_local_identifiability(
+    de, funcs_to_check = to_check, prob_threshold = 0.99
+)
 ```
 
-Notice that in this case, everything (except the state variable $x_7$) is locally identifiable, including combinations such as $k_{10}/k_9, k_5+k_6$
+Notice that in this case, everything (except the unknown variable $x_7$) is locally identifiable, including combinations such as $k_{10}/k_9, k_5+k_6$
 
 ## Global Identifiability
 
@@ -106,41 +89,23 @@ We will run a global identifiability check on this enzyme dynamics[^3] model. We
 
 Global identifiability needs information about local identifiability first, but the function we chose here will take care of that extra step for us.
 
-```@example SI2
+```julia
 using StructuralIdentifiability, ModelingToolkit
+using ModelingToolkit: t_nounits as t, D_nounits as D
 
-@variables t
-D = Differential(t)
+@parameters b c α β γ δ σ
+@variables x1(t) x2(t) x3(t) x4(t) y(t) [output = true] y2(t) [output = true]
 
-@mtkmodel GoodwinOsc begin
-    @parameters begin
-        b
-        c
-        α
-        β
-        γ
-        δ
-        σ
-    end
-    @variables begin
-        x1(t)
-        x2(t)
-        x3(t)
-        x4(t)
-        y(t), [output = true]
-        y2(t), [output = true]
-    end
-    @equations begin
-        D(x1) ~ -b * x1 + 1 / (c + x4)
-        D(x2) ~ α * x1 - β * x2
-        D(x3) ~ γ * x2 - δ * x3
-        D(x4) ~ σ * x4 * (γ * x2 - δ * x3) / x3
-        y ~ x1 + x2
-        y2 ~ x2
-    end
-end
+eqs = [
+    D(x1) ~ -b * x1 + 1 / (c + x4)
+    D(x2) ~ α * x1 - β * x2
+    D(x3) ~ γ * x2 - δ * x3
+    D(x4) ~ σ * x4 * (γ * x2 - δ * x3) / x3
+    y ~ x1 + x2
+    y2 ~ x2
+]
 
-@named ode = GoodwinOsc()
+@named ode = System(eqs, t)
 
 global_id = assess_identifiability(ode)
 ```
@@ -149,49 +114,29 @@ We can see that only parameters `a, g` are unidentifiable, and everything else c
 
 Let us consider the same system but with two inputs, and we will find out identifiability with probability `0.9` for parameters `c` and `b`:
 
-```@example SI3
+```julia
 using StructuralIdentifiability, ModelingToolkit
+using ModelingToolkit: t_nounits as t, D_nounits as D
 
-@variables t
-D = Differential(t)
+@parameters b c α β γ δ σ
+@variables x1(t) x2(t) x3(t) x4(t) y(t) [output = true] y2(t) [output = true] u1(t) [input = true] u2(t) [input = true]
 
-@mtkmodel GoodwinOscillator begin
-    @parameters begin
-        b
-        c
-        α
-        β
-        γ
-        δ
-        σ
-    end
-    @variables begin
-        x1(t)
-        x2(t)
-        x3(t)
-        x4(t)
-        y(t), [output = true]
-        y2(t), [output = true]
-        u1(t), [input = true]
-        u2(t), [input = true]
-    end
-    @equations begin
-        D(x1) ~ -b * x1 + 1 / (c + x4)
-        D(x2) ~ α * x1 - β * x2 - u1
-        D(x3) ~ γ * x2 - δ * x3 + u2
-        D(x4) ~ σ * x4 * (γ * x2 - δ * x3) / x3
-        y ~ x1 + x2
-        y2 ~ x2
-    end
-end
+eqs = [
+    D(x1) ~ -b * x1 + 1 / (c + x4)
+    D(x2) ~ α * x1 - β * x2 - u1
+    D(x3) ~ γ * x2 - δ * x3 + u2
+    D(x4) ~ σ * x4 * (γ * x2 - δ * x3) / x3
+    y ~ x1 + x2
+    y2 ~ x2
+]
 
-@named ode = GoodwinOscillator()
-ode = complete(ode)
+@named ode_model = System(eqs, t)
+ode = mtkcompile(ode_model)
 
 # check only 2 parameters
 to_check = [ode.b, ode.c]
 
-global_id = assess_identifiability(ode, funcs_to_check = to_check, p = 0.9)
+global_id = assess_identifiability(ode, funcs_to_check = to_check, prob_threshold = 0.9)
 ```
 
 Both parameters `b, c` are globally identifiable with probability `0.9` in this case.
