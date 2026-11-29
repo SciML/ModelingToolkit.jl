@@ -1,7 +1,3 @@
-```@meta
-Draft = true
-```
-
 # Optimizing through an ODE solve and re-creating MTK Problems
 
 Solving an ODE as part of an `OptimizationProblem`'s loss function is a common scenario.
@@ -16,8 +12,10 @@ using ModelingToolkit: t_nounits as t, D_nounits as D
 
 @parameters α β γ δ
 @variables x(t) y(t)
-eqs = [D(x) ~ (α - β * y) * x
-       D(y) ~ (δ * x - γ) * y]
+eqs = [
+    D(x) ~ (α - β * y) * x
+    D(y) ~ (δ * x - γ) * y
+]
 @mtkcompile odesys = System(eqs, t)
 ```
 
@@ -28,7 +26,8 @@ parameters.
 using OrdinaryDiffEq
 
 odeprob = ODEProblem(
-    odesys, [x => 1.0, y => 1.0, α => 1.5, β => 1.0, γ => 3.0, δ => 1.0], (0.0, 10.0))
+    odesys, [x => 1.0, y => 1.0, α => 1.5, β => 1.0, γ => 3.0, δ => 1.0], (0.0, 10.0)
+)
 timesteps = 0.0:0.1:10.0
 sol = solve(odeprob, Tsit5(); saveat = timesteps)
 data = Array(sol)
@@ -75,6 +74,11 @@ function loss(x, p)
 end
 ```
 
+The new values are set through the parameter object returned by `replace`, not by writing
+to `buffer`. `replace` may store a copy of the buffer: it does so for the reinterpreted
+array that `get_tmp` returns for dual numbers. Values written to `buffer` after the call
+to `replace` are therefore not guaranteed to reach the parameter object.
+
 Note how the problem, timesteps and true data are stored as model parameters. This helps
 avoid referencing global variables in the function, which would slow it down significantly.
 
@@ -94,7 +98,7 @@ We can perform the optimization as below:
 
 ```@example Remake
 using Optimization
-using OptimizationOptimJL
+using OptimizationOptimJL: Optim
 using SymbolicIndexingInterface
 
 # manually create an OptimizationFunction to ensure usage of `ForwardDiff`, which will
@@ -109,8 +113,9 @@ diffcache = DiffCache(copy(canonicalize(Tunable(), parameter_values(odeprob))[1]
 # parameter object is a tuple, to store differently typed objects together
 optprob = OptimizationProblem(
     optfn, rand(4), (odeprob, timesteps, data, setter, diffcache),
-    lb = 0.1zeros(4), ub = 3ones(4))
-sol = solve(optprob, BFGS())
+    lb = 0.1zeros(4), ub = 3ones(4)
+)
+sol = solve(optprob, Optim.BFGS())
 ```
 
 # Re-creating the problem

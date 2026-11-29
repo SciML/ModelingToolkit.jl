@@ -1,864 +1,57 @@
 """
-    $(TYPEDEF)
-    AnalysisPoint(input, name::Symbol, outputs::Vector)
-
-Create an AnalysisPoint for linear analysis. Analysis points can be created by calling
-
-```
-connect(out, :ap_name, in...)
-```
-
-Where `out` is the output being connected to the inputs `in...`. All involved
-connectors (input and outputs) are required to either have an unknown named
-`u` or a single unknown, all of which should have the same size.
-
-See also [`get_sensitivity`](@ref), [`get_comp_sensitivity`](@ref), [`get_looptransfer`](@ref), [`open_loop`](@ref)
-
-# Fields
-
-$(TYPEDFIELDS)
-
-# Example
-
-```julia
-using ModelingToolkit
-using ModelingToolkitStandardLibrary.Blocks
-using ModelingToolkit: t_nounits as t
-
-@named P = FirstOrder(k = 1, T = 1)
-@named C = Gain(; k = -1)
-t = ModelingToolkit.get_iv(P)
-
-eqs = [connect(P.output, C.input)
-       connect(C.output, :plant_input, P.input)]
-sys = System(eqs, t, systems = [P, C], name = :feedback_system)
-
-matrices_S, _ = get_sensitivity(sys, :plant_input) # Compute the matrices of a state-space representation of the (input) sensitivity function.
-matrices_T, _ = get_comp_sensitivity(sys, :plant_input)
-```
-
-Continued linear analysis and design can be performed using ControlSystemsBase.jl.
-Create `ControlSystemsBase.StateSpace` objects using
-
-```julia
-using ControlSystemsBase, Plots
-S = ss(matrices_S...)
-T = ss(matrices_T...)
-bodeplot([S, T], lab = ["S" "T"])
-```
-
-The sensitivity functions obtained this way should be equivalent to the ones obtained with the code below
-
-```julia
-using ControlSystemsBase
-P = tf(1.0, [1, 1])
-C = 1                      # Negative feedback assumed in ControlSystems
-S = sensitivity(P, C)      # or feedback(1, P*C)
-T = comp_sensitivity(P, C) # or feedback(P*C)
-```
-"""
-struct AnalysisPoint
-    """
-    The input to the connection. In the context of ModelingToolkitStandardLibrary.jl,
-    this is a `RealOutput` connector.
-    """
-    input::Any
-    """
-    The name of the analysis point.
-    """
-    name::Symbol
-    """
-    The outputs of the connection. In the context of ModelingToolkitStandardLibrary.jl,
-    these are all `RealInput` connectors.
-    """
-    outputs::Union{Nothing, Vector{Any}}
-
-    function AnalysisPoint(input, name::Symbol, outputs; verbose = true)
-        # input to analysis point should be an output variable
-        if verbose && input !== nothing
-            var = ap_var(input)
-            isoutput(var) || ap_warning(1, name, true)
-        end
-        # outputs of analysis points should be input variables
-        if verbose && outputs !== nothing
-            for (i, output) in enumerate(outputs)
-                var = ap_var(output)
-                isinput(var) || ap_warning(2 + i, name, false)
-            end
-        end
-
-        return new(input, name, outputs)
-    end
-end
-
-function ap_warning(arg::Int, name::Symbol, should_be_output)
-    causality = should_be_output ? "output" : "input"
-    @warn """
-    The $(arg)-th argument to analysis point $(name) was not a $causality. This is supported in \
-    order to handle inverse models, but may not be what you intended.
-
-    If you are building a forward mode (causal), you may want to swap this argument with \
-    one on the opposite side of the name of the analysis point provided to `connect`. \
-    Learn more about the causality of analysis points in the docstring for `AnalysisPoint`. \
-    Silence this message using `connect(out, :name, in...; warn = false)`.
-    """
-end
-
-AnalysisPoint() = AnalysisPoint(nothing, Symbol(), nothing)
-"""
     $(TYPEDSIGNATURES)
 
-Create an `AnalysisPoint` with the given name, with no input or outputs specified.
-"""
-AnalysisPoint(name::Symbol) = AnalysisPoint(nothing, name, nothing)
-
-Base.nameof(ap::AnalysisPoint) = ap.name
-
-Base.show(io::IO, ap::AnalysisPoint) = show(io, MIME"text/plain"(), ap)
-function Base.show(io::IO, ::MIME"text/plain", ap::AnalysisPoint)
-    if ap.input === nothing
-        print(io, "0")
-        return
-    end
-    if get(io, :compact, false)
-        print(io,
-            "AnalysisPoint($(ap_var(ap.input)), $(ap_var.(ap.outputs)); name=$(ap.name))")
-    else
-        print(io, "AnalysisPoint(")
-        printstyled(io, ap.name, color = :cyan)
-        if ap.input !== nothing && ap.outputs !== nothing
-            print(io, " from ")
-            printstyled(io, ap_var(ap.input), color = :green)
-            print(io, " to ")
-            if length(ap.outputs) == 1
-                printstyled(io, ap_var(ap.outputs[1]), color = :blue)
-            else
-                printstyled(io, "[", join(ap_var.(ap.outputs), ", "), "]", color = :blue)
-            end
-        end
-        print(io, ")")
-    end
-end
-
-Symbolics.hide_lhs(::AnalysisPoint) = true
-
-@latexrecipe function f(ap::AnalysisPoint)
-    index --> :subscript
-    snakecase --> true
-    ap.input === nothing && return 0
-    outs = Expr(:vect)
-    append!(outs.args, ap_var.(ap.outputs))
-    return Expr(:call, :AnalysisPoint, ap_var(ap.input), ap.name, outs)
-end
-
-function Base.show(io::IO, ::MIME"text/latex", ap::AnalysisPoint)
-    print(io, latexify(ap))
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-Convert an `AnalysisPoint` to a standard connection.
-"""
-function to_connection(ap::AnalysisPoint)
-    return connect(ap.input, ap.outputs...)
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-Namespace an `AnalysisPoint` by namespacing the involved systems and the name of the point.
-"""
-function renamespace(sys, ap::AnalysisPoint)
-    return AnalysisPoint(
-        ap.input === nothing ? nothing : renamespace(sys, ap.input),
-        renamespace(sys, ap.name),
-        ap.outputs === nothing ? nothing : map(Base.Fix1(renamespace, sys), ap.outputs)
-    )
-end
-
-# create analysis points via `connect`
-function connect(in, ap::AnalysisPoint, outs...; verbose = true)
-    return AnalysisPoint() ~ AnalysisPoint(in, ap.name, collect(outs); verbose)
-end
-
-"""
-    connect(output_connector, ap_name::Symbol, input_connector; verbose = true)
-    connect(output_connector, ap::AnalysisPoint, input_connector; verbose = true)
-
-Connect `output_connector` and `input_connector` with an [`AnalysisPoint`](@ref) inbetween.
-The incoming connection `output_connector` is expected to be an output connector (for
-example, `ModelingToolkitStandardLibrary.Blocks.RealOutput`), and vice versa.
-
-*PLEASE NOTE*: The connection is assumed to be *causal*, meaning that
-
-```julia
-@named P = FirstOrder(k = 1, T = 1)
-@named C = Gain(; k = -1)
-connect(C.output, :plant_input, P.input)
-```
-
-is correct, whereas
-
-```julia
-connect(P.input, :plant_input, C.output)
-```
-
-typically is not (unless the model is an inverse model).
-
-# Arguments
-
-- `output_connector`: An output connector
-- `input_connector`: An input connector
-- `ap`: An explicitly created [`AnalysisPoint`](@ref)
-- `ap_name`: If a name is given, an [`AnalysisPoint`](@ref) with the given name will be
-  created automatically.
-
-# Keyword arguments
-
-- `verbose`: Warn if an input is connected to an output (reverse causality). Silence this
-  warning if you are analyzing an inverse model.
-"""
-function connect(in::AbstractSystem, name::Symbol, out, outs...; verbose = true)
-    return AnalysisPoint() ~ AnalysisPoint(in, name, [out; collect(outs)]; verbose)
-end
-
-function connect(
-        in::ConnectableSymbolicT, name::Symbol, out::ConnectableSymbolicT,
-        outs::ConnectableSymbolicT...; verbose = true)
-    allvars = (in, out, outs...)
-    validate_causal_variables_connection(allvars)
-    return AnalysisPoint() ~ AnalysisPoint(
-        unwrap(in), name, unwrap.([out; collect(outs)]); verbose)
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-Return all the namespaces in `name`. Namespaces should be separated by `.` or
-`$NAMESPACE_SEPARATOR`.
-"""
-function namespace_hierarchy(name::Symbol)
-    map(
-        Symbol, split(string(name), ('.', NAMESPACE_SEPARATOR)))
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-Remove all `AnalysisPoint`s in `sys` and any of its subsystems, replacing them by equivalent connections.
-"""
-function remove_analysis_points(sys::AbstractSystem)
-    eqs = map(get_eqs(sys)) do eq
-        eq.lhs isa AnalysisPoint ? to_connection(eq.rhs) : eq
-    end
-    @set! sys.eqs = eqs
-    @set! sys.systems = map(remove_analysis_points, get_systems(sys))
-
-    return sys
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-Given a system involved in an `AnalysisPoint`, get the variable to be used in the
-connection. This is the variable named `u` if present, and otherwise the only
-variable in the system. If the system does not have a variable named `u` and
-contains multiple variables, throw an error.
-"""
-function ap_var(sys::AbstractSystem)
-    if hasproperty(sys, :u)
-        return sys.u
-    end
-    x = unknowns(sys)
-    length(x) == 1 && return renamespace(sys, x[1])
-    error("Could not determine the analysis-point variable in system $(nameof(sys)). To use an analysis point, apply it to a connection between causal blocks which have a variable named `u` or a single unknown of the same size.")
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-For an `AnalysisPoint` involving causal variables. Simply return the variable.
-"""
-function ap_var(var::ConnectableSymbolicT)
-    return var
-end
-
-"""
-    $(TYPEDEF)
-
-The supertype of all transformations that can be applied to an `AnalysisPoint`. All
-concrete subtypes must implement `apply_transformation`.
-"""
-abstract type AnalysisPointTransformation end
-
-"""
-    apply_transformation(tf::AnalysisPointTransformation, sys::AbstractSystem)
-
-Apply the given analysis point transformation `tf` to the system `sys`. Throw an error if
-any analysis points referred to in `tf` are not present in `sys`. Return a tuple
-containing the modified system as the first element, and a tuple of the additional
-variables added by the transformation as the second element.
-"""
-function apply_transformation end
-
-"""
-    $(TYPEDSIGNATURES)
-
-Given a namespaced subsystem `target` of root system `root`, return a modified copy of
-`root` with `target` modified according to `fn` alongside any extra variables added
-by `fn`.
-
-`fn` is a function which takes the instance of `target` present in the hierarchy of
-`root`, and returns a 2-tuple consisting of the modified version of `target` and a tuple
-of the extra variables added.
-"""
-function modify_nested_subsystem(fn, root::AbstractSystem, target::AbstractSystem)
-    modify_nested_subsystem(
-        fn, root, nameof(target))
-end
-"""
-    $(TYPEDSIGNATURES)
-
-Apply the modification to the system containing the namespaced analysis point `target`.
-"""
-function modify_nested_subsystem(fn, root::AbstractSystem, target::AnalysisPoint)
-    modify_nested_subsystem(
-        fn, root, @view namespace_hierarchy(nameof(target))[1:(end - 1)])
-end
-"""
-    $(TYPEDSIGNATURES)
-
-Apply the modification to the nested subsystem of `root` whose namespaced name matches
-the provided name `target`. The namespace separator in `target` should be `.` or
-`$NAMESPACE_SEPARATOR`. The `target` may include `nameof(root)` as the first namespace.
-"""
-function modify_nested_subsystem(fn, root::AbstractSystem, target::Symbol)
-    modify_nested_subsystem(
-        fn, root, namespace_hierarchy(target))
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-Apply the modification to the nested subsystem of `root` where the name of the subsystem at
-each level in the hierarchy is given by elements of `hierarchy`. For example, if
-`hierarchy = [:a, :b, :c]`, the system being searched for will be `root.a.b.c`. Note that
-the hierarchy may include the name of the root system, in which the first element will be
-ignored. For example, `hierarchy = [:root, :a, :b, :c]` also searches for `root.a.b.c`.
-An empty `hierarchy` will apply the modification to `root`.
-"""
-function modify_nested_subsystem(
-        fn, root::AbstractSystem, hierarchy::AbstractVector{Symbol})
-    # no hierarchy, so just apply to the root
-    if isempty(hierarchy)
-        return fn(root)
-    end
-    # ignore the name of the root
-    if nameof(root) != hierarchy[1]
-        error("""
-        Invalid analysis point name `$(join(hierarchy, NAMESPACE_SEPARATOR))`. The name
-        must include the name of the root system `$(nameof(root))`. This typically happens
-        when  using an analysis point obtained by calling `getproperty` on a system marked
-        as `complete` to linearize a system that is not marked as `complete`.
-        """)
-    end
-    hierarchy = @view hierarchy[2:end]
-
-    # recursive helper function which does the searching and modification
-    function _helper(sys::AbstractSystem, i::Int)
-        if i > length(hierarchy)
-            # we reached past the end, so everything matched and
-            # `sys` is the system to modify.
-            sys, vars = fn(sys)
-        else
-            # find the subsystem with the given name and error otherwise
-            cur = hierarchy[i]
-            idx = findfirst(subsys -> nameof(subsys) == cur, get_systems(sys))
-            idx === nothing &&
-                error("System $(join([nameof(root); hierarchy[1:i-1]], '.')) does not have a subsystem named $cur.")
-
-            # recurse into new subsystem
-            newsys, vars = _helper(get_systems(sys)[idx], i + 1)
-            # update this system with modified subsystem
-            @set! sys.systems[idx] = newsys
-        end
-        # only namespace variables from inner systems
-        if i != 1
-            vars = ntuple(Val(length(vars))) do i
-                renamespace(sys, vars[i])
-            end
-        end
-        return sys, vars
-    end
-
-    return _helper(root, 1)
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-Given a system `sys` and analysis point `ap`, return the index in `get_eqs(sys)`
-containing an equation which has as it's RHS an analysis point with name `nameof(ap)`.
-"""
-function analysis_point_index(sys::AbstractSystem, ap::AnalysisPoint)
-    analysis_point_index(
-        sys, nameof(ap))
-end
-"""
-    $(TYPEDSIGNATURES)
-
-Search for the analysis point with the given `name` in `get_eqs(sys)`.
-"""
-function analysis_point_index(sys::AbstractSystem, name::Symbol)
-    name = namespace_hierarchy(name)[end]
-    findfirst(get_eqs(sys)) do eq
-        eq.lhs isa AnalysisPoint && nameof(eq.rhs) == name
-    end
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-Create a new variable of the same `symtype` and size as `var`, using `name` as the base
-name for the new variable. `iv` denotes the independent variable of the system. Prefix
-`d_` to the name of the new variable if `perturb == true`. Return the new symbolic
-variable and the appropriate zero value for it.
-"""
-function get_analysis_variable(var, name, iv; perturb = true)
-    var = unwrap(var)
-    if perturb
-        name = Symbol(:d_, name)
-    end
-    if symbolic_type(var) == ArraySymbolic()
-        T = Array{eltype(symtype(var)), ndims(var)}
-        pvar = unwrap(only(@variables $name(iv)::T))
-        pvar = setmetadata(pvar, Symbolics.ArrayShapeCtx, Symbolics.shape(var))
-        default = zeros(eltype(symtype(var)), size(var))
-    else
-        T = symtype(var)
-        pvar = unwrap(only(@variables $name(iv)::T))
-        default = zero(T)
-    end
-    return pvar, default
-end
-
-function with_analysis_point_ignored(sys::AbstractSystem, ap::AnalysisPoint)
-    has_ignored_connections(sys) || return sys
-    ignored = get_ignored_connections(sys)
-    if ignored === nothing
-        ignored = Connection[]
-    else
-        ignored = copy(ignored)
-    end
-    if ap.outputs === nothing
-        error("Empty analysis point")
-    end
-
-    push!(ignored, Connection([unwrap(ap.input); unwrap.(ap.outputs)]))
-
-    return @set sys.ignored_connections = ignored
-end
-
-#### PRIMITIVE TRANSFORMATIONS
-
-const DOC_WILL_REMOVE_AP = """
-    Note that this transformation will remove `ap`, causing any subsequent transformations \
-    referring to it to fail.\
-    """
-
-const DOC_ADDED_VARIABLE = """
-    The added variable(s) will have a default of zero, of the appropriate type and size.\
-    """
-
-"""
-    $(TYPEDEF)
-
-A transformation which breaks the connection referred to by `ap`. If `add_input == true`,
-it will add a new input variable which connects to the outputs of the analysis point.
-`apply_transformation` returns the new input variable (if added) as the auxiliary
-information. The new input variable will have the name `Symbol(:d_, nameof(ap))`.
-
-$DOC_WILL_REMOVE_AP
-
-$DOC_ADDED_VARIABLE
-
-## Fields
-
-$(TYPEDFIELDS)
-"""
-struct Break <: AnalysisPointTransformation
-    """
-    The analysis point to break.
-    """
-    ap::AnalysisPoint
-    """
-    Whether to add a new input variable connected to all the outputs of `ap`.
-    """
-    add_input::Bool
-    """
-    Whether the default of the added input variable should be the input of `ap`. Only
-    applicable if `add_input == true`.
-    """
-    default_outputs_to_input::Bool
-    """
-    Whether the added input is a parameter. Only applicable if `add_input == true`.
-    """
-    added_input_is_param::Bool
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-`Break` the given analysis point `ap`.
-"""
-function Break(ap::AnalysisPoint, add_input::Bool = false, default_outputs_to_input = false)
-    Break(ap, add_input, default_outputs_to_input, false)
-end
-
-function apply_transformation(tf::Break, sys::AbstractSystem)
-    modify_nested_subsystem(sys, tf.ap) do breaksys
-        # get analysis point
-        ap_idx = analysis_point_index(breaksys, tf.ap)
-        ap_idx === nothing &&
-            error("Analysis point $(nameof(tf.ap)) not found in system $(nameof(sys)).")
-        breaksys_eqs = copy(get_eqs(breaksys))
-        @set! breaksys.eqs = breaksys_eqs
-
-        ap = breaksys_eqs[ap_idx].rhs
-        deleteat!(breaksys_eqs, ap_idx)
-
-        breaksys = with_analysis_point_ignored(breaksys, ap)
-
-        tf.add_input || return breaksys, ()
-
-        ap_ivar = ap_var(ap.input)
-        new_var, new_def = get_analysis_variable(ap_ivar, nameof(ap), get_iv(sys))
-        for outsys in ap.outputs
-            push!(breaksys_eqs, ap_var(outsys) ~ new_var)
-        end
-        defs = copy(get_defaults(breaksys))
-        defs[new_var] = if tf.default_outputs_to_input
-            ap_ivar
-        else
-            new_def
-        end
-        @set! breaksys.defaults = defs
-        if tf.added_input_is_param
-            ps = copy(get_ps(breaksys))
-            push!(ps, new_var)
-            @set! breaksys.ps = ps
-        else
-            unks = copy(get_unknowns(breaksys))
-            push!(unks, new_var)
-            @set! breaksys.unknowns = unks
-        end
-
-        return breaksys, (new_var,)
-    end
-end
-
-"""
-    $(TYPEDEF)
-
-A transformation which returns the variable corresponding to the input of the analysis
-point. Does not modify the system.
-
-## Fields
-
-$(TYPEDFIELDS)
-"""
-struct GetInput <: AnalysisPointTransformation
-    """
-    The analysis point to get the input of.
-    """
-    ap::AnalysisPoint
-end
-
-function apply_transformation(tf::GetInput, sys::AbstractSystem)
-    modify_nested_subsystem(sys, tf.ap) do ap_sys
-        # get the analysis point
-        ap_idx = analysis_point_index(ap_sys, tf.ap)
-        ap_idx === nothing &&
-            error("Analysis point $(nameof(tf.ap)) not found in system $(nameof(sys)).")
-        # get the analysis point
-        ap_sys_eqs = get_eqs(ap_sys)
-        ap = ap_sys_eqs[ap_idx].rhs
-
-        # input variable
-        ap_ivar = ap_var(ap.input)
-        return ap_sys, (ap_ivar,)
-    end
-end
-
-"""
-    $(TYPEDEF)
-
-A transformation that creates a new input variable which is added to the input of
-the analysis point before connecting to the outputs. The new variable will have the name
-`Symbol(:d_, nameof(ap))`.
-
-If `with_output == true`, also creates an additional new variable which has the value
-provided to the outputs after the above modification. This new variable has the same name
-as the analysis point and will be the second variable in the tuple of new variables returned
-from `apply_transformation`.
-
-$DOC_WILL_REMOVE_AP
-
-$DOC_ADDED_VARIABLE
-
-## Fields
-
-$(TYPEDFIELDS)
-"""
-struct PerturbOutput <: AnalysisPointTransformation
-    """
-    The analysis point to modify
-    """
-    ap::AnalysisPoint
-    """
-    Whether to add an additional output variable.
-    """
-    with_output::Bool
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-Add an input without an additional output variable.
-"""
-PerturbOutput(ap::AnalysisPoint) = PerturbOutput(ap, false)
-
-function apply_transformation(tf::PerturbOutput, sys::AbstractSystem)
-    modify_nested_subsystem(sys, tf.ap) do ap_sys
-        # get analysis point
-        ap_idx = analysis_point_index(ap_sys, tf.ap)
-        ap_idx === nothing &&
-            error("Analysis point $(nameof(tf.ap)) not found in system $(nameof(sys)).")
-        # modified equations
-        ap_sys_eqs = copy(get_eqs(ap_sys))
-        @set! ap_sys.eqs = ap_sys_eqs
-        ap = ap_sys_eqs[ap_idx].rhs
-        # remove analysis point
-        deleteat!(ap_sys_eqs, ap_idx)
-        ap_sys = with_analysis_point_ignored(ap_sys, ap)
-
-        # add equations involving new variable
-        ap_ivar = ap_var(ap.input)
-        new_var, new_def = get_analysis_variable(ap_ivar, nameof(ap), get_iv(sys))
-        for outsys in ap.outputs
-            push!(ap_sys_eqs, ap_var(outsys) ~ ap_ivar + wrap(new_var))
-        end
-        # add variable
-        unks = copy(get_unknowns(ap_sys))
-        push!(unks, new_var)
-        @set! ap_sys.unknowns = unks
-        # add default
-        defs = copy(get_defaults(ap_sys))
-        defs[new_var] = new_def
-        @set! ap_sys.defaults = defs
-
-        tf.with_output || return ap_sys, (new_var,)
-
-        # add output variable, equation, default
-        out_var,
-        out_def = get_analysis_variable(
-            ap_ivar, nameof(ap), get_iv(sys); perturb = false)
-        push!(ap_sys_eqs, out_var ~ ap_ivar + wrap(new_var))
-        push!(unks, out_var)
-
-        return ap_sys, (new_var, out_var)
-    end
-end
-
-"""
-    $(TYPEDEF)
-
-A transformation which adds a variable named `name` to the system containing the analysis
-point `ap`. $DOC_ADDED_VARIABLE
-
-# Fields
-
-$(TYPEDFIELDS)
-"""
-struct AddVariable <: AnalysisPointTransformation
-    """
-    The analysis point in the system to modify, and whose input should be used as the
-    template for the new variable.
-    """
-    ap::AnalysisPoint
-    """
-    The name of the added variable.
-    """
-    name::Symbol
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-Add a new variable to the system containing analysis point `ap` with the same name as the
-analysis point.
-"""
-AddVariable(ap::AnalysisPoint) = AddVariable(ap, nameof(ap))
-
-function apply_transformation(tf::AddVariable, sys::AbstractSystem)
-    modify_nested_subsystem(sys, tf.ap) do ap_sys
-        # get analysis point
-        ap_idx = analysis_point_index(ap_sys, tf.ap)
-        ap_idx === nothing &&
-            error("Analysis point $(nameof(tf.ap)) not found in system $(nameof(sys)).")
-        ap_sys_eqs = get_eqs(ap_sys)
-        ap = ap_sys_eqs[ap_idx].rhs
-
-        # add equations involving new variable
-        ap_ivar = ap_var(ap.input)
-        new_var,
-        new_def = get_analysis_variable(
-            ap_ivar, tf.name, get_iv(sys); perturb = false)
-        # add variable
-        unks = copy(get_unknowns(ap_sys))
-        push!(unks, new_var)
-        @set! ap_sys.unknowns = unks
-        return ap_sys, (new_var,)
-    end
-end
-
-#### DERIVED TRANSFORMATIONS
-
-"""
-    $(TYPEDSIGNATURES)
-
-A transformation enable calculating the sensitivity function about the analysis point `ap`.
-The returned added variables are `(du, u)` where `du` is the perturbation added to the
-input, and `u` is the output after perturbation.
-
-$DOC_WILL_REMOVE_AP
-
-$DOC_ADDED_VARIABLE
-"""
-SensitivityTransform(ap::AnalysisPoint) = PerturbOutput(ap, true)
-
-"""
-    $(TYPEDEF)
-
-A transformation to enable calculating the complementary sensitivity function about the
-analysis point `ap`. The returned added variables are `(du, u)` where `du` is the
-perturbation added to the outputs and `u` is the input to the analysis point.
-
-$DOC_WILL_REMOVE_AP
-
-$DOC_ADDED_VARIABLE
-
-# Fields
-
-$(TYPEDFIELDS)
-"""
-struct ComplementarySensitivityTransform <: AnalysisPointTransformation
-    """
-    The analysis point to modify.
-    """
-    ap::AnalysisPoint
-end
-
-function apply_transformation(cst::ComplementarySensitivityTransform, sys::AbstractSystem)
-    sys, (u,) = apply_transformation(GetInput(cst.ap), sys)
-    sys,
-    (du,) = apply_transformation(
-        AddVariable(
-            cst.ap, Symbol(namespace_hierarchy(nameof(cst.ap))[end], :_comp_sens_du)),
-        sys)
-    sys, (_du,) = apply_transformation(PerturbOutput(cst.ap), sys)
-
-    # `PerturbOutput` adds the equation `input + _du ~ output`
-    # but comp sensitivity wants `output + du ~ input`. Thus, `du ~ -_du`.
-    eqs = copy(get_eqs(sys))
-    @set! sys.eqs = eqs
-    push!(eqs, du ~ -wrap(_du))
-
-    defs = copy(get_defaults(sys))
-    @set! sys.defaults = defs
-    defs[du] = -wrap(_du)
-    return sys, (du, u)
-end
-
-"""
-    $(TYPEDEF)
-
-A transformation to enable calculating the loop transfer function about the analysis point
-`ap`. The returned added variables are `(du, u)` where `du` feeds into the outputs of `ap`
-and `u` is the input of `ap`.
-
-$DOC_WILL_REMOVE_AP
-
-$DOC_ADDED_VARIABLE
-
-# Fields
-
-$(TYPEDFIELDS)
-"""
-struct LoopTransferTransform <: AnalysisPointTransformation
-    """
-    The analysis point to modify.
-    """
-    ap::AnalysisPoint
-end
-
-function apply_transformation(tf::LoopTransferTransform, sys::AbstractSystem)
-    sys, (u,) = apply_transformation(GetInput(tf.ap), sys)
-    sys, (du,) = apply_transformation(Break(tf.ap, true), sys)
-    return sys, (du, u)
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-A utility function to get the "canonical" form of a list of analysis points. Always returns
-a list of values. Any value that cannot be turned into an `AnalysisPoint` (i.e. isn't
-already an `AnalysisPoint` or `Symbol`) is simply wrapped in an array. `Symbol` names of
-`AnalysisPoint`s are namespaced with `sys`.
-"""
-canonicalize_ap(sys::AbstractSystem, ap::Symbol) = [AnalysisPoint(renamespace(sys, ap))]
-function canonicalize_ap(sys::AbstractSystem, ap::AnalysisPoint)
-    if does_namespacing(sys)
-        return [ap]
-    else
-        return [renamespace(sys, ap)]
-    end
-end
-canonicalize_ap(sys::AbstractSystem, ap) = [ap]
-function canonicalize_ap(sys::AbstractSystem, aps::Vector)
-    mapreduce(Base.Fix1(canonicalize_ap, sys), vcat, aps; init = [])
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-Given a list of analysis points, break the connection for each and set the output to zero.
+Given a list of analysis points, break the connection for each. The output of each broken
+analysis point is turned into a solvable parameter of the system (a parameter with a
+binding of `missing`), whose value is determined by initialization. Returns the modified
+system, a vector of the variables that were turned into parameters (the "loop-opening
+parameters"), and a vector of the variables that drove them before the connection was
+broken (the inputs of the analysis points), in the same order.
+
+The linearization functions use the drivers to hold each opened signal at the value it has
+at the operating point of the loop-closed system, unless the operating point or an initial
+condition of the opened variable specifies its value.
 """
 function handle_loop_openings(sys::AbstractSystem, aps)
+    loop_opening_params = SymbolicT[]
+    loop_opening_drivers = SymbolicT[]
     for ap in canonicalize_ap(sys, aps)
-        sys, (d_v,) = apply_transformation(Break(ap, true, true, true), sys)
-        guesses = copy(get_guesses(sys))
-        guesses[d_v] = if symbolic_type(d_v) == ArraySymbolic()
-            fill(NaN, size(d_v))
-        else
-            NaN
-        end
-        @set! sys.guesses = guesses
+        sys, (driver,) = apply_transformation(GetInput(ap), sys)
+        sys, (d_vs,) = apply_transformation(Break(ap, true), sys)
+        append!(loop_opening_params, d_vs)
+        append!(loop_opening_drivers, fill(driver, length(d_vs)))
     end
-    return sys
+    isempty(loop_opening_params) && return sys, loop_opening_params, loop_opening_drivers
+    binds = copy(parent(get_bindings(sys)))
+    for p in loop_opening_params
+        binds[p] = COMMON_MISSING
+    end
+    @set! sys.bindings = ROSymmapT(binds)
+    return sys, loop_opening_params, loop_opening_drivers
 end
 
 const DOC_LOOP_OPENINGS = """
-    - `loop_openings`: A list of analysis points whose connections should be removed and
-      the outputs set to the input as a part of the linear analysis.
+- `loop_openings`: A list of analysis points whose connections should be removed as a
+  part of the linear analysis. Each entry is an analysis point of the unsimplified,
+  uncompleted system, obtained as `sys.ap_name`. The disconnected signals keep the value
+  of their drivers at the operating point of the loop-closed system, unless the operating
+  point or an initial condition specifies their value, see the section "Operating Point
+  of Signals Disconnected by Loop Openings" of the linear-analysis tutorial.
+"""
+
+const DOC_APS = """
+- `aps`: An analysis point of the unsimplified, uncompleted system `sys`, obtained as
+  `sys.ap_name`, or a vector of such points. A point belonging to a subsystem is reached
+  through the hierarchy, `sys.inner.ap_name`. Passing the `Symbol` name of a point is the
+  old style and will be deprecated.
 """
 
 const DOC_SYS_MODIFIER = """
-    - `system_modifier`: A function taking the transformed system and applying any
-      additional transformations, returning the modified system. The modified system
-      is passed to `linearization_function`. 
+- `system_modifier`: A function taking the transformed system and applying any
+  additional transformations, returning the modified system. The modified system
+  is passed to `linearization_function`.
 """
+
 """
     $(TYPEDSIGNATURES)
 
@@ -866,6 +59,10 @@ Utility function for linear analyses that apply a transformation `transform`, wh
 returns the added variables `(du, u)`, to each of the analysis points in `aps` and then
 calls `linearization_function` with all the `du`s as inputs and `u`s as outputs. Returns
 the linearization function and modified, simplified system.
+
+# Arguments
+
+$DOC_APS
 
 # Keyword arguments
 
@@ -875,24 +72,65 @@ $DOC_SYS_MODIFIER
 All other keyword arguments are forwarded to `linearization_function`.
 """
 function get_linear_analysis_function(
-        sys::AbstractSystem, transform, aps; system_modifier = identity, loop_openings = [], kwargs...)
-    dus = []
-    us = []
-    sys = handle_loop_openings(sys, loop_openings)
-    aps = canonicalize_ap(sys, aps)
-    for ap in aps
-        sys, (du, u) = apply_transformation(transform(ap), sys)
-        push!(dus, du)
-        push!(us, u)
-    end
-    linearization_function(system_modifier(sys), dus, us; kwargs...)
+        sys::AbstractSystem, transform, aps; system_modifier = identity, loop_openings = [], kwargs...
+    )
+    sys, dus, us, loop_opening_params, loop_opening_drivers = linear_analysis_transform(
+        sys, transform, aps; system_modifier, loop_openings
+    )
+    return linearization_function(
+        sys, dus, us; loop_opening_params, loop_opening_drivers, kwargs...
+    )
 end
 
 """
     $(TYPEDSIGNATURES)
 
+Apply the analysis-point transformation `transform` at the analysis point(s) `aps` of `sys`
+after opening the loops in `loop_openings`. Return the transformed system after applying
+`system_modifier`, the input and output variables introduced by the transformation, the
+parameters created by the loop openings and the variables that drove the opened signals.
+"""
+function linear_analysis_transform(
+        sys::AbstractSystem, transform, aps; system_modifier = identity, loop_openings = []
+    )
+    dus = SymbolicT[]
+    us = SymbolicT[]
+    sys, loop_opening_params, loop_opening_drivers = handle_loop_openings(sys, loop_openings)
+    aps = canonicalize_ap(sys, aps)
+    for ap in aps
+        sys, (du, u) = apply_transformation(transform(ap), sys)
+        du = du::Union{SymbolicT, Vector{SymbolicT}}
+        u = u::Union{SymbolicT, Vector{SymbolicT}}
+        if du isa SymbolicT
+            push!(dus, du)
+        else
+            append!(dus, du)
+        end
+        if u isa SymbolicT
+            push!(us, u)
+        else
+            append!(us, u)
+        end
+        if transform === LoopTransferTransform
+            # The input that replaces the broken connection is held at the value of the
+            # signal that drove it, like the signals opened by `loop_openings`
+            for d in (du isa SymbolicT ? (du,) : du)
+                push!(loop_opening_params, d)
+                push!(loop_opening_drivers, u::SymbolicT)
+            end
+        end
+    end
+    return system_modifier(sys), dus, us, loop_opening_params, loop_opening_drivers
+end
+"""
+    $(TYPEDSIGNATURES)
+
 Return the sensitivity function for the analysis point(s) `aps`, and the modified system
 simplified with the appropriate inputs and outputs.
+
+# Arguments
+
+$DOC_APS
 
 # Keyword Arguments
 
@@ -902,7 +140,7 @@ $DOC_SYS_MODIFIER
 All other keyword arguments are forwarded to `linearization_function`.
 """
 function get_sensitivity_function(sys::AbstractSystem, aps; kwargs...)
-    get_linear_analysis_function(sys, SensitivityTransform, aps; kwargs...)
+    return get_linear_analysis_function(sys, SensitivityTransform, aps; kwargs...)
 end
 
 """
@@ -910,6 +148,10 @@ end
 
 Return the complementary sensitivity function for the analysis point(s) `aps`, and the
 modified system simplified with the appropriate inputs and outputs.
+
+# Arguments
+
+$DOC_APS
 
 # Keyword Arguments
 
@@ -919,7 +161,7 @@ $DOC_SYS_MODIFIER
 All other keyword arguments are forwarded to `linearization_function`.
 """
 function get_comp_sensitivity_function(sys::AbstractSystem, aps; kwargs...)
-    get_linear_analysis_function(sys, ComplementarySensitivityTransform, aps; kwargs...)
+    return get_linear_analysis_function(sys, ComplementarySensitivityTransform, aps; kwargs...)
 end
 
 """
@@ -927,6 +169,10 @@ end
 
 Return the loop-transfer function for the analysis point(s) `aps`, and the modified
 system simplified with the appropriate inputs and outputs.
+
+# Arguments
+
+$DOC_APS
 
 # Keyword Arguments
 
@@ -936,38 +182,107 @@ $DOC_SYS_MODIFIER
 All other keyword arguments are forwarded to `linearization_function`.
 """
 function get_looptransfer_function(sys::AbstractSystem, aps; kwargs...)
-    get_linear_analysis_function(sys, LoopTransferTransform, aps; kwargs...)
+    return get_linear_analysis_function(sys, LoopTransferTransform, aps; kwargs...)
 end
 
-for f in [:get_sensitivity, :get_comp_sensitivity, :get_looptransfer]
-    utility_fun = Symbol(f, :_function)
-    @eval function $f(
-            sys, ap, args...; loop_openings = [], system_modifier = identity,
-            allow_input_derivatives = true, kwargs...)
-        lin_fun,
-        ssys = $(utility_fun)(
-            sys, ap, args...; loop_openings, system_modifier, kwargs...)
-        mats, extras = ModelingToolkit.linearize(ssys, lin_fun; allow_input_derivatives)
-        mats, ssys, extras
+# The common implementation of `get_sensitivity`, `get_comp_sensitivity` and
+# `get_looptransfer`. `analysis_function` builds the linearization function of the
+# analysis, `transform` is the corresponding analysis-point transformation used for
+# `hybrid = true`.
+function _linear_analysis(
+        analysis_function, transform, sys, ap, args...; loop_openings = [],
+        system_modifier = identity, allow_input_derivatives = true,
+        op = Dict{SymbolicT, SymbolicT}(), t = 0.0, hybrid = false, kwargs...
+    )
+    if hybrid
+        sys, dus, us, loop_opening_params, loop_opening_drivers = linear_analysis_transform(
+            sys, transform, ap, args...; system_modifier, loop_openings
+        )
+        return linearize_hybrid(
+            sys, dus, us; loop_opening_params, loop_opening_drivers, op,
+            allow_input_derivatives, t, kwargs...
+        )
     end
+    lin_fun, ssys = analysis_function(
+        sys, ap, args...; loop_openings, system_modifier, op, kwargs...
+    )
+    mats, extras = ModelingToolkit.linearize(ssys, lin_fun; op, allow_input_derivatives, t)
+    return mats, ssys, extras
 end
 
 """
-    $(TYPEDSIGNATURES)
+    get_sensitivity(sys, ap; loop_openings = [], system_modifier = identity, op = Dict(), kwargs...)
 
-Apply `LoopTransferTransform` to the analysis point `ap` and return the
-result of `apply_transformation`.
+Compute the sensitivity transfer matrices at analysis point `ap` and return
+`(matrices, simplified_system, extras)`. This introduces an infinitesimal perturbation
+at the input of `ap`, linearizes the system, and computes the transfer function from the
+perturbation to the output of `ap`.
+
+# Arguments
+
+- `sys`: The unsimplified, uncompleted system containing the analysis point. Both
+  `mtkcompile` and `complete` remove the analysis points, so neither may have been
+  applied to `sys`.
+- `ap`: An [`AnalysisPoint`](@ref), obtained by property access on `sys`, as in
+  `get_sensitivity(sys, sys.plant_input)`. A point belonging to a subsystem is reached
+  through the hierarchy, `sys.inner.plant_input`. Passing the `Symbol` name of the point,
+  `get_sensitivity(sys, :plant_input)`, is the old style and will be deprecated.
 
 # Keyword Arguments
 
-- `system_modifier`: a function which takes the modified system and returns a new system
-  with any required further modifications performed.
+- `loop_openings`: connections to open before linearization.
+- `system_modifier`: transformation applied before linearization.
+- `op`: operating-point values passed to [`linearize`](@ref), a dictionary or a
+  [`LinearizationOpPoint`](@ref).
+- `allow_input_derivatives`: allow derivatives of input variables in the linearization.
+- `t`: time at which to evaluate the linearization.
+- `hybrid`: linearize every clock partition of a system with clocked (discrete-time)
+  equations separately with [`linearize_hybrid`](@ref), and return its
+  [`HybridLinearization`](@ref) instead of `(matrices, simplified_system, extras)`.
+  The remaining keyword arguments are then forwarded to `linearize_hybrid`.
+- `kwargs...`: forwarded to [`get_sensitivity_function`](@ref).
+
+See also [`get_comp_sensitivity`](@ref) and [`get_looptransfer`](@ref).
 """
-function open_loop(sys, ap::Union{Symbol, AnalysisPoint}; system_modifier = identity)
-    ap = only(canonicalize_ap(sys, ap))
-    tf = LoopTransferTransform(ap)
-    sys, vars = apply_transformation(tf, sys)
-    return system_modifier(sys), vars
+function get_sensitivity(sys, ap, args...; kwargs...)
+    return _linear_analysis(get_sensitivity_function, SensitivityTransform, sys, ap, args...; kwargs...)
+end
+
+"""
+    get_comp_sensitivity(sys, ap; loop_openings = [], system_modifier = identity, op = Dict(), kwargs...)
+
+Compute the complementary-sensitivity transfer matrices at analysis point `ap` and return
+`(matrices, simplified_system, extras)`. This introduces an infinitesimal perturbation
+at the output of `ap`, linearizes the system, and computes the transfer function from the
+perturbation to the input of `ap`.
+
+Arguments and keyword arguments match [`get_sensitivity`](@ref), with `kwargs...`
+forwarded to [`get_comp_sensitivity_function`](@ref).
+
+See also [`get_sensitivity`](@ref) and [`get_looptransfer`](@ref).
+"""
+function get_comp_sensitivity(sys, ap, args...; kwargs...)
+    return _linear_analysis(get_comp_sensitivity_function, ComplementarySensitivityTransform, sys, ap, args...; kwargs...)
+end
+
+"""
+    get_looptransfer(sys, ap; loop_openings = [], system_modifier = identity, op = Dict(), kwargs...)
+
+Compute the loop-transfer matrices at analysis point `ap` and return
+`(matrices, simplified_system, extras)`. The transfer is from `ap.out` to `ap.in`.
+
+Arguments and keyword arguments match [`get_sensitivity`](@ref), with `kwargs...`
+forwarded to [`get_looptransfer_function`](@ref).
+
+!!! info "Negative feedback"
+
+    The computed loop transfer includes negative feedback. Negate the result when using an
+    analysis tool that expects a loop-transfer function without the negative gain.
+
+See also [`get_sensitivity`](@ref), [`get_comp_sensitivity`](@ref), and [`open_loop`](@ref).
+"""
+function get_looptransfer(sys, ap, args...; kwargs...)
+    return _linear_analysis(get_looptransfer_function, LoopTransferTransform, sys, ap, args...; kwargs...)
 end
 
 """
@@ -975,28 +290,53 @@ end
 
 Apply analysis-point transformations to prepare a system for linearization.
 
+`inputs`, `outputs` and `loop_openings` are analysis points of the unsimplified,
+uncompleted system `sys`, obtained as `sys.ap_name`, or vectors of such points. Passing
+the `Symbol` names of the points is the old style and will be deprecated.
+
 Returns
 - `sys`: The transformed system.
 - `input_vars`: A vector of input variables corresponding to the input analysis points.
 - `output_vars`: A vector of output variables corresponding to the output analysis points.
+- `loop_opening_params`: A vector of the signals disconnected by the `loop_openings`,
+  including the input variables of input analysis points that are also loop openings.
+- `loop_opening_drivers`: A vector of the variables that drove the signals in
+  `loop_opening_params` before the connections were broken, in the same order.
 """
-function linearization_ap_transform(sys,
+function linearization_ap_transform(
+        sys,
         inputs::Union{Symbol, Vector{Symbol}, AnalysisPoint, Vector{AnalysisPoint}},
-        outputs, loop_openings)
+        outputs, loop_openings
+    )
     loop_openings = Set(map(nameof, canonicalize_ap(sys, loop_openings)))
     inputs = canonicalize_ap(sys, inputs)
     outputs = canonicalize_ap(sys, outputs)
-    input_vars = []
+    input_names = Set{Symbol}(nameof(input) for input in inputs)
+    for output in outputs
+        output isa AnalysisPoint && nameof(output) in input_names || continue
+        throw(
+            ArgumentError(
+                lazy"The analysis point $(nameof(output)) is used both as an input and as an output of the linearization. The transfer function from a perturbation at an analysis point to the signal at the same analysis point depends on whether the perturbation is added before or after the signal is measured: it is the sensitivity function in one case and the complementary sensitivity function in the other. Use `get_sensitivity` or `get_comp_sensitivity` instead."
+            )
+        )
+    end
+    input_vars = SymbolicT[]
+    opened_inputs = SymbolicT[]
+    opened_input_drivers = SymbolicT[]
     for input in inputs
         if nameof(input) in loop_openings
             delete!(loop_openings, nameof(input))
-            sys, (input_var,) = apply_transformation(Break(input, true, true), sys)
+            sys, (driver,) = apply_transformation(GetInput(input), sys)
+            sys, (input_vs,) = apply_transformation(Break(input), sys)
+            append!(input_vars, input_vs)
+            append!(opened_inputs, input_vs)
+            append!(opened_input_drivers, fill(driver, length(input_vs)))
         else
             sys, (input_var,) = apply_transformation(PerturbOutput(input), sys)
+            push!(input_vars, input_var)
         end
-        push!(input_vars, input_var)
     end
-    output_vars = []
+    output_vars = SymbolicT[]
     for output in outputs
         if output isa AnalysisPoint
             sys, (output_var,) = apply_transformation(AddVariable(output), sys)
@@ -1007,91 +347,338 @@ function linearization_ap_transform(sys,
         end
         push!(output_vars, output_var)
     end
-    sys = handle_loop_openings(sys, map(AnalysisPoint, collect(loop_openings)))
-    return sys, input_vars, output_vars
+    sys, loop_opening_params, loop_opening_drivers = handle_loop_openings(
+        sys, map(AnalysisPoint, collect(loop_openings))
+    )
+    append!(loop_opening_params, opened_inputs)
+    append!(loop_opening_drivers, opened_input_drivers)
+    return sys, input_vars, output_vars, loop_opening_params, loop_opening_drivers
 end
 
-function linearization_function(sys::AbstractSystem,
+function linearization_function(
+        sys::AbstractSystem,
         inputs::Union{Symbol, Vector{Symbol}, AnalysisPoint, Vector{AnalysisPoint}},
-        outputs; loop_openings = [], system_modifier = identity, kwargs...)
-    sys, input_vars,
-    output_vars = linearization_ap_transform(
-        sys, inputs, outputs, loop_openings)
-    return linearization_function(system_modifier(sys), input_vars, output_vars; kwargs...)
+        outputs; loop_openings = [], system_modifier = identity, kwargs...
+    )
+    sys, input_vars, output_vars, loop_opening_params,
+        loop_opening_drivers = linearization_ap_transform(
+        sys, inputs, outputs, loop_openings
+    )
+    return linearization_function(
+        system_modifier(sys), input_vars, output_vars;
+        loop_opening_params, loop_opening_drivers, kwargs...
+    )
 end
 
-@doc """
-        get_sensitivity(sys, ap::AnalysisPoint; kwargs)
-        get_sensitivity(sys, ap_name::Symbol; kwargs)
+"""
+    linearize_hybrid(sys, input_aps, output_aps; loop_openings = [], system_modifier = identity, kwargs...)
 
-Compute the sensitivity function in analysis point `ap`. The sensitivity function is obtained by introducing an infinitesimal perturbation `d` at the input of `ap`, linearizing the system and computing the transfer function between `d` and the output of `ap`.
-
-# Arguments:
-
-  - `kwargs`: Are sent to `ModelingToolkit.linearize`
-
-See also [`get_comp_sensitivity`](@ref), [`get_looptransfer`](@ref).
-""" get_sensitivity
-
-@doc """
-    get_comp_sensitivity(sys, ap::AnalysisPoint; kwargs)
-    get_comp_sensitivity(sys, ap_name::Symbol; kwargs)
-
-Compute the complementary sensitivity function in analysis point `ap`. The complementary sensitivity function is obtained by introducing an infinitesimal perturbation `d` at the output of `ap`, linearizing the system and computing the transfer function between `d` and the input of `ap`.
-
-# Arguments:
-
-  - `kwargs`: Are sent to `ModelingToolkit.linearize`
-
-See also [`get_sensitivity`](@ref), [`get_looptransfer`](@ref).
-""" get_comp_sensitivity
-
-@doc """
-    get_looptransfer(sys, ap::AnalysisPoint; kwargs)
-    get_looptransfer(sys, ap_name::Symbol; kwargs)
-
-Compute the (linearized) loop-transfer function in analysis point `ap`, from `ap.out` to `ap.in`.
-
-!!! info "Negative feedback"
-
-    Feedback loops often use negative feedback, and the computed loop-transfer function will in this case have the negative feedback included. Standard analysis tools often assume a loop-transfer function without the negative gain built in, and the result of this function may thus need negation before use.
-
-# Arguments:
-
-  - `kwargs`: Are sent to `ModelingToolkit.linearize`
-
-See also [`get_sensitivity`](@ref), [`get_comp_sensitivity`](@ref), [`open_loop`](@ref).
-""" get_looptransfer
-# 
+Linearize the hybrid system `sys` between analysis points, see [`linearize_hybrid`](@ref)
+and [`linearization_ap_transform`](@ref). `loop_openings` and `system_modifier` are
+documented in [`get_sensitivity`](@ref).
+"""
+function linearize_hybrid(
+        sys::AbstractSystem,
+        inputs::Union{Symbol, Vector{Symbol}, AnalysisPoint, Vector{AnalysisPoint}},
+        outputs; loop_openings = [], system_modifier = identity, kwargs...
+    )
+    sys, input_vars, output_vars, loop_opening_params,
+        loop_opening_drivers = linearization_ap_transform(
+        sys, inputs, outputs, loop_openings
+    )
+    return linearize_hybrid(
+        system_modifier(sys), input_vars, output_vars;
+        loop_opening_params, loop_opening_drivers, kwargs...
+    )
+end
 
 """
-    generate_control_function(sys::ModelingToolkit.AbstractSystem, input_ap_name::Union{Symbol, Vector{Symbol}, AnalysisPoint, Vector{AnalysisPoint}}, dist_ap_name::Union{Symbol, Vector{Symbol}, AnalysisPoint, Vector{AnalysisPoint}}; system_modifier = identity, kwargs)
+    sys, input_vars, output_vars = isolate_subsystem(sys, input_aps, output_aps)
 
-When called with analysis points as input arguments, we assume that all analysis points corresponds to connections that should be opened (broken). The use case for this is to get rid of input signal blocks, such as `Step` or `Sine`, since these are useful for simulation but are not needed when using the plant model in a controller or state estimator.
+Isolate the part of the unsimplified, hierarchical system `sys` bounded by the input
+analysis points `input_aps` and the output analysis points `output_aps`. The returned
+`sys` contains only the subsystems between the boundary analysis points at every level
+of the hierarchy; all upstream and downstream components, and all equations involving
+them, are removed.
+
+The boundary points are obtained as `sys.ap_name`, or `sys.inner.ap_name` for a point
+belonging to a subsystem, and each argument accepts a single point or a vector of points.
+Passing the `Symbol` names of the points is the old style and will be deprecated. `sys`
+must not have been passed through `mtkcompile` or `complete`, both of which remove the
+analysis points.
+
+Boundary analysis points may reside at any level of the hierarchy and in different
+branches of the subsystem tree.
+
+Returns:
+- `sys`: The system with only the isolated subsystems and their internal connections.
+- `input_vars`: Variables at the inside face of each input analysis point.
+- `output_vars`: Variables at the inside face of each output analysis point.
 """
-function generate_control_function(
-        sys::ModelingToolkit.AbstractSystem, input_ap_name::Union{
-            Symbol, Vector{Symbol}, AnalysisPoint, Vector{AnalysisPoint}},
-        dist_ap_name::Union{
-            Nothing, Symbol, Vector{Symbol}, AnalysisPoint, Vector{AnalysisPoint}} = nothing;
-        system_modifier = identity,
-        kwargs...)
-    input_ap_name = canonicalize_ap(sys, input_ap_name)
-    u = []
-    for input_ap in input_ap_name
-        sys, (du, _) = open_loop(sys, input_ap)
-        push!(u, du)
-    end
-    if dist_ap_name === nothing
-        return ModelingToolkit.generate_control_function(system_modifier(sys), u; kwargs...)
+function isolate_subsystem(
+        sys::AbstractSystem,
+        input_aps::Union{Symbol, Vector{Symbol}, AnalysisPoint, Vector{AnalysisPoint}},
+        output_aps::Union{Symbol, Vector{Symbol}, AnalysisPoint, Vector{AnalysisPoint}}
+    )
+    # Run clock inference first to be able to port the results to the isolated subsystem
+    ts = TearingState(expand_connections(sys))
+    ci = MTKTearing.ClockInference(ts)
+    MTKTearing.infer_clocks!(ci)
+    all_clock_subs = Dict{SymbolicT, SymbolicT}()
+    if length(ci.all_clocks) > 1
+        sizehint!(all_clock_subs, length(ci.var_domain))
+        for (var, clk) in zip(ts.fullvars, ci.var_domain)
+            # Clock operators either define a clock or depend on the clock of their inputs.
+            # Neither case needs to be propagated, and this simplifies downstream
+            # implementation.
+            Moshi.Match.@match var begin
+                BSImpl.Term(; f) && if f isa Operator end => continue
+                _ => nothing
+            end
+            all_clock_subs[var] = setmetadata(var, VariableTimeDomain, clk)
+            arr, isidx = split_indexed_var(var)
+            if isidx
+                get!(() -> setmetadata(arr, VariableTimeDomain, clk), all_clock_subs, var)
+            end
+        end
     end
 
-    dist_ap_name = canonicalize_ap(sys, dist_ap_name)
-    d = []
-    for dist_ap in dist_ap_name
-        sys, (du, _) = open_loop(sys, dist_ap)
-        push!(d, du)
+    input_aps = canonicalize_ap(sys, input_aps)
+    output_aps = canonicalize_ap(sys, output_aps)
+
+    # Step 1: index every named subsystem in the hierarchy.
+    # paths[i] is the path of names from sys to that subsystem, e.g. [:inner, :P].
+    paths = Vector{Symbol}[]
+    path_to_idx = Dict{Vector{Symbol}, Int}()
+    function _collect_subsystems!(cur, path)
+        for s in get_systems(cur)
+            p = [path; nameof(s)]
+            push!(paths, p)
+            path_to_idx[p] = length(paths)
+            _collect_subsystems!(s, p)
+        end
+        return
+    end
+    _collect_subsystems!(sys, Symbol[])
+
+    g = SimpleGraph(length(paths))
+
+    input_ap_names = Set{Symbol}(nameof(ap) for ap in input_aps)
+    output_ap_names = Set{Symbol}(nameof(ap) for ap in output_aps)
+    boundary_ap_names = union(input_ap_names, output_ap_names)
+    sys_root_name = nameof(sys)
+
+    # Reconstruct the full canonical AP name (as produced by canonicalize_ap) from the
+    # local name seen in an equation at depth `parent_path` within `sys`.
+    function _full_ap_name(parent_path, local_name)
+        return Symbol(join(string.([sys_root_name; parent_path; local_name]), NAMESPACE_SEPARATOR))
     end
 
-    ModelingToolkit.generate_control_function(system_modifier(sys), u, d; kwargs...)
+    # Map a connector (port System or signal SymbolicT) at a given parent path to the
+    # component path by stripping the last namespace segment (port or variable name).
+    function _conn_to_path(conn, parent_path)
+        segs = conn isa AbstractSystem ? namespace_hierarchy(nameof(conn)) :
+            namespace_hierarchy(getname(unwrap(conn)))
+        length(segs) <= 1 && return nothing
+        return [parent_path; segs[1:(end - 1)]]
+    end
+
+    function _try_add_edge!(p1, p2)
+        i1 = get(path_to_idx, p1, nothing)
+        i2 = get(path_to_idx, p2, nothing)
+        (i1 === nothing || i2 === nothing || i1 == i2) && return
+        return add_edge!(g, i1, i2)
+    end
+
+    # Step 2: walk every equation at every level of the hierarchy.
+    # Every connection (including boundary APs) adds edges between the connected
+    # components. Boundary AP edges are additionally recorded in `cut_edges` so they can
+    # be removed after the full graph is built. Recording rather than skipping is
+    # essential: a boundary connection may be duplicated as a plain `connect` equation,
+    # which would re-add the edge. Since the graph is simple, the duplicate `add_edge!` is
+    # a no-op and a single `rem_edge!` afterwards guarantees the edge stays cut.
+    inside_seeds = Int[]
+    input_vars = SymbolicT[]
+    output_vars = SymbolicT[]
+    cut_edges = Tuple{Int, Int}[]
+
+    function _build_graph!(cur, parent_path)
+        for eq in get_eqs(cur)
+            lhs_val = value(eq.lhs)
+            rhs_val = value(eq.rhs)
+            if lhs_val isa AnalysisPoint
+                ap_data = rhs_val::AnalysisPoint
+                fname = _full_ap_name(parent_path, nameof(ap_data))
+                in_conn = ap_data.input
+                out_conns = something(ap_data.outputs, [])
+                is_boundary = fname in boundary_ap_names
+                if is_boundary && fname in input_ap_names
+                    for c in out_conns
+                        push!(input_vars, ap_var(c))
+                        p = _conn_to_path(c, parent_path)
+                        if p !== nothing
+                            idx = get(path_to_idx, p, nothing)
+                            idx !== nothing && push!(inside_seeds, idx)
+                        end
+                    end
+                end
+                if is_boundary && fname in output_ap_names
+                    if in_conn !== nothing
+                        push!(output_vars, ap_var(in_conn))
+                        p = _conn_to_path(in_conn, parent_path)
+                        if p !== nothing
+                            idx = get(path_to_idx, p, nothing)
+                            idx !== nothing && push!(inside_seeds, idx)
+                        end
+                    end
+                end
+                in_path = in_conn !== nothing ? _conn_to_path(in_conn, parent_path) : nothing
+                in_idx = in_path === nothing ? nothing : get(path_to_idx, in_path, nothing)
+                for c in out_conns
+                    out_path = _conn_to_path(c, parent_path)
+                    out_path === nothing && continue
+                    in_path === nothing && continue
+                    _try_add_edge!(in_path, out_path)
+                    if is_boundary && in_idx !== nothing
+                        out_idx = get(path_to_idx, out_path, nothing)
+                        (out_idx === nothing || out_idx == in_idx) && continue
+                        push!(cut_edges, (in_idx, out_idx))
+                    end
+                end
+            elseif rhs_val isa Connection
+                conn_list = get_systems(rhs_val)
+                conn_list === nothing && continue
+                cps = [
+                    p for c in conn_list
+                        for p in (_conn_to_path(c, parent_path),) if p !== nothing
+                ]
+                for i in eachindex(cps), j in (i + 1):length(cps)
+                    _try_add_edge!(cps[i], cps[j])
+                end
+            end
+        end
+        for s in get_systems(cur)
+            _build_graph!(s, [parent_path; nameof(s)])
+        end
+        return
+    end
+    _build_graph!(sys, Symbol[])
+
+    # Remove the boundary-connection edges now that the full graph (including any
+    # duplicate plain connections) has been built.
+    for (i1, i2) in cut_edges
+        rem_edge!(g, i1, i2)
+    end
+
+    # Step 3: BFS from inside seeds to find all reachable (inside) components.
+    inside = falses(length(paths))
+    queue = unique!(copy(inside_seeds))
+    for v in queue
+        inside[v] = true
+    end
+    qi = 1
+    while qi <= length(queue)
+        v = queue[qi]
+        qi += 1
+        for w in Graphs.neighbors(g, v)
+            if !inside[w]
+                inside[w] = true
+                push!(queue, w)
+            end
+        end
+    end
+
+    # Build a prefix set so that has_inside(path) is an O(1) lookup:
+    # a path is "has inside" if any inside component lives under it.
+    inside_prefixes = Set{Vector{Symbol}}()
+    for i in eachindex(paths)
+        inside[i] || continue
+        p = paths[i]
+        for k in eachindex(p)
+            push!(inside_prefixes, p[1:k])
+        end
+    end
+    has_inside(path) = path in inside_prefixes
+
+    # Step 4: rebuild the system hierarchy keeping only inside components and equations.
+    # Systems that are directly inside (their path is in the `inside` set) are returned
+    # as-is — their internal structure belongs to the isolated subsystem.
+    # Systems that are containers (in inside_prefixes only because they wrap inside
+    # components) have their equations filtered and their own variables/parameters cleared.
+    function _get_next_clock_substitutions(cur_subs::Dict{SymbolicT, SymbolicT}, name::Symbol)
+        new_subs = empty(cur_subs)
+        sizehint!(new_subs, length(cur_subs))
+        for (k, v) in cur_subs
+            hierarchy = namespace_hierarchy(getname(k))
+            length(hierarchy) == 1 && continue
+            first(hierarchy) == name || continue
+            new_name = Symbol(join(Iterators.drop(hierarchy, 1), NAMESPACE_SEPARATOR_SYMBOL))
+            new_k = rename(k, new_name)
+            new_v = rename(v, new_name)
+            new_subs[new_k] = new_v
+        end
+
+        return new_subs
+    end
+
+    function _recursively_clock_subsystems(cur, clock_subs)
+        isempty(clock_subs) && return cur
+        eqs = copy(get_eqs(cur))
+        clock_subber = SU.IRSubstituter{false}(get_irstructure(sys), clock_subs)
+        map!(clock_subber, eqs, eqs)
+        syss = copy(get_systems(cur))
+        map!(s -> _recursively_clock_subsystems(s, _get_next_clock_substitutions(clock_subs, nameof(s))), syss, syss)
+        return ConstructionBase.setproperties(cur; eqs = eqs, systems = syss)
+    end
+
+    function _reconstruct!(cur, parent_path, clock_subs)
+        idx = get(path_to_idx, parent_path, nothing)
+        if idx !== nothing && inside[idx]
+            # Directly-inside component — preserve it entirely.
+            return _recursively_clock_subsystems(cur, clock_subs)
+        end
+
+        # Container: filter subsystems and equations, clear own vars/params so that
+        # nothing from outside the isolated region leaks into the result.
+        new_systems = [
+            _reconstruct!(s, [parent_path; nameof(s)], _get_next_clock_substitutions(clock_subs, nameof(s)))
+                for s in get_systems(cur) if has_inside([parent_path; nameof(s)])
+        ]
+        new_eqs = filter(get_eqs(cur)) do eq
+            lhs_val = value(eq.lhs)
+            rhs_val = value(eq.rhs)
+            if lhs_val isa AnalysisPoint
+                ap_data = rhs_val::AnalysisPoint
+                _full_ap_name(parent_path, nameof(ap_data)) in boundary_ap_names && return false
+                in_conn = ap_data.input
+                out_conns = something(ap_data.outputs, [])
+                all_conns = in_conn === nothing ? out_conns : [in_conn; out_conns]
+                all_paths = [
+                    p for c in all_conns
+                        for p in (_conn_to_path(c, parent_path),) if p !== nothing
+                ]
+                return all(has_inside, all_paths)
+            elseif rhs_val isa Connection
+                conn_list = get_systems(rhs_val)
+                conn_list === nothing && return true
+                cps = [
+                    p for c in conn_list
+                        for p in (_conn_to_path(c, parent_path),) if p !== nothing
+                ]
+                return all(has_inside, cps)
+            else
+                return false
+            end
+        end
+        if !isempty(clock_subs)
+            clock_subber = SU.IRSubstituter{false}(get_irstructure(sys), clock_subs)
+            map!(clock_subber, new_eqs, new_eqs)
+        end
+        # Build a fresh container so its own variables, parameters, observed equations,
+        # initial conditions and non-connection equations are stripped — only the filtered
+        # connections and inside subsystems are retained.
+        return System(new_eqs, get_iv(cur), SymbolicT[], SymbolicT[]; name = nameof(cur), systems = new_systems)
+    end
+
+    return _reconstruct!(sys, Symbol[], all_clock_subs), input_vars, output_vars
 end

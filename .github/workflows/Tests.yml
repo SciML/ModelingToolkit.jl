@@ -5,7 +5,7 @@ on:
     branches:
       - master
       - 'release-'
-      - v10
+      - as/su-v4
     paths-ignore:
       - 'docs/**'
   push:
@@ -23,26 +23,8 @@ concurrency:
 
 jobs:
   tests:
-    name: "Tests"
-    strategy:
-      fail-fast: false
-      matrix:
-        version:
-          - "1"
-          - "lts"
-          - "pre"
-        group:
-          - InterfaceI
-          - InterfaceII
-          - Initialization
-          - SymbolicIndexingInterface
-          - Extended
-          - Extensions
-          - Downstream
-          - RegressionI
-          - FMI
-    uses: "SciML/.github/.github/workflows/tests.yml@v1"
+    uses: "SciML/.github/.github/workflows/grouped-tests.yml@v1"
     with:
-      julia-version: "${{ matrix.version }}"
-      group: "${{ matrix.group }}"
+      coverage-directories: "src,ext,lib/ModelingToolkitBase/src,lib/ModelingToolkitBase/ext"
+      cache: false
     secrets: "inherit"

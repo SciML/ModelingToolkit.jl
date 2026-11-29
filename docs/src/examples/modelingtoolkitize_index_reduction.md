@@ -31,7 +31,7 @@ pendulum_prob = ODEProblem(pendulum_fun!, u0, tspan, p)
 traced_sys = modelingtoolkitize(pendulum_prob)
 pendulum_sys = mtkcompile(dae_index_lowering(traced_sys))
 prob = ODEProblem(pendulum_sys, [], tspan)
-sol = solve(prob, Rodas5P(), abstol = 1e-8, reltol = 1e-8)
+sol = solve(prob, Rodas5P(), abstol = 1.0e-8, reltol = 1.0e-8)
 plot(sol, idxs = unknowns(traced_sys))
 ```
 
@@ -73,6 +73,7 @@ function pendulum!(du, u, p, t)
     du[3] = dy
     du[4] = T * y - g
     du[5] = x^2 + y^2 - L^2
+    return
 end
 pendulum_fun! = ODEFunction(pendulum!, mass_matrix = Diagonal([1, 1, 1, 1, 0]))
 u0 = [1.0, 0, 0, 0, 0];
@@ -122,8 +123,8 @@ But that's not a satisfying answer, so what do you do about it?
 ### Transforming Higher Order DAEs to Index-1 DAEs
 
 It turns out that higher order DAEs can be transformed into lower order DAEs.
-[If you differentiate the last equation two times and perform a substitution,
-you can arrive at the following set of equations](https://people.math.wisc.edu/%7Echr/am205/g_act/DAE_slides.pdf):
+If you differentiate the last equation two times and perform a substitution,
+you can arrive at the following set of equations:
 
 ```math
 \begin{aligned}
@@ -148,7 +149,7 @@ algebraic relationships.
 However, requiring the user to sit there and work through this process on
 potentially millions of equations is an unfathomable mental overhead. But,
 we can avoid this by using methods like
-[the Pantelides algorithm](https://ptolemy.berkeley.edu/projects/embedded/eecsx44/lectures/Spring2013/modelica-dae-part-2.pdf)
+[the Pantelides algorithm](https://specification.modelica.org/maint/3.6/modelica-dae-representation.html)
 for automatically performing this reduction to index 1. While this requires the
 ModelingToolkit symbolic form, we use `modelingtoolkitize` to transform
 the numerical code into symbolic code, run `dae_index_lowering` lowering,
