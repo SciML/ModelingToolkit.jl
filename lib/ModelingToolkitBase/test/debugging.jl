@@ -1,5 +1,6 @@
 using ModelingToolkitBase, OrdinaryDiffEq, StochasticDiffEq, SymbolicIndexingInterface
 using OrdinaryDiffEqBDF: DFBDF
+using OffsetArrays: OffsetArray
 import Logging
 using ModelingToolkitBase: t_nounits as t, D_nounits as D, ASSERTION_LOG_VARIABLE
 import DiffEqNoiseProcess
@@ -113,6 +114,27 @@ end
         report = diagnose(complete(sys), [0.5, 2.0], [0.5, 2.0])
         @test occursin("(v(t))[1] ≈ 2) raised to power 2", report)
         @test !occursin("(v(t))[0] ≈", report)
+    end
+    @testset "state vector with non-one-based indices" begin
+        @variables y(t) z(t) (v(t))[1:2] (x(t))[1:2, 1:2]
+        @named sys = System([D(y) ~ y^2, D(z) ~ -z], t)
+        u = OffsetArray([3.0, 0.5], 0:1)
+        report = diagnose(complete(sys), u, u)
+        @test occursin("(y(t) ≈ 3) raised to power 2", report)
+        @test !occursin("z(t) ≈", report)
+
+        @named sys = System([D(v) ~ v .^ 2], t)
+        u = OffsetArray([0.5, 2.0], 0:1)
+        report = diagnose(complete(sys), u, u)
+        @test occursin("(v(t))[2] ≈ 2) raised to power 2", report)
+        @test !occursin("(v(t))[1] ≈", report)
+
+        @named sys = System([D(x) ~ x .^ 2], t)
+        u = OffsetArray([1.5, 0.5, 2.5, 0.5], 5:8)
+        report = diagnose(complete(sys), u, u)
+        @test occursin("(x(t))[1, 1] ≈ 1.5) raised to power 2", report)
+        @test occursin("(x(t))[1, 2] ≈ 2.5) raised to power 2", report)
+        @test !occursin("(x(t))[2, 1] ≈", report)
     end
     @testset "array and scalar unknowns of different shapes" begin
         @variables (x(t))[1:2, 1:2] y(t) (v(t))[1:2]

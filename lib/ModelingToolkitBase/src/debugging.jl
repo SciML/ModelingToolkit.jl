@@ -104,6 +104,7 @@ end
 
 # `u` is the flat state vector, while an array unknown occupies `length` consecutive entries of it.
 function unknowns_substitution_map(unks, u)
+    u = collect(Iterators.Stateful(u)) # `u` may be indexed from any origin; read it in iteration order
     map = Dict{SymbolicT, SymbolicT}()
     offset = 0
     for unk in unks
