@@ -1971,6 +1971,17 @@ if !@isdefined(ModelingToolkit)
         sol = solve(prob, Tsit5())
         @test sol.discretes[1].t[1] > 0.0
         @test sol.discretes[2].t[1] > 0.0
+
+        @testset "Subsystem periodic callback" begin
+            @named inner = System([D(x) ~ -x + d2], t; discrete_events = [devt])
+            @named outer = System(Equation[], t; systems = [inner])
+            sys = mtkcompile(outer)
+            prob = ODEProblem(sys, [sys.inner.x => 0.0, sys.inner.d2 => 1.0], (0.0, 0.35))
+            sol = solve(prob, Tsit5())
+            @test SciMLBase.successful_retcode(sol)
+            @test first(sol.discretes[1].t) == 0.1
+            @test first(sol[sys.inner.d2]) ≈ 1.1
+        end
     end
 
     @testset "`SciMLBase.Clock(dt; phase)` as `SymbolicDiscreteCallback` condition" begin
