@@ -183,6 +183,7 @@ function normalize_ode_observed_keys(sys, op)
         index
     end
     namespace_map = get_namespace_map(sys)
+    observed_array_roots = Ref{Union{Nothing, Set{SymbolicT}}}(nothing)
     canonical_keys = Ref{Union{Nothing, AtomicArraySet{Dict{SymbolicT, Nothing}}}}(nothing)
 
     return Iterators.map(op) do (key, value)
@@ -193,25 +194,46 @@ function normalize_ode_observed_keys(sys, op)
         end
         k isa SymbolicT || return key => value
 
+        root, indexed = split_indexed_var(k)
+        if indexed
+            # A scalarized sibling state can shadow the root alias in the
+            # namespace map. Collect the roots from the observations themselves.
+            roots = observed_array_roots[]
+            if roots === nothing
+                roots = Set{SymbolicT}()
+                for observed_key in observed_keys
+                    observed_root, _ = split_indexed_var(observed_key)
+                    Symbolics.isarraysymbolic(observed_root) || continue
+                    push!(roots, observed_root, renamespace(sys, observed_root))
+                end
+                observed_array_roots[] = roots
+            end
+            root in roots || return key => value
+
+            # A scalarized state only claims its own element. A declared array
+            # claims its elements through the root.
+            matches_array_or_element = sym -> isequal(sym, k) || isequal(sym, root)
+            if any(matches_array_or_element, unknowns(sys)) ||
+                    any(matches_array_or_element, parameter_symbols(sys)) ||
+                    any(matches_array_or_element, bound_parameters(sys))
+                return key => value
+            end
+            throw(
+                ArgumentError(
+                    "Initial conditions for indexed observations are unsupported. Assign the whole observed array or the underlying unknowns."
+                )
+            )
+        end
+
+        k in observed_keys && return k => value
+        resolved = get(namespace_map, k, nothing)
+        resolved in observed_keys || return key => value
         keys = canonical_keys[]
         if keys === nothing
             keys = as_atomic_array_set(symbols === nothing ? all_symbols(sys) : symbols)
             canonical_keys[] = keys
         end
-        indexed = iscall(k) && operation(k) === getindex
-        root = indexed ? first(arguments(k)) : k
-        if contains_possibly_indexed_element(keys, k)
-            return (k in observed_keys || root in observed_keys ? k : key) => value
-        end
-        resolved = get(namespace_map, k, nothing)
-        resolved in observed_keys && return resolved => value
-        if indexed
-            resolved_root = get(namespace_map, root, nothing)
-            if resolved_root in observed_keys
-                return index_substituted_array(resolved_root, k) => value
-            end
-        end
-        return key => value
+        return (contains_possibly_indexed_element(keys, k) ? key : resolved) => value
     end
 end
 
