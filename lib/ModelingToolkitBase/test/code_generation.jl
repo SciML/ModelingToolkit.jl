@@ -534,7 +534,7 @@ end
         "preface array read", Returns(true), (ir, expr, _) -> (ir, whole + 1), 1
     )
     preface_f = generate_custom_function(
-        preface_sys, sin(x[1]) + 1, x_scalarized, [];
+        preface_sys, sin(x[1]) + 1, x_scalarized, empty(x_scalarized);
         optimize = [sum_rule], expression = Val(false)
     )
     @test preface_f(state, Float64[], 0.0) == 101.0
