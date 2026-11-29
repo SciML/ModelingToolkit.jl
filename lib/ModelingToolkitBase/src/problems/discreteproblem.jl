@@ -63,6 +63,15 @@ end
     check_complete(sys, DiscreteProblem)
     check_compatibility && check_compatible_system(DiscreteProblem, sys)
 
+    # The solver converts a stored dt to the time type of the problem.
+    dt = get(kwargs, :dt, nothing)
+    if dt isa Real && symbolic_type(dt) isa NotSymbolic &&
+            tspan isa Union{Tuple, AbstractVector} && length(tspan) == 2 &&
+            all(t -> t isa Real && !(t isa AbstractFloat) && symbolic_type(t) isa NotSymbolic, tspan)
+        t0, tf, _ = promote(first(tspan), last(tspan), dt)
+        tspan = (t0, tf)
+    end
+
     _iip = resolve_iip(iip, op)
     dvs = flat_unknowns(sys)
     op = to_varmap(op, dvs)
