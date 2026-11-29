@@ -1850,8 +1850,8 @@ tgrad_opaque(x) = x^2
     call = only(Symbolics.arguments(unwrap(partial)))
     @test SymbolicUtils.query(isequal(unwrap(u)), call)
     a, b = Symbolics.wrap.(Symbolics.arguments(call))
-    sum_partial = Symbolics.substitute_in_deriv(partial, Dict(call => unwrap(a + b)))
-    @test isequal(expand_derivatives(sum_partial), 1)
+    linear_partial = Symbolics.substitute_in_deriv(partial, Dict(call => unwrap(2a + 3b)))
+    @test isequal(expand_derivatives(linear_partial), 2)
 end
 
 @testset "`calculate_tgrad` with callable parameters" begin
