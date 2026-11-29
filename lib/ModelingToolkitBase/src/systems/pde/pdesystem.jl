@@ -1,18 +1,31 @@
-function _pde_equations_for_validation(eqs::Vector{Equation})
-    scalar_eqs = Equation[]
-    for eq in eqs
-        lhs_shape = SU.shape(eq.lhs)
-        if lhs_shape isa SU.ShapeVecT && SU.is_array_shape(lhs_shape) &&
-                SU.shape(eq.rhs) isa SU.ShapeVecT
-            elements = vec(Symbolics.scalarize(eq))
-            if !isempty(elements)
-                append!(scalar_eqs, elements)
-                continue
+function _can_validate_pde_elements(eq::Equation)
+    lhs_shape = SU.shape(eq.lhs)
+    rhs_shape = SU.shape(eq.rhs)
+    return lhs_shape isa SU.ShapeVecT && rhs_shape isa SU.ShapeVecT &&
+        SU.is_array_shape(lhs_shape) && lhs_shape == rhs_shape &&
+        all(!isempty, lhs_shape) && !hasunit(eq.lhs) && !hasunit(eq.rhs)
+end
+
+function _check_pde_units(unit_type, eqs)
+    try
+        return check_units(unit_type, eqs)
+    catch native_error
+        native_error isa ValidationError || rethrow()
+        if eqs isa Equation && _can_validate_pde_elements(eqs)
+            return check_units(unit_type, vec(Symbolics.scalarize(eqs)))
+        end
+        if eqs isa Vector && all(eq -> eq isa Equation, eqs) &&
+                any(_can_validate_pde_elements, eqs)
+            # Identify which native equations need a fallback after a vector check fails.
+            try
+                return foreach(eq -> _check_pde_units(unit_type, eq), eqs)
+            catch retry_error
+                retry_error isa ValidationError || rethrow()
+                rethrow(native_error)
             end
         end
-        push!(scalar_eqs, eq)
+        rethrow()
     end
-    return scalar_eqs
 end
 
 """
@@ -134,11 +147,7 @@ struct PDESystem <: AbstractSystem
         if checks == true || (checks & CheckUnits) > 0
             u = __get_unit_type(dvs, ivs, ps)
             if u !== nothing
-                unit_eqs = eqs isa Equation ? [eqs] : eqs
-                if unit_eqs isa Vector && all(eq -> eq isa Equation, unit_eqs)
-                    unit_eqs = _pde_equations_for_validation(convert(Vector{Equation}, unit_eqs))
-                end
-                check_units(u, unit_eqs)
+                _check_pde_units(u, eqs)
             end
         end
 
