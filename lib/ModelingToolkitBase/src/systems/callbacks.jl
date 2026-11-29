@@ -56,16 +56,21 @@ in [`Pre`](@ref). In addition, if the LHS is created using `@discretes` it will 
 be added to the list of `discrete_parameters` typically provided when manually creating
 events.
 """
-function AssignmentAffect(affect::AbstractArray{T}) where {T <: Pair}
+function AssignmentAffect(affect::AbstractArray{T}; declared_discretes = SymbolicT[]) where {T <: Pair}
     discrete_parameters = SymbolicT[]
     new_affect = Equation[]
     for (lhs, rhs) in affect
         lhs = unwrap(lhs)::SymbolicT
         rhs = unwrap(rhs)
-        push!(new_affect, lhs ~ Pre(rhs))
+        target, _ = split_indexed_var(lhs)
         if first(getmetadata(lhs, Symbolics.VariableSource)::NTuple{2, Symbol}) == :discretes
             push!(discrete_parameters, lhs)
+        elseif isparameter(target) && !any(
+                d -> isequal(d, lhs) || isequal(d, target), declared_discretes
+            )
+            throw(ArgumentError(lazy"Cannot assign to non-discrete parameter $lhs in a callback. Declare the target with `@discretes`."))
         end
+        push!(new_affect, lhs ~ Pre(rhs))
     end
     return SymbolicAffect(new_affect; discrete_parameters)
 end
@@ -89,7 +94,7 @@ function SymbolicAffect(affect::Vector; discrete_parameters = SymbolicT[], kwarg
         end
     end
     aff1 = SymbolicAffect(eqs; discrete_parameters, kwargs...)
-    aff2 = AssignmentAffect(assigns; kwargs...)
+    aff2 = AssignmentAffect(assigns; declared_discretes = aff1.discrete_parameters, kwargs...)
     return SymbolicAffect([aff1.affect; aff2.affect], [aff1.discrete_parameters; aff2.discrete_parameters])
 end
 
