@@ -218,9 +218,17 @@ end
     @test isequal(Tuple(sys.ivs), (t, x))
     @test isequal(Tuple(sys.dvs), (u, v))
     @test isequal(Tuple(sys.ps), (a => 2,))
+    @test isequal(independent_variables(sys), [t, x])
+    @test isequal(parameters(sys), [a])
     @test length(sys.analytic_func) == 2
     @test sys.analytic_func[u(t, x)]([0.4], 0.25, 0.25) ≈ sqrt(0.5) * exp(-π^2 / 10)
     @test sys.analytic_func[v(t, x)]([0.4], 0.25, 0.25) ≈ exp(-2 * π^2 / 5)
+
+    @named child = PDESystem(eqs[2], collect(bcs[4:6]), domains, [t, x], [v], [a])
+    @named parent_sys = PDESystem(
+        eqs[1], bcs[1:3], domains, (t, x), (u,), (a,); systems = [child]
+    )
+    @test getname.(unknowns(parent_sys)) == [:u, :child₊v]
 end
 
 @testset "PDESystem explicit absent parameters" begin
@@ -234,6 +242,8 @@ end
     @test sys.ps === nothing
     @test :w in propertynames(sys)
     @test sys.analytic_func[w(x)]((), 0.25) == 0.25
+    @test isempty(parameters(sys))
+    @test_throws ArgumentError sys.nonexistent
 end
 
 @testset "PDESystem native array equation units" begin
@@ -255,5 +265,18 @@ end
     )
     @test_throws ModelingToolkitBase.ValidationError PDESystem(
         (bad_eq,), bcs, domains, (z,), dvs, (rate, bad_rate); name = :incompatible
+    )
+
+    @variables A::Vector{Real} B::Vector{Real}
+    unknown_shape_eq = Equation(A, B)
+    @test isequal(
+        PDESystem(
+            [unknown_shape_eq], Equation[], domains, [z], [A, B]; name = :unknown_shape
+        ).eqs, [unknown_shape_eq]
+    )
+    @test isequal(
+        PDESystem(
+            [unknown_shape_eq, eq], bcs, domains, [z], [A, B, dvs...], ps; name = :mixed_shapes
+        ).eqs, [unknown_shape_eq, eq]
     )
 end
