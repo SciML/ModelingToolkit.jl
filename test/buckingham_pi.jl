@@ -1,5 +1,5 @@
 using ModelingToolkit, Test
-using DynamicQuantities: @us_str
+using DynamicQuantities: @us_str, Dimensions, Quantity
 using LinearAlgebra: I, rank
 
 @testset "Buckingham π examples" begin
@@ -37,6 +37,10 @@ end
     @test_throws ArgumentError ModelingToolkit.buckingham_pi(reshape(variables, 1, 2))
     @test_throws ArgumentError("buckingham_pi requires distinct variables and received a more than once") ModelingToolkit.buckingham_pi([a, a])
     @test_throws ArgumentError ModelingToolkit.buckingham_pi((a, Symbolics.unwrap(a)))
+    @variables y z[1:2]
+    @test_throws ArgumentError ModelingToolkit.buckingham_pi([y, 0])
+    @test_throws ArgumentError ModelingToolkit.buckingham_pi((y, a + b))
+    @test_throws ArgumentError ModelingToolkit.buckingham_pi((y, z))
 end
 
 function monomial_exponent(group, variables, index)
@@ -64,6 +68,19 @@ function test_ratio_basis(
 end
 
 @testset "Buckingham π regression" begin
+    @testset "SI expansion of compound symbolic units" begin
+        wide_length = Quantity(1.0, Dimensions{Rational{BigInt}}(length = 100_000))
+        @variables c [unit = us"m^50000*cm^50000"] w [unit = wide_length]
+        @test_throws ArgumentError("The symbolic unit of c expands inexactly to SI dimensions") ModelingToolkit.buckingham_pi([c, w])
+        @variables indexed[1:2] [unit = us"m^50000*cm^50000"]
+        @test_throws ArgumentError ModelingToolkit.buckingham_pi([indexed[2], w])
+
+        # The same expansion fits at 40_000 + 40_000.
+        exact_length = Quantity(1.0, Dimensions{Rational{BigInt}}(length = 80_000))
+        @variables a [unit = us"m^40000*cm^40000"] b [unit = exact_length]
+        test_ratio_basis([a, b], BigInt[80_000 80_000])
+    end
+
     @testset "Eight high-power quantities" begin
         variables = @variables begin
             a, [unit = us"m^64"]
