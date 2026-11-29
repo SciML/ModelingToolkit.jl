@@ -14,8 +14,10 @@ where:
 # Arguments
 - `eqs`: Vector of explicit differential equations `D(state) ~ rhs`. Each left-hand
   side must be a standalone derivative of a state variable, and each right-hand side
-  must be free of derivatives.
-- `inputs`: Vector of input/control variables
+  must be free of derivatives. Array equations contribute one row per scalar
+  equation in scalarization order. For a higher-order derivative on the left-hand
+  side, the function decomposes the right-hand side of that equation directly.
+- `inputs`: Vector of scalar symbolic input variables
 
 # Returns
 - `f`: The drift vector f(x)
@@ -41,14 +43,17 @@ f, g = input_affine_form(eqs, inputs)
 ```
 
 # Notes
-The equations must be jointly affine in `inputs`. An error is thrown if an equation
-is unsupported or if the drift or gain depends on any of the selected inputs.
+The equations must be jointly affine in `inputs`. The check is conservative.
+Symbolics must be able to extract a drift and gain free of the selected inputs.
+An expression can be rejected even if it is mathematically affine.
 """
 function input_affine_form(eqs, inputs)
+    eqs = scalarize_array_equations(collect(Equation, eqs))
     for eq in eqs
         isdifferential(eq.lhs) && isvariable(only(arguments(eq.lhs))) && !hasderiv(eq.rhs) ||
             error("Expected an explicit differential equation `D(state) ~ rhs`, got $eq.")
     end
+    all(isvariable, inputs) || throw(ArgumentError("Expected symbolic input variables."))
 
     rhs = SymbolicT[eq.rhs for eq in eqs]
     inputs = convert(Vector{Num}, inputs)

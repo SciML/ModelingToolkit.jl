@@ -1,5 +1,5 @@
 using ModelingToolkit, Test
-using ModelingToolkit: D_nounits as D
+using ModelingToolkit: D_nounits as D, t_nounits as t
 using Symbolics
 using StaticArrays
 
@@ -146,6 +146,10 @@ rhs(eq) = simplify(eq.rhs)
         @test_throws "The system is not affine in the inputs" input_affine_form([D(x) ~ ifelse(u > 0, u, 0)], [u])
         @test_throws "The system is not affine in the inputs" input_affine_form([D(x) ~ ifelse(u > 0, 1, -1)], [u])
 
+        # Symbolics leaves input-dependent gains for these complementary branches.
+        branches = ifelse(u > 0, u, 0) + ifelse(u > 0, 0, u)
+        @test_throws "The system is not affine in the inputs" input_affine_form([D(x) ~ branches], [u])
+
         f, g = input_affine_form([D(x) ~ ifelse(x > 0, u, 0)], [u])
         @test iszero(only(f))
         @test isequal(only(g), ifelse(x > 0, 1, 0))
@@ -153,6 +157,31 @@ rhs(eq) = simplify(eq.rhs)
         f, g = input_affine_form([D(x) ~ u * (u + x) - u^2], [u])
         @test iszero(only(f))
         @test isequal(only(g), x)
+    end
+
+    @testset "Array equations" begin
+        @variables X(t)[1:2] Y(t)[1:2] u(t)
+        y = Symbolics.scalarize(Y)
+
+        f, g = input_affine_form([D(X) ~ Y], [u])
+        @test isequal(f, y)
+        @test isequal(g, zeros(Int, 2, 1))
+
+        f, g = input_affine_form([D(X) ~ Y * u], [u])
+        @test isequal(f, [0, 0])
+        @test isequal(g, reshape(y, 2, 1))
+    end
+
+    @testset "Symbolic inputs" begin
+        @variables x
+        @test_throws ArgumentError("Expected symbolic input variables.") input_affine_form([D(x) ~ 2], [2])
+    end
+
+    @testset "Higher-order equation" begin
+        @variables x(t) u(t)
+        f, g = input_affine_form([D(D(x)) ~ -x + u], [u])
+        @test isequal(f, [-x])
+        @test isequal(only(g), 1)
     end
 
     @testset "Empty equations or inputs" begin
