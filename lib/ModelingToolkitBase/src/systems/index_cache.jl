@@ -74,6 +74,32 @@ function Base.copy(ic::IndexCache)
     )
 end
 
+# Order internally grouped parameters by symbolic name and full array index. Compound
+# symbols sharing a name are ordered by their expression, independent of the buffer type.
+function canonical_sort_key(x::SymbolicT)
+    name = hasname(x) ? getname(x) : Symbol("")
+    indices = Int[]
+    issym(x) && return (name, indices, "")
+    if iscall(x) && operation(x) === getindex
+        args = arguments(x)
+        for i in 2:length(args)
+            idx = unwrap_const(args[i])
+            if !(idx isa Integer && typemin(Int) <= idx <= typemax(Int))
+                return (name, Int[], string(x))
+            end
+            push!(indices, Int(idx))
+        end
+        return (name, indices, string(args[1]))
+    end
+    return (name, indices, string(x))
+end
+
+function canonical_sort_params(params)
+    keyed = [(key = canonical_sort_key(p), param = p) for p in params]
+    sort!(keyed; by = entry -> entry.key)
+    return keyed
+end
+
 function IndexCache(sys::AbstractSystem)
     unks = unknowns(sys)
     unk_idxs = UnknownIndexMap()
@@ -165,18 +191,15 @@ function IndexCache(sys::AbstractSystem)
     parse_callbacks_for_discretes!(sys, cevs, disc_param_callbacks, constant_buffers, nonnumeric_buffers, 0)
     parse_callbacks_for_discretes!(sys, devs, disc_param_callbacks, constant_buffers, nonnumeric_buffers, length(cevs))
     clock_partitions = unique(collect(values(disc_param_callbacks)))::Vector{BitSet}
-    disc_symtypes = Set{TypeT}()
-    for x in keys(disc_param_callbacks)
-        push!(disc_symtypes, symtype(x))
+    sort!(clock_partitions; by = collect)
+    # Buffer types follow the first parameter in canonical order. Their object IDs and
+    # names can change when a new type is created for each model build.
+    discs_by_type = OrderedDict{TypeT, Vector{SymbolicParam}}()
+    for (_, sym) in canonical_sort_params(keys(disc_param_callbacks))
+        push!(get!(Vector{SymbolicParam}, discs_by_type, symtype(sym)), sym)
     end
-    disc_symtypes = collect(disc_symtypes)::Vector{TypeT}
-    disc_symtype_idx = Dict{TypeT, Int}(zip(disc_symtypes, eachindex(disc_symtypes)))
-    disc_syms_by_symtype = [SymbolicParam[] for _ in disc_symtypes]
-    for sym in keys(disc_param_callbacks)
-        push!(disc_syms_by_symtype[disc_symtype_idx[symtype(sym)]], sym)
-    end
-    disc_syms_by_symtype_by_partition = [Vector{SymbolicParam}[] for _ in disc_symtypes]
-    for (i, buffer) in enumerate(disc_syms_by_symtype)
+    disc_syms_by_symtype_by_partition = [Vector{SymbolicParam}[] for _ in discs_by_type]
+    for (i, buffer) in enumerate(values(discs_by_type))
         for partition in clock_partitions
             push!(disc_syms_by_symtype_by_partition[i], filter(==(partition) ∘ Base.Fix1(getindex, disc_param_callbacks), buffer))
         end
@@ -212,7 +235,7 @@ function IndexCache(sys::AbstractSystem)
 
     disc_buffer_templates = Vector{BufferTemplate}[]
     for (symtype, disc_syms_by_partition) in zip(
-            disc_symtypes, disc_syms_by_symtype_by_partition
+            keys(discs_by_type), disc_syms_by_symtype_by_partition
         )
         push!(disc_buffer_templates, map(Base.Fix1(BufferTemplate, symtype) ∘ length, disc_syms_by_partition))
     end
@@ -567,8 +590,10 @@ end
 function get_buffer_sizes_and_idxs(::Type{BufT}, sys::AbstractSystem, buffers::Dict) where {BufT}
     idxs = BufT()
     buffer_sizes = BufferTemplate[]
-    for (i, (T, buf)) in enumerate(buffers)
-        for (j, p) in enumerate(buf)
+    sorted_buffers = [(type = T, params = canonical_sort_params(buf)) for (T, buf) in buffers]
+    sort!(sorted_buffers; by = buffer -> first(buffer.params).key)
+    for (i, (T, buf)) in enumerate(sorted_buffers)
+        for (j, (_, p)) in enumerate(buf)
             ttp = default_toterm(p)
             rp = renamespace(sys, p)
             rttp = renamespace(sys, ttp)

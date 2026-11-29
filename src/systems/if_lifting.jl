@@ -4,7 +4,7 @@
 Callable struct used to transform symbolic conditions into conditions involving discrete
 variables.
 """
-struct CondRewriter{V <: MTKVerbosity}
+mutable struct CondRewriter{V <: MTKVerbosity}
     """
     The independent variable which the discrete variables depend on.
     """
@@ -17,16 +17,21 @@ struct CondRewriter{V <: MTKVerbosity}
     is `true`). `expression < 0` is evaluated on an up-crossing and `expression <= 0` is
     evaluated on a down-crossing to get the updated value of the condition variable.
     """
-    conditions::Dict{Any, @NamedTuple{dependency, expression}}
+    conditions::OrderedCollections.OrderedDict{Any, @NamedTuple{dependency, expression}}
+    occupied_names::Set{Symbol}
+    next_condition_index::Int
     """
     The verbosity specifier controlling diagnostic output.
     """
     verbose::V
 end
 
-function CondRewriter(iv, verbose::MTKVerbosity = MTKVerbosity())
-    return CondRewriter(iv, Dict{Any, @NamedTuple{dependency, expression}}(), verbose)
+function CondRewriter(iv, occupied_names, verbose)
+    conditions = OrderedCollections.OrderedDict{Any, @NamedTuple{dependency, expression}}()
+    return CondRewriter(iv, conditions, occupied_names, 1, verbose)
 end
+
+CondRewriter(iv, verbose::MTKVerbosity = MTKVerbosity()) = CondRewriter(iv, Set{Symbol}(), verbose)
 
 """
     $(TYPEDSIGNATURES)
@@ -48,7 +53,12 @@ function new_cond_sym(cw::CondRewriter, expr, dep)
         return existing_var
     end
     # generate a new condition variable
-    cvar = gensym("cond")
+    cvar = Symbol(:__mtk_ifelse_cond_, cw.next_condition_index)
+    while cvar in cw.occupied_names
+        cw.next_condition_index += 1
+        cvar = Symbol(:__mtk_ifelse_cond_, cw.next_condition_index)
+    end
+    cw.next_condition_index += 1
     st = symtype(expr)
     iv = cw.iv
     cv = unwrap(first(@discretes $(cvar)(iv)::st = true)) # TODO: real init
@@ -572,7 +582,14 @@ function IfLifting(sys::System, verbose::MTKVerbosity)
     if !is_time_dependent(sys)
         throw(ArgumentError("IfLifting is only supported for time-dependent systems."))
     end
-    cw = CondRewriter(get_iv(sys), verbose)
+    iv = get_iv(sys)
+    bound_ps = iscomplete(sys) && get_parameter_bindings_graph(sys) !== nothing ?
+        bound_parameters(sys) : ()
+    model_symbols = Iterators.flatten(
+        (ModelingToolkitBase.all_variable_symbols(sys), parameters(sys; initial_parameters = true), bound_ps, (iv,))
+    )
+    occupied_names = Set{Symbol}(getname(v) for v in model_symbols if hasname(v))
+    cw = CondRewriter(iv, occupied_names, verbose)
 
     eqs = copy(equations(sys))
     obs = copy(observed(sys))
