@@ -1504,81 +1504,81 @@ end
 
 ### Parsing Components:
 
-function component_args!(a, b, varexpr, kwargs; index_name = nothing, keywords = false)
-    # keywords indicates if whether or not the keyword arg delimiter ; has been seen
-    # Whenever `b` is a function call, skip the first arg aka the function name.
-    # Whenever it is a kwargs list, include it.
-    start = b.head == :call ? 2 : 1
+function component_arg!(a, x, varexpr, kwargs; override_name = x, default = x, shorthand = false, index_name = nothing)
+    varname, localname = _rename(a, override_name)
+    override = isnothing(index_name) ? varname : :($varname[$index_name])
+    if shorthand
+        push!(
+            varexpr.args, :(
+                if $varname !== nothing
+                    $localname = $override
+                elseif @isdefined $x
+                    $localname = $x
+                end
+            )
+        )
+    else
+        push!(varexpr.args, :($localname = $varname === nothing ? $default : $override))
+    end
+    push!(kwargs, Expr(:kw, varname, nothing))
+    return localname
+end
 
-    for i in start:lastindex(b.args)
-        arg = b.args[i]
-        arg isa LineNumberNode && continue
-        MLStyle.@match arg begin
-            Expr(:kw, x) || (
-                x::Symbol && if keywords
-                end
-            ) => begin # handle keyword args
-                varname, _varname = _rename(a, x)
-                b.args[i] = Expr(:kw, x, _varname)
-                push!(
-                    varexpr.args, :(
-                        (
-                            if $varname !== nothing
-                                $_varname = $varname
-                            elseif @isdefined $x
-                                # Allow users to define a var in `structural_parameters` and set
-                                # that as positional arg of subcomponents; it is useful for cases
-                                # where it needs to be passed to multiple subcomponents.
-                                $_varname = $x
-                            end
-                        )
-                    )
-                )
-                push!(kwargs, Expr(:kw, varname, nothing))
-                # dict[:kwargs][varname] = nothing
-            end
-            x::Symbol && if !keywords
-            end => begin # handle positional args
-                varname, _varname = _rename(a, x)
-                b.args[i] = :($_varname)
-                push!(
-                    varexpr.args, :(
-                        (
-                            if $varname !== nothing
-                                $_varname = $varname
-                            elseif @isdefined $x
-                                # Allow users to define a var in `structural_parameters` and set
-                                # that as positional arg of subcomponents; it is useful for cases
-                                # where it needs to be passed to multiple subcomponents.
-                                $_varname = $x
-                            end
-                        )
-                    )
-                )
-                push!(kwargs, Expr(:kw, varname, nothing))
-                # dict[:kwargs][varname] = nothing
-            end
-            Expr(:parameters, x...) => begin
-                component_args!(a, arg, varexpr, kwargs; keywords = true)
-            end
-            Expr(:kw, x, y) => begin
-                varname, _varname = _rename(a, x)
-                b.args[i] = Expr(:kw, x, _varname)
-                if isnothing(index_name)
-                    push!(varexpr.args, :($_varname = $varname === nothing ? $y : $varname))
-                else
-                    push!(
-                        varexpr.args,
-                        :($_varname = $varname === nothing ? $y : $varname[$index_name])
-                    )
-                end
-                push!(kwargs, Expr(:kw, varname, nothing))
-                # dict[:kwargs][varname] = nothing
-            end
+function component_applicable(component, args...)
+    # Model forwards all calls to the generated constructor, which defines the actual signature.
+    constructor = component isa Model ? component.f : component
+    return applicable(constructor, args...)
+end
+
+function component_args!(a, b, varexpr, kwargs; index_name = nothing)
+    parameters = MTKBase.canonicalize_call_keywords!(b)
+    keyword_names = Set{Symbol}()
+    for (i, arg) in enumerate(parameters.args)
+        x, localname = MLStyle.@match arg begin
+            x::Symbol || Expr(:kw, x) => (x, component_arg!(a, x, varexpr, kwargs; shorthand = true))
+            Expr(:kw, x, y) => (x, component_arg!(a, x, varexpr, kwargs; default = y, index_name))
             _ => error("Could not parse $arg of component $a")
         end
+        parameters.args[i] = Expr(:kw, x, localname)
+        push!(keyword_names, Symbol(x))
     end
-    return
+
+    length(b.args) == 2 && return _named
+    positional = @view b.args[3:end]
+    for arg in positional
+        arg isa Symbol || error("Could not parse $arg of component $a")
+    end
+
+    reserved = union(keyword_names, positional)
+    used = copy(keyword_names)
+    legacy_parameters = deepcopy(parameters)
+    can_forward_keywords = true
+    for (i, x) in enumerate(positional)
+        override_name = x
+        if x in used
+            # Keep the original override for the named argument or earlier position.
+            can_forward_keywords = false
+            override_name = Symbol(x, :__positional)
+            while override_name in reserved
+                override_name = Symbol(override_name, :_)
+            end
+            push!(reserved, override_name)
+        end
+        push!(used, override_name)
+        localname = component_arg!(a, x, varexpr, kwargs; override_name, shorthand = true)
+        positional[i] = localname
+        push!(legacy_parameters.args, Expr(:kw, x, localname))
+    end
+    can_forward_keywords || return _named
+
+    legacy_call = Expr(:call, b.args[1], legacy_parameters)
+    return function (name, call, runtime = false)
+        # A bare symbol was historically shorthand for a keyword. Check positional
+        # dispatch before calling the constructor so errors from its body propagate.
+        test = Expr(:call, component_applicable, call.args[1])
+        append!(test.args, @view call.args[3:end])
+        return Expr(:if, test, _named(name, call, runtime), _named(name, legacy_call, runtime))
+    end
 end
 
 model_name(name, range) = Symbol.(name, :_, collect(range))
@@ -1604,9 +1604,9 @@ function _parse_components!(body, kwargs)
             push!(comps, [a, b.args[1], d])
             b = deepcopy(b)
 
-            component_args!(a, b, array_varexpr, kwargs; index_name = c)
+            named = component_args!(a, b, array_varexpr, kwargs; index_name = c)
 
-            expr = _named_idxs(a, d, :($c -> $b); extra_args = array_varexpr)
+            expr = _named_idxs(a, d, :($c -> $b); extra_args = array_varexpr, named)
         end
         Expr(
             :(=),
@@ -1639,18 +1639,18 @@ function _parse_components!(body, kwargs)
             push!(comps, [a, b.args[end].args[1], d])
             b = deepcopy(b)
 
-            component_args!(a, b.args[end], array_varexpr, kwargs; index_name = c)
+            named = component_args!(a, b.args[end], array_varexpr, kwargs; index_name = c)
 
-            expr = _named_idxs(a, d, :($c -> $(b.args[end])); extra_args = array_varexpr)
+            expr = _named_idxs(a, d, :($c -> $(b.args[end])); extra_args = array_varexpr, named)
         end
         Expr(:(=), a, b) => begin
             arg = deepcopy(arg)
             b = deepcopy(arg.args[2])
 
-            component_args!(a, b, varexpr, kwargs)
+            named = component_args!(a, b, varexpr, kwargs)
 
             arg.args[2] = b
-            expr = :(@named $arg)
+            expr = MTKBase.single_named_expr(arg; named)
             push!(comp_names, a)
             if (isa(b.args[1], Symbol) || Meta.isexpr(b.args[1], :.))
                 push!(comps, [a, b.args[1]])
