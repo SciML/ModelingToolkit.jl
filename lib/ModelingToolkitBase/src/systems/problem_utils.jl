@@ -371,7 +371,50 @@ end
 hashed_value(::Type{Float64}, h::UInt64) = Float64(h >> 11) * 0x1p-53
 hashed_value(::Type{T}, h::UInt64) where {T <: Integer} = h % T
 
-stable_guess_hash(var) = ntoh(first(reinterpret(UInt64, sha256(string(var)))))
+# Write the qualified symbolic name and its projections without invoking symbolic display
+# hooks. Keep the spelling of ordinary variables and array elements for existing seeds.
+function write_guess_identifier(io::IO, var::SymbolicT)
+    return Moshi.Match.@match var begin
+        BSImpl.Sym(; name) => Base.show_unquoted(io, name)
+        BSImpl.Const(; val) => write_guess_identifier(io, val)
+        _ => write_guess_call(io, operation(var), TermInterface.sorted_arguments(var))
+    end
+end
+
+write_guess_identifier(io::IO, value) = print(io, value)
+
+function write_guess_arguments(io, args)
+    for (i, arg) in enumerate(args)
+        i == 1 || print(io, ", ")
+        write_guess_identifier(io, arg)
+    end
+    return nothing
+end
+
+function write_guess_call(io, f, args)
+    write_guess_identifier(io, f)
+    print(io, '(')
+    write_guess_arguments(io, args)
+    return print(io, ')')
+end
+
+function write_guess_call(io, ::typeof(getindex), args)
+    parent_var = args[1]
+    needs_parens = iscall(parent_var)
+    needs_parens && print(io, '(')
+    write_guess_identifier(io, parent_var)
+    needs_parens && print(io, ')')
+    print(io, '[')
+    write_guess_arguments(io, @view(args[2:end]))
+    return print(io, ']')
+end
+
+function write_guess_call(io, f::Symbolics.SymbolicGetproperty, args)
+    write_guess_identifier(io, only(args))
+    return print(io, '.', Symbolics.field_name(f))
+end
+
+stable_guess_hash(var) = ntoh(first(reinterpret(UInt64, sha256(sprint(write_guess_identifier, var)))))
 hashed_guess(var, T = guess_eltype(var)) = hashed_value(T, stable_guess_hash(var))
 
 # The value of `MissingGuessValue.Constant(val)` for `var`, converted to its declared type
@@ -393,10 +436,10 @@ numerical problem from a `System`.
   `val`.
 - `MissingGuessValue.Random(rng::AbstractRNG)`: Missing guesses are set to `rand(rng)`.
 - `MissingGuessValue.HashedRandom()`: Missing guesses are derived from a SHA-256
-  digest of each variable's symbolic display string. Floating-point guesses are in
-  `[0, 1)`. The guess stays the same across Julia and SymbolicUtils hash changes as
-  long as that string stays the same. Supply an explicit guess to target a
-  particular solution.
+  digest of each variable's qualified symbolic identifier, including its indices.
+  Floating-point guesses are in `[0, 1)`. Display aliases and changes to Julia or
+  SymbolicUtils hashing leave these guesses unchanged. Supply an explicit guess to
+  target a particular solution.
 - `MissingGuessValue.Error()`: Missing guess values cause an error.
 
 For a variable declared with an integer type, such as `Bool` or `Int`, `Constant` converts

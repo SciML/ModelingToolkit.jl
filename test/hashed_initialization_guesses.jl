@@ -1,7 +1,23 @@
 using ModelingToolkit, NonlinearSolve, OrdinaryDiffEqBDF, OrdinaryDiffEqNonlinearSolve, Test
-using ModelingToolkit: Symbolics, t_nounits as t, D_nounits as D
+using ModelingToolkit: Symbolics, t_nounits as t, D_nounits as D, renamespace
 using ModelingToolkitBase: varmap_to_vars
 import SciMLBase
+using SHA: sha256
+import SymbolicUtils as SU
+
+struct GuessDisplayAlias end
+const guess_display_alias_enabled = Ref(false)
+
+function SU.show_metadata(io::IO, ::SU.BasicSymbolic, ::Type{GuessDisplayAlias}, label)
+    guess_display_alias_enabled[] || return false
+    print(io, label)
+    return true
+end
+
+with_display_alias(x) = Symbolics.wrap(setmetadata(Symbolics.unwrap(x), GuessDisplayAlias, "alias"))
+
+# A hex digit represents four bits. Take the top 53 bits of the first 14 digits.
+sha_guess(identifier) = (parse(UInt64, bytes2hex(sha256(identifier))[1:14]; base = 16) >> 3) / 2.0^53
 
 @testset "Stable fallback for a scalarized initialization unknown (#5454)" begin
     @variables x(t)[1:6]
@@ -76,4 +92,72 @@ end
     guesses = varmap_to_vars(Dict(first(vars) => 2.0), vars; missing_values = policy)
     @test guesses[1] == 2.0
     @test guesses[2:end] == scalar_guesses[2:end]
+end
+
+@testset "Display-independent hashed guesses" begin
+    @testset "Display aliases do not affect hashed initialization" begin
+        @variables review_a(t) review_b(t) downstream(t)[1:2]
+        a, b = with_display_alias.((review_a, review_b))
+        d = with_display_alias(Symbolics.scalarize(downstream)[2])
+        coupled_eqs = [D(a) ~ log((a - b)^2) - log(0.36), D(b) ~ exp(a + b) - exp(1.0)]
+        @mtkcompile coupled = System(coupled_eqs, t; initialization_eqs = [D(a) ~ 0, D(b) ~ 0])
+        @mtkcompile two_blocks = System(
+            [coupled_eqs; D(d) ~ d^3 + d - a - 1.2], t;
+            initialization_eqs = [D(a) ~ 0, D(b) ~ 0, D(d) ~ 0]
+        )
+        expected = Dict(
+            Symbolics.unwrap(a) => sha_guess("review_a(t)"),
+            Symbolics.unwrap(b) => sha_guess("review_b(t)"),
+            Symbolics.unwrap(d) => sha_guess("(downstream(t))[2]"),
+        )
+
+        for (sys, opts, num_blocks) in ((coupled, (; use_scc = false), 0), (two_blocks, (;), 2), (two_blocks, (; use_scc = false), 0))
+            @testset "$(nameof(sys)), $opts" begin
+                for enabled in (false, true)
+                    guess_display_alias_enabled[] = enabled
+                    try
+                        prob = ODEProblem(sys, [], (0.0, 0.1); opts...)
+                        ip = prob.f.initialization_data.initializeprob
+                        @test (ip isa SciMLBase.SCCNonlinearProblem) == (num_blocks > 0)
+                        subproblems = num_blocks > 0 ? ip.probs : (ip,)
+                        @test length(subproblems) == max(1, num_blocks)
+                        @test allunique(string(v) for block in subproblems for v in unknowns(block.f.sys)) == !enabled
+                        @test allunique(reduce(vcat, (block.u0 for block in subproblems)))
+                        for block in subproblems
+                            @test block.u0 == getindex.(Ref(expected), unknowns(block.f.sys))
+                        end
+
+                        integrator = init(prob, FBDF(); abstol = 1.0e-10, reltol = 1.0e-10)
+                        @test integrator[a] ≈ 0.8 atol = 1.0e-8
+                        @test integrator[b] ≈ 0.2 atol = 1.0e-8
+                    finally
+                        guess_display_alias_enabled[] = false
+                    end
+                end
+            end
+        end
+    end
+
+    @testset "Hashed array guesses retain qualified names and indices under display aliases" begin
+        @variables x(t)[1:2, 1:2]
+        arrays = [renamespace(ns, with_display_alias(x)) for ns in (:left, :right)]
+        scalarized = [with_display_alias.(vec(Symbolics.scalarize(arr))) for arr in arrays]
+        expected = [
+            [sha_guess("($(ns)₊x(t))[$i, $j]") for i in 1:2, j in 1:2] for ns in (:left, :right)
+        ]
+        policy = MissingGuessValue.HashedRandom()
+        for enabled in (false, true)
+            guess_display_alias_enabled[] = enabled
+            try
+                guesses = varmap_to_vars(Dict(), arrays; missing_values = policy)
+                @test guesses == expected
+                @test allunique(vcat(vec.(guesses)...))
+                for (vars, values) in zip(scalarized, expected)
+                    @test varmap_to_vars(Dict(), vars; missing_values = policy) == vec(values)
+                end
+            finally
+                guess_display_alias_enabled[] = false
+            end
+        end
+    end
 end
