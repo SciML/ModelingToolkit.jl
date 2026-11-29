@@ -73,6 +73,21 @@ end
     @test isnan(f(du, u, nothing, 0.0)[algebraic_index])
 end
 
+@testset "Domain-constraining parameter and time identities" begin
+    @variables x(t)
+    @parameters q
+    decay = D(x) ~ -x
+    expected_error = @isdefined(ModelingToolkit) ? ErrorException : ModelingToolkitBase.ExtraEquationsSystemException
+
+    for q0 in (1.0, -1.0)
+        sys = System([decay, log(q) ~ log(q)], t; name = :domain, initial_conditions = [q => q0])
+        @test_throws expected_error mtkcompile(sys)
+    end
+
+    sys = System([decay, log(t) ~ log(t)], t; name = :domain)
+    @test_throws expected_error mtkcompile(sys)
+end
+
 @testset "Observed delay with a redundant algebraic equation" begin
     @variables x(..) y(t) z(t)
     term = y + x(t - 1)
