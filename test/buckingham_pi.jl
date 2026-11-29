@@ -43,6 +43,8 @@ end
     variables = @variables a [unit = us"m"] b [unit = us"m"]
     @test isequal(ModelingToolkit.buckingham_pi(Tuple(variables)), [a / b])
     @test_throws ArgumentError ModelingToolkit.buckingham_pi(reshape(variables, 1, 2))
+    @test_throws ArgumentError("buckingham_pi requires distinct variables and received a more than once") ModelingToolkit.buckingham_pi([a, a])
+    @test_throws ArgumentError ModelingToolkit.buckingham_pi((a, Symbolics.unwrap(a)))
 end
 
 function monomial_exponent(group, variables, index)
@@ -54,7 +56,9 @@ function monomial_exponent(group, variables, index)
     return ndigits(num; base = 2) - ndigits(den; base = 2)
 end
 
-function test_ratio_basis(variables, dimensions)
+function test_ratio_basis(
+        variables, dimensions, expected_exponents = [zeros(Int, length(variables) - 2); 1; -1]
+    )
     groups = ModelingToolkit.buckingham_pi(variables)
     @test length(groups) == 1
     exponents = [
@@ -63,7 +67,7 @@ function test_ratio_basis(variables, dimensions)
     ]
     @test rank(exponents) == 1
     @test all(iszero, dimensions * exponents)
-    ratio_exponents = reshape([zeros(Int, length(variables) - 2); 1; -1], :, 1)
+    ratio_exponents = reshape(expected_exponents, :, 1)
     return @test exponents == ratio_exponents || exponents == -ratio_exponents
 end
 
@@ -89,6 +93,14 @@ end
             h, [unit = us"mol"^(1 // 2)]
         end
         test_ratio_basis(variables, Rational{BigInt}[1 // 2 1 // 2])
+    end
+
+    @testset "Distinct fractional dimensions" begin
+        variables = @variables begin
+            g, [unit = us"m"^(1 // 2)]
+            h, [unit = us"m"^(3 // 4)]
+        end
+        test_ratio_basis(variables, Rational{BigInt}[1 // 2 3 // 4], [3, -2])
     end
 
     @testset "Empty input" begin
