@@ -159,14 +159,40 @@ function SciMLBase.ODEFunction{iip, spec}(
     return odefn
 end
 
+function build_bounds_isoutofdomain(sys, caller_predicate)
+    bounds = Tuple{Int, Real, Real}[]
+    for (i, v) in enumerate(flat_unknowns(sys))
+        lo, hi = map(Symbolics.value, getbounds(v))
+        if !(lo isa Real && hi isa Real)
+            @warn "Variable $v has bounds that are not concrete real numbers; skipping them in `enforce_bounds`."
+            continue
+        end
+        (isfinite(lo) || isfinite(hi)) || continue
+        push!(bounds, (i, lo, hi))
+    end
+    isempty(bounds) && return nothing
+    indexed_bounds = Tuple(bounds)
+    return function (u, p, t)
+        offset = firstindex(u) - 1
+        for (i, lo, hi) in indexed_bounds
+            val = u[offset + i]
+            val isa Real && (val < lo || val > hi) && return true
+        end
+        return caller_predicate(u, p, t)
+    end
+end
+
 Base.@nospecializeinfer function _ode_problem(
         ::Type{ODEProblem{iip, spec}}, sys::System, @nospecialize(op), tspan;
         @nospecialize(callback = nothing), check_length = true, eval_expression = false,
         expression = Val{false}, eval_module = @__MODULE__, check_compatibility = true,
-        _skip_events = false, kwargs...
+        _skip_events = false, enforce_bounds = false, kwargs...
     ) where {iip, spec}
     check_complete(sys, ODEProblem)
     check_compatibility && check_compatible_system(ODEProblem, sys)
+    if enforce_bounds && expression === Val{true}
+        throw(ArgumentError("`enforce_bounds` is unsupported with `expression = Val{true}`."))
+    end
 
     _iip = resolve_iip(iip, op)
     if _iip === true
@@ -186,13 +212,28 @@ Base.@nospecializeinfer function _ode_problem(
     kwargs = process_kwargs(
         sys, ODEProblem; expression, callback, eval_expression, eval_module, op, _skip_events, tspan, kwargs...
     )
+    if enforce_bounds
+        caller_predicate = get(kwargs, :isoutofdomain, Returns(false))
+        bounds_predicate = build_bounds_isoutofdomain(sys, caller_predicate)
+        if bounds_predicate !== nothing
+            kwargs = (; kwargs..., isoutofdomain = bounds_predicate)
+        end
+    end
 
     ptype = getmetadata(sys, ProblemTypeCtx, StandardODEProblem())
     args = (; f, u0, tspan, p, ptype)
     return maybe_codegen_scimlproblem(expression, ODEProblem{_iip}, args; kwargs...)
 end
 
-"""$(problem_docstring(SciMLBase.ODEProblem, ODEFunction, true))"""
+const ODE_BOUNDS_KWARGS = """
+- `enforce_bounds`: If `true`, reject adaptive trial steps that leave the
+  concrete real `bounds` intervals of real-valued state variables. A supplied
+  `isoutofdomain` predicate can also reject a step. Observed variables are skipped.
+  This requires a solver that checks `isoutofdomain` during adaptive stepping and
+  is unsupported with `expression = Val{true}`. Defaults to `false`.
+"""
+
+"""$(problem_docstring(SciMLBase.ODEProblem, ODEFunction, true; extra_kwargs = ODE_BOUNDS_KWARGS))"""
 Base.@nospecializeinfer @fallback_iip_specialize function SciMLBase.ODEProblem{iip, spec}(
         sys::System, @nospecialize(op), tspan = default_tspan(sys);
         @nospecialize(callback = nothing), check_length = true, eval_expression = false,

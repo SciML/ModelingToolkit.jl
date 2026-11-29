@@ -150,6 +150,30 @@ function SciMLBase.diagnose_symbolic_instability(sys::AbstractSystem, u, uprev)
         append!(diagnosis, singularities)
     end
 
+    #check for declared variable-bound violations in the current state
+    bound_violations = String[]
+    for v in unks
+        val = Symbolics.value(curr_substitution_map[v])
+        val isa Real || continue
+        lo_v, hi_v = map(Symbolics.value, getbounds(v))
+        (lo_v isa Real && hi_v isa Real) || continue
+        if val > hi_v
+            push!(
+                bound_violations,
+                "   $v exceeded its upper bound $hi_v by $(@sprintf("%.4g", val - hi_v))"
+            )
+        elseif val < lo_v
+            push!(
+                bound_violations,
+                "   $v fell below its lower bound $lo_v by $(@sprintf("%.4g", lo_v - val))"
+            )
+        end
+    end
+    if !isempty(bound_violations)
+        push!(diagnosis, "\nDeclared variable bounds violated:")
+        append!(diagnosis, bound_violations)
+    end
+
     return isempty(diagnosis) ? "" : join(diagnosis, "\n")
 end
 

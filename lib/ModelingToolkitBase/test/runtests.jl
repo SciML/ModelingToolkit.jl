@@ -53,6 +53,7 @@ end
             @safetestset "SciMLLogging verbosity" include("verbosity.jl")
             @safetestset "`@mtkcomplete`" include("mtkcomplete.jl")
             @safetestset "ODESystem Test" include("odesystem.jl")
+            @safetestset "ODE bounds" include("ode_bounds.jl")
             @safetestset "System `tspan`" include("system_tspan.jl")
             @safetestset "Dynamic Quantities Test" include("dq_units.jl")
             @safetestset "Mass Matrix Test" include("mass_matrix.jl")
