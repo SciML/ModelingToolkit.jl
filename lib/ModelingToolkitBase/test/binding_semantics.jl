@@ -298,7 +298,20 @@ end
                     @test isequal(read_map(with_keyword(container)), Dict(p => SConst(1.0)))
                 end
             end
-            @test_throws ArgumentError with_keyword(Any[:p => 1.0, :p => 2.0])
+            @testset "Repeated original keys" begin
+                for entries in (
+                        [p => 1, p => 2], Any[p => 1, p => 2], Any[:p => 1, :p => 2],
+                        Pair[:p => 1, p => 2, :p => 2], Any[p => 1, :p => 2, p => 2],
+                    )
+                    @test isequal(read_map(with_keyword(entries)), Dict(p => SConst(2)))
+                end
+                @test_throws ArgumentError with_keyword(Pair[p => 1, :p => 1, p => 2])
+            end
+
+            @testset "Vector{Any} entry shape" begin
+                @test isequal(read_map(with_keyword(Any[(p, 2)])), Dict(p => SConst(2)))
+                @test_throws ArgumentError with_keyword(Any[(p, 2, 3)])
+            end
         end
     end
 end
