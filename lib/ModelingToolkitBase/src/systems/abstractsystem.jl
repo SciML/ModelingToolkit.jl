@@ -2541,9 +2541,9 @@ function (ofc::ObservedFunctionCache)(obsvar, args...)
     end
 end
 
-unit_toexpr(unit) = nothing
+unit_toexpr(unit, packages) = nothing
 
-function push_vars!(stmt, name, typ, vars)
+function push_vars!(stmt, name, typ, vars, unit_packages)
     isempty(vars) && return
     vars_expr = Expr(:macrocall, typ, nothing)
     for s in vars
@@ -2563,7 +2563,7 @@ function push_vars!(stmt, name, typ, vars)
         if isoutput(s)
             push!(meta_kvps, :(output = true))
         end
-        unit = unit_toexpr(getunit(s))
+        unit = unit_toexpr(getunit(s), unit_packages)
         if unit !== nothing
             push!(meta_kvps, :(unit = $unit))
         end
@@ -2573,6 +2573,20 @@ function push_vars!(stmt, name, typ, vars)
     end
     push!(stmt, :($name = $collect($vars_expr)))
     return
+end
+
+function with_unit_packages(expr, packages)
+    isempty(packages) && return expr
+    bindings = Expr(:block)
+    for (mod, binding) in packages
+        id = Base.PkgId(mod)
+        push!(
+            bindings.args,
+            :($binding = Base.require(Base.PkgId(Base.UUID($(string(id.uuid))), $(id.name))))
+        )
+    end
+    # Loading an optional unit package can introduce methods after this expression starts.
+    return Expr(:let, bindings, :(Base.invokelatest(() -> $expr)))
 end
 
 function round_trip_expr(t, var2name)
@@ -2639,25 +2653,26 @@ function SymbolicUtils.Code.toexpr(sys::AbstractSystem)
     sys = flatten(sys)
     expr = Expr(:block)
     stmt = expr.args
+    unit_packages = Dict{Module, Symbol}()
 
     name = Meta.quot(nameof(sys))
     ivsname = gensym(:ivs)
-    push_vars!(stmt, ivsname, Symbol("@variables"), independent_variables(sys))
+    push_vars!(stmt, ivsname, Symbol("@variables"), independent_variables(sys), unit_packages)
     ivname = get_iv(sys) === nothing ? nothing : :($ivsname[1])
 
     stsname = gensym(:sts)
     sts = unknowns(sys)
-    push_vars!(stmt, stsname, Symbol("@variables"), sts)
+    push_vars!(stmt, stsname, Symbol("@variables"), sts, unit_packages)
     psname = gensym(:ps)
     ps = parameters(sys)
     if iscomplete(sys)
         ps = [ps; collect(bound_parameters(sys))]
     end
-    push_vars!(stmt, psname, Symbol("@parameters"), ps)
+    push_vars!(stmt, psname, Symbol("@parameters"), ps, unit_packages)
     obs = observed(sys)
     obsvars = [o.lhs for o in obs]
     obsvarsname = gensym(:obs)
-    push_vars!(stmt, obsvarsname, Symbol("@variables"), obsvars)
+    push_vars!(stmt, obsvarsname, Symbol("@variables"), obsvars, unit_packages)
 
     var2name = Dict{Any, Symbol}()
     for v in Iterators.flatten((sts, ps, obsvars))
@@ -2695,7 +2710,7 @@ function SymbolicUtils.Code.toexpr(sys::AbstractSystem)
             $expr
         end
     )
-    return Base.remove_linenums!(expr) # keeping the line numbers is never helpful
+    return Base.remove_linenums!(with_unit_packages(expr, unit_packages))
 end
 
 Base.write(io::IO, sys::AbstractSystem) = write(io, readable_code(toexpr(sys)))

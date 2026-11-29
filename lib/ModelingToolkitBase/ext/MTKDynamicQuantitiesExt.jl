@@ -91,11 +91,27 @@ get_literal_unit(x) = screen_unit(something(__get_literal_unit(x), unitless))
 
 const UnitExponent = typeof(DQ.ulength(unitless))
 
-function MTK.unit_toexpr(unit::DQ.Quantity{T, D}) where {
+function is_builtin_symbolic_unit(key)
+    if isdefined(DQ.SymbolicUnits, key) && getfield(DQ.SymbolicUnits, key) isa DQ.Quantity
+        return true
+    end
+    # DynamicQuantities appends this suffix to constants whose names overlap with units.
+    name = Symbol(chopsuffix(String(key), "_constant"))
+    isdefined(DQ.SymbolicConstants, name) || return false
+    constant = getfield(DQ.SymbolicConstants, name)
+    return constant isa DQ.Quantity && !iszero(DQ.dimension(constant)[key])
+end
+
+function MTK.unit_toexpr(unit::DQ.Quantity{T, D}, packages) where {
         T <: Union{Int, Float16, Float32, Float64, Rational{Int}},
         D <: Union{DQ.Dimensions{UnitExponent}, DQ.SymbolicDimensions{UnitExponent}},
     }
     dimensions = DQ.dimension(unit)
+    if dimensions isa DQ.SymbolicDimensions &&
+            any(key -> !iszero(dimensions[key]) && !is_builtin_symbolic_unit(key), keys(dimensions))
+        unit = DQ.uexpand(unit)
+        dimensions = DQ.dimension(unit)
+    end
     kwargs = Expr(:parameters)
     for key in keys(dimensions)
         power = dimensions[key]
@@ -103,8 +119,11 @@ function MTK.unit_toexpr(unit::DQ.Quantity{T, D}) where {
         exponent = isinteger(power) ? Int(power) : Rational(power)
         push!(kwargs.args, Expr(:kw, key, exponent))
     end
-    dimension_expr = Expr(:call, GlobalRef(DQ, nameof(D)), kwargs)
-    return Expr(:call, GlobalRef(DQ, :Quantity), DQ.ustrip(unit), dimension_expr)
+    package = get!(packages, DQ) do
+        gensym(:unit_package)
+    end
+    dimension_expr = Expr(:call, Expr(:., package, QuoteNode(nameof(typeof(dimensions)))), kwargs)
+    return :($package.Quantity($(DQ.ustrip(unit)), $dimension_expr))
 end
 
 """
