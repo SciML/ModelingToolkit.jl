@@ -1,3 +1,5 @@
+using OrdinaryDiffEq: Tsit5
+
 const MTKBase = ModelingToolkit.ModelingToolkitBase
 const SII = MTKBase.SymbolicIndexingInterface
 
@@ -43,8 +45,11 @@ end
 mock_set_float64(instance, refs, nrefs, values, _) = mock_set_real(instance, refs, nrefs, values)
 
 function mock_get_real(_, refs, nrefs, values)
-    nrefs == 1 && unsafe_load(refs) == 17 || return FMI.fmi2StatusError
-    unsafe_store!(values, 1.0)
+    for i in 1:nrefs
+        ref = unsafe_load(refs, i)
+        ref in (17, 20) || return FMI.fmi2StatusError
+        unsafe_store!(values, ref == 17 ? 1.0 : 4.0, i)
+    end
     return mock_ok()
 end
 mock_get_float64(instance, refs, nrefs, values, _) = mock_get_real(instance, refs, nrefs, values)
@@ -229,6 +234,48 @@ end
                 finally
                     finalize!(SamplingIntegrator(prob.u0, prob.p, 1.0))
                 end
+
+                empty!(SAMPLED_POINTS)
+                sol = ModelingToolkit.solve(ODEProblem(sys, [x => 0.5], (1.0, 1.25)), Tsit5())
+                @test sol.u[end][1] ≈ 2.2
+                @test SAMPLED_POINTS ≈ [1.0, 1.1, 1.2]
+            end
+        end
+    end
+end
+
+@testset "Mixed CoSimulation output values" begin
+    @testset "FMI $version" for version in (2, 3)
+        mktempdir() do dir
+            fmu = install_sampling_mock!(cubic_fmu(Val(version), joinpath(dir, "modelDescription.xml"); mixed = true))
+            component = FMIComponent(Val(version); fmu, type = :CS, name = :mixed, communication_step_size = 0.1, stop_time = 2.0)
+            @variables x(t)
+            sys = mtkcompile(System([D(x) ~ component.y + component.bias], t; systems = [component], name = :parent))
+            prob = ODEProblem(sys, [x => 0.0], (1.0, 1.15))
+            @test only(prob.f(prob.u0, prob.p, 1.0)) ≈ 5.0
+            sol = ModelingToolkit.solve(prob, Tsit5())
+            @test sol.u[end][1] ≈ 0.75
+        end
+    end
+end
+
+@testset "CoSimulation derivative demand" begin
+    @testset "FMI $version" for version in (2, 3)
+        mktempdir() do dir
+            for maximum_order in (UInt32(1), typemax(UInt32)), use_slope in (false, true)
+                empty!(SAMPLED_POINTS)
+                fmu = install_sampling_mock!(cubic_fmu(Val(version), joinpath(dir, "modelDescription.xml"); with_input = true))
+                fmu.modelDescription.coSimulation.maxOutputDerivativeOrder = maximum_order
+                component = FMIComponent(Val(version); fmu, type = :CS, name = :cubic, communication_step_size = 0.1, stop_time = 2.0)
+                @variables x(t)
+                slope = use_slope ? D(component.y) : component.y
+                sys = mtkcompile(System([D(x) ~ slope, component.u ~ 2.0], t; systems = [component], name = :parent))
+                sol = ModelingToolkit.solve(ODEProblem(sys, [x => 0.0], (1.0, 1.15)), Tsit5())
+                @test sol.u[end][1] ≈ (use_slope ? 0.3 : 0.15)
+                expected = use_slope ? [1.0, 1.1] : Float64[]
+                @test SAMPLED_POINTS ≈ expected
+                # An eager implementation must fail the small case before trying the large maximum.
+                isempty(expected) && !isempty(SAMPLED_POINTS) && return
             end
         end
     end
