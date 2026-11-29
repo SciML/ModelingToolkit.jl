@@ -2673,6 +2673,9 @@ end
         @test sol_nosave.t == collect(0.0:0.5:2.0)
         @test length(sol_default.t) > length(sol_nosave.t)
         @test sol_nosave[sys.inner.x] ≈ [sol_default(ti; idxs = sys.inner.x) for ti in sol_nosave.t]
+        if name == "preset times"
+            @test sol_nosave(1.0; idxs = sys.inner.x) ≈ exp(-1.0)
+        end
         cbs = sol_nosave.prob.kwargs[:callback]
         cb = cbs isa SciMLBase.CallbackSet ? only(cbs.discrete_callbacks) : cbs
         @test cb.save_positions == [false, false]
@@ -2715,6 +2718,25 @@ end
     @test_throws BoundsError sol_nosave(0.6; idxs = z)
     # Whole-series indexing can also report mixed timeseries indexes with saved history.
     @test_throws r"0-element|variables having mixed timeseries indexes" sol_nosave[z]
+
+    @testset "Two callbacks updating the same discrete variable" begin
+        pre_only = SymbolicDiscreteCallback(
+            [0.25], [x ~ Pre(x) + 10, c ~ Pre(c) + 1];
+            discrete_parameters = [c], initialize_save_discretes = false, save_positions = (true, false)
+        )
+        post_only = SymbolicDiscreteCallback(
+            [0.75], tick; discrete_parameters = [c],
+            initialize_save_discretes = false, save_positions = (false, true)
+        )
+        @mtkcompile sys = System([D(x) ~ 1], t, [x], [c]; discrete_events = [pre_only, post_only])
+        sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5(); saveat = [0.5])
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x][only(findall(==(0.25), sol.t))] ≈ 1.25
+        @test sol(0.5; idxs = x) ≈ 11.5
+        @test sol.discretes[1].t == [0.75]
+        @test sol.ps[c] == [2.0]
+        @test sol(0.75; idxs = c) == 2
+    end
 
     @test_throws ArgumentError SymbolicDiscreteCallback(0.1, tick; save_positions = (true,))
     cb_default = SymbolicDiscreteCallback(0.1)
