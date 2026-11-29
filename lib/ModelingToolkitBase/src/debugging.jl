@@ -109,7 +109,8 @@ function unknowns_substitution_map(unks, u)
     for unk in unks
         if SymbolicUtils.symtype(unk) <: AbstractArray
             n = length(unk)
-            map[unk] = SymbolicUtils.Const{SymReal}(reshape(u[(offset + 1):(offset + n)], size(unk)))
+            slice = reshape(u[(offset + 1):(offset + n)], size(unk))
+            map[unk] = SymbolicUtils.Const{SymReal}(offset_array(first.(axes(unk)), slice))
             offset += n
         else
             offset += 1

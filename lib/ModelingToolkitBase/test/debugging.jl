@@ -107,6 +107,13 @@ end
         @test !occursin("(v(t))[1] ≈", report)
         @test !occursin("(v(t))[3] ≈", report)
     end
+    @testset "array unknown with non-one-based axes" begin
+        @variables (v(t))[0:1]
+        @named sys = System([D(v) ~ v .^ 2], t)
+        report = diagnose(complete(sys), [0.5, 2.0], [0.5, 2.0])
+        @test occursin("(v(t))[1] ≈ 2) raised to power 2", report)
+        @test !occursin("(v(t))[0] ≈", report)
+    end
     @testset "array and scalar unknowns of different shapes" begin
         @variables (x(t))[1:2, 1:2] y(t) (v(t))[1:2]
         @named sys = System([D(x) ~ x .^ 2, D(y) ~ y^2, D(v) ~ v .^ 2], t)
