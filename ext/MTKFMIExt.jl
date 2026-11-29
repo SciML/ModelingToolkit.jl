@@ -313,22 +313,38 @@ function MTK.FMIComponent(
         end
         @parameters (functor::typeof(_functor))(..) = _functor
         diffeqs = Equation[]
-        if !isempty(outputs)
-            # The initialization call returns an array, but the callable parameter is scalar.
-            initial_outputs = SymbolicUtils.term(
-                SymbolicUtils.unwrap(functor), wrapper, __mtk_internal_u,
-                __mtk_internal_x, __mtk_internal_p, t;
-                type = Vector{Float64}, shape = SymbolicUtils.shape(__mtk_internal_o)
-            )
+        noutputs = length(outputs)
+        nsamples = noutputs * maximum_output_derivative_order(fmu)
+        if noutputs > 0
+            # Both outputs and derivatives are available to the initialization equations.
+            initial_outputs = if nsamples > 0
+                SymbolicUtils.term(
+                    initial_outputs_and_derivatives, functor, wrapper, __mtk_internal_u,
+                    __mtk_internal_x, __mtk_internal_p, t, nsamples;
+                    type = Vector{Float64}, shape = SymbolicUtils.ShapeVecT((1:(noutputs + nsamples),))
+                )
+            else
+                SymbolicUtils.term(
+                    SymbolicUtils.unwrap(functor), wrapper, __mtk_internal_u,
+                    __mtk_internal_x, __mtk_internal_p, t;
+                    type = Vector{Float64}, shape = SymbolicUtils.shape(__mtk_internal_o)
+                )
+            end
             for (i, x) in enumerate(collect(__mtk_internal_o))
                 push!(initialization_eqs, x ~ initial_outputs[i])
-                push!(
-                    diffeqs,
-                    D(x) ~ getOutputDerivativeFromScalars(
-                        functor, wrapper, i, 1, t,
-                        __mtk_internal_u..., __mtk_internal_x..., __mtk_internal_p...
+            end
+            if nsamples > 0
+                @discretes __mtk_internal_yd(t)[1:nsamples] = missing [guess = zeros(nsamples)]
+                samples = collect(__mtk_internal_yd)
+                for (i, sample) in enumerate(samples)
+                    push!(initialization_eqs, sample ~ initial_outputs[noutputs + i])
+                end
+                for (i, x) in enumerate(collect(__mtk_internal_o))
+                    push!(
+                        diffeqs,
+                        D(x) ~ getOutputDerivative(wrapper, i, 1, t, samples[i:noutputs:end]...)
                     )
-                )
+                end
             end
         end
 
@@ -338,6 +354,10 @@ function MTK.FMIComponent(
             t, wrapper, dt = communication_step_size,
         )
         cb_modified = (;)
+        if nsamples > 0
+            cb_modified = (; output_derivatives = __mtk_internal_yd)
+            push!(params, __mtk_internal_yd)
+        end
         # modify the outputs if present
         if symbolic_type(__mtk_internal_o) != NotSymbolic()
             cb_modified = (cb_modified..., outputs = __mtk_internal_o)
@@ -941,11 +961,16 @@ end
     ndims = 1
 end
 
+function maximum_output_derivative_order(fmu)
+    cs = fmu.modelDescription.coSimulation
+    maximum_order = cs === nothing ? 0 : something(cs.maxOutputDerivativeOrder, 0)
+    return Int(min(maximum_order, typemax(Int32)))
+end
+
 function validate_output_derivative_order(fmu, output_reference, order)
     description = fmu.modelDescription
-    cs = description.coSimulation
-    maximum_order = cs === nothing ? 0 : something(cs.maxOutputDerivativeOrder, 0)
-    if !(1 <= order <= min(maximum_order, typemax(Int32)))
+    maximum_order = maximum_output_derivative_order(fmu)
+    if !(1 <= order <= maximum_order)
         output = join(FMI.valueReferenceToString(description, output_reference), ", ")
         throw(
             ArgumentError(
@@ -957,27 +982,8 @@ function validate_output_derivative_order(fmu, output_reference, order)
     return nothing
 end
 
-"""
-    $(TYPEDSIGNATURES)
-
-Calculate the output derivative of the given order for output `var`.
-"""
-function getOutputDerivative(
-        fn::FMI2CSFunctor, wrapper::FMI2InstanceWrapper, var::Int,
-        order::Integer, states, inputs, params, t
-    )
-    output_reference = fn.output_value_references[var]
-    validate_output_derivative_order(wrapper.fmu, output_reference, order)
-    orders = FMI.fmi2Integer[order]
-    states = states isa SubArray ? copy(states) : states
-    inputs = inputs isa SubArray ? copy(inputs) : inputs
-    params = params isa SubArray ? copy(params) : params
-    instance = get_instance_CS!(wrapper, states, inputs, params, t, fn.t_end[])
-    values = Vector{FMI.fmi2Real}(undef, 1)
-    @statuscheck FMI.fmi2GetRealOutputDerivatives!(
-        instance, [output_reference], Csize_t(1), orders, values
-    )
-    return only(values)
+function sample_output_derivative_order!(wrapper::FMI2InstanceWrapper, refs, count, orders, values)
+    return @statuscheck FMI.fmi2GetRealOutputDerivatives!(wrapper.instance, refs, count, orders, values)
 end
 
 """
@@ -1010,6 +1016,9 @@ function fmiCSInitialize!(m, o, ctx::FMI2CSFunctor, integrator)
     end
     if isdefined(m, :outputs)
         @statuscheck FMI.fmi2GetReal!(instance, ctx.output_value_references, m.outputs)
+    end
+    if isdefined(m, :output_derivatives)
+        sample_output_derivatives!(wrapper, m.output_derivatives)
     end
 
     return m
@@ -1044,6 +1053,9 @@ function fmiCSStep!(m, o, ctx::FMI2CSFunctor, integrator)
     end
     if isdefined(m, :outputs)
         @statuscheck FMI.fmi2GetReal!(instance, ctx.output_value_references, m.outputs)
+    end
+    if isdefined(m, :output_derivatives)
+        sample_output_derivatives!(wrapper, m.output_derivatives)
     end
 
     return m
@@ -1096,54 +1108,50 @@ end
     ndims = 1
 end
 
-"""
-    $(TYPEDSIGNATURES)
-
-Calculate the output derivative of the given order for output `var`.
-"""
-function getOutputDerivative(
-        fn::FMI3CSFunctor, wrapper::FMI3InstanceWrapper, var::Int,
-        order::Integer, states, inputs, params, t
-    )
-    output_reference = fn.output_value_references[var]
-    validate_output_derivative_order(wrapper.fmu, output_reference, order)
-    orders = FMI.fmi3Int32[order]
-    states = states isa SubArray ? copy(states) : states
-    inputs = inputs isa SubArray ? copy(inputs) : inputs
-    params = params isa SubArray ? copy(params) : params
-    instance = get_instance_CS!(wrapper, states, inputs, params, t, fn.t_end[])
-    values = Vector{FMI.fmi3Float64}(undef, 1)
-    @statuscheck FMI.fmi3GetOutputDerivatives!(
-        instance, [output_reference], Csize_t(1), orders, values, Csize_t(1)
-    )
-    return only(values)
+function sample_output_derivative_order!(wrapper::FMI3InstanceWrapper, refs, count, orders, values)
+    return @statuscheck FMI.fmi3GetOutputDerivatives!(wrapper.instance, refs, count, orders, values, count)
 end
 
-# Scalarization can rebuild the symbolic call without dispatching to the native getter.
-function getOutputDerivativeFromScalars(fn, wrapper, var, order, time, values...)
+function sample_output_derivatives!(wrapper, samples)
+    refs = wrapper.output_value_references
+    noutputs = length(refs)
+    count = Csize_t(noutputs)
+    orders = Vector{Int32}(undef, noutputs)
+    values = Vector{Float64}(undef, noutputs)
+    # Downstream expressions can request higher orders after the component is constructed.
+    for (order, offset) in enumerate(1:noutputs:length(samples))
+        fill!(orders, order)
+        sample_output_derivative_order!(wrapper, refs, count, orders, values)
+        copyto!(samples, offset, values, 1, noutputs)
+    end
+    return samples
+end
+
+function initial_outputs_and_derivatives(fn, wrapper, states, inputs, params, t, nsamples)
+    outputs = fn(wrapper, states, inputs, params, t)
+    samples = sample_output_derivatives!(wrapper, Vector{Float64}(undef, nsamples))
+    return [outputs; samples]
+end
+
+# Each output's samples are scalar arguments so Symbolics can traverse the call.
+function getOutputDerivative(wrapper, var, order, time, samples...)
     return SymbolicUtils.term(
-        getOutputDerivativeFromScalars, fn, wrapper, var, order, time,
-        values...; type = Real, shape = SymbolicUtils.shape(time)
+        getOutputDerivative, wrapper, var, order, time, samples...;
+        type = Real, shape = SymbolicUtils.shape(time)
     )
 end
 
-function getOutputDerivativeFromScalars(
-        fn::Union{FMI2CSFunctor, FMI3CSFunctor},
-        wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper}, var::Int, order::Integer,
-        time::Real, values::Real...
+function getOutputDerivative(
+        wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper}, var::Int,
+        order::Integer, ::Real, samples::Real...
     )
-    nstates = length(wrapper.state_value_references)
-    input_end = nstates + length(wrapper.input_value_references)
-    states = collect(Float64, values[1:nstates])
-    inputs = collect(Float64, values[(nstates + 1):input_end])
-    params = collect(Float64, values[(input_end + 1):end])
-    return getOutputDerivative(fn, wrapper, var, order, states, inputs, params, time)
+    validate_output_derivative_order(wrapper.fmu, wrapper.output_value_references[var], order)
+    return samples[order]
 end
 
-# The FMU supplies the time derivative at the current communication point.
-Symbolics.@register_derivative getOutputDerivativeFromScalars(args...) i begin
-    i == 5 || return Symbolics.SConst(0)
-    return getOutputDerivativeFromScalars(args[1], args[2], args[3], args[4] + 1, args[5:end]...)
+Symbolics.@register_derivative getOutputDerivative(args...) i begin
+    i == 4 || return Symbolics.SConst(0)
+    return getOutputDerivative(args[1], args[2], args[3] + 1, args[4:end]...)
 end
 
 """
@@ -1167,6 +1175,9 @@ function fmiCSInitialize!(m, o, ctx::FMI3CSFunctor, integrator)
     end
     if isdefined(m, :outputs)
         @statuscheck FMI.fmi3GetFloat64!(instance, ctx.output_value_references, m.outputs)
+    end
+    if isdefined(m, :output_derivatives)
+        sample_output_derivatives!(wrapper, m.output_derivatives)
     end
 
     return m
@@ -1204,6 +1215,9 @@ function fmiCSStep!(m, o, ctx::FMI3CSFunctor, integrator)
     end
     if isdefined(m, :outputs)
         @statuscheck FMI.fmi3GetFloat64!(instance, ctx.output_value_references, m.outputs)
+    end
+    if isdefined(m, :output_derivatives)
+        sample_output_derivatives!(wrapper, m.output_derivatives)
     end
 
     return m
