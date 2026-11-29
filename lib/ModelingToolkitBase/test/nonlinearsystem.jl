@@ -912,5 +912,73 @@ if @isdefined(ModelingToolkit)
             equilibrium_xy = sqrt(200 / 3)
             @test sol[[x, y, z]] ≈ [equilibrium_xy, equilibrium_xy, 25.0]
         end
+
+        @testset "Observed seed precedence: $Problem" for Problem in [
+                NonlinearProblem, NonlinearLeastSquaresProblem,
+            ]
+            @variables x y z
+
+            @testset "Binding fixed by an explicit equation" begin
+                @parameters p = missing [guess = 0.0] q
+                @mtkcompile sys = System(
+                    [x^3 ~ x], [x], [p, q];
+                    bindings = [q => 2p], observed = [y ~ p + x], initialization_eqs = [q ~ 4]
+                )
+                sol = solve(Problem(sys, [x => 1.0, y => 6.0]))
+                @test SciMLBase.successful_retcode(sol)
+                @test [sol.ps[p], sol.ps[q]] ≈ [2.0, 4.0]
+            end
+
+            @testset "Explicit circle constraint" begin
+                @parameters p = missing [guess = 0.6] q = missing [guess = 0.8]
+                @mtkcompile sys = System(
+                    [x^3 ~ x], [x], [p, q];
+                    observed = [y ~ p + x], initialization_eqs = [p^2 + q^2 ~ 1]
+                )
+                sol = solve(Problem(sys, [x => 1.0, y => 3.0]))
+                @test SciMLBase.successful_retcode(sol)
+                @test [sol.ps[p], sol.ps[q]] ≈ [0.6, 0.8]
+            end
+
+            @testset "Coupled explicit equation" begin
+                @parameters p = missing [guess = 0.0] q = missing [guess = 0.0]
+                @mtkcompile sys = System(
+                    [x^3 ~ x], [x], [p, q];
+                    observed = [y ~ p - q + x], initialization_eqs = [p + q ~ 3]
+                )
+                sol = solve(Problem(sys, [x => 1.0, y => 2.0]))
+                @test SciMLBase.successful_retcode(sol)
+                @test [sol.ps[p], sol.ps[q]] ≈ [0.0, 3.0]
+
+                @mtkcompile sys = System(
+                    [x^3 ~ x], [x], [p, q];
+                    observed = [y ~ p + x, z ~ q + x], initialization_eqs = [p + q ~ 3]
+                )
+                sol = solve(Problem(sys, [x => 1.0, y => 3.0, z => 3.0]))
+                @test SciMLBase.successful_retcode(sol)
+                @test [sol.ps[p], sol.ps[q]] ≈ [0.0, 3.0]
+            end
+
+            @testset "Observation also mentions a non-free parameter" begin
+                @parameters p = missing [guess = 0.0] q = missing [guess = 0.0]
+                @mtkcompile sys = System(
+                    [x^3 ~ x], [x], [p, q];
+                    observed = [y ~ p + q + x], initialization_eqs = [p ~ 2]
+                )
+                sol = solve(Problem(sys, [x => 1.0, y => 6.0]))
+                @test SciMLBase.successful_retcode(sol)
+                @test [sol.ps[p], sol.ps[q]] ≈ [2.0, 0.0]
+            end
+
+            @testset "Competing observations on a free parameter" begin
+                @parameters p = missing [guess = 0.0]
+                @mtkcompile sys = System(
+                    [x^3 ~ x], [x], [p]; observed = [y ~ p + x, z ~ 2p + x]
+                )
+                sol = solve(Problem(sys, [x => 1.0, y => 3.0, z => 7.0]))
+                @test SciMLBase.successful_retcode(sol)
+                @test sol.ps[p] ≈ 0.0
+            end
+        end
     end
 end
