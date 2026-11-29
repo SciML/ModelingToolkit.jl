@@ -34,6 +34,15 @@ using DiffEqBase: DAEFunction, DDEFunction, isinplace
     @test_throws "Inconsistent equation" mtkcompile(sys)
 end
 
+@testset "Non-finite numeric equation literals" begin
+    @variables x(t)
+    decay = D(x) ~ -x
+    for literal in (NaN, Inf, -Inf)
+        sys = System([decay, literal ~ literal], t; name = :decay)
+        @test_throws ArgumentError mtkcompile(sys)
+    end
+end
+
 @testset "Mixed-precision literal residuals" begin
     @variables x(t)
     decay = D(x) ~ -x
@@ -78,14 +87,15 @@ end
 end
 
 @testset "Explicit delay status in a composed system" begin
-    @variables x(..) y(t)
-    term = y + x(t - 1)
-    child = System([D(x(t)) ~ -x(t), term ~ term], t; name = :child)
-    parent = System(Equation[], t; name = :parent, is_dde = true)
-    compiled = mtkcompile(compose(parent, [child]))
+    @variables x(t)
+    child = System([D(x) ~ -x, 0 ~ 0], t; name = :child)
+    @test !ModelingToolkitBase.is_dde(child)
+    parent = System(Equation[], t; name = :parent, systems = [child], is_dde = true)
+    compiled = mtkcompile(parent)
+    @test ModelingToolkitBase.is_dde(compiled)
     f = DDEFunction{false}(compiled)
     history(p, τ) = [4.0 + τ]
-    @test first(f([2.0], history, nothing, 0.0)) == -2.0
+    @test f([2.0], history, nothing, 0.0) == [-2.0]
 end
 
 missing_guess_value = if @isdefined(ModelingToolkit)
