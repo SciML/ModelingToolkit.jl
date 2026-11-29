@@ -156,6 +156,7 @@ function mtkcompile(
     )
     isscheduled(sys) && throw(RepeatedStructuralSimplificationError())
     warn_unbalanced_connectors(sys, verbose)
+    original = sys
     if !homotopy
         sys = strip_homotopy(sys)
     end
@@ -181,8 +182,7 @@ function mtkcompile(
     end
     # a pass can return a system without this metadata
     newsys = _set_system_verbosity(newsys, verbose)
-    # Completion below snapshots the retained parent hierarchy.
-    @set! newsys.parent = toggle_namespacing(sys, false)
+    @set! newsys.parent = copy_subsystem_collections(original, toggle_namespacing(sys, false))
     # Record the choice so systems derived from `newsys` (initialization system, event
     # affect systems) are compiled with the same `homotopy` setting.
     if !homotopy

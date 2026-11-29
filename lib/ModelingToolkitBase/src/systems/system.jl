@@ -1241,15 +1241,35 @@ function _check_if_dde(eqs::Vector{Equation}, iv::SymbolicT, subsystems::Vector{
 end
 
 # Keep the hierarchy while detaching the vectors that determine its structure.
-function copy_subsystem_collections(sys::System, copies::IdDict{System, System} = IdDict{System, System}())
-    return get!(copies, sys) do
-        systems = map(child -> copy_subsystem_collections(child, copies), get_systems(sys))
-        parent = get_parent(sys)
-        if parent !== nothing
-            parent = copy_subsystem_collections(parent, copies)
+# A replacement root supplies updated fields while back-references use the input identity.
+function copy_subsystem_collections(sys::System, root::System = sys)
+    copies = IdDict{System, System}()
+    pending = System[sys]
+    while !isempty(pending)
+        node = pop!(pending)
+        haskey(copies, node) && continue
+        template = node === sys ? root : node
+        parent = get_parent(template)
+        parent_copy = parent === nothing ? nothing : get(copies, parent, nothing)
+        if parent !== nothing && parent_copy === nothing
+            # The immutable parent field must be set when the snapshot is constructed.
+            push!(pending, node, parent)
+            continue
         end
-        return setproperties(sys, (; systems, parent))
+        children = get_systems(template)
+        systems = sizehint!(System[], length(children))
+        copies[node] = setproperties(template, (; systems, parent = parent_copy))
+        append!(pending, children)
     end
+
+    # All nodes exist before wiring edges that can close a cycle.
+    for (node, snapshot) in copies
+        template = node === sys ? root : node
+        for child in get_systems(template)
+            push!(get_systems(snapshot), copies[child])
+        end
+    end
+    return copies[sys]
 end
 
 """
