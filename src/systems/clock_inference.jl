@@ -50,8 +50,10 @@ function substitute_sample_time!(ci::MTKTearing.ClockInference{TearingState})
     eqs .= substitute_sample_time.(eqs, eq_domain, Ref(resolved))
     ts.original_eqs .= substitute_sample_time.(ts.original_eqs, eq_domain, Ref(resolved))
     sys = ts.sys
-    init_eqs = initialization_equations(sys)
-    @set! sys.initialization_eqs = substitute_sample_time.(init_eqs, init_eq_domain, Ref(resolved))
+    init_eqs = substitute_sample_time.(initialization_equations(sys), init_eq_domain, Ref(resolved))
+    isempty(resolved) && return ci
+    @set! sys.initialization_eqs = init_eqs
+    @set! sys.unknowns = filter(!in(resolved), get_unknowns(sys))
     ts.sys = sys
 
     # Clock splitting derives boundary inputs and incidence from these variable indices.

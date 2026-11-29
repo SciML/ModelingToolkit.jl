@@ -88,23 +88,31 @@ end
     @variables x(t) y(t)
     @brownians w
     k = ShiftIndex(0.125)
-    @named sys = System([D(y) ~ -y + 2w, x(k) ~ 1], t)
-    calls = Symbol[]
-    compiler = CaptureDiscreteCompiler() do partitions, inputs, ci, clocks
-        push!(calls, :compiler)
-        @test clocks[1] == Clock(0.125)
-        eq = only(only(partitions).original_eqs)
-        @test isequal(eq.rhs - eq.lhs, Symbolics.unwrap(1 - x(k)))
+    st = SampleTime()
+    for (rhs, expected) in ((1, 1), (st, 0.125))
+        @testset "periodic RHS = $expected" begin
+            @named sys = System([D(y) ~ -y + 2w, x(k) ~ rhs], t)
+            calls = Symbol[]
+            compiler = CaptureDiscreteCompiler() do partitions, inputs, ci, clocks
+                push!(calls, :compiler)
+                @test clocks[1] == Clock(0.125)
+                part = only(partitions)
+                eq = only(part.original_eqs)
+                @test isequal(eq.rhs - eq.lhs, Symbolics.unwrap(expected - x(k)))
+                @test !any(isequal(st), unknowns(part.sys))
+                @test !any(isequal(st), unknowns(ci.ts.sys))
+            end
+            function count_stochastic_pass(compiled)
+                push!(calls, :postpass)
+                noise = ModelingToolkit.get_noise_eqs(compiled)
+                @test noise !== nothing && map(SymbolicUtils.unwrap_const, noise) == [2;;]
+                return compiled
+            end
+            compiled = mtkcompile(sys; additional_passes = [compiler, count_stochastic_pass])
+            @test calls == [:compiler, :postpass]
+            @test equations(compiled) == [D(y) ~ -y]
+        end
     end
-    function count_stochastic_pass(compiled)
-        push!(calls, :postpass)
-        noise = ModelingToolkit.get_noise_eqs(compiled)
-        @test noise !== nothing && map(SymbolicUtils.unwrap_const, noise) == [2;;]
-        return compiled
-    end
-    compiled = mtkcompile(sys; additional_passes = [compiler, count_stochastic_pass])
-    @test calls == [:compiler, :postpass]
-    @test equations(compiled) == [D(y) ~ -y]
 end
 
 @testset "SampleTime is removed from the discrete compiler inputs and structure" begin
