@@ -154,7 +154,7 @@ end
     @variables x = 1.0
     @mtkcompile sys = System([x^1.5 + x^2 - 1 ~ 0])
     @test_throws [
-        "Cannot convert", "Unable", "symbolically solve",
+        "Cannot convert", "Unmatched terms",
         "Exponent", "not an integer", "not a polynomial",
     ] HomotopyContinuationProblem(
         sys, []
@@ -162,14 +162,14 @@ end
 
     @mtkcompile sys = System([x^x - x ~ 0])
     @test_throws [
-        "Cannot convert", "Unable", "symbolically solve",
+        "Cannot convert", "Unmatched terms",
         "Exponent", "unknowns", "not a polynomial",
     ] HomotopyContinuationProblem(
         sys, []
     )
     @mtkcompile sys = System([((x^2) / sin(x))^2 + x ~ 0])
     @test_throws [
-        "Cannot convert", "both polynomial", "non-polynomial",
+        "Cannot convert", "Unmatched terms",
         "recognized", "sin", "not a polynomial",
     ] HomotopyContinuationProblem(
         sys, []
@@ -182,12 +182,12 @@ end
     )
 
     @mtkcompile sys = System([x^2 + y^2 - 2 ~ 0, sin(x + y) ~ 0])
-    @test_throws ["Cannot convert", "function of multiple unknowns"] HomotopyContinuationProblem(
+    @test_throws ["Cannot convert", "Unmatched terms"] HomotopyContinuationProblem(
         sys, []
     )
 
     @mtkcompile sys = System([sin(x)^2 + 1 ~ 0, cos(y) - cos(x) - 1 ~ 0])
-    @test_throws ["Cannot convert", "multiple non-polynomial terms", "same unknown"] HomotopyContinuationProblem(
+    @test_throws ["Cannot convert", "Unmatched terms"] HomotopyContinuationProblem(
         sys, []
     )
 

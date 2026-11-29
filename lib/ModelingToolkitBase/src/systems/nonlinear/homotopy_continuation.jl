@@ -332,10 +332,12 @@ function PolynomialTransformation(sys::System)
         end
     end
 
-    matching = BipartiteGraphs.complete(BipartiteGraphs.maximal_matching(graph))
+    matching = BipartiteGraphs.complete(
+        BipartiteGraphs.maximal_matching(graph), BipartiteGraphs.nsrcs(graph)
+    )
     inv_matching = BipartiteGraphs.invview(matching)
-    unassigned_dsts = filter(i -> matching[i] == BipartiteGraphs.unassigned, 𝑠vertices(graph))
-    unassigned_srcs = filter(i -> inv_matching[i] == BipartiteGraphs.unassigned, BipartiteGraphs.𝑑vertices(graph))
+    unassigned_dsts = filter(i -> matching[i] == BipartiteGraphs.unassigned, BipartiteGraphs.𝑑vertices(graph))
+    unassigned_srcs = filter(i -> inv_matching[i] == BipartiteGraphs.unassigned, 𝑠vertices(graph))
     if !isempty(unassigned_srcs)
         return NotPolynomialError(UnmatchedUnknowns(dvs[unassigned_srcs]), eqs, polydata)
     end
@@ -347,8 +349,10 @@ function PolynomialTransformation(sys::System)
     components = Graphs.strongly_connected_components(digraph)
     scc_graph = BipartiteGraphs.MatchedCondensationGraph(digraph, components)
     toporder = Graphs.topological_sort(scc_graph)
-    dependencies = map(eachindex(toporder)) do i
-        return Int[j for j in Graphs.outneighbors(scc_graph, i)]
+    stage_index = invperm(toporder)
+    dependencies = map(toporder) do scc
+        prerequisites = Int[stage_index[j] for j in Graphs.inneighbors(scc_graph, scc)]
+        return sort!(unique!(prerequisites))
     end
 
     stages = PolynomialTransformationData[]
@@ -643,6 +647,15 @@ function HomotopyContinuationProblem{iip, spec}(
     ) where {iip, spec}
     if !iscomplete(sys)
         error("A completed `System` is required. Call `complete` or `mtkcompile` on the system before creating a `HomotopyContinuationProblem`")
+    end
+    # Generic problem setup checks the equation count before building the
+    # homotopy function. Give unmatched unknowns their specific diagnostic.
+    if count_equation_rows(equations(sys)) < length(unknowns(sys))
+        transformation = PolynomialTransformation(sys)
+        if transformation isa NotPolynomialError &&
+                transformation.transformation_err isa UnmatchedUnknowns
+            throw(transformation)
+        end
     end
     f, u0,
         p = process_SciMLProblem(
