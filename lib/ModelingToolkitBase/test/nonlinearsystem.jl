@@ -946,17 +946,32 @@ if @isdefined(ModelingToolkit)
                     [x^3 ~ x], [x], [p, q];
                     observed = [y ~ p - q + x], initialization_eqs = [p + q ~ 3]
                 )
-                sol = solve(Problem(sys, [x => 1.0, y => 2.0]))
+                op = [x => 1.0, y => 2.0]
+                @test isequal(equations(generate_initializesystem(sys; op)), [p + q ~ 3])
+                sol = solve(Problem(sys, op))
                 @test SciMLBase.successful_retcode(sol)
-                @test [sol.ps[p], sol.ps[q]] ≈ [0.0, 3.0]
+                @test sol.ps[p] + sol.ps[q] ≈ 3.0
 
                 @mtkcompile sys = System(
                     [x^3 ~ x], [x], [p, q];
                     observed = [y ~ p + x, z ~ q + x], initialization_eqs = [p + q ~ 3]
                 )
-                sol = solve(Problem(sys, [x => 1.0, y => 3.0, z => 3.0]))
+                op = [x => 1.0, y => 3.0, z => 3.0]
+                @test isequal(equations(generate_initializesystem(sys; op)), [p + q ~ 3])
+                sol = solve(Problem(sys, op))
                 @test SciMLBase.successful_retcode(sol)
-                @test [sol.ps[p], sol.ps[q]] ≈ [0.0, 3.0]
+                @test sol.ps[p] + sol.ps[q] ≈ 3.0
+            end
+
+            @testset "Symbolic operating-point assignment" begin
+                @parameters p = missing [guess = 0.0] q = missing [guess = 0.0]
+                @mtkcompile sys = System(
+                    [x^3 ~ x], [x], [p, q];
+                    observed = [y ~ p + x], initialization_eqs = [q^3 ~ 27]
+                )
+                sol = solve(Problem(sys, [x => 1.0, y => 6.0, q => p + 1]))
+                @test SciMLBase.successful_retcode(sol)
+                @test [sol.ps[p], sol.ps[q]] ≈ [2.0, 3.0]
             end
 
             @testset "Competing observations on a free parameter" begin
@@ -967,6 +982,29 @@ if @isdefined(ModelingToolkit)
                 sol = solve(Problem(sys, [x => 1.0, y => 3.0, z => 7.0]))
                 @test SciMLBase.successful_retcode(sol)
                 @test sol.ps[p] ≈ 0.0
+
+                @variables a[1:2]
+                @mtkcompile array_sys = System(
+                    [x^3 ~ x], [x], [p]; observed = [a ~ [p + x, 2p + x]]
+                )
+                array_sol = solve(Problem(array_sys, [x => 1.0, a => [3.0, 7.0]]))
+                @test SciMLBase.successful_retcode(array_sol)
+                @test array_sol.ps[p] ≈ 0.0
+                @test array_sol.ps[p] ≈ sol.ps[p]
+
+                partial_sol = solve(Problem(array_sys, [x => 1.0, a[1] => 3.0]))
+                @test SciMLBase.successful_retcode(partial_sol)
+                @test partial_sol.ps[p] ≈ 2.0
+            end
+
+            @testset "Observed seeds must be concrete" begin
+                @parameters p = missing [guess = 0.0]
+                @mtkcompile sys = System([x^3 ~ x], [x], [p]; observed = [y ~ p + x])
+                for seed in (missing, x + 2)
+                    sol = solve(Problem(sys, [x => 1.0, y => seed]))
+                    @test SciMLBase.successful_retcode(sol)
+                    @test sol.ps[p] ≈ 0.0
+                end
             end
         end
 
@@ -979,6 +1017,16 @@ if @isdefined(ModelingToolkit)
             )
             isys = ModelingToolkitBase.generate_initializesystem(sys; op = [x => 1.0, y => 6.0])
             @test isequal(equations(isys), [p ~ 2])
+        end
+
+        @testset "A row needs each seed on its right-hand side" begin
+            @variables x[1:2] y
+            @parameters p = missing [guess = 0.0]
+            @mtkcompile sys = System(
+                x .^ 3 .~ x, [x], [p]; observed = [y ~ p + x[2]]
+            )
+            isys = generate_initializesystem(sys; op = [x[1] => 1.0, y => 3.0])
+            @test isempty(equations(isys))
         end
     end
 end
