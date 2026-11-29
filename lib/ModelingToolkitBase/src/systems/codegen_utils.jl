@@ -653,6 +653,68 @@ function find_arrvars_recurse(ex::SymbolicT)
     return !SU.default_is_atomic(ex) || !has_const_int_indices(ex)
 end
 
+# assignments for reconstructing scalarized array symbolics
+function append_array_reconstruction!(
+        assignments, sys, args, required_arrvars, u_argument_name, p_start, p_end,
+        n_param_buffers, non_standard_param_layout
+    )
+    if non_standard_param_layout
+        append!(assignments, array_variable_assignments(args...; filter_vars = required_arrvars, argument_name = u_argument_name))
+    else
+        # `n_param_buffers` marks the boundary between the `reorder_parameters` buffers and
+        # any `cachesyms` the caller appended to the parameter slice (cachesyms are always a
+        # suffix). When it is `-1` (unspecified) the whole slice is parameters (no cachesym
+        # tail). The cache always stores the PARAM-ONLY decomposition (shared, propagated to
+        # SCC subsystems); the per-call cachesym tail is decomposed fresh and merged below.
+        pbuf_end = n_param_buffers == -1 ? p_end : (p_start + n_param_buffers - 1)
+        cached = check_mutable_cache(sys, ParameterArrayAssignments, ParameterArrayAssignments, nothing)
+        if cached isa ParameterArrayAssignments
+            param_var_to_arridxs = cached.var_to_arridxs
+        else
+            param_var_to_arridxs = compute_array_variable_buffer_idxs(args[p_start:pbuf_end])
+            store_to_mutable_cache!(sys, ParameterArrayAssignments, ParameterArrayAssignments(param_var_to_arridxs))
+        end
+        # Merge the cachesym tail, shifting its slice-relative buffer indices past the
+        # parameter buffers. cachesyms are prior-SCC unknowns / CSE temporaries -- never array
+        # parameters -- so their array-variable keyset is disjoint from the params'. The
+        # merged dict is identical to decomposing the whole `args[p_start:p_end]` slice.
+        if pbuf_end < p_end
+            merged = copy(param_var_to_arridxs)
+            tail = compute_array_variable_buffer_idxs(
+                args[(pbuf_end + 1):p_end]; ignore_vars = keys(merged)
+            )
+            shift = pbuf_end - p_start + 1
+            for (arrvar, idxs) in tail
+                merged[arrvar] = [iszero(i) ? (i, j) : (i + shift, j) for (i, j) in idxs]
+            end
+            param_var_to_arridxs = merged
+        end
+        append!(
+            assignments, array_variable_buffer_idxs_to_assignments(
+                param_var_to_arridxs; buffer_offset = p_start - 1, filter_vars = required_arrvars
+            )
+        )
+        other_assigns = array_variable_assignments(args...; ignore_vars = keys(param_var_to_arridxs), filter_vars = required_arrvars, argument_name = u_argument_name, ignore_arg_idxs = p_start:p_end)
+        append!(assignments, other_assigns)
+    end
+    return assignments
+end
+
+function search_rule_array_variables!(buffer, expr)
+    SU.search_variables!(buffer, unwrap(expr); is_atomic = find_arrvars_is_atomic, recurse = find_arrvars_recurse)
+    return nothing
+end
+
+search_rule_array_variables!(buffer, expr::MakeTuple) = search_rule_array_variables!(buffer, expr.elems)
+search_rule_array_variables!(buffer, expr::Symbolics.Arr) = search_rule_array_variables!(buffer, unwrap(expr))
+search_rule_array_variables!(buffer, expr::AbstractSparseArray) = search_rule_array_variables!(buffer, nonzeros(expr))
+function search_rule_array_variables!(buffer, expr::Union{AbstractArray, Tuple, NamedTuple})
+    for element in expr
+        search_rule_array_variables!(buffer, element)
+    end
+    return nothing
+end
+
 """
     BuildFunctionWrapperOptions(; kwargs...)
 
@@ -1050,48 +1112,32 @@ Base.@nospecializeinfer function build_function_wrapper(
     SU.search_variables!(search_buffer, expr; is_atomic = find_arrvars_is_atomic, recurse = find_arrvars_recurse)
 
     optimize = resolve_optimize_option(opts.codegen.optimize)
-    bound_arrvars = optimize === nothing || isempty(optimize) ? required_arrvars : nothing
-
-    # assignments for reconstructing scalarized array symbolics
-    if non_standard_param_layout
-        append!(assignments, array_variable_assignments(args...; filter_vars = bound_arrvars, argument_name = u_argument_name))
-    else
-        # `n_param_buffers` marks the boundary between the `reorder_parameters` buffers and
-        # any `cachesyms` the caller appended to the parameter slice (cachesyms are always a
-        # suffix). When it is `-1` (unspecified) the whole slice is parameters (no cachesym
-        # tail). The cache always stores the PARAM-ONLY decomposition (shared, propagated to
-        # SCC subsystems); the per-call cachesym tail is decomposed fresh and merged below.
-        pbuf_end = n_param_buffers == -1 ? p_end : (p_start + n_param_buffers - 1)
-        cached = check_mutable_cache(sys, ParameterArrayAssignments, ParameterArrayAssignments, nothing)
-        if cached isa ParameterArrayAssignments
-            param_var_to_arridxs = cached.var_to_arridxs
-        else
-            param_var_to_arridxs = compute_array_variable_buffer_idxs(args[p_start:pbuf_end])
-            store_to_mutable_cache!(sys, ParameterArrayAssignments, ParameterArrayAssignments(param_var_to_arridxs))
-        end
-        # Merge the cachesym tail, shifting its slice-relative buffer indices past the
-        # parameter buffers. cachesyms are prior-SCC unknowns / CSE temporaries -- never array
-        # parameters -- so their array-variable keyset is disjoint from the params'. The
-        # merged dict is identical to decomposing the whole `args[p_start:p_end]` slice.
-        if pbuf_end < p_end
-            merged = copy(param_var_to_arridxs)
-            tail = compute_array_variable_buffer_idxs(
-                args[(pbuf_end + 1):p_end]; ignore_vars = keys(merged)
-            )
-            shift = pbuf_end - p_start + 1
-            for (arrvar, idxs) in tail
-                merged[arrvar] = [iszero(i) ? (i, j) : (i + shift, j) for (i, j) in idxs]
-            end
-            param_var_to_arridxs = merged
-        end
-        append!(
-            assignments, array_variable_buffer_idxs_to_assignments(
-                param_var_to_arridxs; buffer_offset = p_start - 1, filter_vars = bound_arrvars
-            )
+    if optimize === nothing || isempty(optimize)
+        append_array_reconstruction!(
+            assignments, sys, args, required_arrvars, u_argument_name, p_start, p_end,
+            n_param_buffers, non_standard_param_layout
         )
-        other_assigns = array_variable_assignments(args...; ignore_vars = keys(param_var_to_arridxs), filter_vars = bound_arrvars, argument_name = u_argument_name, ignore_arg_idxs = p_start:p_end)
-        append!(assignments, other_assigns)
+    else
+        # Run the user's rules as a group inside Symbolics' optimization step so they see
+        # the normalized output exactly once. Insert the reconstructions ahead of the
+        # extra assignments and preface, which may overwrite the reconstructed bindings.
+        optimize = let rules = optimize, raw_args = copy(args), p_start = p_start,
+                p_end = p_end, insert_at = length(assignments) + 1
+            function optimize_and_reconstruct(ir, expr, _)
+                out_ir, out_expr = Code.apply_optimization_rules(ir, expr, rules)
+                search_buffer = SU.IRStructureSearchBuffer(out_ir, required_arrvars)
+                search_rule_array_variables!(search_buffer, out_expr)
+                reconstruction = append_array_reconstruction!(
+                    Assignment[], sys, raw_args, required_arrvars, u_argument_name, p_start, p_end,
+                    n_param_buffers, non_standard_param_layout
+                )
+                splice!(assignments, insert_at:(insert_at - 1), reconstruction)
+                return out_ir, out_expr
+            end
+            [Code.OptimizationRule("reconstruct arrays after optimization", Returns(true), optimize_and_reconstruct, 0)]
+        end
     end
+
     append!(assignments, extra_assignments)
 
     for (i, arg) in enumerate(args)

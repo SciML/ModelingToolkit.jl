@@ -3,7 +3,7 @@ using SciMLBase
 using SciMLStructures
 using SparseArrays
 using SymbolicUtils: unwrap, iscall, operation, populate_ir!, IRStructure
-using SymbolicUtils.Code: OptimizationRule
+using SymbolicUtils.Code: Assignment, MakeTuple, OptimizationRule
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 using Test
 import Symbolics
@@ -486,4 +486,56 @@ end
     noop = OptimizationRule("noop", (ir, expr) -> nothing, Returns(nothing), 1)
     g = generate_custom_function(csys, a + 1; cachesyms = ([unwrap(c[1])], [unwrap(c[2])]), optimize = [noop], checkbounds = true, expression = Val(false))
     @test g([2.0], Float64[], [10.0], [20.0], 0.0) == 3.0
+end
+
+@testset "Only read cache entries used by the optimized output" begin
+    @variables a(t) c[1:3]
+    sys = complete(System(Equation[], t, [a], []; name = :caches); split = false)
+    caches = ([unwrap(c[1])], unwrap.([c[2], c[3]]))
+    noop = OptimizationRule("noop", (ir, expr) -> nothing, Returns(nothing), 1)
+    f = generate_custom_function(
+        sys, a + 1; cachesyms = caches, optimize = [noop],
+        checkbounds = true, expression = Val(false)
+    )
+    @test f([2.0], Float64[], Vector{BigFloat}(undef, 1), Vector{BigFloat}(undef, 2), 0.0) == 3.0
+
+    scalar = unwrap(a + c[1])
+    scalar_rule = OptimizationRule("scalar cache read", Returns(true), (ir, expr, _) -> (ir, scalar), 1)
+    g = generate_custom_function(
+        sys, a + 1; cachesyms = caches, optimize = [scalar_rule],
+        checkbounds = true, expression = Val(false)
+    )
+    @test g([2.0], Float64[], [10.0], Vector{BigFloat}(undef, 2), 0.0) == 12.0
+
+    @variables x(t)[1:4] y(t)
+    x_scalarized = unwrap.(collect(x))
+    observed_sys = complete(
+        System(Equation[], t, x_scalarized, []; name = :observed_sys, observed = [y ~ sin(x[1])]);
+        split = false
+    )
+    state = [2.0, 4.0, 6.0, 8.0]
+    whole = unwrap(sum(x))
+    tuple_rule = OptimizationRule(
+        "tuple array read", (ir, expr) -> expr isa MakeTuple ? true : nothing,
+        (ir, expr, _) -> (IRStructure{SymReal}(), MakeTuple((whole, x_scalarized[2]))), 1
+    )
+    observed_f = ModelingToolkitBase.build_explicit_observed_function(
+        observed_sys, (y, x[2]); ps = [], optimize = [tuple_rule]
+    )
+    @test observed_f(state, Float64[], 0.0) == (20.0, 4.0)
+
+    preface_sys = complete(
+        System(
+            Equation[], t, x_scalarized, []; name = :preface_sys,
+            preface = [Assignment(unwrap(x), [10.0, 20.0, 30.0, 40.0])]
+        ); split = false
+    )
+    sum_rule = OptimizationRule(
+        "preface array read", Returns(true), (ir, expr, _) -> (ir, whole + 1), 1
+    )
+    preface_f = generate_custom_function(
+        preface_sys, sin(x[1]) + 1, x_scalarized, [];
+        optimize = [sum_rule], expression = Val(false)
+    )
+    @test preface_f(state, Float64[], 0.0) == 101.0
 end
