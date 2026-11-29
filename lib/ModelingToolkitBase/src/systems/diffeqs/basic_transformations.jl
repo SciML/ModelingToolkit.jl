@@ -1335,11 +1335,19 @@ function discover_maybe_zeros(sys::System)
         AADSubWrapper(defs); maxiters = clamp(length(defs), 10, 1000), warn_maxiters = false
     )
     mbzs = copy(maybe_zeros(sys))
+    used_initials = if is_initializesystem(sys)
+        vars = Set{SymbolicT}()
+        for expr in Iterators.flatten((equations(sys), observed(sys), values(defs)))
+            SU.search_variables!(vars, expr; is_atomic = OnlyOperatorIsAtomic{Initial}())
+        end
+        as_atomic_array_set(Dict{SymbolicT, Nothing}, vars)
+    end
     for k in [parameters(sys); unknowns(sys)]
         is_variable_numeric(k) || continue
-        # Unassigned Initial parameters are independent of the guesses for their arguments.
-        # Substituting into those arguments can evaluate an unrelated observation.
-        if is_initializesystem(sys) && isinitial(k) && !has_possibly_indexed_key(defs, k)
+        # An unused Initial placeholder can resolve to an unrelated observation's guess.
+        # Actual initial assignments can be represented by equations that reference Initial.
+        if used_initials !== nothing && isinitial(k) &&
+                !contains_possibly_indexed_element(used_initials, k) && !has_possibly_indexed_key(defs, k)
             continue
         end
         sh = SU.shape(k)

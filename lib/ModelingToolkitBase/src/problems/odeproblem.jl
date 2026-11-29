@@ -183,7 +183,7 @@ function normalize_ode_observed_keys(sys, op)
         index
     end
     namespace_map = get_namespace_map(sys)
-    canonical_keys = Ref{Union{Nothing, Set{SymbolicT}}}(nothing)
+    canonical_keys = Ref{Union{Nothing, AtomicArraySet{Dict{SymbolicT, Nothing}}}}(nothing)
 
     return Iterators.map(op) do (key, value)
         k = recursive_unwrap(key)
@@ -191,17 +191,18 @@ function normalize_ode_observed_keys(sys, op)
             resolved = get(symbol_index, k, nothing)
             return (resolved in observed_keys ? resolved : key) => value
         end
-        k in observed_keys && return k => value
-        resolved = get(namespace_map, k, nothing)
-        resolved in observed_keys || return key => value
+        k isa SymbolicT || return key => value
 
-        # An observation alias can coincide with a canonical key from a subsystem.
-        exact_keys = canonical_keys[]
-        if exact_keys === nothing
-            exact_keys = Set(symbols === nothing ? all_symbols(sys) : symbols)
-            canonical_keys[] = exact_keys
+        keys = canonical_keys[]
+        if keys === nothing
+            keys = as_atomic_array_set(symbols === nothing ? all_symbols(sys) : symbols)
+            canonical_keys[] = keys
         end
-        return (k in exact_keys ? key : resolved) => value
+        if contains_possibly_indexed_element(keys, k)
+            return (k in observed_keys ? k : key) => value
+        end
+        resolved = get(namespace_map, k, nothing)
+        return (resolved in observed_keys ? resolved : key) => value
     end
 end
 
