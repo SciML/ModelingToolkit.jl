@@ -29,10 +29,10 @@ p = [9.8, 1]
 tspan = (0, 10.0)
 pendulum_prob = ODEProblem(pendulum_fun!, u0, tspan, p)
 traced_sys = modelingtoolkitize(pendulum_prob)
-pendulum_sys = structural_simplify(dae_index_lowering(traced_sys))
-prob = ODAEProblem(pendulum_sys, [], tspan)
-sol = solve(prob, Tsit5(), abstol = 1e-8, reltol = 1e-8)
-plot(sol, idxs = states(traced_sys))
+pendulum_sys = mtkcompile(dae_index_lowering(traced_sys))
+prob = ODEProblem(pendulum_sys, [], tspan)
+sol = solve(prob, Rodas5P(), abstol = 1.0e-8, reltol = 1.0e-8)
+plot(sol, idxs = unknowns(traced_sys))
 ```
 
 ## Explanation
@@ -51,6 +51,14 @@ In this tutorial, we will look at the pendulum system:
 \end{aligned}
 ```
 
+These equations can be derived using the [Lagrangian equation of the first kind.](https://en.wikipedia.org/wiki/Lagrangian_mechanics#Lagrangian)
+Specifically, for a pendulum with unit mass and length $L$, which thus has
+kinetic energy $\frac{1}{2}(v_x^2 + v_y^2)$,
+potential energy $gy$,
+and holonomic constraint $x^2 + y^2 - L^2 = 0$.
+The Lagrange multiplier related to this constraint is equal to half of $T$,
+and represents the tension in the rope of the pendulum.
+
 As a good DifferentialEquations.jl user, one would follow
 [the mass matrix DAE tutorial](https://docs.sciml.ai/DiffEqDocs/stable/tutorials/dae_example/#Mass-Matrix-Differential-Algebraic-Equations-(DAEs))
 to arrive at code for simulating the model:
@@ -65,13 +73,14 @@ function pendulum!(du, u, p, t)
     du[3] = dy
     du[4] = T * y - g
     du[5] = x^2 + y^2 - L^2
+    return
 end
 pendulum_fun! = ODEFunction(pendulum!, mass_matrix = Diagonal([1, 1, 1, 1, 0]))
 u0 = [1.0, 0, 0, 0, 0];
 p = [9.8, 1];
 tspan = (0, 10.0);
 pendulum_prob = ODEProblem(pendulum_fun!, u0, tspan, p)
-solve(pendulum_prob, Rodas4())
+solve(pendulum_prob, Rodas5P())
 ```
 
 However, one will quickly be greeted with the unfortunate message:
@@ -81,7 +90,7 @@ However, one will quickly be greeted with the unfortunate message:
 └ @ OrdinaryDiffEq C:\Users\accou\.julia\packages\OrdinaryDiffEq\yCczp\src\initdt.jl:76
 ┌ Warning: Automatic dt set the starting dt as NaN, causing instability.
 └ @ OrdinaryDiffEq C:\Users\accou\.julia\packages\OrdinaryDiffEq\yCczp\src\solve.jl:485
-┌ Warning: NaN dt detected. Likely a NaN value in the state, parameters, or derivative value caused this outcome.
+┌ Warning: NaN dt detected. Likely a NaN value in the unknowns, parameters, or derivative value caused this outcome.
 └ @ SciMLBase C:\Users\accou\.julia\packages\SciMLBase\DrPil\src\integrator_interface.jl:325
 ```
 
@@ -114,16 +123,16 @@ But that's not a satisfying answer, so what do you do about it?
 ### Transforming Higher Order DAEs to Index-1 DAEs
 
 It turns out that higher order DAEs can be transformed into lower order DAEs.
-[If you differentiate the last equation two times and perform a substitution,
-you can arrive at the following set of equations](https://people.math.wisc.edu/%7Echr/am205/g_act/DAE_slides.pdf):
+If you differentiate the last equation two times and perform a substitution,
+you can arrive at the following set of equations:
 
 ```math
 \begin{aligned}
-x^\prime =& v_x \\
-v_x^\prime =& x T \\
-y^\prime =& v_y \\
-v_y^\prime =& y T - g \\
-0 =& 2 \left(v_x^{2} + v_y^{2} + y ( y T - g ) + T x^2 \right)
+x^\prime &= v_x \\
+v_x^\prime &= x T \\
+y^\prime &= v_y \\
+v_y^\prime &= y T - g \\
+0 &= 2 \left(v_x^{2} + v_y^{2} + y ( y T - g ) + T x^2 \right)
 \end{aligned}
 ```
 
@@ -140,7 +149,7 @@ algebraic relationships.
 However, requiring the user to sit there and work through this process on
 potentially millions of equations is an unfathomable mental overhead. But,
 we can avoid this by using methods like
-[the Pantelides algorithm](https://ptolemy.berkeley.edu/projects/embedded/eecsx44/lectures/Spring2013/modelica-dae-part-2.pdf)
+[the Pantelides algorithm](https://specification.modelica.org/maint/3.6/modelica-dae-representation.html)
 for automatically performing this reduction to index 1. While this requires the
 ModelingToolkit symbolic form, we use `modelingtoolkitize` to transform
 the numerical code into symbolic code, run `dae_index_lowering` lowering,
@@ -149,33 +158,16 @@ numerical solver. Let's try that out:
 
 ```@example indexred
 traced_sys = modelingtoolkitize(pendulum_prob)
-pendulum_sys = structural_simplify(dae_index_lowering(traced_sys))
+pendulum_sys = mtkcompile(dae_index_lowering(traced_sys))
 prob = ODEProblem(pendulum_sys, Pair[], tspan)
-sol = solve(prob, Rodas4())
+sol = solve(prob, Rodas5P())
 
 using Plots
-plot(sol, idxs = states(traced_sys))
+plot(sol, idxs = unknowns(traced_sys))
 ```
 
-Note that plotting using `states(traced_sys)` is done so that any
+Note that plotting using `unknowns(traced_sys)` is done so that any
 variables which are symbolically eliminated, or any variable reordering
 done for enhanced parallelism/performance, still show up in the resulting
 plot and the plot is shown in the same order as the original numerical
 code.
-
-Note that we can even go a bit further. If we use the `ODAEProblem`
-constructor, we can remove the algebraic equations from the states of the
-system and fully transform the index-3 DAE into an index-0 ODE which can
-be solved via an explicit Runge-Kutta method:
-
-```@example indexred
-traced_sys = modelingtoolkitize(pendulum_prob)
-pendulum_sys = structural_simplify(dae_index_lowering(traced_sys))
-prob = ODAEProblem(pendulum_sys, Pair[], tspan)
-sol = solve(prob, Tsit5(), abstol = 1e-8, reltol = 1e-8)
-plot(sol, idxs = states(traced_sys))
-```
-
-And there you go: this has transformed the model from being too hard to
-solve with implicit DAE solvers, to something that is easily solved with
-explicit Runge-Kutta methods for non-stiff equations.

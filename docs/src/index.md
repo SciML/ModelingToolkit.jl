@@ -36,6 +36,12 @@ If you use ModelingToolkit in your work, please cite the following:
 
 ## Feature Summary
 
+!!! danger "ModelingToolkit version 11"
+
+    ModelingToolkit version 11 just released. Please refer to the [changelog](https://github.com/SciML/ModelingToolkit.jl/blob/master/NEWS.md)
+    for a summary of the changes. Some documentation pages may be broken while downstream
+    packages update to the new version.
+
 ModelingToolkit.jl is a symbolic-numeric modeling package. Thus it combines some
 of the features from symbolic computing packages like SymPy or Mathematica with
 the ideas of equation-based modeling systems like the causal Simulink and the
@@ -84,7 +90,7 @@ a standard library of prebuilt components for the ModelingToolkit ecosystem.
 ## Model Import Formats
 
   - [CellMLToolkit.jl](https://docs.sciml.ai/CellMLToolkit/stable/): Import [CellML](https://www.cellml.org/) models into ModelingToolkit
-    
+
       + Repository of more than a thousand pre-made models
       + Focus on biomedical models in areas such as: Calcium Dynamics,
         Cardiovascular Circulation, Cell Cycle, Cell Migration, Circadian Rhythms,
@@ -94,10 +100,10 @@ a standard library of prebuilt components for the ModelingToolkit ecosystem.
         Protein Modules, Signal Transduction, and Synthetic Biology.
 
   - [SBMLToolkit.jl](https://docs.sciml.ai/SBMLToolkit/stable/): Import [SBML](http://sbml.org/) models into ModelingToolkit
-    
+
       + Uses the robust libsbml library for parsing and transforming the SBML
   - [ReactionNetworkImporters.jl](https://docs.sciml.ai/ReactionNetworkImporters/stable/): Import various models into ModelingToolkit
-    
+
       + Supports the BioNetGen `.net` file
       + Supports importing networks specified by stoichiometric matrices
 
@@ -109,77 +115,80 @@ Below is an incomplete list of extension libraries one may want to be aware of:
 
   - [Catalyst.jl](https://docs.sciml.ai/Catalyst/stable/): Symbolic representations
     of chemical reactions
-    
+
       + Symbolically build and represent large systems of chemical reactions
       + Generate code for ODEs, SDEs, continuous-time Markov Chains, and more
       + Simulate the models using the SciML ecosystem with O(1) Gillespie methods
 
   - [DataDrivenDiffEq.jl](https://docs.sciml.ai/DataDrivenDiffEq/stable/): Automatic
     identification of equations from data
-    
+
       + Automated construction of ODEs and DAEs from data
       + Representations of Koopman operators and Dynamic Mode Decomposition (DMD)
-  - [MomentClosure.jl](https://docs.sciml.ai/MomentClosure/dev/): Automatic
+  - [MomentClosure.jl](https://sciml.github.io/MomentClosure.jl/dev/): Automatic
     transformation of ReactionSystems into deterministic systems
-    
-      + Generates ODESystems for the moment closures
+
+      + Generates Systems for the moment closures
       + Allows for geometrically-distributed random reaction rates
-  - [ReactionMechanismSimulator.jl](https://docs.sciml.ai/ReactionMechanismSimulator/stable):
+  - [ReactionMechanismSimulator.jl](https://github.com/ReactionMechanismGenerator/ReactionMechanismSimulator.jl):
     Simulating and analyzing large chemical reaction mechanisms
-    
+
       + Ideal gas and dilute liquid phases.
       + Constant T and P and constant V adiabatic ideal gas reactors.
       + Constant T and V dilute liquid reactors.
       + Diffusion limited rates. Sensitivity analysis for all reactors.
       + Flux diagrams with molecular images (if molecular information is provided).
   - [NumCME.jl](https://github.com/voduchuy/NumCME.jl): High-performance simulation of chemical master equations (CME)
-    
+
       + Transient solution of the CME
       + Dynamic state spaces
       + Accepts reaction systems defined using Catalyst.jl DSL.
-  - [FiniteStateProjection.jl](https://github.com/kaandocal/FiniteStateProjection.jl): High-performance simulation of
+  - [FiniteStateProjection.jl](https://github.com/SciML/FiniteStateProjection.jl): High-performance simulation of
     chemical master equations (CME) via finite state projections
-    
+
       + Accepts reaction systems defined using Catalyst.jl DSL.
 
 ## Compatible Numerical Solvers
 
 All of the symbolic systems have a direct conversion to a numerical system, which
 can then be handled through the SciML interfaces. For example, after building a
-model and performing symbolic manipulations, an `ODESystem` can be converted into
+model and performing symbolic manipulations, a `System` can be converted into
 an `ODEProblem` to then be solved by a numerical ODE solver. Below is a list of
 the solver libraries which are the numerical targets of the ModelingToolkit
 system:
 
   - [DifferentialEquations.jl](https://docs.sciml.ai/DiffEqDocs/stable/)
-    
-      + Multi-package interface of high performance numerical solvers for `ODESystem`,
+
+      + Multi-package interface of high performance numerical solvers for `System`,
         `SDESystem`, and `JumpSystem`
 
   - [NonlinearSolve.jl](https://docs.sciml.ai/NonlinearSolve/stable/)
-    
+
       + High performance numerical solving of `NonlinearSystem`
   - [Optimization.jl](https://docs.sciml.ai/Optimization/stable/)
-    
+
       + Multi-package interface for numerical solving `OptimizationSystem`
   - [NeuralPDE.jl](https://docs.sciml.ai/NeuralPDE/stable/)
-    
+
       + Physics-Informed Neural Network (PINN) training on `PDESystem`
   - [MethodOfLines.jl](https://docs.sciml.ai/MethodOfLines/stable/)
-    
+
       + Automated finite difference method (FDM) discretization of `PDESystem`
 
 ## Contributing
 
   - Please refer to the
     [SciML ColPrac: Contributor's Guide on Collaborative Practices for Community Packages](https://github.com/SciML/ColPrac/blob/master/README.md)
-    for guidance on PRs, issues, and other matters relating to contributing to ModelingToolkit.
+    for guidance on PRs, issues, and other matters relating to contributing to SciML.
 
+  - See the [SciML Style Guide](https://github.com/SciML/SciMLStyle) for common coding practices and other style decisions.
   - There are a few community forums:
-    
-      + The #diffeq-bridged channel in the [Julia Slack](https://julialang.org/slack/)
-      + [JuliaDiffEq](https://gitter.im/JuliaDiffEq/Lobby) on Gitter
-      + On the Julia Discourse forums (look for the [modelingtoolkit tag](https://discourse.julialang.org/tag/modelingtoolkit))
+
+      + The #diffeq-bridged and #sciml-bridged channels in the
+        [Julia Slack](https://julialang.org/slack/)
+      + The #diffeq-bridged and #sciml-bridged channels in the
+        [Julia Zulip](https://julialang.zulipchat.com/#narrow/stream/279055-sciml-bridged)
+      + On the [Julia Discourse forums](https://discourse.julialang.org)
       + See also [SciML Community page](https://sciml.ai/community/)
 
 ## Reproducibility
@@ -223,32 +232,21 @@ Pkg.status(; mode = PKGMODE_MANIFEST) # hide
 </details>
 ```
 
-```@raw html
-You can also download the 
-<a href="
-```
-
 ```@eval
 using TOML
+using Markdown
 version = TOML.parse(read("../../Project.toml", String))["version"]
 name = TOML.parse(read("../../Project.toml", String))["name"]
-link = "https://github.com/SciML/" * name * ".jl/tree/gh-pages/v" * version *
-       "/assets/Manifest.toml"
-```
-
-```@raw html
-">manifest</a> file and the
-<a href="
-```
-
-```@eval
-using TOML
-version = TOML.parse(read("../../Project.toml", String))["version"]
-name = TOML.parse(read("../../Project.toml", String))["name"]
-link = "https://github.com/SciML/" * name * ".jl/tree/gh-pages/v" * version *
-       "/assets/Project.toml"
-```
-
-```@raw html
-">project</a> file.
+link_manifest = "https://github.com/SciML/" * name * ".jl/tree/gh-pages/v" * version *
+    "/assets/Manifest.toml"
+link_project = "https://github.com/SciML/" * name * ".jl/tree/gh-pages/v" * version *
+    "/assets/Project.toml"
+Markdown.parse(
+    """You can also download the
+    [manifest]($link_manifest)
+    file and the
+    [project]($link_project)
+    file.
+    """
+)
 ```
