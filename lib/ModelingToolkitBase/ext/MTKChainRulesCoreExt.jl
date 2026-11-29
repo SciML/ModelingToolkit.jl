@@ -146,7 +146,9 @@ function ChainRulesCore.rrule(
             if buf′ isa AbstractArray
                 tunable = selected_tangents(buf′, tunable_idxs)
                 initials = discrete = constant = nonnumeric = NoTangent()
-                vals′ = map(i -> buf′[i.idx], idxs)
+                vals′ = map(idxs) do i
+                    i.portion isa SciMLStructures.Tunable ? buf′[i.idx] : ZeroTangent()
+                end
             else
                 tunable = selected_tangents(buf′.tunable, tunable_idxs)
                 initials = selected_tangents(buf′.initials, initials_idxs)
