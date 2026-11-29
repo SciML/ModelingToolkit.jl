@@ -102,13 +102,30 @@ function get_assertions_expr(sys::AbstractSystem)
     return term
 end
 
+# `u` is the flat state vector, while an array unknown occupies `length` consecutive entries of it.
+function unknowns_substitution_map(unks, u)
+    map = Dict{SymbolicT, SymbolicT}()
+    offset = 0
+    for unk in unks
+        if SymbolicUtils.symtype(unk) <: AbstractArray
+            n = length(unk)
+            map[unk] = SymbolicUtils.Const{SymReal}(reshape(u[(offset + 1):(offset + n)], size(unk)))
+            offset += n
+        else
+            offset += 1
+            map[unk] = u[offset]
+        end
+    end
+    return map
+end
+
 function SciMLBase.diagnose_symbolic_instability(sys::AbstractSystem, u, uprev)
     diagnosis = String[]
 
     #check for assertion failures
     unks = unknowns(sys)
-    curr_substitution_map = Dict{SymbolicT, SymbolicT}(zip(unks, u))
-    prev_substitution_map = Dict{SymbolicT, SymbolicT}(zip(unknowns(sys), uprev))
+    curr_substitution_map = unknowns_substitution_map(unks, u)
+    prev_substitution_map = unknowns_substitution_map(unks, uprev)
 
     for (cond, msg) in assertions(sys)
         subclauses = String[]
