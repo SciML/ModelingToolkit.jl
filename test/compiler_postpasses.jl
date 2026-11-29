@@ -167,3 +167,52 @@ end
     mtkcompile(sys; additional_passes = [compiler])
     @test calls[] == 1
 end
+
+@testset "SampleTime still supplies a continuous hold" begin
+    @variables x(t) y(t)
+    k = ShiftIndex(0.125)
+    st = SampleTime()
+    held = Hold(st)
+    @named sys = System([x(k) ~ x(k - 1) + st, D(y) ~ -y + held], t)
+    calls = Ref(0)
+    compiler = CaptureDiscreteCompiler() do partitions, inputs, ci, clocks
+        calls[] += 1
+        part = only(partitions)
+        @test clocks == [Clock(0.125), ModelingToolkit.ContinuousClock()]
+        @test any(isequal(st), inputs[1])
+        @test any(isequal(st), part.fullvars)
+        @test any(isequal(held), inputs[2])
+        @test only(part.original_eqs) == (x(k) ~ x(k - 1) + 0.125)
+        @test only(equations(part)) == (0 ~ x(k) + 0.125 - x(k + 1))
+        @test Set(part.fullvars[ModelingToolkit.𝑠neighbors(part.structure.graph, 1)]) ==
+            Set(Symbolics.unwrap.((x(k), x(k + 1))))
+    end
+    mtkcompile(sys; additional_passes = [compiler])
+    @test calls[] == 1
+end
+
+@testset "SampleTime cancellation updates incidence" begin
+    @variables x(t) y(t) z(t)
+    k = ShiftIndex(0.125)
+    st = SampleTime()
+    @named sys = System([x(k) ~ x(k - 1) + (st - 0.125) * y(k), y(k) ~ 2, D(z) ~ -z], t)
+    calls = Ref(0)
+    compiler = CaptureDiscreteCompiler() do partitions, inputs, ci, clocks
+        calls[] += 1
+        part = only(partitions)
+        i = findfirst(eq -> isequal(eq.lhs, Symbolics.unwrap(x(k))), part.original_eqs)
+        @test part.original_eqs[i] == (x(k) ~ x(k - 1))
+        @test equations(part)[i] == (0 ~ x(k) - x(k + 1))
+        @test Set(part.fullvars[ModelingToolkit.𝑠neighbors(part.structure.graph, i)]) ==
+            Set(Symbolics.unwrap.((x(k), x(k + 1))))
+        @test any(isequal(Symbolics.unwrap(y(k + 1))), part.fullvars)
+
+        j = findfirst(eq -> isequal(eq.lhs, Symbolics.unwrap(x(k))), ci.ts.original_eqs)
+        @test Set(ci.ts.fullvars[ModelingToolkit.𝑠neighbors(ci.ts.structure.graph, j)]) ==
+            Set(Symbolics.unwrap.((x(k), x(k - 1))))
+        y_idx = findfirst(isequal(Symbolics.unwrap(y(k))), ci.ts.fullvars)
+        @test !(j in ModelingToolkit.𝑑neighbors(ci.ts.structure.graph, y_idx))
+    end
+    structural_simplify(sys; additional_passes = [compiler])
+    @test calls[] == 1
+end
