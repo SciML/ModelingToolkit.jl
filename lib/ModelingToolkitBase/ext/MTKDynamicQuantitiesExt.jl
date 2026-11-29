@@ -116,113 +116,8 @@ function screen_unit(result)
     end
 end
 
-const IntegerBackedExponent = Union{Integer, DQ.FixedRational}
-
-unit_exponent_numerator(x::Integer) = x
-unit_exponent_numerator(x::DQ.FixedRational) = x.num
-unit_exponent_numerator(::Type{R}, x) where {R} = unit_exponent_numerator(convert(R, x))
-function unit_exponent_numerator(::Type{DQ.FixedRational{T, N}}, x::Integer) where {T, N}
-    return Base.Checked.checked_mul(T(x), T(N))
-end
-
-check_unit_arithmetic(op, args...) = nothing
-
-function check_unit_arithmetic(::typeof(^), dims::DQ.Dimensions{R}, power::Real) where {R <: IntegerBackedExponent}
-    if !(power isa Integer)
-        R <: Integer || return nothing
-        power = convert(R, power isa Rational || isinteger(power) ? power : rationalize(Int, power))
-    end
-    for name in fieldnames(typeof(dims))
-        numerator = unit_exponent_numerator(getfield(dims, name))
-        convert(typeof(numerator), Base.Checked.checked_mul(numerator, power))
-    end
-    return nothing
-end
-
-function check_unit_arithmetic(op::Union{typeof(*), typeof(/)}, left::DQ.Dimensions{L}, right::DQ.Dimensions{R}) where {L, R}
-    exponent_type = promote_type(L, R)
-    exponent_type <: IntegerBackedExponent || return nothing
-    checked_op = op === (*) ? Base.Checked.checked_add : Base.Checked.checked_sub
-    for name in fieldnames(typeof(left))
-        checked_op(
-            unit_exponent_numerator(exponent_type, getfield(left, name)),
-            unit_exponent_numerator(exponent_type, getfield(right, name))
-        )
-    end
-    return nothing
-end
-
-wide_unit_exponent(::Type{R}) where {R} = R
-wide_unit_exponent(::Type{<:Integer}) = BigInt
-wide_unit_exponent(::Type{<:Rational}) = Rational{BigInt}
-wide_unit_exponent(::Type{DQ.FixedRational{T, N}}) where {T, N} = DQ.FixedRational{BigInt, N}
-
-widen_unit(unit) = unit
-function widen_unit(unit::DQ.AbstractQuantity{T, DQ.Dimensions{R}}) where {T, R}
-    wide = wide_unit_exponent(R)
-    wide === R && return unit
-    return DQ.Quantity(DQ.ustrip(unit), convert(DQ.Dimensions{wide}, DQ.dimension(unit)))
-end
-
-checked_unit_arithmetic(op, units, args...) = op(units..., args...)
-function checked_unit_arithmetic(op, units::Tuple{Vararg{DQ.AbstractQuantity}}, args...)
-    try
-        check_unit_arithmetic(op, map(DQ.dimension, units)..., args...)
-        return op(units..., args...)
-    catch err
-        err isa Union{OverflowError, InexactError} || rethrow()
-        # FixedRational addition and subtraction can wrap before the units cancel.
-        wide = map(widen_unit, units)
-        wide === units && rethrow()
-        return op(wide..., args...)
-    end
-end
-
-within_unit_exponent_bound(unit, bound) = false
-@inline function within_unit_exponent_bound(
-        unit::DQ.AbstractQuantity{T, DQ.Dimensions{DQ.FixedRational{Int32, N}}}, bound
-    ) where {T, N}
-    dims = DQ.dimension(unit)
-    numerators = ntuple(i -> getfield(dims, i).num, Val(fieldcount(typeof(dims))))
-    return all(n -> -bound <= n <= bound, numerators)
-end
-
-unit_operation(op, units) = op(units...)
-function unit_operation(::typeof(/), units)
-    # The numerator bound keeps the difference in range regardless of sign.
-    bound = typemax(Int32) ÷ 2
-    if length(units) == 2 && all(unit -> within_unit_exponent_bound(unit, bound), units)
-        return /(units...)
-    end
-    return checked_unit_arithmetic(/, Tuple(units))
-end
-
-function unit_operation(::typeof(*), units)
-    isempty(units) && return *()
-    # The bound covers all intermediate sums, including before cancellation.
-    bound = typemax(Int32) ÷ length(units)
-    if all(unit -> within_unit_exponent_bound(unit, bound), units)
-        return *(units...)
-    end
-    return foldl((left, right) -> checked_unit_arithmetic(*, (left, right)), units)
-end
-
-unit_power(base, power) = checked_unit_arithmetic(^, (base,), power)
-@inline function unit_power(
-        base::DQ.AbstractQuantity{T, DQ.Dimensions{DQ.FixedRational{Int32, N}}},
-        power::Union{Int, Rational{Int}, Float64}
-    ) where {T, N}
-    power_bound = 32
-    bound = typemax(Int32) ÷ power_bound
-    # Converting a fractional power to FixedRational also scales it by N.
-    if N <= bound && -power_bound <= power <= power_bound && within_unit_exponent_bound(base, bound)
-        return base^power
-    end
-    return checked_unit_arithmetic(^, (base,), power)
-end
-
 function MTK.get_unit(op, args) # Fallback
-    result = oneunit(unit_operation(op, get_unit.(args)))
+    result = oneunit(op(get_unit.(args)...))
     return try
         get_unit(result)
     catch
@@ -297,7 +192,7 @@ function MTK.get_unit(x::SymbolicT)
         if base == unitless
             unitless
         else
-            isconst(pargs[2]) ? unit_power(base, unwrap_const(pargs[2])) : (1 * base)^pargs[2]
+            isconst(pargs[2]) ? base^unwrap_const(pargs[2]) : (1 * base)^pargs[2]
         end
     elseif iscall(x)
         op = operation(x)
