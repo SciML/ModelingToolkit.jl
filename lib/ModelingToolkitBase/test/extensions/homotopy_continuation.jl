@@ -111,7 +111,7 @@ end
     @test root[y]^2 - root[y] ≈ 0.0 atol = 1.0e-10
 end
 
-@testset "Polynomial recovery validates residuals at the equation scale" begin
+@testset "Polynomial recovery across coordinate scales" begin
     @variables x
     for (label, eq, target) in (
             ("large residual form", 0 ~ exp(x) - 1.0e12, 1.0e12),
@@ -132,6 +132,39 @@ end
             @test SciMLBase.successful_retcode(sol)
             @test sol[x] ≈ log(target)
         end
+    end
+end
+
+@testset "Polynomial recovery round-trips substituted coordinates" begin
+    @variables x y
+    @testset "Repeated root with multiplier $multiplier" for multiplier in (1.0, 1.0e20)
+        @named sys = System([0 ~ multiplier * (exp(x) - 3)^2], [x], [])
+        prob = HomotopyContinuationProblem(complete(sys), [x => 1.0])
+        roots = prob.f.unpolynomialize([3.0], prob.p)
+        @test length(roots) == 1
+        if length(roots) == 1
+            @test only(roots) ≈ [log(3.0)]
+        end
+        @test !any(iszero, prob.f.denominator([3.0], prob.p))
+    end
+
+    @parameters target
+    @testset "Tiny prescribed coordinate $rhs" for (rhs, ps, op) in (
+            (1.0e-20, [], [x => 0.0]),
+            (target, [target], [x => 0.0, target => 1.0e-20]),
+        )
+        @named sys = System([exp(x) ~ rhs], [x], ps)
+        prob = HomotopyContinuationProblem(complete(sys), op)
+        @test only(prob.f.unpolynomialize([1.0e-20], prob.p)) ≈ [log(1.0e-20)]
+        @test isempty(prob.f.unpolynomialize([2.0e-20], prob.p))
+        @test any(iszero, prob.f.denominator([2.0e-20], prob.p))
+    end
+
+    @testset "Finite inverse loses the substituted coordinate" begin
+        @named sys = System([0 ~ 1.0e-20 * (exp(x - y) - 3)^2, y ~ 1.0e20], [x, y], [])
+        prob = HomotopyContinuationProblem(complete(sys), [x => 0.0, y => 1.0e20])
+        # y + log(3) rounds to y, so exp(x - y) would be 1 at this candidate.
+        @test isempty(prob.f.unpolynomialize([3.0, 1.0e20], prob.p))
     end
 end
 

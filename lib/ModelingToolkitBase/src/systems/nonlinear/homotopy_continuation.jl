@@ -402,34 +402,45 @@ function PolynomialTransformation(sys::System)
     return PolynomialTransformation(subrules, stages, dependencies, new_dvs, polydata)
 end
 
-function homotopy_residual_scale(expr)
-    iscall(expr) || return abs(expr)
-    op = operation(expr)
-    if op === (+) || op === (-)
-        # Use the largest additive term to retain the scale before cancellation.
-        return mapreduce(homotopy_residual_scale, max, arguments(expr))
-    elseif op === (*)
-        return prod(homotopy_residual_scale, arguments(expr))
-    elseif op === (/)
-        numerator, denominator = arguments(expr)
-        return homotopy_residual_scale(numerator) / abs(denominator)
-    end
-    return abs(expr)
+function matches_homotopy_coordinate(value, target)
+    T = typeof(float(real(target)))
+    return isfinite(value) && isfinite(target) &&
+        abs(value - target) <= sqrt(eps(T)) * max(abs(target), floatmin(T))
 end
 
-function build_validated_homotopy_recovery(sys, sys2, all_solutions, denominator)
+# Some transformed equations directly prescribe a coordinate a*u + b = 0.
+# An arbitrary input can round-trip through an inverse even if it violates this target.
+function prescribed_homotopy_coordinates(sys, substitution_rules)
+    dvs = unknowns(sys)
+    coordinates = Dict(var => i for (i, var) in enumerate(dvs))
+    substituted = Set(values(substitution_rules))
+    indices = Int[]
+    targets = BasicSymbolic[]
+    vars = Set{BasicSymbolic}()
+    for eq in equations(sys)
+        empty!(vars)
+        SU.search_variables!(vars, eq.rhs)
+        intersect!(vars, keys(coordinates))
+        length(vars) == 1 || continue
+        var = only(vars)
+        var in substituted || continue
+        a, b, linear = linear_expansion(eq.rhs, var)
+        linear && SU.isconst(a) && !_iszero(a) || continue
+        push!(indices, coordinates[var])
+        push!(targets, -b / a)
+    end
+    return indices, targets
+end
+
+function build_validated_homotopy_recovery(
+        sys2, all_solutions, polynomialize, substitution_rules, denominator
+    )
     opts = GeneratedFunctionOptions(; expression = Val{false})
     branches = map(all_solutions) do inverse
         return build_explicit_observed_function(sys2, inverse, opts)
     end
-    eqs = full_equations(sys)
-    n = length(eqs)
-    lhs = getproperty.(eqs, :lhs)
-    rhs = getproperty.(eqs, :rhs)
-    scales = max.(homotopy_residual_scale.(lhs), homotopy_residual_scale.(rhs))
-    original_equations = build_explicit_observed_function(
-        sys, vcat(lhs, rhs, scales), opts
-    )
+    indices, targets = prescribed_homotopy_coordinates(sys2, substitution_rules)
+    prescribed = build_explicit_observed_function(sys2, targets, opts)
 
     function recover(branch, u, p)
         try
@@ -439,14 +450,14 @@ function build_validated_homotopy_recovery(sys, sys2, all_solutions, denominator
                 all(isreal, candidate) || return nothing
                 candidate = real.(candidate)
             end
-            values = original_equations(candidate, p)
-            all(isfinite, values) || return nothing
-            for i in 1:n
-                left, right = values[i], values[n + i]
-                scale = max(abs(left), abs(right), real(values[2n + i]))
-                # Keep the absolute allowance at roundoff scale so small
-                # equations still reject candidates with large relative error.
-                abs(left - right) <= 1.0e-7 * scale + eps(Float64) || return nothing
+            # Reapply the forward substitutions in solver coordinate order.
+            forward = polynomialize(candidate, p)
+            all(i -> matches_homotopy_coordinate(forward[i], u[i]), eachindex(u)) || return nothing
+            if !isempty(indices)
+                fixed = prescribed(u, p)
+                for (i, target) in zip(indices, fixed)
+                    matches_homotopy_coordinate(target, u[i]) || return nothing
+                end
             end
             return candidate
         catch err
@@ -658,20 +669,21 @@ end
     denominator = build_explicit_observed_function(
         sys2, denoms, GeneratedFunctionOptions(; expression = Val{false})
     )
-    if isempty(transformation.substitution_rules)
-        unpolynomialize = build_explicit_observed_function(
-            sys2, all_solutions, GeneratedFunctionOptions(; expression = Val{false})
-        )
-    else
-        unpolynomialize, denominator =
-            build_validated_homotopy_recovery(sys, sys2, all_solutions, denominator)
-    end
-
     inv_mapping = Dict(v => k for (k, v) in transformation.substitution_rules)
     polynomialize_terms = [get(inv_mapping, var, var) for var in unknowns(sys2)]
     polynomialize = build_explicit_observed_function(
         sys, polynomialize_terms, GeneratedFunctionOptions(; expression = Val{false})
     )
+
+    if isempty(transformation.substitution_rules)
+        unpolynomialize = build_explicit_observed_function(
+            sys2, all_solutions, GeneratedFunctionOptions(; expression = Val{false})
+        )
+    else
+        unpolynomialize, denominator = build_validated_homotopy_recovery(
+            sys2, all_solutions, polynomialize, transformation.substitution_rules, denominator
+        )
+    end
 
     return HomotopyNonlinearFunction{iip, specialize}(
         fn; polynomialize, unpolynomialize, denominator
