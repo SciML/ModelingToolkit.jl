@@ -597,8 +597,7 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
         if calculate_A_b(sys; throw = false) !== nothing
             linprob = LinearProblem{iip}(
                 sys, op; eval_expression, eval_module,
-            u0_constructor, check_compatibility, is_initializeprob = true, kwargs...
-
+                u0_constructor, check_compatibility, kwargs...
             )
             # Required for filling missing parameter values when this is an initialization
             # problem
@@ -939,6 +938,6 @@ function MTKBase.steady_state_sccprob(sys::System, op; kwargs...)
         # only the `Initial` values it has; its initialization system would treat the others
         # as solvable and add identities `Initial(x) ~ Initial(x)`.
         filter!(kv -> !MTKBase.isinitial(first(kv)) || is_parameter(ref[], first(kv)), op)
-        return SCCNonlinearProblem(ref[], op)
+        return SCCNonlinearProblem(ref[], op; _generated_operating_point = true)
     end
 end

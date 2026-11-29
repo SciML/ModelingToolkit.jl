@@ -2731,7 +2731,7 @@ Base.@nospecializeinfer function process_SciMLProblem(
         substitution_limit = 100, use_scc = true, time_dependent_init = is_time_dependent(sys),
         algebraic_only = false, missing_guess_value = default_missing_guess_value(),
         allow_incomplete = false, is_initializeprob = false, is_steadystateprob = false,
-        return_operating_point = false,
+        return_operating_point = false, _generated_operating_point = false,
         compiler_options::CompilerOptions = CompilerOptions(),
         init_compiler_options::CompilerOptions = CompilerOptions(),
         kwargs...
@@ -2748,7 +2748,7 @@ Base.@nospecializeinfer function process_SciMLProblem(
         is_initializeprob, is_steadystateprob, return_operating_point, init_compiler_options,
     )
 
-    process_SciMLProblem(constructor, sys, op, opts; kwargs...)
+    process_SciMLProblem(constructor, sys, op, opts; _generated_operating_point, kwargs...)
 end
 
 """
@@ -2768,11 +2768,13 @@ are in the keyword-based method.
 """
 Base.@nospecializeinfer function process_SciMLProblem(
         @nospecialize(constructor), sys::AbstractSystem, @nospecialize(op),
-        opts::SciMLProblemOptions; kwargs...
+        opts::SciMLProblemOptions; _generated_operating_point = false, kwargs...
     )
     u0Type = pType = typeof(op)
     op = operating_point_preprocess(sys, op)
-    check_no_user_initials(op, opts.is_initializeprob)
+    if !opts.is_initializeprob && !_generated_operating_point
+        check_user_initial_overrides(sys, op; implicit_dae = opts.implicit_dae)
+    end
     floatT = calculate_float_type(op, u0Type)
     u0_eltype = something(opts.u0_eltype, floatT)
     u0_constructor = get_u0_constructor(opts.u0_constructor, u0Type, floatT, opts.symbolic_u0)
@@ -3415,24 +3417,44 @@ function get_p(sys::AbstractSystem, varmap; split = is_split(sys), kwargs...)
 end
 
 """
-    check_no_user_initials(op, is_initializeprob)
+    check_user_initial_overrides(sys, op; implicit_dae)
 
-`Initial` values are for MTK's internal use. Throw if a user passes one in `op`.
-Internal initialization problems set `is_initializeprob = true` and are exempt.
+Validate the supplied map before defaults and generated values enter it. Split
+parameter storage requires a complete value for an array-valued `Initial`.
+DAE construction also supports whole-value scalar `Initial` overrides.
 """
-function check_no_user_initials(op, is_initializeprob::Bool)
-    (is_initializeprob || op === nothing) && return
+function check_user_initial_overrides(sys::AbstractSystem, op; implicit_dae)
+    split = is_split(sys)
+    checked_arrays = nothing
     for k in keys(op)
-        Moshi.Match.@match k begin
-            BSImpl.Term(; f, args) && if f isa Initial end => throw(
+        k isa SymbolicT || continue
+        arr, indexed = split_indexed_var(k)
+        isinitial(arr) || continue
+        if indexed
+            split || continue
+            get(op, arr, nothing) === nothing || continue
+            checked_arrays = @something checked_arrays Set{SymbolicT}()
+            arr in checked_arrays && continue
+            if symbolic_has_known_size(arr) &&
+                    all(i -> get(op, arr[i], nothing) !== nothing, SU.stable_eachindex(arr))
+                push!(checked_arrays, arr)
+                continue
+            end
+            throw(
                 ArgumentError(
-                    "`$(k)` cannot be passed to a problem constructor. `Initial` values " *
-                        "are for internal use by ModelingToolkit. Set initial conditions " *
-                        "with `u0`, `guesses`, or `initialization_eqs` instead."
+                    "Partial `Initial` array override for `$arr` is unsupported with split " *
+                        "parameter storage. Supply the entire array or set initial conditions " *
+                        "with `u0`, `guesses`, or `initialization_eqs`."
                 )
             )
-            _ => nothing
         end
+        (implicit_dae || Symbolics.isarraysymbolic(arr)) && continue
+        throw(
+            ArgumentError(
+                "`$k` cannot be passed to a problem constructor. Set initial conditions " *
+                    "with `u0`, `guesses`, or `initialization_eqs` instead."
+            )
+        )
     end
     return
 end

@@ -455,6 +455,18 @@ end
     end
 end
 
+@testset "A single linear SCC validates user Initial values" begin
+    @variables x [irreducible = true]
+    @mtkcompile sys = System([0 ~ x - 2])
+    op = [x => 0.0, Initial(x) => 7.0]
+    @test_throws ArgumentError LinearProblem(sys, op)
+    @test_throws ArgumentError SCCNonlinearProblem(sys, op)
+
+    prob = SCCNonlinearProblem(sys, op; is_initializeprob = true)
+    @test only(prob.probs) isa LinearProblem
+    @test getp(sys, Initial(x))(prob) == 7.0
+end
+
 @testset "Initialization `SCCNonlinearProblem` blocks are despecialized and wrapped once" begin
     @variables a(t) b(t) c(t) d(t)
     @mtkcompile sys1 = System(
