@@ -416,6 +416,99 @@ end
     @test getdefault(a.b.k) == 40
 end
 
+@testset "Positional and keyword subcomponent arguments" begin
+    function Collision(positional; name, x)
+        @parameters positional_value = positional keyword_value = x
+        return System(Equation[], t, [], [positional_value, keyword_value]; name)
+    end
+
+    @testset "Independent overrides for arguments with the same name" begin
+        @mtkmodel CollisionParent begin
+            @structural_parameters begin
+                x = 2
+            end
+            @components begin
+                child = Collision(x; x = 3)
+                comma = Collision(x, x = 3)
+            end
+        end
+
+        constructor_values(sys) = (getdefault(sys.positional_value), getdefault(sys.keyword_value))
+        direct = Collision(2; name = :child, x = 3)
+        @named parent = CollisionParent()
+        @test constructor_values(direct) == (2, 3)
+        @test constructor_values.(get_systems(parent)) == [(2, 3), (2, 3)]
+
+        @named parent = CollisionParent(child.x__positional = 11, comma.x__positional = 11)
+        @test constructor_values.(get_systems(parent)) == [(11, 3), (11, 3)]
+
+        @named parent = CollisionParent(child.x = 17, comma.x = 17)
+        @test constructor_values.(get_systems(parent)) == [(2, 17), (2, 17)]
+    end
+
+    @testset "Comma and semicolon keyword scope" begin
+        Child(positional; name, gain) = Collision(positional; name, x = gain)
+
+        @mtkmodel ScopeParent begin
+            @structural_parameters begin
+                x = 2
+            end
+            @parameters begin
+                g
+            end
+            @components begin
+                comma = Child(x, gain = g)
+                semicolon = Child(x; gain = g)
+            end
+        end
+
+        @named parent = ScopeParent()
+        for child in get_systems(parent)
+            @test getdefault(child.positional_value) == 2
+            gain = getdefault(child.keyword_value)
+            @test isequal(gain, only(get_ps(parent)))
+            @test getmetadata(gain, SymScope) == ParentScope(LocalScope())
+        end
+
+        @named parent = ScopeParent(comma.x = 11, semicolon.x = 11, comma.gain = 17, semicolon.gain = 17)
+        for child in get_systems(parent)
+            @test getdefault(child.positional_value) == 11
+            @test getdefault(child.keyword_value) == 17
+        end
+    end
+
+    @testset "Legacy keyword shorthand" begin
+        function Shorthand(; name, x)
+            @parameters forwarded = x
+            return System(Equation[], t, [], [forwarded]; name)
+        end
+
+        @mtkmodel ShorthandModel begin
+            @parameters begin
+                x
+            end
+        end
+
+        @mtkmodel ShorthandParent begin
+            @structural_parameters begin
+                x = 2
+            end
+            @components begin
+                child = Shorthand(x)
+                model = ShorthandModel(x)
+            end
+        end
+
+        @named parent = ShorthandParent()
+        @test getdefault(parent.child.forwarded) == 2
+        @test getdefault(parent.model.x) == 2
+
+        @named parent = ShorthandParent(child.x = 11, model.x = 11)
+        @test getdefault(parent.child.forwarded) == 11
+        @test getdefault(parent.model.x) == 11
+    end
+end
+
 @testset "Metadata in variables" begin
     metadata = Dict(
         :description => "Variable to test metadata in the Model.structure",
