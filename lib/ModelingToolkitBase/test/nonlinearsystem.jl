@@ -959,17 +959,6 @@ if @isdefined(ModelingToolkit)
                 @test [sol.ps[p], sol.ps[q]] ≈ [0.0, 3.0]
             end
 
-            @testset "Observation also mentions a non-free parameter" begin
-                @parameters p = missing [guess = 0.0] q = missing [guess = 0.0]
-                @mtkcompile sys = System(
-                    [x^3 ~ x], [x], [p, q];
-                    observed = [y ~ p + q + x], initialization_eqs = [p ~ 2]
-                )
-                sol = solve(Problem(sys, [x => 1.0, y => 6.0]))
-                @test SciMLBase.successful_retcode(sol)
-                @test [sol.ps[p], sol.ps[q]] ≈ [2.0, 0.0]
-            end
-
             @testset "Competing observations on a free parameter" begin
                 @parameters p = missing [guess = 0.0]
                 @mtkcompile sys = System(
@@ -979,6 +968,17 @@ if @isdefined(ModelingToolkit)
                 @test SciMLBase.successful_retcode(sol)
                 @test sol.ps[p] ≈ 0.0
             end
+        end
+
+        @testset "Observation also mentions a non-free parameter" begin
+            @variables x y
+            @parameters p = missing [guess = 0.0] q = missing [guess = 0.0]
+            @mtkcompile sys = System(
+                [x^3 ~ x], [x], [p, q];
+                observed = [y ~ p + q + x], initialization_eqs = [p ~ 2]
+            )
+            isys = ModelingToolkitBase.generate_initializesystem(sys; op = [x => 1.0, y => 6.0])
+            @test isequal(equations(isys), [p ~ 2])
         end
     end
 end

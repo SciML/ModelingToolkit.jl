@@ -343,7 +343,8 @@ function generate_initializesystem_timeindependent(
     binds = bindings(sys)
     newbinds = SymmapT()
     # All bound parameters are solvable. The corresponding equation comes from the binding
-    for v in bound_parameters(sys)
+    bound_ps = bound_parameters(sys)
+    for v in bound_ps
         # Edge case for `NonlinearSystem(::ODE)` where `t` is bound to `Inf`
         binds[v] === COMMON_INF && continue
         push!(is_variable_floatingpoint(v) ? init_vars_set : init_ps, v)
@@ -428,12 +429,15 @@ function generate_initializesystem_timeindependent(
     # parameters are valid.
     vs = Set{SymbolicT}()
     allpars = as_atomic_array_set(parameters(sys; initial_parameters = true))
-    union!(allpars, bound_parameters(sys))
+    union!(allpars, bound_ps)
     missing_ps = AtomicArraySet{OrderedDict{SymbolicT, Nothing}}()
     for p in init_vars_set
         get(op, p, get(binds, p, COMMON_NOTHING)) === COMMON_MISSING || continue
         push!(missing_ps, p)
     end
+    infer_from_observed = !isempty(missing_ps) && !isempty(trueobs)
+    nonfree_ps = Set{SymbolicT}()
+    explicit_bindings = OrderedSet{SymbolicT}()
     initialization_eqs = filter(initialization_eqs) do eq
         empty!(vs)
         SU.search_variables!(vs, eq; is_atomic = OperatorIsAtomic{Initial}())
@@ -443,27 +447,52 @@ function generate_initializesystem_timeindependent(
             throw(UnknownsInTimeIndependentInitializationError(eq, non_params))
         end
         all(v -> !isinitial(v) || v in valid_initial_parameters, vs) || return false
-        for v in vs
-            delete!(missing_ps, first(split_indexed_var(v)))
+        if infer_from_observed
+            for v in vs
+                p = first(split_indexed_var(v))
+                push!(nonfree_ps, p)
+                p in bound_ps && bound_parameters_used_by!(explicit_bindings, sys, p)
+            end
         end
         return true
     end
 
     append!(eqs_ics, initialization_eqs)
 
-    # Use observed initial values to infer missing parameters left to solve
-    # after choosing the active explicit initialization equations.
-    if !isempty(missing_ps)
+    if infer_from_observed
+        # Give active explicit equations precedence over all parameters reached by their bindings.
+        for p in explicit_bindings
+            empty!(vs)
+            SU.search_variables!(vs, binds[p]; is_atomic = OperatorIsAtomic{Initial}())
+            for v in vs
+                push!(nonfree_ps, first(split_indexed_var(v)))
+            end
+        end
+
         subber = get_ir_info(_sys).obs_subber
+        candidates = Pair{Equation, Set{SymbolicT}}[]
+        candidate_counts = Dict{SymbolicT, Int}()
         for eq in trueobs
             lhs = Initial(eq.lhs)
             contains_possibly_indexed_element(valid_initial_parameters, lhs) || continue
             rhs = initialvars_subber(subber(eq.rhs))
             empty!(vs)
             SU.search_variables!(vs, rhs; is_atomic = OperatorIsAtomic{Initial}())
-            any(Base.Fix1(contains_possibly_indexed_element, missing_ps), vs) || continue
             all(v -> contains_possibly_indexed_element(isinitial(v) ? valid_initial_parameters : allpars, v), vs) || continue
-            push!(eqs_ics, lhs ~ rhs)
+            ps = Set{SymbolicT}()
+            for v in vs
+                contains_possibly_indexed_element(missing_ps, v) || continue
+                push!(ps, first(split_indexed_var(v)))
+            end
+            isempty(ps) && continue
+            isdisjoint(ps, nonfree_ps) || continue
+            push!(candidates, (lhs ~ rhs) => ps)
+            for p in ps
+                candidate_counts[p] = get(candidate_counts, p, 0) + 1
+            end
+        end
+        for (eq, ps) in candidates
+            all(p -> candidate_counts[p] == 1, ps) && push!(eqs_ics, eq)
         end
     end
 
