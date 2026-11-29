@@ -1633,6 +1633,41 @@ end
     @test sol[inner.p][end] ≈ 1.0
 end
 
+@testset "Symbolic constraints and assignment targets" begin
+    @parameters p = 2.0 q = 1.0
+    @variables x(t) = 0.0
+    eqs = [D(x) ~ 1.0]
+
+    for affect in (p ~ x + Pre(x), x + Pre(x) ~ p)
+        @mtkcompile sys = System(
+            eqs, t, [x], [p]; discrete_events = [[0.5] => [affect]]
+        )
+        sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+
+        @test SciMLBase.successful_retcode(sol)
+        @test sol(0.5; idxs = x, continuity = :left) ≈ 0.5
+        @test sol(0.5; idxs = x, continuity = :right) ≈ 1.5
+        @test sol[x][end] ≈ 2.0
+        @test sol.ps[p] == 2.0
+    end
+
+    for assignment in (q => t, p => 3.0)
+        target = first(assignment)
+        @test_throws "Cannot assign to non-discrete parameter $target in a callback" @mtkcompile sys = System(
+            eqs, t, [x], [p, q]; discrete_events = [[0.5] => [assignment]]
+        )
+    end
+
+    @discretes d(t) = 1.0
+    @mtkcompile sys = System(
+        [D(x) ~ d], t, [x], [d]; discrete_events = [[0.5] => [d => t]]
+    )
+    sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[x][end] ≈ 0.75
+    @test sol[d] ≈ [1.0, 0.5]
+end
+
 mutable struct ParamTest
     y::Any
 end
