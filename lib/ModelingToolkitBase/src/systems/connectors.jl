@@ -121,7 +121,7 @@ information.
 See also: [`@component`](@ref).
 """
 macro connector(expr)
-    return esc(component_post_processing(expr, true))
+    return esc(component_post_processing(__source__, expr, true))
 end
 
 function __mtkmodel_connector(_...)
@@ -146,14 +146,25 @@ Domain connectors have a single `Flow` unknown. Stream connectors have a single
 a "regular" connector.
 """
 function connector_type(sys::AbstractSystem)
-    unkvars = get_unknowns(sys)
+    n_stream, n_flow, _ = connector_variable_counts(sys)
+    (n_stream > 0 && n_flow > 1) &&
+        error("There are multiple flow variables in the stream connector $(nameof(sys))!")
+    if n_flow == 1 && length(get_unknowns(sys)) == 1
+        return DomainConnector()
+    end
+    return n_stream > 0 ? StreamConnector() : RegularConnector()
+end
+
+# The numbers of stream, flow, and regular (not input, output, stream, or flow) unknowns
+# of the connector `sys`.
+function connector_variable_counts(sys::AbstractSystem)
     n_stream = 0
     n_flow = 0
-    n_regular = 0 # unknown that is not input, output, stream, or flow.
-    for s in unkvars
+    n_regular = 0
+    for s in get_unknowns(sys)
         vtype = get_connection_type(s)
         if vtype === Stream
-            isarray(s) && error("Array stream variables are not supported. Got $s.")
+            isarray(s) && error(lazy"Array stream variables are not supported. Got $s.")
             n_stream += 1
         elseif vtype === Flow
             n_flow += 1
@@ -161,18 +172,47 @@ function connector_type(sys::AbstractSystem)
             n_regular += 1
         end
     end
-    (n_stream > 0 && n_flow > 1) &&
-        error("There are multiple flow variables in the stream connector $(nameof(sys))!")
-    if n_flow == 1 && length(unkvars) == 1
-        return DomainConnector()
+    return n_stream, n_flow, n_regular
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Emit the `unbalanced_connector` diagnostic for each connector in the hierarchy of `sys`
+that has a different number of flow and regular variables. `mtkcompile` calls this with
+its `verbose`, so the diagnostic shows once for each unbalanced connector type. A
+connector whose own stored verbosity (see `System(...; verbose)`) silences the toggle is
+skipped.
+"""
+function warn_unbalanced_connectors(sys::AbstractSystem, verbose::MTKVerbosity)
+    _toggle_enabled(verbose, :unbalanced_connector) || return nothing
+    seen = Set{Union{GlobalRef, Symbol}}()
+    stack = AbstractSystem[sys]
+    while !isempty(stack)
+        s = pop!(stack)
+        append!(stack, get_systems(s))
+        isconnector(s) || continue
+        get_connector_type(s) isa DomainConnector && continue
+        isframe(s) && continue
+        # connectors from the same `@connector` function have the same `gui_metadata`
+        gui = get_gui_metadata(s)
+        key = gui === nothing ? nameof(s) : gui.type
+        key in seen && continue
+        # the author of a connector can silence it with `System(...; verbose)`
+        _toggle_enabled(_system_verbosity(s), :unbalanced_connector) || continue
+        _, n_flow, n_regular = connector_variable_counts(s)
+        n_flow == n_regular && continue
+        # record the type only when it emits, so a balanced instance of the same
+        # connector type does not hide an unbalanced one
+        push!(seen, key)
+        @SciMLMessage(verbose, :unbalanced_connector) do
+            "Connector $key contains $n_flow flow variables, yet $n_regular regular " *
+                "(non-flow, non-stream, non-input, non-output) variables. " *
+                "This could lead to imbalanced model that are difficult to debug. " *
+                "Consider marking some of the regular variables as input/output variables."
+        end
     end
-    if n_flow != n_regular && !isframe(sys)
-        @warn "$(nameof(sys)) contains $n_flow flow variables, yet $n_regular regular " *
-            "(non-flow, non-stream, non-input, non-output) variables. " *
-            "This could lead to imbalanced model that are difficult to debug. " *
-            "Consider marking some of the regular variables as input/output variables."
-    end
-    return n_stream > 0 ? StreamConnector() : RegularConnector()
+    return nothing
 end
 
 is_domain_connector(s) = isconnector(s) && get_connector_type(s) === DomainConnector()
@@ -194,6 +234,7 @@ end
 instream(a::Num) = Num(instream(unwrap(a)))
 instream(a::Symbolics.Arr{T, N}) where {T, N} = Symbolics.Arr{T, N}(instream(unwrap(a)))
 SymbolicUtils.promote_symtype(::typeof(instream), ::Type{T}) where {T} = T
+SymbolicUtils.promote_shape(::typeof(instream), @nospecialize(sh::SU.ShapeT)) = sh
 
 isconnector(s::AbstractSystem) = has_connector_type(s) && get_connector_type(s) !== nothing
 
@@ -227,10 +268,10 @@ function validate_causal_variables_connection(allvars::Vector{SymbolicT})
     for var in allvars
         vtype = getvariabletype(var)
         vtype === VARIABLE ||
-            throw(ArgumentError("Expected $var to be of kind `$VARIABLE`. Got `$vtype`."))
+            throw(ArgumentError(lazy"Expected $var to be of kind `$VARIABLE`. Got `$vtype`."))
     end
     if !allunique(allvars)
-        throw(ArgumentError("Expected all connection variables to be unique. Got variables $allvars which contains duplicate entries."))
+        throw(ArgumentError(lazy"Expected all connection variables to be unique. Got variables $allvars which contains duplicate entries."))
     end
     sh1 = SU.shape(allvars[1])::SU.ShapeVecT
     sz1 = SU.SmallV{Int}()
@@ -245,7 +286,7 @@ function validate_causal_variables_connection(allvars::Vector{SymbolicT})
             push!(sz2, length(x))
         end
         if !isequal(sz1, sz2)
-            throw(ArgumentError("Expected all connection variables to have the same size. Got variables $(allvars[1]) and $v with sizes $sz1 and $sz2 respectively."))
+            throw(ArgumentError(lazy"Expected all connection variables to have the same size. Got variables $(allvars[1]) and $v with sizes $sz1 and $sz2 respectively."))
 
         end
     end
@@ -389,31 +430,34 @@ struct RotationMatrix
 
 end
 
+"""
+    $TYPEDSIGNATURES
+
+Compute the angular velocity `w` from the rotation matrix `R` and its derivative
+`DR = Differential(t)(R)`.
+"""
+@inline get_w(R::Arr{Num, 2}, t) = get_w(unwrap(R), t)::Vector{SymbolicT}
+@inline get_w(R::SymbolicT, t::Num) = get_w(R, unwrap(t))::Vector{SymbolicT}
+
+function get_w(R::SymbolicT, t::SymbolicT)
+    R = collect(R)::Matrix{SymbolicT}
+    DR = map(Differential(t), R)
+    return [R[3, :]'DR[2, :], -R[3, :]'DR[1, :], R[2, :]'DR[1, :]]::Vector{SymbolicT}
+end
+
 "Return orientation object of a multibody frame."
 function ori(sys)
     return getmetadata(sys, FrameOrientation, nothing)::Union{RotationMatrix, Nothing}
 end
 
 """
-Connection type used in `ConnectionVertex` for a causal input variable. `I` is an object
-that can be passed to `getindex` as an index denoting the index in the variable for
-causal array variables. For non-array variables this should be `1`.
+Connection type used in `ConnectionVertex` for a causal input variable.
 """
-abstract type InputVar{I} end
+abstract type InputVar end
 """
-Connection type used in `ConnectionVertex` for a causal output variable. `I` is an object
-that can be passed to `getindex` as an index denoting the index in the variable for
-causal array variables. For non-array variables this should be `1`.
+Connection type used in `ConnectionVertex` for a causal output variable.
 """
-abstract type OutputVar{I} end
-
-"""
-    $(METHODLIST)
-
-Get the contained index in an `InputVar` or `OutputVar` type.
-"""
-index_from_type(::Type{InputVar{I}}) where {I} = I
-index_from_type(::Type{OutputVar{I}}) where {I} = I
+abstract type OutputVar end
 
 """
     $(TYPEDSIGNATURES)
@@ -439,11 +483,7 @@ function variable_from_vertex(sys::AbstractSystem, vert::ConnectionVertex)
     value = iterative_getproperty(sys, vert.name)
     value isa System && return value
     value = value::SymbolicT
-    vert.type <: Union{InputVar, OutputVar} || return value
-    vert.type === InputVar{CartesianIndex()} && return value
-    vert.type === OutputVar{CartesianIndex()} && return value
-    # index possibly array causal variable
-    return value[index_from_type(vert.type)]::SymbolicT
+    return value[vert.idx]
 end
 
 """
@@ -493,33 +533,29 @@ end
 function _generate_connectionsets_with_idxs!(
         connection_state::AbstractConnectionState,
         namespace::Vector{Symbol}, connected_vars::Vector{SymbolicT}, isouter::IsOuter,
-        idxs::CartesianIndices{N, NTuple{N, UnitRange{Int}}}
-    ) where {N}
+        idxs::SU.StableIndices
+    )
     # all of them have the same size, but may have different axes/shape
     # so we iterate over `eachindex(eachindex(..))` since that is identical for all
     for sz_i in eachindex(idxs)
         hyperedge = ConnectionVertex[]
         for var in connected_vars
             var_ns = namespace_hierarchy(getname(var))
-            if N === 0
-                i = sz_i
-            else
-                i = (eachindex(var)::CartesianIndices{N, NTuple{N, UnitRange{Int}}})[sz_i]::CartesianIndex{N}
-            end
-            is_input = isinput(var)
-            is_output = isoutput(var)
+            i = SU.stable_eachindex(var)[sz_i]
+            var = var[i]
+            arrvar, _ = split_indexed_var(var)
+            is_input = isinput(arrvar)
+            is_output = isoutput(arrvar)
             if is_input && is_output
                 throw_both_input_output(var, connected_vars)
             elseif is_input
-                type = InputVar{i}
+                type = InputVar
             elseif is_output
-                type = OutputVar{i}
+                type = OutputVar
             else
                 throw_not_input_output(var, connected_vars)
             end
-            vert = ConnectionVertex(
-                [namespace; var_ns], length(var_ns) == 1 || isouter(var_ns[1]), type
-            )
+            vert = ConnectionVertex(namespace, var, length(var_ns) == 1 || isouter(var_ns[1]), type)
             push!(hyperedge, vert)
         end
         add_connection_edge!(connection_state, hyperedge)
@@ -529,7 +565,7 @@ function _generate_connectionsets_with_idxs!(
         # add an `Equality` variant of the edge.
         if connection_state isa NegativeConnectionState
             hyperedge = map(hyperedge) do cvert
-                ConnectionVertex(cvert.name, cvert.isouter, Equality)
+                ConnectionVertex(cvert.name, cvert.idx, cvert.isouter, Equality)
             end
             add_connection_edge!(connection_state, hyperedge)
         end
@@ -546,30 +582,11 @@ function _generate_connectionsets!(
     # NOTE: variable connections don't populate the domain network
 
     representative = first(connected_vars)
-    idxs = eachindex(representative)
-    # Manual dispatch for common cases
-    return if idxs isa CartesianIndices{0, Tuple{}}
-        _generate_connectionsets_with_idxs!(
-            connection_state, namespace, connected_vars,
-            isouter, idxs
-        )
-    elseif idxs isa CartesianIndices{1, Tuple{UnitRange{Int}}}
-        _generate_connectionsets_with_idxs!(
-            connection_state, namespace, connected_vars,
-            isouter, idxs
-        )
-    elseif idxs isa CartesianIndices{2, NTuple{2, UnitRange{Int}}}
-        _generate_connectionsets_with_idxs!(
-            connection_state, namespace, connected_vars,
-            isouter, idxs
-        )
-    else
-        # Dynamic dispatch
-        _generate_connectionsets_with_idxs!(
-            connection_state, namespace, connected_vars,
-            isouter, idxs
-        )
-    end
+    idxs = SU.stable_eachindex(representative)
+    return _generate_connectionsets_with_idxs!(
+        connection_state, namespace, connected_vars,
+        isouter, idxs
+    )
 end
 
 function _generate_connectionsets!(
@@ -876,6 +893,46 @@ function _flow_equations_from_idxs!(sys::AbstractSystem, eqs::Vector{Equation}, 
     return
 end
 
+struct CausalConnectionSetNoSourceError <: Exception
+    cset::Vector{ConnectionVertex}
+end
+
+function Base.showerror(io::IO, err::CausalConnectionSetNoSourceError)
+    println(
+        io, """
+        Found a causal connection set with no source. For a causal connection set to be valid \
+        it must have one outer input or one inner output. Typically, this happens when a \
+        component incorrectly has two input ports or two output ports instead of one input \
+        and one output port.
+
+        Problematic connection set:
+        """
+    )
+    for cvar in err.cset
+        println(io, "  ", cvar, " ", cvar.type === InputVar ? "(Input)" : "(Output)")
+    end
+    return
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Push the connection equation `lhs ~ rhs` onto `eqs`, expanding it into one equation per
+leaf if the connected variable is a symbolic struct. A record has no arithmetic, so the
+whole-record equation would fail to canonicalize into residual form downstream. This is
+the same reason the `Flow` branch below emits scalar equations rather than array ones.
+"""
+function push_connection_equation!(eqs::Vector{Equation}, lhs::SymbolicT, rhs::SymbolicT)
+    if Symbolics.issymstruct(lhs)
+        for leaf in record_leaves(lhs)
+            push!(eqs, leaf ~ record_leaf_entry(leaf, lhs, rhs))
+        end
+    else
+        push!(eqs, lhs ~ rhs)
+    end
+    return eqs
+end
+
 """
     $(TYPEDSIGNATURES)
 
@@ -919,11 +976,20 @@ function generate_connection_equations_and_stream_connections(
                     inner_output = cvert
                 end
             end
+            if inner_output !== nothing
+                root_vert = inner_output
+            elseif outer_input !== nothing
+                root_vert = outer_input
+            else
+                throw(CausalConnectionSetNoSourceError(cset))
+            end
             root_vert = something(inner_output, outer_input)
             root_var = variable_from_vertex(sys, root_vert)::SymbolicT
             for cvert in cset
                 isequal(cvert, root_vert) && continue
-                push!(eqs, variable_from_vertex(sys, cvert)::SymbolicT ~ root_var)
+                push_connection_equation!(
+                    eqs, variable_from_vertex(sys, cvert)::SymbolicT, root_var
+                )
             end
         elseif vtype === Stream
             push!(stream_connections, cset)
@@ -947,9 +1013,10 @@ function generate_connection_equations_and_stream_connections(
                 is_o = isoutput(vert)
                 all_io &= is_i || is_o
                 all_io || break
-                if cvert.isouter && is_i && outer_input === nothing
+                isouter = cset[i].isouter
+                if isouter && is_i && outer_input === 0
                     outer_input = i
-                elseif !cvert.isouter && is_o && inner_output === nothing
+                elseif !isouter && is_o && inner_output === 0
                     inner_output = i
                 end
             end
@@ -960,13 +1027,13 @@ function generate_connection_equations_and_stream_connections(
                 root_var = vars[root_vert_i]
                 for (i, var) in enumerate(vars)
                     i == root_vert_i && continue
-                    push!(eqs, var ~ root_var)
+                    push_connection_equation!(eqs, var, root_var)
                 end
             else
                 base = vars[1]
                 for i in 2:length(cset)
                     v = vars[i]
-                    push!(eqs, base ~ v)
+                    push_connection_equation!(eqs, base, v)
                 end
             end
         end
@@ -1042,7 +1109,81 @@ struct EquationSourceInformation
     A mask indicating which equations arise from `connect` statements.
     """
     is_connection_equation::BitVector
+    """
+    For each initialization equation, a `Vector{Symbol}` denoting the path from the root
+    system to the subsystem where this equation comes from, following the same convention
+    as `eqs_source`. Empty if initialization equation sources are not tracked.
+    """
+    init_eqs_source::Vector{Vector{Symbol}}
 end
+
+function EquationSourceInformation(
+        eqs_source::Vector{Vector{Symbol}}, is_connection_equation::BitVector
+    )
+    return EquationSourceInformation(
+        eqs_source, is_connection_equation, Vector{Symbol}[]
+    )
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+The record literal equivalent to `x`, built from its own fields: `s` becomes
+`St(s.p, s.h)`, recursing through nested records and array-valued fields.
+"""
+function record_as_literal(x::SymbolicT)
+    return BSImpl.Const{VartypeT}(record_node_value(x, x, record_leaves(x)))
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Replace every record equation of `sys` with one equation per leaf, each inheriting the
+provenance of the equation it was split from.
+
+This runs before structural analysis because equations are canonicalized into the residual
+`rhs - lhs`, and a record cannot be subtracted. Arrays can, so they stay whole until
+`scalarize_tearing_state_eqs!`. With `lower_arguments=true`, record arguments in the
+equations are expressed as literals over their leaves for incidence analysis.
+"""
+function expand_record_equations(
+        sys::AbstractSystem, source_info::EquationSourceInformation;
+        lower_arguments = false,
+    )
+    eqs = equations(sys)
+    if any(is_record_equation, eqs)
+        new_eqs = Equation[]
+        new_source = Vector{Symbol}[]
+        new_is_connection = BitVector()
+        for (i, eq) in enumerate(eqs)
+            expanded = flatten_equation(eq)
+            append!(new_eqs, expanded)
+            src = source_info.eqs_source[i]
+            isconn = source_info.is_connection_equation[i]
+            for _ in eachindex(expanded)
+                push!(new_source, src)
+                push!(new_is_connection, isconn)
+            end
+        end
+        source_info = EquationSourceInformation(
+            new_source, new_is_connection, source_info.init_eqs_source
+        )
+        @set! sys.eqs = new_eqs
+        eqs = new_eqs
+    end
+    if lower_arguments && any(v -> Symbolics.issymstruct(v) || is_symstruct_field(v), unknowns(sys))
+        ir = get_irstructure(sys)
+        records = Set{SymbolicT}()
+        search_record_arguments!(SU.IRStructureSearchBuffer(ir, records), eqs)
+        filter!(!isparameter, records)
+        if !isempty(records)
+            rules = Dict{SymbolicT, SymbolicT}(r => record_as_literal(r) for r in records)
+            @set! sys.eqs = substitute_record_arguments(ir, eqs, rules)
+        end
+    end
+    return sys, source_info
+end
+
 
 """
     $(TYPEDSIGNATURES)
@@ -1058,11 +1199,13 @@ function expand_connections(sys::AbstractSystem, ::Val{with_source_info} = Val(f
     sys, (csets, domain_csets) = generate_connection_set(sys)
     # generate equations, and stream equations
     ceqs, instream_csets = generate_connection_equations_and_stream_connections(sys, csets)
-    stream_eqs, instream_subs = expand_instream(instream_csets, sys; tol = tol)
+    source_visitor = SourceInformationVisitor()
+    eqs = with_source_info ? equations(sys, source_visitor) : equations(sys)
+    init_source_visitor = SourceInformationVisitor()
+    init_eqs = with_source_info ? initialization_equations(sys, init_source_visitor) : nothing
+    stream_eqs, instream_subs = expand_instream(instream_csets, sys; tol = tol, eqs)
 
     if with_source_info
-        source_visitor = SourceInformationVisitor()
-        eqs = equations(sys, source_visitor)
         N = length(eqs) + length(ceqs) + length(stream_eqs)
         sources = source_visitor.sources
         # Names are in reverse order
@@ -1081,9 +1224,14 @@ function expand_connections(sys::AbstractSystem, ::Val{with_source_info} = Val(f
             push!(sources, Symbol[])
             push!(is_connection_equation, true)
         end
-        source_info = EquationSourceInformation(sources, is_connection_equation)
+        init_sources = init_source_visitor.sources
+        foreach(reverse!, init_sources)
+        source_info = EquationSourceInformation(
+            sources, is_connection_equation, init_sources
+        )
     else
-        eqs = [equations(sys); ceqs; stream_eqs]
+        source_info = nothing
+        eqs = [eqs; ceqs; stream_eqs]
     end
     if !isempty(instream_subs)
         # substitute `instream(..)` expressions with their new values
@@ -1101,6 +1249,9 @@ function expand_connections(sys::AbstractSystem, ::Val{with_source_info} = Val(f
     @set! sys.eqs = eqs
     @set! sys.bindings = newbinds
     @set! sys.parent = _sys
+    # Reuse the initialization equations that the source information was collected from,
+    # so that the two are aligned by construction.
+    init_eqs === nothing || (@set! sys.initialization_eqs = init_eqs)
 
     if with_source_info
         return sys, source_info
@@ -1144,9 +1295,8 @@ variable approaches zero.
 """
 function expand_instream(
         csets::Vector{Vector{ConnectionVertex}}, sys::AbstractSystem;
-        tol = 1.0e-8
+        tol = 1.0e-8, eqs = equations(sys)
     )
-    eqs = equations(sys)
     # collect all `instream` terms in the equations
     instream_exprs = Set{SymbolicT}()
     for eq in eqs
@@ -1239,24 +1389,31 @@ function expand_instream(
 
             for inner_i in eachindex(inner_cverts)
                 svar = inner_streamvars[inner_i]
-                args = SArgsT()
-                push!(args, SU.Const{VartypeT}(Val(n_inner - 1)))
-                push!(args, SU.Const{VartypeT}(Val(n_outer)))
-                for i in eachindex(inner_cverts)
-                    i == inner_i && continue
-                    push!(args, inner_flowvars[i])
+                svar_unscal = SymbolicT[]
+                for svar_idx in SU.stable_eachindex(svar)
+                    args = SArgsT()
+                    push!(args, SU.Const{VartypeT}(Val(n_inner - 1)))
+                    push!(args, SU.Const{VartypeT}(Val(n_outer)))
+                    for i in eachindex(inner_cverts)
+                        i == inner_i && continue
+                        push!(args, inner_flowvars[i])
+                    end
+                    for i in eachindex(inner_cverts)
+                        i == inner_i && continue
+                        push!(args, inner_streamvars[i][svar_idx])
+                    end
+                    append!(args, outer_flowvars)
+                    append!(args, outer_streamvars)
+                    expr = BSImpl.Term{VartypeT}(
+                        instream_rt, args;
+                        type = Real, shape = SU.ShapeVecT()
+                    )
+                    instream_subs[instream(svar)[svar_idx]] = expr
+                    push!(svar_unscal, expr)
                 end
-                for i in eachindex(inner_cverts)
-                    i == inner_i && continue
-                    push!(args, inner_streamvars[i])
+                if SU.is_array_shape(SU.shape(svar))
+                    instream_subs[instream(svar)] = Symbolics.SConst(svar_unscal)
                 end
-                append!(args, outer_flowvars)
-                append!(args, outer_streamvars)
-                expr = BSImpl.Term{VartypeT}(
-                    instream_rt, args;
-                    type = Real, shape = SU.ShapeVecT()
-                )
-                instream_subs[instream(svar)] = expr
             end
 
             for q in 1:n_outer
@@ -1321,6 +1478,13 @@ function instream_rt(
         vars::Vararg{Any, N}
     ) where {inner_n, outer_n, N}
     @assert N == 2 * (inner_n + outer_n)
+    if any(Base.Fix2(isa, SymbolicT), vars)
+        # In case `instream_rt` goes through `scalarize`.
+        return BSImpl.Term{VartypeT}(
+            instream_rt, Symbolics.SArgsT((ins, outs, vars...));
+            type = Real, shape = SU.ShapeVecT()
+        )
+    end
 
     # inner: mj.c.m_flow
     # outer: ck.m_flow
@@ -1363,4 +1527,7 @@ function instream_rt(
                   for k in 1:M and ck.m_flow.max > 0
     =#
 end
-SymbolicUtils.promote_symtype(::typeof(instream_rt), _...) = Real
+SymbolicUtils.promote_symtype(::typeof(instream_rt), _::SU.TypeT...) = Real
+function SymbolicUtils.promote_shape(::typeof(instream_rt), @nospecialize(_::SU.ShapeT...))
+    return SU.ShapeVecT()
+end

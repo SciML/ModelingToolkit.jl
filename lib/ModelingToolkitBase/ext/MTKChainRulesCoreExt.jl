@@ -6,17 +6,51 @@ using ModelingToolkitBase: MTKParameters, ParameterIndex, NONNUMERIC_PORTION, Ab
 import ModelingToolkitBase
 import ModelingToolkitBase as MTK
 import SciMLStructures
-import SymbolicIndexingInterface: remake_buffer
+import SymbolicIndexingInterface: remake_buffer, parameter_index
 import SciMLBase: AbstractNonlinearProblem, remake
+
+function ChainRulesCore.rrule(::typeof(MTK._static_initialization_buffer), prototype, values)
+    result = MTK._static_initialization_buffer(prototype, values)
+    project = ChainRulesCore.ProjectTo(values)
+    function buffer_pullback(dt)
+        dt = unthunk(dt)
+        dvalues = dt isa ChainRulesCore.AbstractZero ? dt : project(values isa Tuple ? Tuple(dt) : dt)
+        return NoTangent(), NoTangent(), dvalues
+    end
+    return result, buffer_pullback
+end
+
+# Positional arguments of `MTKParameters` after `tunables`, in order. `setproperties`
+# (and hence every `@set!`/`SciMLStructures.replace` rebuild) lowers to this
+# constructor, so the pullback has to route each buffer's cotangent back to its own
+# argument — otherwise a rebuild silently zeroes every non-tunable portion.
+const MTP_NONTUNABLE_FIELDS = (:initials, :discrete, :constant, :nonnumeric, :caches)
+
+_mtp_tangent(::Nothing) = NoTangent()
+_mtp_tangent(x) = x
 
 function ChainRulesCore.rrule(::Type{MTKParameters}, tunables, args...)
     function mtp_pullback(dt)
         dt = unthunk(dt)
-        dtunables = dt isa AbstractArray ? dt : dt.tunable
-        return (
-            NoTangent(), dtunables[1:length(tunables)],
-            ntuple(_ -> NoTangent(), length(args))...,
-        )
+        # A flat cotangent carries the tunable portion only.
+        if dt isa AbstractArray
+            return (
+                NoTangent(), dt[1:length(tunables)],
+                ntuple(_ -> NoTangent(), length(args))...,
+            )
+        end
+        dtunables = hasproperty(dt, :tunable) ? _mtp_tangent(dt.tunable) : NoTangent()
+        if dtunables isa AbstractArray
+            dtunables = dtunables[1:length(tunables)]
+        end
+        dargs = ntuple(length(args)) do i
+            field = MTP_NONTUNABLE_FIELDS[i]
+            # `caches` holds `add_diffcache` scratch space, which is written before it is
+            # read, so nothing flows back to the buffers it was built from.
+            field !== :caches && hasproperty(dt, field) ?
+                _mtp_tangent(getproperty(dt, field)) : NoTangent()
+        end
+        return (NoTangent(), dtunables, dargs...)
     end
     return MTKParameters(tunables, args...), mtp_pullback
 end
@@ -118,7 +152,7 @@ function ChainRulesCore.rrule(
                 tunable, initials, discrete, constant, nonnumeric
             )
             idxs′ = NoTangent()
-            vals′ = map(i -> _ducktyped_parameter_values(buf′, i), idxs)
+            vals′ = map(i -> MTK._ducktyped_parameter_values(buf′, i), idxs)
             return f′, indp′, oldbuf′, idxs′, vals′
         end
     end
@@ -131,6 +165,43 @@ function ModelingToolkitBase.update_initializeprob!(initprob::AbstractNonlinearP
     pgetter = ChainRulesCore.@ignore_derivatives MTK.get_scimlfn(prob).initialization_data.metadata.oop_reconstruct_u0_p.pgetter
     p = pgetter(prob, initprob)
     return remake(initprob; p)
+end
+
+function ChainRulesCore.rrule(siu::MTK.SetInitialUnknowns, p::MTKParameters, u0)
+    p2 = copy(p)
+    primal = siu(p2, u0)
+    pullback = let siu = siu, p = p, otheridxs = setdiff(eachindex(p.initials), siu.idxs_in_initials)
+        function __pullback(ps′)
+            ps′ = unthunk(ps′)
+            initials′ = selected_tangents(ps′.initials, otheridxs)
+            p′ = Tangent{typeof(p)}(; tunable = ps′.tunable, initials = initials′, discrete = ps′.discrete, constant = ps′.constant, nonnumeric = ps′.nonnumeric)
+            u0′ = if ps′.initials isa ZeroTangent
+                ZeroTangent()
+            else
+                ps′.initials[siu.idxs_in_initials]
+            end
+            return NoTangent(), p′, u0′
+        end
+    end
+    return primal, pullback
+end
+
+function ChainRulesCore.rrule(siu::MTK.SetInitialUnknowns, p::AbstractVector, u0)
+    p2 = copy(p)
+    primal = siu(p2, u0)
+    pullback = let siu = siu, p = p, otheridxs = setdiff(eachindex(p), siu.idxs_in_initials)
+        function __pullback(ps′)
+            ps′ = unthunk(ps′)
+            p′ = selected_tangents(ps′, otheridxs)
+            u0′ = if ps′ isa ZeroTangent
+                ZeroTangent()
+            else
+                ps′[siu.idxs_in_initials]
+            end
+            return NoTangent(), p′, u0′
+        end
+    end
+    return primal, pullback
 end
 
 end

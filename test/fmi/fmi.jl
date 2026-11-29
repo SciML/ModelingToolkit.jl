@@ -1,5 +1,6 @@
 using ModelingToolkit, FMI, FMIZoo, OrdinaryDiffEq, NonlinearSolve, SciMLBase
 using ModelingToolkit: t_nounits as t, D_nounits as D
+using DiffEqBase: BrownFullBasicInit
 import ModelingToolkit as MTK
 
 const FMU_DIR = joinpath(@__DIR__, "fmus")
@@ -7,7 +8,8 @@ const FMU_DIR = joinpath(@__DIR__, "fmus")
 @testset "Standalone pendulum model" begin
     fmu = loadFMU("SpringPendulum1D", "Dymola", "2022x"; type = :ME)
     truesol = FMI.simulate(
-        fmu, (0.0, 8.0); saveat = 0.0:0.1:8.0, recordValues = ["mass.s", "mass.v"]
+        fmu, (0.0, 8.0); saveat = 0.0:0.1:8.0, recordValues = ["mass.s", "mass.v"],
+        reltol = 1.0e-8, abstol = 1.0e-8
     )
 
     function test_no_inputs_outputs(sys)
@@ -170,7 +172,7 @@ end
         @test !MTK.isinput(adder.c) && !MTK.isoutput(adder.c)
 
         sys, prob = build_simple_adder(adder)
-        sol = solve(prob, Rodas5P(autodiff = false), abstol = 1.0e-8, reltol = 1.0e-8)
+        sol = solve(prob, Rodas5P(autodiff = AutoFiniteDiff()), abstol = 1.0e-8, reltol = 1.0e-8)
         @test SciMLBase.successful_retcode(sol)
 
         @test truesol(
@@ -195,7 +197,7 @@ end
         @test !MTK.isinput(adder.c) && !MTK.isoutput(adder.c)
 
         sys, prob = build_simple_adder(adder)
-        sol = solve(prob, Rodas5P(autodiff = false), abstol = 1.0e-8, reltol = 1.0e-8)
+        sol = solve(prob, Rodas5P(autodiff = AutoFiniteDiff()), abstol = 1.0e-8, reltol = 1.0e-8)
         @test SciMLBase.successful_retcode(sol)
 
         @test truesol(
@@ -232,7 +234,7 @@ end
         @test !MTK.isinput(sspace.x) && !MTK.isoutput(sspace.x)
 
         sys, prob = build_sspace_model(sspace)
-        sol = solve(prob, Rodas5P(autodiff = false); abstol = 1.0e-8, reltol = 1.0e-8)
+        sol = solve(prob, Rodas5P(autodiff = AutoFiniteDiff()); abstol = 1.0e-8, reltol = 1.0e-8)
         @test SciMLBase.successful_retcode(sol)
 
         @test truesol(
@@ -256,7 +258,7 @@ end
         @test !MTK.isinput(sspace.x) && !MTK.isoutput(sspace.x)
 
         sys, prob = build_sspace_model(sspace)
-        sol = solve(prob, Rodas5P(autodiff = false); abstol = 1.0e-8, reltol = 1.0e-8)
+        sol = solve(prob, Rodas5P(autodiff = AutoFiniteDiff()); abstol = 1.0e-8, reltol = 1.0e-8)
         @test SciMLBase.successful_retcode(sol)
 
         @test truesol(
@@ -294,7 +296,7 @@ end
         @named adder1 = MTK.FMIComponent(Val(2); fmu, type = :ME)
         @named adder2 = MTK.FMIComponent(Val(2); fmu, type = :ME)
         sys, prob = build_looped_adders(adder1, adder2)
-        sol = solve(prob, Rodas5P(autodiff = false); reltol = 1.0e-8)
+        sol = solve(prob, Rodas5P(autodiff = AutoFiniteDiff()); reltol = 1.0e-8)
         @test SciMLBase.successful_retcode(sol)
         @test truesol(
             sol.t;
@@ -326,6 +328,12 @@ end
         ).u rtol = 1.0e-3
     end
 
+    @testset "multiDimArray Support" begin
+        path_to_FMU = joinpath(FMU_DIR, "SimpleArrayModel.fmu")
+        fmu = loadFMU(path_to_FMU)
+        @named model = MTK.FMIComponent(Val(2); fmu, type = :ME)
+        @test model !== nothing
+    end
     function build_looped_sspace(sspace1, sspace2)
         @variables x(t) = 1
         @mtkcompile sys = System(
@@ -346,7 +354,7 @@ end
         @named sspace1 = MTK.FMIComponent(Val(3); fmu, type = :ME)
         @named sspace2 = MTK.FMIComponent(Val(3); fmu, type = :ME)
         sys, prob = build_looped_sspace(sspace1, sspace2)
-        sol = solve(prob, Rodas5P(autodiff = false); reltol = 1.0e-8)
+        sol = solve(prob, Rodas5P(autodiff = AutoFiniteDiff()); reltol = 1.0e-8)
         @test SciMLBase.successful_retcode(sol)
         @test truesol(
             sol.t;
@@ -365,7 +373,7 @@ end
             Val(3); fmu, type = :CS, communication_step_size = 1.0e-5
         )
         sys, prob = build_looped_sspace(sspace1, sspace2)
-        sol = solve(prob, Rodas5P(autodiff = false); reltol = 1.0e-8)
+        sol = solve(prob, Rodas5P(autodiff = AutoFiniteDiff()); reltol = 1.0e-8)
         @test SciMLBase.successful_retcode(sol)
         @test truesol(
             sol.t;

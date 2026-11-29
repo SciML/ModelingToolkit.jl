@@ -44,7 +44,10 @@ function equation_dependencies(
     depeqs_to_vars = Vector{Vector}(undef, length(eqs))
 
     for (i, eq) in enumerate(eqs)
-        get_variables!(deps, eq, variables)
+        # For Equations, only examine RHS (dependencies, not what's modified).
+        # For jumps, use the whole object so the local traversal handles their rate fields.
+        target = eq isa Equation ? eq.rhs : eq
+        _get_variables!(deps, target, variables)
         depeqs_to_vars[i] = [value(v) for v in deps]
         empty!(deps)
     end
@@ -58,7 +61,8 @@ asgraph(eqdeps, vtois)
 ```
 
 Convert a collection of equation dependencies, for example as returned by
-`equation_dependencies`, to a [`BipartiteGraph`](@ref).
+`equation_dependencies`, to a
+[`BipartiteGraphs.BipartiteGraph`](https://docs.sciml.ai/BipartiteGraphs/dev/api/).
 
 Notes:
 
@@ -69,8 +73,10 @@ Example:
 Continuing the example started in [`equation_dependencies`](@ref)
 
 ```julia
-digr = asgraph(equation_dependencies(jumpsys),
-               Dict(s => i for (i, s) in enumerate(unknowns(jumpsys))))
+digr = asgraph(
+    equation_dependencies(jumpsys),
+    Dict(s => i for (i, s) in enumerate(unknowns(jumpsys)))
+)
 ```
 """
 function asgraph(eqdeps, vtois)
@@ -92,12 +98,15 @@ end
 # could be made to directly generate graph and save memory
 """
 ```julia
-asgraph(sys::AbstractSystem; variables = unknowns(sys),
-        variablestoids = Dict(convert(Variable, v) => i for (i, v) in enumerate(variables)))
+asgraph(
+    sys::AbstractSystem; variables = unknowns(sys),
+    variablestoids = Dict(convert(Variable, v) => i for (i, v) in enumerate(variables))
+)
 ```
 
-Convert an `AbstractSystem` to a [`BipartiteGraph`](@ref) mapping the index of equations
-to the indices of variables they depend on.
+Convert an `AbstractSystem` to a
+[`BipartiteGraphs.BipartiteGraph`](https://docs.sciml.ai/BipartiteGraphs/dev/api/)
+mapping the index of equations to the indices of variables they depend on.
 
 Notes:
 
@@ -125,16 +134,20 @@ end
 
 """
 ```julia
-variable_dependencies(sys::AbstractSystem; variables = unknowns(sys),
-                      variablestoids = nothing)
+variable_dependencies(
+    sys::AbstractSystem; variables = unknowns(sys),
+    variablestoids = nothing
+)
 ```
 
-For each variable, determine the equations that modify it and return as a [`BipartiteGraph`](@ref).
+For each variable, determine the equations that modify it and return a
+[`BipartiteGraphs.BipartiteGraph`](https://docs.sciml.ai/BipartiteGraphs/dev/api/).
 
 Notes:
 
-  - Dependencies are returned as a [`BipartiteGraph`](@ref) mapping variable
-    indices to the indices of equations that modify them.
+  - Dependencies are returned as a
+    [`BipartiteGraphs.BipartiteGraph`](https://docs.sciml.ai/BipartiteGraphs/dev/api/)
+    mapping variable indices to the indices of equations that modify them.
   - `variables` denotes the list of variables to determine dependencies for.
   - `variablestoids` denotes a `Dict` mapping `Variable`s to their `Int` index in `variables`.
 
@@ -153,9 +166,10 @@ function variable_dependencies(
         variablestoids
 
     deps = Set()
+    sts = Set(keys(vtois))
     badjlist = Vector{Vector{Int}}(undef, length(eqs))
     for (eidx, eq) in enumerate(eqs)
-        modified_unknowns!(deps, eq, variables)
+        modified_unknowns!(deps, eq, sts)
         badjlist[eidx] = sort!([vtois[var] for var in deps])
         empty!(deps)
     end
@@ -172,11 +186,15 @@ end
 
 """
 ```julia
-asdigraph(g::BipartiteGraph, sys::AbstractSystem; variables = unknowns(sys),
-          equationsfirst = true)
+asdigraph(
+    g::BipartiteGraph, sys::AbstractSystem; variables = unknowns(sys),
+    equationsfirst = true
+)
 ```
 
-Convert a [`BipartiteGraph`](@ref) to a `LightGraph.SimpleDiGraph`.
+Convert a
+[`BipartiteGraphs.BipartiteGraph`](https://docs.sciml.ai/BipartiteGraphs/dev/api/)
+to a `LightGraph.SimpleDiGraph`.
 
 Notes:
 
@@ -186,7 +204,8 @@ Notes:
     collections of vertices, so they must be merged).
   - `variables` gives the variables that `g` are associated with (usually the
     `unknowns` of a system).
-  - `equationsfirst` (default is `true`) gives whether the [`BipartiteGraph`](@ref)
+  - `equationsfirst` (default is `true`) gives whether the
+    [`BipartiteGraphs.BipartiteGraph`](https://docs.sciml.ai/BipartiteGraphs/dev/api/)
     gives a mapping from equations to variables they depend on (`true`), as calculated
     by [`asgraph`](@ref), or whether it gives a mapping from variables to the equations
     that modify them, as calculated by [`variable_dependencies`](@ref).
@@ -222,8 +241,10 @@ end
 
 """
 ```julia
-eqeq_dependencies(eqdeps::BipartiteGraph{T},
-                  vardeps::BipartiteGraph{T}) where {T <: Integer}
+eqeq_dependencies(
+    eqdeps::BipartiteGraph{T},
+    vardeps::BipartiteGraph{T}
+) where {T <: Integer}
 ```
 
 Calculate a `LightGraph.SimpleDiGraph` that maps each equation to equations they depend on.
@@ -261,9 +282,11 @@ end
 
 """
 ```julia
-function varvar_dependencies(eqdeps::BipartiteGraph{T},
-                             vardeps::BipartiteGraph{T}) where {T <: Integer}
-    eqeq_dependencies(vardeps, eqdeps)
+function varvar_dependencies(
+        eqdeps::BipartiteGraph{T},
+        vardeps::BipartiteGraph{T}
+    ) where {T <: Integer}
+    return eqeq_dependencies(vardeps, eqdeps)
 end
 ```
 
