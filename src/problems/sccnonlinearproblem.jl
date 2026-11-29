@@ -325,6 +325,15 @@ function finalize_scc!(
     return nothing
 end
 
+function scc_cache_type(expr::SymbolicT)
+    T = symtype(expr)
+    iscall(expr) && operation(expr) === ifelse || return T
+    _, if_true, if_false = arguments(expr)
+    # The symbolic type is promoted, but the generated conditional returns the selected
+    # branch as-is. Use storage that preserves either branch's value.
+    return scc_cache_type(if_true) === T && scc_cache_type(if_false) === T ? T : Any
+end
+
 function build_caches!(sys::System, decomposition::SCCDecomposition)
     banned_vars = Set{SymbolicT}()
     state = Dict{SymbolicT, SymbolicT}()
@@ -396,7 +405,7 @@ function build_caches!(sys::System, decomposition::SCCDecomposition)
             # end
         end
 
-        # map from symtype to cached variables and their expressions
+        # map from cache element type to cached variables and their expressions
         cachevars = SCCCacheVarsExprsElT()
         cacheexprs = SCCCacheVarsExprsElT()
         push!(decomposition.scc_cachevars, cachevars)
@@ -405,7 +414,7 @@ function build_caches!(sys::System, decomposition::SCCDecomposition)
         for (k, v) in state
             k = unwrap(k)
             v = unwrap(v)
-            T = symtype(k)
+            T = scc_cache_type(k)
             buf = get!(() -> SymbolicT[], cachevars, T)
             push!(buf, v)
             buf = get!(() -> SymbolicT[], cacheexprs, T)
