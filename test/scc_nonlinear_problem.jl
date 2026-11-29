@@ -473,6 +473,15 @@ end
     @test first(odesol[y]) ≈ 2 atol = 1.0e-6
 end
 
+@testset "SCC cache follows conditional callables" begin
+    @variables x
+    callable_type = SymbolicUtils.FnType{Tuple, Float64, Nothing}
+    f = Symbolics.SSym(:f; type = callable_type)
+    g = Symbolics.SSym(:g; type = callable_type)
+    expr = ifelse(unwrap(x > 0), f, g)(unwrap(x))
+    @test ModelingToolkit.scc_cache_type(expr) === Any
+end
+
 struct SCCCacheA <: Real
     value::Int64
 end

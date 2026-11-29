@@ -332,26 +332,30 @@ end
 
 scc_is_conditional(op) = op === ifelse || op === SU.ifelse_eager || op === SU.ifelse_branching
 
-function scc_cache_type(expr::SymbolicT)
-    T = symtype(expr)
-    requires_lossless_storage = SU.query(expr) do node
-        iscall(node) || return false
-        op = operation(node)
-        if scc_is_conditional(op)
-            # Only a direct conditional with same-type numeric literals proves the
-            # result already has the concrete storage type. A surrounding operation's
-            # symbolic type alone cannot establish a lossless conversion.
-            node === expr || return true
-            _, if_true, if_false = arguments(node)
-            return !(
-                T <: Number && isconcretetype(T) &&
-                    SU.isconst(if_true) && SU.isconst(if_false) &&
-                    symtype(if_true) === T && symtype(if_false) === T
-            )
-        end
-        return op === broadcast && scc_is_conditional(unwrap_const(first(arguments(node))))
+function scc_requires_lossless_storage(node::SymbolicT, root::SymbolicT)
+    # A conditional can also be passed as a function argument, for example to broadcast.
+    SU.isconst(node) && return scc_is_conditional(unwrap_const(node))
+    iscall(node) || return false
+    op = operation(node)
+    if scc_is_conditional(op)
+        # Only a direct conditional with same-type numeric literals proves the
+        # result already has the concrete storage type. A surrounding operation's
+        # symbolic type alone cannot establish a lossless conversion.
+        node === root || return true
+        T = symtype(node)
+        _, if_true, if_false = arguments(node)
+        return !(
+            T <: Number && isconcretetype(T) &&
+                SU.isconst(if_true) && SU.isconst(if_false) &&
+                symtype(if_true) === T && symtype(if_false) === T
+        )
     end
-    return requires_lossless_storage ? Any : T
+    # SymbolicUtils walks arguments. Also visit an expression in the callable position.
+    return op isa SymbolicT && SU.query(Base.Fix2(scc_requires_lossless_storage, root), op)
+end
+
+function scc_cache_type(expr::SymbolicT)
+    return SU.query(Base.Fix2(scc_requires_lossless_storage, expr), expr) ? Any : symtype(expr)
 end
 
 function build_caches!(sys::System, decomposition::SCCDecomposition)
