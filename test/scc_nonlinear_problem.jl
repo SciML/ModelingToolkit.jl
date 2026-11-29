@@ -415,6 +415,105 @@ end
     @test SciMLBase.successful_retcode(sol)
 end
 
+@testset "SCC cache preserves a large integer conditional branch" begin
+    limit = Int64(2)^53
+    exact = limit + 1
+    @parameters p
+    @variables x [irreducible = true] y [irreducible = true] cached
+    # Keep y in the comparison so the SCC caches the observed value itself.
+    # For real y, the threshold is exactly `limit`.
+    threshold = ifelse(y^2 >= 0, limit, exact)
+    eqs = [
+        0 ~ x^3 + x - p, cached ~ ifelse(x > 0, exact, 0.5),
+        0 ~ y^2 - ifelse(cached > threshold, 4, 9),
+    ]
+    @mtkcompile sys = System(eqs)
+    for (parameter, root, expected) in ((2.0, 2, exact), (-2.0, 3, 0.5))
+        op = [x => sign(parameter), y => 2.5, p => parameter]
+        prob = SCCNonlinearProblem(sys, op)
+        @test length(prob.probs) == 2
+        sol = solve(prob, NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[y] ≈ root
+        @test any(prob.p.caches) do buf
+            any(i -> isassigned(buf, i) && buf[i] === expected, eachindex(buf))
+        end
+
+        uncached_sol = solve(NonlinearProblem(sys, op), NewtonRaphson())
+        @test SciMLBase.successful_retcode(uncached_sol)
+        @test uncached_sol[y] ≈ root
+    end
+
+    @variables z(t) x(t) [irreducible = true] y(t) [irreducible = true] cached(t)
+    threshold = ifelse(y^2 >= 0, limit, exact)
+    eqs = [
+        D(z) ~ y, 0 ~ x^3 + x - 2, cached ~ ifelse(x > 0, exact, 0.5),
+        0 ~ y^2 - ifelse(cached > threshold, 4, 9),
+    ]
+    @mtkcompile odesys = System(eqs, t)
+    odeprob = ODEProblem(
+        odesys, [z => 0.0], (0.0, 0.01); guesses = [x => 1.0, y => 2.5]
+    )
+    @test odeprob.f.initialization_data.initializeprob isa SCCNonlinearProblem
+    odesol = solve(odeprob, Rodas5P())
+    @test SciMLBase.successful_retcode(odesol)
+    @test first(odesol[y]) ≈ 2 atol = 1.0e-6
+end
+
+struct SCCCacheA <: Real
+    value::Int64
+end
+
+struct SCCCacheB <: Real
+    value::Int64
+end
+
+Base.hash(x::Union{SCCCacheA, SCCCacheB}, h::UInt) = hash((typeof(x), x.value), h)
+Base.isequal(x::Union{SCCCacheA, SCCCacheB}, y::Union{SCCCacheA, SCCCacheB}) = x === y
+
+const scc_cache_promotion_deadline = Ref(Inf)
+
+function Base.promote_rule(::Type{SCCCacheA}, ::Type{SCCCacheB})
+    time() < scc_cache_promotion_deadline[] || error("Timed out selecting an SCC cache type")
+    return Union{SCCCacheA, SCCCacheB}
+end
+
+@testset "SCC cache type selection for a union-returning promote_rule" begin
+    @test promote_type(SCCCacheA, SCCCacheB) === Union{SCCCacheA, SCCCacheB}
+    @variables x [irreducible = true] y [irreducible = true]
+    limit = Int64(2)^53
+    a, b = SCCCacheA(limit + 1), SCCCacheB(0)
+    # SymbolicUtils 4.56 rejects the union in `promote_type_fast_path`, whose return
+    # type assertion requires a DataType. Insert the conditional after system
+    # compilation to exercise SCC cache selection with the original branch values.
+    expr = Symbolics.STerm(ifelse, Symbolics.SArgsT((unwrap(x > 0), a, b)); type = Float64)
+    threshold = ifelse(y^2 >= 0, limit, limit + 1)
+    eq = 0 ~ y^2 - ifelse(Symbolics.wrap(expr) > threshold, 4, 9)
+    @mtkcompile sys = System([0 ~ x^3 + x - 2, 0 ~ y^2 - x])
+    var_sccs = ModelingToolkit.get_schedule(sys).var_sccs
+    decomposition = ModelingToolkit.SCCDecomposition(sys, var_sccs, [[1], [2]])
+    i = only(findall(subsys -> isequal(only(unknowns(subsys)), unwrap(y)), decomposition.subsystems))
+    decomposition.subsystems[i] = ModelingToolkit.ConstructionBase.setproperties(
+        decomposition.subsystems[i]; eqs = [eq]
+    )
+
+    scc_cache_promotion_deadline[] = time() + 5
+    try
+        ModelingToolkit.build_caches!(sys, decomposition)
+    finally
+        scc_cache_promotion_deadline[] = Inf
+    end
+    T = only(T for (T, exprs) in decomposition.scc_cacheexprs[i] if any(isequal(expr), exprs))
+    @test T === Any
+    buffer = ModelingToolkitBase._new_cache_buffer(T, 1)
+    for branch in (a, b)
+        @test begin
+            buffer[1] = branch
+            buffer[1] === branch
+        end
+    end
+end
+
 @testset "`subexpressions_not_involving_vars!`" begin
     @variables x[1:3]
     @parameters (f::Function)(..)
