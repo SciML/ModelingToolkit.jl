@@ -131,6 +131,11 @@ function Base.hash(a::ImperativeAffect, s::UInt)
     return hash(a.ctx, s)::UInt
 end
 
+namespace_affect_observation(expr, sys) = namespace_expr(expr, sys)
+function namespace_affect_observation(expr::Union{Tuple, NamedTuple}, sys)
+    return map(Base.Fix2(namespace_affect_observation, sys), expr)
+end
+
 namespace_affects(af::ImperativeAffect, s) = namespace_affect(af, s)
 function namespace_affect(affect::ImperativeAffect, s)
     rmn = []
@@ -147,7 +152,7 @@ function namespace_affect(affect::ImperativeAffect, s)
     end
     return ImperativeAffect(
         func(affect),
-        namespace_expr.(observed(affect), (s,)),
+        namespace_affect_observation.(observed(affect), (s,)),
         observed_syms(affect),
         rmn,
         modified_syms(affect),
@@ -156,8 +161,18 @@ function namespace_affect(affect::ImperativeAffect, s)
     )
 end
 
+search_affect_variables!(vars, expr; kwargs...) = SU.search_variables!(vars, expr; kwargs...)
+function search_affect_variables!(vars, expr::Union{Tuple, NamedTuple}; kwargs...)
+    for entry in expr
+        search_affect_variables!(vars, entry; kwargs...)
+    end
+    return
+end
+
 function invalid_variables(sys, expr)
-    return setdiff!(SU.search_variables(expr), all_symbols(sys))
+    vars = Set{SymbolicT}()
+    search_affect_variables!(vars, expr)
+    return setdiff!(vars, all_symbols(sys))
 end
 
 function unassignable_variables(sys, expr)
@@ -369,6 +384,35 @@ function group_affect_setters(setters::Tuple)
     end
 end
 
+# Keep the scalar getters in a tuple so hook-free grouped readers can be isbits.
+function grouped_affect_array_getter(compile_getter, sys, expr::Array)
+    getters = map(Base.Fix1(compile_getter, sys), Tuple(expr))
+    dims = size(expr)
+    return provider -> reshape(collect(map(getter -> getter(provider), getters)), dims)
+end
+
+affect_modified_getter(sys, expr) = getsym(sys, expr)
+function affect_modified_getter(sys, expr::Array)
+    return grouped_affect_array_getter(affect_modified_getter, sys, expr)
+end
+
+function affect_observation_getter(sys, expr)
+    if symbolic_type(expr) != NotSymbolic() || is_array_of_symbolics(expr)
+        return getsym(sys, expr)
+    end
+    return Returns(expr)
+end
+
+function affect_observation_getter(sys, expr::Array)
+    is_array_of_symbolics(expr) || return Returns(expr)
+    return grouped_affect_array_getter(affect_observation_getter, sys, expr)
+end
+
+function affect_observation_getter(sys, expr::Union{Tuple, NamedTuple})
+    getters = map(Base.Fix1(affect_observation_getter, sys), expr)
+    return provider -> map(getter -> getter(provider), getters)
+end
+
 struct AffectValueReader{G}
     getters::G
 end
@@ -479,8 +523,8 @@ function compile_functional_affect(
             sys, Symbolics.scalarize.(mod_exprs), opts; output_type = Tuple
         )
     else
-        obs_fun = AffectValueReader(map(Base.Fix1(getsym, sys), Tuple(obs_exprs)))
-        mod_og_val_fun = AffectValueReader(map(Base.Fix1(getsym, sys), Tuple(mod_exprs)))
+        obs_fun = AffectValueReader(map(Base.Fix1(affect_observation_getter, sys), Tuple(obs_exprs)))
+        mod_og_val_fun = AffectValueReader(map(Base.Fix1(affect_modified_getter, sys), Tuple(mod_exprs)))
     end
 
     upd_funs = NamedTuple{mod_names}(Tuple(setu(sys, sym) for sym in mod_exprs))
@@ -499,7 +543,7 @@ scalarize_affects(affects::ImperativeAffect) = affects
 function SU.search_variables!(vars, aff::ImperativeAffect; kwargs...)
     for var in Iterators.flatten((observed(aff), modified(aff)))
         if symbolic_type(var) == NotSymbolic()
-            SU.search_variables!(vars, var; kwargs...)
+            search_affect_variables!(vars, var; kwargs...)
         end
     end
     return
