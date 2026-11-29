@@ -634,17 +634,16 @@ end
 
 const HardwareFloat = Union{Float16, Float32, Float64}
 
-# Whether promoting `T1` and `T2` is exact and keeps the structure: two hardware floats or two
-# dense arrays of hardware floats with the same dimension.
+# Whether widening `T1` to accommodate an untouched `T2` can be exact and keep the structure.
 function _is_exact_float_promotion(::Type{T1}, ::Type{T2}) where {T1, T2}
     if T1 <: AbstractArray || T2 <: AbstractArray
         return T1 <: Array{<:HardwareFloat} && T2 <: Array{<:HardwareFloat} &&
             ndims(T1) == ndims(T2)
     end
-    return T1 <: HardwareFloat && T2 <: HardwareFloat
+    return T1 <: HardwareFloat && (T2 <: HardwareFloat || T2 === BigFloat)
 end
 
-# If `keep_untouched`, the narrowed type is promoted with the type of every untouched old value, when both are hardware floats or dense arrays of the same dimension, so
+# If `keep_untouched`, widen the narrowed type with the type of each untouched old value where exact, so
 # that none of them is converted (and possibly rounded) into a narrower type. This is for the
 # constants buffer, whose entries are whole parameters. `tunable`, `initials` and `discrete` are
 # flat numeric vectors consumed as one array by solvers and keep the narrowed type.
@@ -662,21 +661,34 @@ function narrow_buffer_type_and_fallback_undefs(
         for i in eachindex(newbuf)
             isassigned(newbuf, i) && continue
             typeof(oldbuf[i]) <: type && continue
-            # Only widening between hardware floats is exact (not integers, nor BigFloat at a low precision); integer replacements keep the narrowed type.
             _is_exact_float_promotion(type, typeof(oldbuf[i])) || continue
             promoted = promote_type(type, typeof(oldbuf[i]))
             isconcretetype(promoted) && (type = promoted)
         end
     end
     newerbuf = similar(newbuf, type)
+    exact_bigfloat = keep_untouched && type === BigFloat
     for i in eachindex(newbuf)
-        if isassigned(newbuf, i)
-            newerbuf[i] = newbuf[i]
-        else
-            newerbuf[i] = oldbuf[i]
-        end
+        val = isassigned(newbuf, i) ? newbuf[i] : oldbuf[i]
+        newerbuf[i] = exact_bigfloat ? _exact_bigfloat_constant(val) : val
     end
     return newerbuf
+end
+
+_exact_bigfloat_constant(val) = val
+function _exact_bigfloat_constant(val::HardwareFloat)
+    # The active BigFloat precision can be smaller than the source significand.
+    return BigFloat(val; precision = max(precision(BigFloat), precision(typeof(val))))
+end
+
+set_remade_parameter!(p, val, idx) = setindex!(p, val, idx)
+@inline function set_remade_parameter!(
+        p::MTKParameters, val::HardwareFloat, idx::ParameterIndex{SciMLStructures.Constants}
+    )
+    if length(idx.idx) == 2 && eltype(p.constant[first(idx.idx)]) === BigFloat
+        return setindex!(p, _exact_bigfloat_constant(val), idx)
+    end
+    return setindex!(p, val, idx)
 end
 
 function validate_parameter_type(ic::IndexCache, p, idx::ParameterIndex, val)
@@ -1030,17 +1042,18 @@ end
             tunables, initials, discretes, constants, nonnumerics, caches
         )
     end
+    set_value! = any(==(BigFloat), constantsT) ? set_remade_parameter! : setindex!
     if idxs <: AbstractArray
         push!(
             expr.args, :(
                 for (idx, val) in zip(idxs, vals)
-                    $setindex!(newbuf, val, idx)
+                    $set_value!(newbuf, val, idx)
                 end
             )
         )
     else
         for i in 1:fieldcount(idxs)
-            push!(expr.args, :($setindex!(newbuf, vals[$i], idxs[$i])))
+            push!(expr.args, :($set_value!(newbuf, vals[$i], idxs[$i])))
         end
     end
     if !ArrayInterface.ismutable(oldbuf)

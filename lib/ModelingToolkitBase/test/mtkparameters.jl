@@ -641,11 +641,24 @@ end
     @parameters b1::BigFloat [tunable = false] b2::BigFloat [tunable = false]
     @named bsys = System([D(x) ~ b1 + b2], t)
     bsys = complete(bsys)
-    ps = MTKParameters(bsys, [b1 => big(2.0), b2 => big(3.0), x => 1.0])
+    b1_value = 1 + eps(BigFloat)
+    ps = MTKParameters(bsys, [b1 => b1_value, b2 => big(3.0), x => 1.0])
+    newps = remake_buffer(bsys, ps, [b2], Any[1.0f0])
+    @test getp(bsys, b1)(newps) == b1_value
+    @test getp(bsys, b2)(newps) == 1.0f0
+
+    replacement = 1 + eps(Float64)
     newps = setprecision(BigFloat, 8) do
-        remake_buffer(bsys, ps, [b2], Any[1 + eps(Float64)])
+        remake_buffer(bsys, ps, [b2], Any[replacement])
     end
+    @test getp(bsys, b1)(newps) == b1_value
     @test getp(bsys, b2)(newps) == 1 + eps(Float64)
+
+    newps = setprecision(BigFloat, 8) do
+        remake_buffer(bsys, ps, (parameter_index(bsys, b2),), (replacement,))
+    end
+    @test getp(bsys, b1)(newps) == b1_value
+    @test getp(bsys, b2)(newps) == replacement
     # different array wrappers are not promoted (that would give an abstract buffer type)
     # Base copies the untouched matrix into the `Diagonal{Float32}` buffer, which needs
     # `convert(Diagonal{Float32}, ::Matrix{Float64})`; Julia 1.10 does not define it.
