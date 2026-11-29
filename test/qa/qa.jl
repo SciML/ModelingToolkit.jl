@@ -9,15 +9,13 @@ using Test
 import ModelingToolkit: t_nounits as t, D_nounits as D
 
 # ExplicitImports only sees an extension module once its trigger package is loaded, so
-# every weakdep is loaded here to bring the extensions into the checked module set.
-using DynamicQuantities
+# load the extensions covered by the package-wide checks here.
 using FMIImport
 using OrdinaryDiffEqBDF
 using OrdinaryDiffEqDefault
 using OrdinaryDiffEqRosenbrock
 
 const MTK_EXTENSIONS = (
-    :MTKDynamicQuantitiesExt,
     :MTKFMIExt,
     :MTKOrdinaryDiffEqBDFExt,
     :MTKOrdinaryDiffEqDefaultExt,
@@ -273,8 +271,6 @@ const REEXPORTED_API = (
 # `ModelingToolkit.StructuralTransformations` submodule and the loaded extensions; they are
 # larger than the finding counts a single `check_*` call on `ModelingToolkit` reports.
 const NONPUBLIC_EXPLICIT_IMPORTS = (
-    # ModelingToolkitBase: documented unit inspection used by the Buckingham π extension.
-    :get_unit,
     # ModelingToolkitBase
     :build_function_wrapper, :BuildFunctionWrapperOptions, :COMMON_FALSE, :COMMON_INF,
     :COMMON_MISSING, :COMMON_NOTHING, :COMMON_SENTINEL, :COMMON_TRUE,
@@ -342,7 +338,7 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     # StateSelection
     :check_consistency, :complete!, :dummy_derivative_graph!, :find_solvables!,
     :find_var_sccs, :get_mm, :get_new_mm, :is_only_discrete, :is_present, :isalgvar, :isdervar,
-    :linear_subsys_adjmat!, :nullspace, :pantelides!, :rm_eqs_vars!, :structural_singularity_removal!, :trivial_tearing!,
+    :linear_subsys_adjmat!, :pantelides!, :rm_eqs_vars!, :structural_singularity_removal!, :trivial_tearing!,
     :var_derivative!,
     # Symbolics
     :COMMON_ZERO, :DEFAULT_OUTSYM, :FixpointSubstituter, :SArgsT, :SConst, :SSym, :STerm,
@@ -396,3 +392,17 @@ run_qa(
     ),
     reexports_allow = REEXPORTED_API,
 )
+
+using DynamicQuantities
+@testset "DynamicQuantities extension imports" begin
+    ext = Base.get_extension(ModelingToolkit, :MTKDynamicQuantitiesExt)
+    @test ext !== nothing
+    run_explicit_imports(
+        ext, SciMLTesting.ExplicitImports;
+        ei_kwargs = (;
+            all_explicit_imports_are_public = (; ignore = (:get_unit,)),
+            # StateSelection.bareiss.nullspace computes an exact integer kernel and has no public entry point.
+            all_qualified_accesses_are_public = (; ignore = (:nullspace,)),
+        ),
+    )
+end
