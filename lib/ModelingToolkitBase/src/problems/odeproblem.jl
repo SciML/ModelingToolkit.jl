@@ -198,11 +198,20 @@ function normalize_ode_observed_keys(sys, op)
             keys = as_atomic_array_set(symbols === nothing ? all_symbols(sys) : symbols)
             canonical_keys[] = keys
         end
+        indexed = iscall(k) && operation(k) === getindex
+        root = indexed ? first(arguments(k)) : k
         if contains_possibly_indexed_element(keys, k)
-            return (k in observed_keys ? k : key) => value
+            return (k in observed_keys || root in observed_keys ? k : key) => value
         end
         resolved = get(namespace_map, k, nothing)
-        return (resolved in observed_keys ? resolved : key) => value
+        resolved in observed_keys && return resolved => value
+        if indexed
+            resolved_root = get(namespace_map, root, nothing)
+            if resolved_root in observed_keys
+                return index_substituted_array(resolved_root, k) => value
+            end
+        end
+        return key => value
     end
 end
 
