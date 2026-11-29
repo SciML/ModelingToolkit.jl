@@ -5,12 +5,21 @@ import ModelingToolkit
 using ModelingToolkitBase: get_unit
 using StateSelection: bareiss
 using Symbolics: Num
+using SymbolicUtils: unwrap
 
 function ModelingToolkit.buckingham_pi(variables)
     variables isa Union{AbstractVector, Tuple} ||
         throw(ArgumentError("buckingham_pi expects a vector or tuple of scalar symbolic variables"))
     isempty(variables) && return Num[]
     variables = collect(variables)
+
+    seen = Set{Any}()
+    for variable in variables
+        symbolic = unwrap(variable)
+        symbolic in seen &&
+            throw(ArgumentError("buckingham_pi requires distinct variables and received $variable more than once"))
+        push!(seen, symbolic)
+    end
 
     units = get_unit.(variables)
     dimensions = dimension.(units)

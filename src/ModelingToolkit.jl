@@ -227,10 +227,11 @@ function FMIComponent end
 """
     buckingham_pi(variables)
 
-Compute a basis of dimensionless monomials for a vector or tuple of scalar symbolic
-variables using the Buckingham π theorem. These groups describe dimensionless
-relationships for positive-valued quantities. Load DynamicQuantities to enable this
-function and use `us"…"` for unit metadata. Variables without units are dimensionless.
+Compute a basis of dimensionless monomials for a vector or tuple of distinct scalar
+symbolic variables using the Buckingham π theorem. Duplicate variables raise an
+`ArgumentError`. These groups describe dimensionless relationships for positive-valued
+quantities. Load DynamicQuantities to enable this function and use `us"…"` for unit
+metadata. Variables without units are dimensionless.
 
 ```julia
 using ModelingToolkit, DynamicQuantities
