@@ -1,0 +1,128 @@
+using ModelingToolkit: FMIComponent, build_function, equations, iscall, operation, arguments, value
+import ModelingToolkit
+import FMIImport as FMI
+using Test
+
+# Native entry points for y = t^3, sampled at the communication point t = 1.
+function cubic_output_derivative(_, refs, nrefs, orders, values)
+    nrefs == 1 && unsafe_load(refs) == 17 || return FMI.fmi2StatusError
+    order = unsafe_load(orders)
+    if order == 1
+        unsafe_store!(values, 3.0)
+    elseif order == 2
+        unsafe_store!(values, 6.0)
+    else
+        return FMI.fmi2StatusError
+    end
+    return FMI.fmi2StatusOK
+end
+
+function cubic_output_derivative_fmi3(instance, refs, nrefs, orders, values, nvalues)
+    nvalues == 1 || return FMI.fmi3StatusError
+    return cubic_output_derivative(instance, refs, nrefs, orders, values)
+end
+
+function cubic_fmu(::Val{2}, path)
+    write(
+        path,
+        """
+        <fmiModelDescription fmiVersion="2.0" modelName="Cubic" guid="cubic">
+            <CoSimulation modelIdentifier="Cubic" maxOutputDerivativeOrder="2"/>
+            <ModelVariables>
+                <ScalarVariable name="y" valueReference="17" causality="output" variability="continuous">
+                    <Real/>
+                </ScalarVariable>
+                <ScalarVariable name="gain" valueReference="18" causality="parameter" variability="fixed">
+                    <Real start="1"/>
+                </ScalarVariable>
+            </ModelVariables>
+            <ModelStructure><Outputs><Unknown index="1"/></Outputs></ModelStructure>
+        </fmiModelDescription>
+        """
+    )
+    fmu = FMI.FMU2()
+    fmu.modelDescription = FMI.fmi2LoadModelDescription(path)
+    fmu.cGetRealOutputDerivatives = @cfunction(
+        cubic_output_derivative, FMI.fmi2Status,
+        (
+            FMI.fmi2Component, Ptr{FMI.fmi2ValueReference}, Csize_t,
+            Ptr{FMI.fmi2Integer}, Ptr{FMI.fmi2Real},
+        )
+    )
+    return fmu
+end
+
+function cubic_fmu(::Val{3}, path)
+    write(
+        path,
+        """
+        <fmiModelDescription fmiVersion="3.0" modelName="Cubic" instantiationToken="cubic">
+            <CoSimulation modelIdentifier="Cubic" maxOutputDerivativeOrder="2"/>
+            <ModelVariables>
+                <Float64 name="y" valueReference="17" causality="output" variability="continuous"/>
+                <Float64 name="gain" valueReference="18" causality="parameter" variability="fixed" start="1"/>
+            </ModelVariables>
+            <ModelStructure><Output valueReference="17"/></ModelStructure>
+        </fmiModelDescription>
+        """
+    )
+    fmu = FMI.FMU3()
+    fmu.modelDescription = FMI.fmi3LoadModelDescription(path)
+    fmu.cGetOutputDerivatives = @cfunction(
+        cubic_output_derivative_fmi3, FMI.fmi3Status,
+        (
+            FMI.fmi3Instance, Ptr{FMI.fmi3ValueReference}, Csize_t,
+            Ptr{FMI.fmi3Int32}, Ptr{FMI.fmi3Float64}, Csize_t,
+        )
+    )
+    return fmu
+end
+
+@testset "CoSimulation output derivatives" begin
+    @testset "FMI $version CoSimulation output derivatives" for version in (2, 3)
+        mktempdir() do dir
+            ext = Base.get_extension(ModelingToolkit, :MTKFMIExt)
+            fmu = cubic_fmu(Val(version), joinpath(dir, "modelDescription.xml"))
+            component = FMIComponent(
+                Val(version); fmu, type = :CS, name = :cubic, communication_step_size = 0.1
+            )
+            rhs = only(eq.rhs for eq in equations(component) if iscall(eq.rhs) && operation(eq.rhs) === ext.getOutputDerivative)
+            args = arguments(rhs)
+            @test value(args[4]) === 1
+
+            empty_refs = UInt32[]
+            outputs = UInt32[17]
+            params = UInt32[18]
+            if version == 2
+                functor = ext.FMI2CSFunctor(empty_refs, outputs, Ref(2.0))
+                wrapper = ext.FMI2InstanceWrapper(fmu, empty_refs, empty_refs, outputs, params, empty_refs, 1.0e-6)
+                wrapper.instance = FMI.FMU2Component(C_NULL, fmu)
+                wrapper.instance.type = FMI.fmi2TypeCoSimulation
+            else
+                functor = ext.FMI3CSFunctor(empty_refs, outputs, Ref(2.0))
+                wrapper = ext.FMI3InstanceWrapper(fmu, empty_refs, empty_refs, outputs, params, empty_refs)
+                wrapper.instance = FMI.FMU3Instance(C_NULL, fmu)
+                wrapper.instance.type = FMI.fmi3TypeCoSimulation
+            end
+            wrapper.instance.t = 1.0
+
+            first_derivative = build_function(rhs, args[1], args[2], args[7][1], args[8]; expression = Val(false))
+            @test first_derivative(functor, wrapper, 1.0, 1.0) === 3.0
+
+            buffers = (Float64[], Float64[], [1.0])
+            @test ext.getOutputDerivative(functor, wrapper, 1, 2, buffers..., 1.0) === 6.0
+            @test ext.getOutputDerivative(functor, wrapper, 1, Int32(1), buffers..., 1.0) === 3.0
+
+            wrapper.instance = nothing
+            fmu.modelDescription.coSimulation.maxOutputDerivativeOrder = 1
+            @test_throws ["FMU \"Cubic\"", "output \"y\"", "order 2", "maximum 1"] ext.getOutputDerivative(
+                functor, wrapper, 1, 2, buffers..., 1.0
+            )
+            fmu.modelDescription.coSimulation.maxOutputDerivativeOrder = nothing
+            @test_throws ["FMU \"Cubic\"", "output \"y\"", "order 1", "maximum 0"] ext.getOutputDerivative(
+                functor, wrapper, 1, 1, buffers..., 1.0
+            )
+            @test wrapper.instance === nothing
+        end
+    end
+end
