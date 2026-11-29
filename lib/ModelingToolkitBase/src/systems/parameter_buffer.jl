@@ -185,14 +185,16 @@ function MTKParameters(
         ctype = symtype(sym)
         if !SU.isconst(val) && isinitial(sym)
             # The value of an `Initial` parameter that cannot be fully evaluated
-            # refers to variables not fixed by the operating point. Treat such
-            # (elements of) the value as unfixed, mirroring the `COMMON_NOTHING`
-            # handling below.
+            # refers to variables not fixed by the operating point. Treat the
+            # unresolved elements as unfixed, mirroring `COMMON_NOTHING` below.
             if SU.is_array_shape(SU.shape(val))
+                # Whole-array substitution skips partial values. Read the source
+                # array directly so its supplied elements survive in the buffer.
+                arrayval = last(split_indexed_var(val)) ? val : get(op, val, val)
                 val = BSImpl.Const{VartypeT}(
-                    map(SU.stable_eachindex(val)) do i
-                        el = val[i]
-                        SU.isconst(el) ? unwrap_const(el) : false
+                    map(SU.stable_eachindex(arrayval)) do i
+                        el = arrayval[i]
+                        SU.isconst(el) && el !== COMMON_MISSING ? unwrap_const(el) : false
                     end
                 )
             else

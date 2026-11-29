@@ -436,8 +436,7 @@ function generate_initializesystem_timeindependent(
         push!(missing_ps, p)
     end
     infer_from_observed = !isempty(missing_ps) && !isempty(trueobs)
-    nonfree_ps = Set{SymbolicT}()
-    explicit_bindings = OrderedSet{SymbolicT}()
+    explicit_parameters = SymbolicT[]
     initialization_eqs = filter(initialization_eqs) do eq
         empty!(vs)
         SU.search_variables!(vs, eq; is_atomic = OperatorIsAtomic{Initial}())
@@ -447,44 +446,42 @@ function generate_initializesystem_timeindependent(
             throw(UnknownsInTimeIndependentInitializationError(eq, non_params))
         end
         all(v -> !isinitial(v) || v in valid_initial_parameters, vs) || return false
-        if infer_from_observed
-            for v in vs
-                p = first(split_indexed_var(v))
-                push!(nonfree_ps, p)
-                p in bound_ps && bound_parameters_used_by!(explicit_bindings, sys, p)
-            end
-        end
+        infer_from_observed && append!(explicit_parameters, vs)
         return true
     end
 
     append!(eqs_ics, initialization_eqs)
 
     if infer_from_observed
-        # Give active explicit equations precedence over all parameters reached by their bindings.
-        for p in explicit_bindings
-            empty!(vs)
-            SU.search_variables!(vs, binds[p]; is_atomic = OperatorIsAtomic{Initial}())
-            for v in vs
-                push!(nonfree_ps, first(split_indexed_var(v)))
-            end
-        end
+        nonfree_ps = explicit_initialization_dependencies!(explicit_parameters, binds, op)
 
         subber = get_ir_info(_sys).obs_subber
         candidates = Pair{Equation, Set{SymbolicT}}[]
         candidate_counts = Dict{SymbolicT, Int}()
-        for eq in trueobs
+        # An array with unknown shape cannot supply a known set of scalar rows.
+        scalarizable_obs = filter(trueobs) do eq
+            return !is_array_equation(eq) ||
+                !(SU.shape(eq.lhs) isa SU.Unknown || SU.shape(eq.rhs) isa SU.Unknown)
+        end
+        for eq in scalarize_array_equations(scalarizable_obs)
             lhs = Initial(eq.lhs)
-            contains_possibly_indexed_element(valid_initial_parameters, lhs) || continue
+            has_concrete_initial_seed(op, valid_initial_parameters, lhs) || continue
             rhs = initialvars_subber(subber(eq.rhs))
             empty!(vs)
             SU.search_variables!(vs, rhs; is_atomic = OperatorIsAtomic{Initial}())
-            all(v -> contains_possibly_indexed_element(isinitial(v) ? valid_initial_parameters : allpars, v), vs) || continue
             ps = Set{SymbolicT}()
+            valid_row = true
             for v in vs
+                valid_row = if isinitial(v)
+                    has_concrete_initial_seed(op, valid_initial_parameters, v)
+                else
+                    contains_possibly_indexed_element(allpars, v)
+                end
+                valid_row || break
                 contains_possibly_indexed_element(missing_ps, v) || continue
                 push!(ps, first(split_indexed_var(v)))
             end
-            isempty(ps) && continue
+            valid_row && !isempty(ps) || continue
             isdisjoint(ps, nonfree_ps) || continue
             push!(candidates, (lhs ~ rhs) => ps)
             for p in ps
@@ -513,6 +510,46 @@ function generate_initializesystem_timeindependent(
     diffcache_params = SU.getmetadata(sys, DiffCacheParams, Dict{SymbolicT, Int}())::Dict{SymbolicT, Int}
     isys = SU.setmetadata(isys, DiffCacheParams, diffcache_params)
     return isys
+end
+
+function explicit_initialization_dependencies!(pending::Vector{SymbolicT}, binds::ROSymmapT, op::SymmapT)
+    nonfree = Set{SymbolicT}()
+    visited = Set{SymbolicT}()
+    # A binding and an operating-point assignment can appear in the same dependency chain.
+    while !isempty(pending)
+        v = pop!(pending)
+        isinitial(v) && continue
+        root, indexed = split_indexed_var(v)
+        push!(nonfree, root)
+        # For a slice or a symbolic index, consider the whole array.
+        if indexed && !(is_getindex_indexed(v) && has_const_int_indices(v))
+            v = root
+        end
+        v in visited && continue
+        push!(visited, v)
+        for values in (parent(binds), op)
+            rhs = get_possibly_indexed(values, v, COMMON_NOTHING)
+            if isconst(rhs)
+                rhs = unwrap_const(rhs)
+                rhs isa AbstractArray{SymbolicT} || continue
+            end
+            SU.search_variables!(pending, rhs; is_atomic = OperatorIsAtomic{Initial}())
+        end
+    end
+    return nonfree
+end
+
+function has_concrete_initial_seed(op::SymmapT, valid_initial_parameters::AtomicArraySet, initial::SymbolicT)
+    contains_possibly_indexed_element(valid_initial_parameters, initial) || return false
+    _, indexed = split_indexed_var(initial)
+    indexed && !(is_getindex_indexed(initial) && has_const_int_indices(initial)) && return false
+    # Initial(x) aliases x in op. Check the original value without evaluating symbolic seeds.
+    var = get_possibly_indexed(op, initial, COMMON_NOTHING)
+    seed = get_possibly_indexed(op, var, COMMON_NOTHING)
+    isconst(seed) || return false
+    val = unwrap_const(seed)
+    is_numeric(v) = v isa Number && symbolic_type(v) isa NotSymbolic
+    return is_numeric(val) || (val isa AbstractArray && all(is_numeric, val))
 end
 
 function initsys_sort_system_parameters!(

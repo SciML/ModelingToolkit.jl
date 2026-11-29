@@ -204,10 +204,11 @@ point. The initialization problem will also run parameter initialization. See th
 
 const TIME_INDEPENDENT_INIT = """
 Time-independent initialization solves for parameters and uses initial values of unknowns
-as seeds. An observed initial value becomes a constraint only when the relation involves
-at least one missing parameter, none of its missing parameters is referenced by an active
-explicit initialization equation directly or through bindings, and no other eligible
-observed relation involves any of those parameters. Use `Initial(x)` to
+as seeds. An observed relation is checked one scalar row at a time and becomes a constraint
+only when all seeds used by the row are concrete numbers, the row involves at least one
+missing parameter, none of its missing parameters is referenced by an active explicit
+initialization equation directly or through bindings or symbolic operating-point
+assignments, and no other eligible scalar row involves any of those parameters. Use `Initial(x)` to
 refer to the initial value of an unknown `x` in an explicit
 [initialization equation](@ref initialization).
 """

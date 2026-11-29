@@ -1023,7 +1023,7 @@ if @isdefined(ModelingToolkit)
             @variables x[1:2] y
             @parameters p = missing [guess = 0.0]
             @mtkcompile sys = System(
-                x .^ 3 .~ x, [x], [p]; observed = [y ~ p + x[2]]
+                [x[i]^3 ~ x[i] for i in 1:2], [x], [p]; observed = [y ~ p + x[2]]
             )
             isys = generate_initializesystem(sys; op = [x[1] => 1.0, y => 3.0])
             @test isempty(equations(isys))
