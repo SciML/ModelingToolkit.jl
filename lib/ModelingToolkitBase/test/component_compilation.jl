@@ -24,7 +24,7 @@ module DownstreamConstructors
     unrelated(value::Float64) = value + 1.0
 end
 
-using ModelingToolkitBase: get_component_type, get_connector_type
+using ModelingToolkitBase: get_component_type, get_connector_type, get_initial_conditions, get_unknowns, value
 
 function constructor_closure(expr)
     expr isa Expr || return nothing
@@ -43,6 +43,10 @@ end
     @test get_component_type(component).name === :TypedComponent
     @test get_component_type(component.port).name === :TypedPort
     @test get_connector_type(port) !== nothing
+    for typed_port in (port, component.port)
+        variable = only(get_unknowns(typed_port))
+        @test value(get_initial_conditions(typed_port)[variable]) == 2.0
+    end
     @test string(Base.doc(DownstreamConstructors.TypedPort)) == "Build a typed port.\n"
     @test string(Base.doc(DownstreamConstructors.TypedComponent)) == "Build a component containing a typed port.\n"
 

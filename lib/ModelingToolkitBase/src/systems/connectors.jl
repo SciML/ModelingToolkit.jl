@@ -105,6 +105,7 @@ end
 
 Use `@connector :despecialize function ... end` to opt a constructor into
 minimum compilation on Julia versions that support method-local compiler options.
+Older Julia versions accept this syntax and use ordinary compilation.
 
 Since connectors only declare variables, if `SciCompDSL.jl` is loaded the equivalent
 shorthand syntax can also be used:

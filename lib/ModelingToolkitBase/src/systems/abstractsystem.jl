@@ -3176,6 +3176,7 @@ end
 
 Use `@component :despecialize function ... end` to opt a constructor into
 minimum compilation on Julia versions that support method-local compiler options.
+Older Julia versions accept this syntax and use ordinary compilation.
 
 ModelingToolkitBase systems are either components or connectors. Components define dynamics of
 the model. Connectors are used to connect components together. See the
