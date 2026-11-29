@@ -537,6 +537,46 @@ end
     end
 end
 
+@testset "Discrete parameter updates on a remade static ODE" begin
+    @variables x(t) = 1.0
+    @parameters k = 2.0
+    @discretes g(t) = 1.0
+    event = ModelingToolkitBase.SymbolicDiscreteCallback(
+        [0.4], [g ~ Pre(g) + 1]; discrete_parameters = [g]
+    )
+    @mtkcompile sys = System([D(x) ~ -k * g * x], t, [x], [k, g]; discrete_events = [event])
+    static_buffer(x) = SVector{length(x)}(x)
+
+    specializations = (SciMLBase.AutoDespecialize, SciMLBase.FullSpecialize)
+    @testset "$specialization, $constructor" for specialization in specializations,
+            constructor in (static_buffer, identity)
+        prob = ODEProblem{false, specialization}(
+            sys, [], (0.0, 1.0); u0_constructor = static_buffer, p_constructor = constructor
+        )
+        newp = setp_oop(sys, k)(prob.p, 1.5)
+        remade = remake(prob; p = newp, lazy_initialization = true)
+        @test remade.u0 isa SVector
+        @test typeof(remade.p) === typeof(prob.p)
+        if constructor === static_buffer
+            @test remade.p.discrete isa Tuple{<:BlockedVector{Float64, <:SVector}}
+        end
+        @test getp(sys, k)(remade) == 1.5
+        integ = init(remade, Tsit5(); abstol = 1.0e-11, reltol = 1.0e-11)
+        solve!(integ)
+        @test SciMLBase.successful_retcode(integ.sol)
+        @test typeof(SciMLBase.unwrap_parameters(integ.p)) ===
+            typeof(SciMLBase.unwrap_parameters(remade.p))
+        @test getp(sys, g)(integ) == 2.0
+        if constructor === static_buffer
+            @test getp(sys, g)(remade) == 1.0
+        end
+        @test integ.sol.ps[g] == [1.0, 2.0]
+        @test integ.sol(0.2; idxs = g) == 1.0
+        @test integ.sol(0.6; idxs = g) == 2.0
+        @test integ.sol[x][end] ≈ exp(-1.5 * 0.4 - 3.0 * 0.6) rtol = 1.0e-8
+    end
+end
+
 @testset "`anyeltypedual`" begin
     @variables x(t)
     @parameters p

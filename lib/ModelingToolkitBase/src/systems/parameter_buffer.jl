@@ -1071,10 +1071,20 @@ end
 # Required for DiffEqArray constructor to work during interpolation
 Base.size(::NestedGetIndex) = ()
 
+function writable_discrete_buffer(buf::BlockedArray)
+    buffer_ismutable(typeof(buf)) && return buf
+    return BlockedArray(collect(parent(buf)), axes(buf))
+end
+
 function SymbolicIndexingInterface.with_updated_parameter_timeseries_values(
         ::AbstractSystem, ps::MTKParameters,
         args::Pair{<:Any, <:NestedGetIndex}...
     )
+    isempty(args) && return ps
+    discrete = map(writable_discrete_buffer, ps.discrete)
+    if discrete !== ps.discrete
+        ps = @set ps.discrete = discrete
+    end
     for (i, ngi) in args
         for (j, val) in enumerate(ngi.x)
             copyto!(view(ps.discrete[j], Block(i)), val)
