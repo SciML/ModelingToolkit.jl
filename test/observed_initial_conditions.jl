@@ -1,7 +1,9 @@
 using ModelingToolkit
 using ModelingToolkit: t_nounits as t, D_nounits as D, SciMLBase
 import NonlinearSolve
+using LinearSolve: LUFactorization
 using OrdinaryDiffEqTsit5: Tsit5
+using SCCNonlinearSolve: SCCAlg
 using Test
 
 @testset "ODEProblem observed initial conditions" begin
@@ -38,6 +40,7 @@ using Test
                 [y => 2.0, y => 1.0],
                 [y => 2.0, :y => 1.0],
                 [namespaced_y => 2.0, y => 1.0],
+                Iterators.filter(Returns(true), Iterators.Stateful([namespaced_y => 2.0, y => 1.0])),
             )
             @test_throws ["duplicate entries", "y(t)"] ODEProblem(sys, op, span)
         end
@@ -55,6 +58,34 @@ using Test
         end
         conflict = solve(ODEProblem(sys, [namespaced_y => 2.0], span), Tsit5())
         @test conflict.retcode == SciMLBase.ReturnCode.InitialFailure
+    end
+end
+
+@testset "ODEProblem operating-point iterables" begin
+    @parameters p
+    @variables y(t)
+    @named model = System(
+        Equation[], t, [], [p]; observed = [y ~ p], initial_conditions = [p => 1.0]
+    )
+    sys = complete(model; split = true)
+    span = (0.0, 1.0)
+
+    for kwargs in ((;), (; build_initializeprob = false))
+        for make_op in (
+                () -> [p => 2.0],
+                () -> Dict(p => 2.0),
+                () -> Iterators.filter(Returns(true), Iterators.Stateful([p => 2.0])),
+            )
+            @test ODEProblem(sys, make_op(), span; kwargs...).ps[p] == 2.0
+        end
+        calls = Ref(0)
+        filtered = Iterators.filter([p => 2.0]) do _
+            calls[] += 1
+            return false
+        end
+        empty_generator = (pair for pair in filtered)
+        @test ODEProblem(sys, empty_generator, span; kwargs...).ps[p] == 1.0
+        @test calls[] == 1
     end
 end
 
@@ -109,6 +140,17 @@ end
             )
             isys = prob.f.initialization_data.initializeprob.f.sys
             @test length(equations(isys)) == residual_count
+            # Use a linear solver that reports a singular initialization matrix.
+            initializealg = SciMLBase.OverrideInit(;
+                nlsolve = SCCAlg(; linalg = LUFactorization())
+            )
+            sol = solve(prob, Tsit5(); initializealg)
+            if iszero(coefficient)
+                @test sol.retcode == SciMLBase.ReturnCode.InitialFailure
+            else
+                @test SciMLBase.successful_retcode(sol)
+                @test sol(0.0; idxs = y) ≈ 0.5
+            end
         end
     end
 end
