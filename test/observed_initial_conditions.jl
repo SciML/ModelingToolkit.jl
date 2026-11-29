@@ -59,15 +59,56 @@ using Test
 end
 
 @testset "Canonical state takes precedence over an observation alias" begin
-    @variables x(t) y(t)
-    child = System([D(y) ~ -y], t; name = :shared, initial_conditions = [y => 1.0])
-    parent = System([D(x) ~ -x, y ~ x], t; name = :shared, systems = [child])
-    @test isequal(parent.y, child.y)
+    @variables x(t) y(t) a(t)[1:2]
+    @parameters rate
+    scalar_child = System(
+        [D(y) ~ -rate * y], t; name = :shared, initial_conditions = [y => 1.0, rate => 1.0]
+    )
+    scalar_parent = System([D(x) ~ -x, y ~ x], t; name = :shared, systems = [scalar_child])
+    @test isequal(scalar_parent.y, scalar_child.y)
+
+    array_child = System(
+        [D(a[1]) ~ -a[1], D(a[2]) ~ -a[2]], t, [a[1], a[2]], [];
+        name = :shared, initial_conditions = [a => [1.0, 2.0]]
+    )
+    array_parent = System(
+        [D(x) ~ -x], t; name = :shared, systems = [array_child], observed = [a ~ [3x, 4x]]
+    )
+    array_key = array_parent.a
+    scalar_sys = mtkcompile(scalar_parent)
+    array_sys = complete(array_parent)
+    @test all(element -> any(isequal(element), unknowns(array_sys)), (array_key[1], array_key[2]))
+    @test !any(isequal(array_key), unknowns(array_sys))
+
     span = (0.0, 1.0)
-    sys = mtkcompile(parent)
-    prob = ODEProblem(sys, [x => 1.0, child.y => 3.0], span)
-    @test prob.u0 == [1.0, 3.0]
-    sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
-    @test SciMLBase.successful_retcode(sol)
-    @test sol(0.5; idxs = child.y) ≈ 3 * exp(-0.5)
+    for (label, sys, assignment, expected, idx, at_half) in (
+            ("scalar", scalar_sys, scalar_child.y => 3.0, [1.0, 3.0], scalar_child.y, 3 * exp(-0.5)),
+            ("parameter", scalar_sys, scalar_child.rate => 2.0, [1.0, 1.0], scalar_child.y, exp(-1)),
+            ("array root", array_sys, array_key => [3.0, 4.0], [1.0, 3.0, 4.0], array_key[1], 3 * exp(-0.5)),
+            ("indexed element", array_sys, array_key[1] => 3.0, [1.0, 3.0, 2.0], array_key[1], 3 * exp(-0.5)),
+        )
+        @testset "$label" begin
+            prob = ODEProblem(sys, [x => 1.0, assignment], span)
+            @test prob.u0 == expected
+            sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol(0.5; idxs = idx) ≈ at_half
+        end
+    end
+end
+
+@testset "Initial coefficients from the operating point" begin
+    @variables x(t) y(t)
+    @mtkcompile sys = System([D(x) ~ -x, D(y) ~ -y], t; guesses = [y => 1.0])
+
+    for (coefficient, residual_count) in ((0.0, 1), (2.0, 0))
+        @testset "x(0) = $coefficient" begin
+            prob = ODEProblem(
+                sys, [x => coefficient], (0.0, 1.0);
+                initialization_eqs = [Initial(x) * y ~ 1]
+            )
+            isys = prob.f.initialization_data.initializeprob.f.sys
+            @test length(equations(isys)) == residual_count
+        end
+    end
 end
