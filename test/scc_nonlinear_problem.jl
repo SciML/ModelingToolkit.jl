@@ -424,19 +424,23 @@ end
     # For real y, the threshold is exactly `limit`.
     threshold = ifelse(y^2 >= 0, limit, exact)
     conditionals = (
-        ("ifelse", ifelse),
-        ("ifelse_eager", Symbolics.ifelse_eager),
-        ("ifelse_branching", Symbolics.ifelse_branching),
-        ("abs(ifelse(...))", (cond, a, b) -> abs(ifelse(cond, -a, b))),
+        ("ifelse", ifelse, 0.5),
+        ("ifelse_eager", Symbolics.ifelse_eager, 0.5),
+        ("ifelse_branching", Symbolics.ifelse_branching, 0.5),
+        ("abs(ifelse(...))", (cond, a, b) -> abs(ifelse(cond, -a, b)), 0.5),
+        ("abs with integer branches", (cond, a, b) -> abs(ifelse(cond, -a, a - 1)), limit),
+        ("floor(ifelse(...))", (cond, a, b) -> floor(ifelse(cond, a, b)), 0.0),
+        ("ceil(ifelse(...))", (cond, a, b) -> ceil(ifelse(cond, a, b)), 1.0),
+        ("conditional under multiplication and addition", (cond, a, b) -> 3 * ifelse(cond, (a - 6) ÷ 3, b) + 6, 7.5),
     )
-    @testset "$label" for (label, conditional) in conditionals
+    @testset "$label" for (label, conditional, false_value) in conditionals
         value = Symbolics.wrap(conditional(unwrap(x > 0), exact, 0.5))
         eqs = [
             0 ~ x^3 + x - p, cached ~ value,
             0 ~ y^2 - ifelse(cached > threshold, 4, 9),
         ]
         @mtkcompile sys = System(eqs)
-        for (parameter, root, expected) in ((2.0, 2, exact), (-2.0, 3, 0.5))
+        for (parameter, root, expected) in ((2.0, 2, exact), (-2.0, 3, false_value))
             op = [x => sign(parameter), y => 2.5, p => parameter]
             prob = SCCNonlinearProblem(sys, op)
             @test length(prob.probs) == 2

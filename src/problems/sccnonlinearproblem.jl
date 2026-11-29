@@ -330,19 +330,28 @@ function finalize_scc!(
     return nothing
 end
 
+scc_is_conditional(op) = op === ifelse || op === SU.ifelse_eager || op === SU.ifelse_branching
+
 function scc_cache_type(expr::SymbolicT)
     T = symtype(expr)
-    iscall(expr) || return T
-    op = operation(expr)
-    if op === abs
-        # Taking the magnitude can retain the selected branch's integer type.
-        return scc_cache_type(only(arguments(expr))) === Any ? Any : T
+    requires_lossless_storage = SU.query(expr) do node
+        iscall(node) || return false
+        op = operation(node)
+        if scc_is_conditional(op)
+            # Only a direct conditional with same-type numeric literals proves the
+            # result already has the concrete storage type. A surrounding operation's
+            # symbolic type alone cannot establish a lossless conversion.
+            node === expr || return true
+            _, if_true, if_false = arguments(node)
+            return !(
+                T <: Number && isconcretetype(T) &&
+                    SU.isconst(if_true) && SU.isconst(if_false) &&
+                    symtype(if_true) === T && symtype(if_false) === T
+            )
+        end
+        return op === broadcast && scc_is_conditional(unwrap_const(first(arguments(node))))
     end
-    (op === ifelse || op === SU.ifelse_eager || op === SU.ifelse_branching) || return T
-    _, if_true, if_false = arguments(expr)
-    # The symbolic type is promoted, but the generated conditional returns the selected
-    # branch as-is. Use storage that preserves either branch's value.
-    return scc_cache_type(if_true) === T && scc_cache_type(if_false) === T ? T : Any
+    return requires_lossless_storage ? Any : T
 end
 
 function build_caches!(sys::System, decomposition::SCCDecomposition)
