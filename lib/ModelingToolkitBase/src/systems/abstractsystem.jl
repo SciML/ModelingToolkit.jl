@@ -2541,6 +2541,8 @@ function (ofc::ObservedFunctionCache)(obsvar, args...)
     end
 end
 
+unit_toexpr(unit) = nothing
+
 function push_vars!(stmt, name, typ, vars)
     isempty(vars) && return
     vars_expr = Expr(:macrocall, typ, nothing)
@@ -2560,6 +2562,10 @@ function push_vars!(stmt, name, typ, vars)
         end
         if isoutput(s)
             push!(meta_kvps, :(output = true))
+        end
+        unit = unit_toexpr(getunit(s))
+        if unit !== nothing
+            push!(meta_kvps, :(unit = $unit))
         end
         if !isempty(meta_kvps)
             push!(vars_expr.args, Expr(:vect, meta_kvps...))
@@ -2635,12 +2641,9 @@ function SymbolicUtils.Code.toexpr(sys::AbstractSystem)
     stmt = expr.args
 
     name = Meta.quot(nameof(sys))
-    ivs = independent_variables(sys)
-    ivname = gensym(:iv)
-    for iv in ivs
-        ivname = gensym(:iv)
-        push!(stmt, :($ivname = (@variables $(getname(iv)))[1]))
-    end
+    ivsname = gensym(:ivs)
+    push_vars!(stmt, ivsname, Symbol("@variables"), independent_variables(sys))
+    ivname = get_iv(sys) === nothing ? nothing : :($ivsname[1])
 
     stsname = gensym(:sts)
     sts = unknowns(sys)
@@ -2676,13 +2679,6 @@ function SymbolicUtils.Code.toexpr(sys::AbstractSystem)
     guesses_name = push_defaults!(stmt, filtered_guesses, var2name; name = :guesses)
     obs_name = push_eqs!(stmt, obs, var2name)
 
-    iv = get_iv(sys)
-    if iv === nothing
-        ivname = nothing
-    else
-        ivname = gensym(:iv)
-        push!(stmt, :($ivname = (@variables $(getname(iv)))[1]))
-    end
     push!(
         stmt,
         :(

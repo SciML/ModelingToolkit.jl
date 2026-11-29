@@ -89,6 +89,24 @@ MTK.get_unit(x::DQ.AbstractQuantity) = screen_unit(x)
 const unitless = DQ.Quantity(1.0)
 get_literal_unit(x) = screen_unit(something(__get_literal_unit(x), unitless))
 
+const UnitExponent = typeof(DQ.ulength(unitless))
+
+function MTK.unit_toexpr(unit::DQ.Quantity{T, D}) where {
+        T <: Union{Int, Float16, Float32, Float64, Rational{Int}},
+        D <: Union{DQ.Dimensions{UnitExponent}, DQ.SymbolicDimensions{UnitExponent}},
+    }
+    dimensions = DQ.dimension(unit)
+    kwargs = Expr(:parameters)
+    for key in keys(dimensions)
+        power = dimensions[key]
+        iszero(power) && continue
+        exponent = isinteger(power) ? Int(power) : Rational(power)
+        push!(kwargs.args, Expr(:kw, key, exponent))
+    end
+    dimension_expr = Expr(:call, GlobalRef(DQ, nameof(D)), kwargs)
+    return Expr(:call, GlobalRef(DQ, :Quantity), DQ.ustrip(unit), dimension_expr)
+end
+
 """
 Find the unit of a symbolic item.
 """
