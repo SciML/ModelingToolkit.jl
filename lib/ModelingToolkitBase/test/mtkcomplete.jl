@@ -1,5 +1,6 @@
 using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D, iscomplete
+using SymbolicIndexingInterface: variable_index
 
 @testset "@mtkcomplete creates a named, complete system" begin
     @variables x(t)
@@ -21,4 +22,31 @@ end
     @mtkcomplete sys = System([x ~ 1])
     @test nameof(sys) == :sys
     @test iscomplete(sys)
+end
+
+@testset "complete snapshots subsystem collections" begin
+    @variables x(t) added₊x(t) y(t) child₊y(t) child₊added₊y(t)
+
+    for flatten in (true, false)
+        children = System[]
+        eq = D(x) ~ -2x
+        @named parent = System([eq], t; systems = children)
+        completed = complete(parent; flatten)
+
+        push!(children, System([eq], t; name = :added))
+        @test isequal(equations(completed), [eq])
+        @test variable_index(completed, x) == 1
+        @test variable_index(completed, added₊x) === nothing
+    end
+
+    k = ShiftIndex(t)
+    grandchildren = System[]
+    @named child = System([y ~ 2y(k - 1) + 1], t; systems = grandchildren)
+    @named parent = System(Equation[], t; systems = [child])
+    completed = complete(parent; flatten = false)
+
+    push!(grandchildren, System([y ~ 2y(k - 1) + 1], t; name = :added))
+    @test isequal(equations(completed), [child₊y ~ 2child₊y(k - 1) + 1])
+    @test variable_index(completed, child₊y) == 1
+    @test variable_index(completed, child₊added₊y) === nothing
 end

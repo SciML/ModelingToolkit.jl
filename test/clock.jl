@@ -2,10 +2,21 @@ using ModelingToolkit, Test, Setfield, OrdinaryDiffEq, DiffEqCallbacks
 using SciMLBase
 using OrderedCollections
 using ModelingToolkit: ContinuousClock
+using ModelingToolkit: HybridSystemNotSupportedException
 using ModelingToolkit: t_nounits as t, D_nounits as D
 using Symbolics, SymbolicUtils
 using Symbolics: SymbolicT, VartypeT
 import ModelingToolkitTearing as MTKTearing
+
+@testset "Reject unclocked mixed continuous-discrete compositions" begin
+    @variables x(t) y(t)
+    k = ShiftIndex(t)
+    @named plant = System([D(x) ~ -2x], t)
+    @named recurrence = System([y ~ 2y(k - 1) + 1], t)
+
+    @test_throws HybridSystemNotSupportedException mtkcompile(compose(plant, recurrence))
+    @test_throws HybridSystemNotSupportedException mtkcompile(compose(recurrence, plant))
+end
 
 function infer_clocks(sys)
     ts = TearingState(sys)
