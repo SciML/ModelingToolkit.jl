@@ -471,7 +471,11 @@ function unwrap_vars(vars::AbstractArray)
 end
 
 defsdict(x::SymmapT, resolve_symbol = identity) = x
-function defsdict(x::Union{AbstractDict, AbstractArray{<:Pair}, Vector{Any}}, resolve_symbol = identity)
+function defsdict(x::Union{AbstractArray{<:Pair}, Vector{Any}}, resolve_symbol = identity)
+    # Keep the last value for each original key before comparing distinct aliases.
+    return defsdict(Dict(x), resolve_symbol)
+end
+function defsdict(x::AbstractDict, resolve_symbol = identity)
     result = SymmapT()
     for (k, v) in x
         k = unwrap(k)
@@ -616,8 +620,9 @@ All other keyword arguments are named identically to the corresponding fields in
 The `initial_conditions`, `guesses`, and `bindings` maps accept symbolic keys and `Symbol`
 names. Names refer to unknowns, parameters, or observed left-hand sides. An unqualified
 name refers to a variable at this system's level. Use `.` or `₊` to qualify the path to a
-subsystem variable. The variable's scope determines its resulting name. Multiple entries
-that resolve to the same variable must have equal values.
+subsystem variable. The variable's scope determines its resulting name. In a sequence of
+entries, the last value for each original key is used. Distinct keys that resolve to the
+same variable must agree on that value.
 
 # Returns
 
