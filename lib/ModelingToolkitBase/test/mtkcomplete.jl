@@ -134,6 +134,20 @@ end
     @test all(sys -> objectid(sys) ∉ seen, originals)
 end
 
+@testset "Disabling homotopy preserves a shared subsystem" begin
+    @variables x(t)
+    @named leaf = System([D(x) ~ homotopy(-2x, -x)], t)
+    @named left = System(Equation[], t; systems = [leaf])
+    @named right = System(Equation[], t; systems = [leaf])
+    @named root = System(Equation[], t; systems = [left, right])
+
+    compiled = mtkcompile(root; homotopy = false)
+    left_leaf = only(get_systems(compiled.left))
+    right_leaf = only(get_systems(compiled.right))
+    @test left_leaf === right_leaf
+    @test isequal(equations(left_leaf), [D(x) ~ -2x])
+end
+
 @testset "Subsystem snapshots preserve cycles" begin
     @variables x(t) leaf₊x(t) branch₊leaf₊x(t) added₊x(t)
     eq = D(x) ~ -2x

@@ -14,8 +14,12 @@ import ModelingToolkitTearing as MTKTearing
     @named plant = System([D(x) ~ -2x], t)
     @named recurrence = System([y ~ 2y(k - 1) + 1], t)
 
-    @test_throws HybridSystemNotSupportedException mtkcompile(compose(plant, recurrence))
-    @test_throws HybridSystemNotSupportedException mtkcompile(compose(recurrence, plant))
+    @test isequal(equations(mtkcompile(plant)), [D(x) ~ -2x])
+    @test ModelingToolkit.get_is_discrete(mtkcompile(recurrence))
+    for mixed in (compose(plant, recurrence), compose(recurrence, plant))
+        @test_throws HybridSystemNotSupportedException mtkcompile(mixed)
+        @test_throws "unclocked discrete shifts" mtkcompile(mixed)
+    end
 end
 
 function infer_clocks(sys)
