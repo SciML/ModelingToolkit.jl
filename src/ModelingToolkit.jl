@@ -233,6 +233,12 @@ symbolic variables using the Buckingham π theorem. Duplicate variables raise an
 quantities. Load DynamicQuantities to enable this function and use `us"…"` for unit
 metadata. Variables without units are dimensionless.
 
+Unit exponents are supported when DynamicQuantities' unit arithmetic is exact.
+If a symbolic unit expands to different SI dimensions than its factors imply,
+`buckingham_pi` raises an `ArgumentError`. With extreme exponents, ModelingToolkit's
+unit inspection can overflow when validating a generated group, just as it can
+for the same hand-written expression.
+
 ```julia
 using ModelingToolkit, DynamicQuantities
 

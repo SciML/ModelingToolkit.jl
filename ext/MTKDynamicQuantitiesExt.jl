@@ -1,11 +1,43 @@
 module MTKDynamicQuantitiesExt
 
-using DynamicQuantities: Dimensions, dimension
+using DynamicQuantities: AbstractQuantity, AbstractSymbolicDimensions, Dimensions, Quantity,
+    SymbolicDimensions, dimension, uexpand
 import ModelingToolkit
-using ModelingToolkitBase: get_unit
+using ModelingToolkitBase: get_unit, getunit
 using StateSelection: bareiss
+using SymbolicIndexingInterface: hasname
 using Symbolics: Num
-using SymbolicUtils: unwrap
+using SymbolicUtils: BasicSymbolic, symtype, unwrap
+using TermInterface: arguments, iscall, operation
+
+function buckingham_dimensions(variable)
+    unit = getunit(variable)
+    if isnothing(unit) && iscall(variable)
+        # Scalar indices can inherit unit metadata from the array.
+        op = operation(variable)
+        indexed = op === getindex ? variable : op
+        if iscall(indexed) && operation(indexed) === getindex
+            return buckingham_dimensions(first(arguments(indexed)))
+        end
+    end
+    dims = dimension(get_unit(variable))
+    unit isa AbstractQuantity{<:Any, <:AbstractSymbolicDimensions} || return dims
+
+    # Expand each unit at power one, before applying its exponent or adding
+    # contributions from different symbols to the same SI dimension.
+    symbolic_dims = dimension(unit)
+    wide = Dimensions{Rational{BigInt}}
+    expected = wide()
+    for name in keys(symbolic_dims)
+        power = getproperty(symbolic_dims, name)
+        iszero(power) && continue
+        factor = Quantity(1.0, SymbolicDimensions(; name => 1))
+        expected *= wide(dimension(uexpand(factor)))^Rational{BigInt}(power)
+    end
+    dims == expected ||
+        throw(ArgumentError("The symbolic unit of $variable expands inexactly to SI dimensions"))
+    return dims
+end
 
 function ModelingToolkit.buckingham_pi(variables)
     variables isa Union{AbstractVector, Tuple} ||
@@ -13,16 +45,17 @@ function ModelingToolkit.buckingham_pi(variables)
     isempty(variables) && return Num[]
     variables = collect(variables)
 
-    seen = Set{Any}()
+    seen = Set{BasicSymbolic}()
     for variable in variables
         symbolic = unwrap(variable)
+        symbolic isa BasicSymbolic && symtype(symbolic) <: Number && hasname(symbolic) ||
+            throw(ArgumentError("buckingham_pi expects a scalar symbolic variable, received $variable"))
         symbolic in seen &&
             throw(ArgumentError("buckingham_pi requires distinct variables and received $variable more than once"))
         push!(seen, symbolic)
     end
 
-    units = get_unit.(variables)
-    dimensions = dimension.(units)
+    dimensions = buckingham_dimensions.(unwrap.(variables))
     powers = [
         Rational{BigInt}(getfield(d, i)) for i in 1:fieldcount(Dimensions), d in dimensions
     ]
