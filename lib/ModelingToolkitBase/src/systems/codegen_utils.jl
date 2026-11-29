@@ -1127,8 +1127,17 @@ Base.@nospecializeinfer function build_function_wrapper(
                 optimized_arrvars = Set{SymbolicT}()
                 search_buffer = SU.IRStructureSearchBuffer(out_ir, optimized_arrvars)
                 search_rule_array_variables!(search_buffer, out_expr)
-                for assignment in @view assignments[insert_at:end]
-                    search_rule_array_variables!(search_buffer, assignment.rhs)
+                # A whole-array assignment replaces the previous binding. Its inputs and
+                # any earlier reads of the array can still require the original binding.
+                for assignment in Iterators.reverse(@view assignments[insert_at:end])
+                    lhs = unwrap(assignment.lhs)
+                    assignment_search = SU.IRStructureSearchBuffer(out_ir, optimized_arrvars)
+                    if lhs isa SymbolicT && find_arrvars_is_atomic(lhs)
+                        delete!(optimized_arrvars, lhs)
+                    else
+                        search_rule_array_variables!(assignment_search, lhs)
+                    end
+                    search_rule_array_variables!(assignment_search, assignment.rhs)
                 end
                 reconstruction = append_array_reconstruction!(
                     Assignment[], sys, raw_args, optimized_arrvars, u_argument_name, p_start, p_end,

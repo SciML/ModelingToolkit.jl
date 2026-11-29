@@ -555,4 +555,36 @@ end
         optimize = [noop], checkbounds = true, expression = Val(false)
     )
     @test preface_read_f(state, Float64[], 0.0) == 21.0
+
+    replace_cache = Assignment(unwrap(c), [10.0, 20.0, 30.0])
+    overwrite_sys = complete(
+        System(Equation[], t, [a], []; name = :overwrite_sys, preface = [replace_cache]);
+        split = false
+    )
+    cache_sum = unwrap(a + sum(c))
+    cache_sum_rule = OptimizationRule(
+        "whole cache read", Returns(true), (ir, expr, _) -> (ir, cache_sum), 1
+    )
+    overwrite_f = generate_custom_function(
+        overwrite_sys, a + 1; cachesyms = caches, optimize = [cache_sum_rule],
+        checkbounds = true, expression = Val(false)
+    )
+    @test overwrite_f([2.0], Float64[], Vector{BigFloat}(undef, 1), Vector{BigFloat}(undef, 2), 0.0) == 62.0
+
+    read_before_replace = Assignment(unwrap(y), unwrap(sum(c)))
+    read_then_overwrite_sys = complete(
+        System(
+            Equation[], t, [a], []; name = :read_then_overwrite_sys,
+            preface = [read_before_replace, replace_cache]
+        ); split = false
+    )
+    cache_total = unwrap(y + sum(c))
+    total_rule = OptimizationRule(
+        "cache before and after overwrite", Returns(true), (ir, expr, _) -> (ir, cache_total), 1
+    )
+    read_then_overwrite_f = generate_custom_function(
+        read_then_overwrite_sys, a + 1; cachesyms = caches, optimize = [total_rule],
+        checkbounds = true, expression = Val(false)
+    )
+    @test read_then_overwrite_f([2.0], Float64[], [1.0], [2.0, 3.0], 0.0) == 66.0
 end
