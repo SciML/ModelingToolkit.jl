@@ -137,7 +137,7 @@ You can check the observed equations via the `observed` function:
 observed(fol)
 ```
 
-For more information on this process, see [Observables and Variable Elimination](@ref).
+For more information on this process, see [`observables`](@ref observables).
 
 MTK still knows how to calculate them out of the information available
 in a simulation result. The intermediate variable `RHS` therefore can be plotted
@@ -192,7 +192,7 @@ Instead, the function might be provided as time-series data.
 MTK handles this situation by allowing us to "register" arbitrary Julia functions,
 which are excluded from symbolic transformations and thus used as-is.
 For example, you could interpolate given the time-series using
-[DataInterpolations.jl](https://github.com/SciML/DataInterpolations.jl). Here,
+[DataInterpolations.jl](https://docs.sciml.ai/DataInterpolations/stable/). Here,
 we illustrate this option with a simple lookup ("zero-order hold") of a vector
 of random values:
 
@@ -291,6 +291,7 @@ still is the problem using the `connected` system above):
 
 ```@example ode2
 using BenchmarkTools
+using OrdinaryDiffEqRosenbrock: Rodas4
 @btime solve(prob, Rodas4());
 nothing # hide
 ```
