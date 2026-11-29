@@ -1241,13 +1241,15 @@ function _check_if_dde(eqs::Vector{Equation}, iv::SymbolicT, subsystems::Vector{
 end
 
 # Keep the hierarchy while detaching the vectors that determine its structure.
-function copy_subsystem_collections(sys::System)
-    systems = map(copy_subsystem_collections, get_systems(sys))
-    parent = get_parent(sys)
-    if parent !== nothing
-        parent = copy_subsystem_collections(parent)
+function copy_subsystem_collections(sys::System, copies::IdDict{System, System} = IdDict{System, System}())
+    return get!(copies, sys) do
+        systems = map(child -> copy_subsystem_collections(child, copies), get_systems(sys))
+        parent = get_parent(sys)
+        if parent !== nothing
+            parent = copy_subsystem_collections(parent, copies)
+        end
+        return setproperties(sys, (; systems, parent))
     end
-    return setproperties(sys, (; systems, parent))
 end
 
 """
