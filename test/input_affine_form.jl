@@ -1,4 +1,5 @@
 using ModelingToolkit, Test
+using ModelingToolkit: D_nounits as D
 using Symbolics
 using StaticArrays
 
@@ -71,12 +72,7 @@ rhs(eq) = simplify(eq.rhs)
         # Extract control-affine form
         fe, ge = input_affine_form(eqs, inputs)
 
-        # Test reconstruction
-        eqs2 = fe + ge * inputs
-        diff = Symbolics.simplify.(eqs2 - rhs.(eqs), expand = true)
-
-        # The difference should be zero or very close to zero symbolically
-        # We test numerically since symbolic simplification might not be perfect
+        # Compare against the numerical drift and gain.
         f2, _ = build_function(fe, x, expression = false)
         g2, _ = build_function(ge, x, expression = false)
 
@@ -133,5 +129,50 @@ rhs(eq) = simplify(eq.rhs)
 
         @test isequal(Symbolics.simplify.(f), Symbolics.simplify.(f_expected))
         @test isequal(g, g_expected)
+    end
+
+    @testset "Jointly affine dynamics" begin
+        @variables x y u v
+        inputs = [u, v]
+        dynamics = [sin(x) + (x + 2) * u - 3 * v, x * y + 4 * v]
+        eqs = D.([x, y]) .~ dynamics
+        f, g = input_affine_form(eqs, inputs)
+        @test all(iszero, simplify.(f + g * inputs - dynamics; expand = true))
+    end
+
+    @testset "Input dependence" begin
+        @variables x u v
+        @test_throws "The system is not affine in the inputs" input_affine_form([D(x) ~ u * v], [u, v])
+        @test_throws "The system is not affine in the inputs" input_affine_form([D(x) ~ ifelse(u > 0, u, 0)], [u])
+        @test_throws "The system is not affine in the inputs" input_affine_form([D(x) ~ ifelse(u > 0, 1, -1)], [u])
+
+        f, g = input_affine_form([D(x) ~ ifelse(x > 0, u, 0)], [u])
+        @test iszero(only(f))
+        @test isequal(only(g), ifelse(x > 0, 1, 0))
+
+        f, g = input_affine_form([D(x) ~ u * (u + x) - u^2], [u])
+        @test iszero(only(f))
+        @test isequal(only(g), x)
+    end
+
+    @testset "Empty equations or inputs" begin
+        @variables x u
+
+        f, g = input_affine_form([D(x) ~ x], [])
+        @test isequal(f, [x])
+        @test size(g) == (1, 0)
+
+        f, g = input_affine_form([], [u])
+        @test isempty(f)
+        @test size(g) == (0, 1)
+    end
+
+    @testset "Requires explicit differential equations" begin
+        @variables x y u
+        for eq in [D(x) + u^2 ~ 0, 2 * D(x) ~ u, u ~ D(x), x ~ u, D(x + y) ~ u, D(x) ~ D(y)]
+            @testset "$eq" begin
+                @test_throws "Expected an explicit differential equation" input_affine_form([eq], [u])
+            end
+        end
     end
 end
