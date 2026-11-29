@@ -4,10 +4,13 @@ function _pde_equations_for_validation(eqs::Vector{Equation})
         lhs_shape = SU.shape(eq.lhs)
         if lhs_shape isa SU.ShapeVecT && SU.is_array_shape(lhs_shape) &&
                 SU.shape(eq.rhs) isa SU.ShapeVecT
-            append!(scalar_eqs, vec(Symbolics.scalarize(eq)))
-        else
-            push!(scalar_eqs, eq)
+            elements = vec(Symbolics.scalarize(eq))
+            if !isempty(elements)
+                append!(scalar_eqs, elements)
+                continue
+            end
         end
+        push!(scalar_eqs, eq)
     end
     return scalar_eqs
 end
