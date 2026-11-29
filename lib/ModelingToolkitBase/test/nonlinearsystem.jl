@@ -997,6 +997,65 @@ if @isdefined(ModelingToolkit)
                 @test partial_sol.ps[p] ≈ 2.0
             end
 
+            @testset "Observed rows follow parameter assignments and bindings" begin
+                @parameters p = missing [guess = 0.0] q = missing [guess = 0.0]
+                @mtkcompile sys = System(
+                    [x^3 ~ x], [x], [p, q]; observed = [y ~ q + x, z ~ p + x]
+                )
+                op = [x => 1.0, y => 7.0, z => 3.0, q => 2p]
+                @test isequal(equations(generate_initializesystem(sys; op)), [q ~ 2p])
+                sol = solve(Problem(sys, op))
+                @test SciMLBase.successful_retcode(sol)
+                @test [sol.ps[p], sol.ps[q]] ≈ [0.0, 0.0]
+
+                @parameters r
+                @mtkcompile sys = System(
+                    [x^3 ~ x], [x], [p, q, r];
+                    bindings = [r => 2q], observed = [y ~ r + x]
+                )
+                sol = solve(Problem(sys, [x => 1.0, y => 7.0, q => p + 1]))
+                @test SciMLBase.successful_retcode(sol)
+                @test [sol.ps[p], sol.ps[q], sol.ps[r]] ≈ [2.0, 3.0, 6.0]
+
+                @parameters ordinary_q
+                @mtkcompile sys = System(
+                    [x^3 ~ x], [x], [p, ordinary_q];
+                    observed = [y ~ ordinary_q + x, z ~ p + x]
+                )
+                op = [x => 1.0, y => 7.0, ordinary_q => 2p]
+                @test isempty(equations(generate_initializesystem(sys; op = [op; z => 3.0])))
+                sol = solve(Problem(sys, op))
+                @test SciMLBase.successful_retcode(sol)
+                @test [sol.ps[p], sol.ps[ordinary_q]] ≈ [3.0, 6.0]
+            end
+
+            @testset "Missing array parameter elements" begin
+                @parameters p[1:2] = missing [guess = [0.0, 0.0]]
+                op = [x => 1.0, y => 3.0, z => 6.0]
+                obs = [y ~ p[1] + x, z ~ p[2] + x]
+                @mtkcompile sys = System([x^3 ~ x], [x], [p]; observed = obs)
+                sol = solve(Problem(sys, op))
+                @test SciMLBase.successful_retcode(sol)
+                @test sol.ps[p] ≈ [2.0, 5.0]
+
+                for rhs in (2p[1], sum(p))
+                    @mtkcompile sys = System(
+                        [x^3 ~ x], [x], [p]; observed = [y ~ p[1] + x, z ~ rhs + x]
+                    )
+                    @test isempty(equations(generate_initializesystem(sys; op)))
+                    sol = solve(Problem(sys, op))
+                    @test SciMLBase.successful_retcode(sol)
+                    @test sol.ps[p] ≈ [0.0, 0.0]
+                end
+
+                @mtkcompile sys = System(
+                    [x^3 ~ x], [x], [p]; observed = obs, initialization_eqs = [p[1] ~ 4]
+                )
+                sol = solve(Problem(sys, op))
+                @test SciMLBase.successful_retcode(sol)
+                @test sol.ps[p] ≈ [4.0, 5.0]
+            end
+
             @testset "Observed seeds must be concrete" begin
                 @parameters p = missing [guess = 0.0]
                 @mtkcompile sys = System([x^3 ~ x], [x], [p]; observed = [y ~ p + x])
