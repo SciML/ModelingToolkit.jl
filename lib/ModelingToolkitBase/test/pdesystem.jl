@@ -1,5 +1,6 @@
 using ModelingToolkitBase, DiffEqBase, LinearAlgebra, Test
 using ModelingToolkitBase: t_nounits as t, D_nounits as Dt
+using DynamicQuantities: @u_str
 using Symbolics: getname
 
 # Define some variables
@@ -194,4 +195,65 @@ end
 
     # Access own variables (namespaced)
     @test isequal(renamespace(outer, q), outer.q)
+end
+
+@testset "PDESystem tuple inputs" begin
+    @parameters x a
+    @variables u(..) v(..)
+    Dxx = Differential(x)^2
+    eqs = (Dt(u(t, x)) ~ a * Dxx(u(t, x)), Dt(v(t, x)) ~ a * Dxx(v(t, x)))
+    bcs = (
+        u(0, x) ~ sin(π * x), u(t, 0) ~ 0, u(t, 1) ~ 0,
+        v(0, x) ~ sin(2 * π * x), v(t, 0) ~ 0, v(t, 1) ~ 0,
+    )
+    domains = [t ∈ (0.0, 1.0), x ∈ (0.0, 1.0)]
+    analytic = (
+        u(t, x) ~ exp(-a * π^2 * t) * sin(π * x),
+        v(t, x) ~ exp(-a * (2 * π)^2 * t) * sin(2 * π * x),
+    )
+
+    @named sys = PDESystem(eqs, bcs, domains, (t, x), (u, v), (a => 2,); analytic)
+    @test isequal(sys.eqs, [eqs...])
+    @test isequal(Tuple(sys.bcs), bcs)
+    @test isequal(Tuple(sys.ivs), (t, x))
+    @test isequal(Tuple(sys.dvs), (u, v))
+    @test isequal(Tuple(sys.ps), (a => 2,))
+    @test length(sys.analytic_func) == 2
+    @test sys.analytic_func[u(t, x)]([0.4], 0.25, 0.25) ≈ sqrt(0.5) * exp(-π^2 / 10)
+    @test sys.analytic_func[v(t, x)]([0.4], 0.25, 0.25) ≈ exp(-2 * π^2 / 5)
+end
+
+@testset "PDESystem explicit absent parameters" begin
+    @parameters x
+    @variables w(..)
+    Dx = Differential(x)
+    @named sys = PDESystem(
+        Dx(w(x)) ~ 1, [w(0) ~ 0], [x ∈ (0.0, 1.0)], [x], [w], nothing;
+        analytic = [w(x) ~ x]
+    )
+    @test sys.ps === nothing
+    @test :w in propertynames(sys)
+    @test sys.analytic_func[w(x)]((), 0.25) == 0.25
+end
+
+@testset "PDESystem native array equation units" begin
+    @parameters z [unit = u"m"] rate [unit = u"m^-1"] bad_rate [unit = u"s^-1"]
+    @variables field(z)[1:2]
+    Dz = Differential(z)
+    eq = Dz(field) ~ [rate, 2 * rate]
+    bad_eq = Dz(field) ~ [rate, bad_rate]
+    bcs = [field[1] ~ 0, field[2] ~ 0]
+    domains = [z ∈ (1.0, 2.0)]
+    dvs = [field[1], field[2]]
+    ps = [rate, bad_rate]
+    scalar_eqs = [Dz(field[1]) ~ rate, Dz(field[2]) ~ 2 * rate]
+
+    @named scalar_sys = PDESystem(scalar_eqs, bcs, domains, [z], dvs, ps)
+    @test isequal(scalar_sys.eqs, scalar_eqs)
+    @test isequal(
+        PDESystem(eq, bcs, domains, [z], dvs, ps; name = :array_sys).eqs, [eq]
+    )
+    @test_throws ModelingToolkitBase.ValidationError PDESystem(
+        (bad_eq,), bcs, domains, (z,), dvs, (rate, bad_rate); name = :incompatible
+    )
 end
