@@ -7,6 +7,7 @@ using OrdinaryDiffEqRosenbrock, OrdinaryDiffEqBDF
 using DiffEqBase, SparseArrays
 using StaticArrays
 using Test
+import SymbolicUtils
 using SymbolicUtils.Code
 using SymbolicUtils: Sym, issym
 using ForwardDiff
@@ -1845,7 +1846,12 @@ tgrad_opaque(x) = x^2
 
     @named multiarg_sys = System([D(u) ~ fn(t, u)], t, [u], [fn])
     multiarg_sys = mtkcompile(multiarg_sys)
-    @test isequal(calculate_tgrad(multiarg_sys), [D(fn(t, u))])
+    partial = only(calculate_tgrad(multiarg_sys))
+    call = only(Symbolics.arguments(unwrap(partial)))
+    @test SymbolicUtils.query(isequal(unwrap(u)), call)
+    a, b = Symbolics.wrap.(Symbolics.arguments(call))
+    sum_partial = Symbolics.substitute_in_deriv(partial, Dict(call => unwrap(a + b)))
+    @test isequal(expand_derivatives(sum_partial), 1)
 end
 
 @testset "`calculate_tgrad` with callable parameters" begin
