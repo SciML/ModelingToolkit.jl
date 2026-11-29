@@ -322,7 +322,7 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     :get_linear_expander_for!, :get_nonlinear_problem_type,
     :has_any_homotopy, :indp_to_system, :invalidate_cache!, :is_variable_floatingpoint,
     :LimitedCtx, :lower_homotopy,
-    :__mtkcompile,
+    :__mtkcompile, :_mtkcompile_and_complete,
     :ParameterArrayAssignments, :problem_docstring, :ReorderedDefaultParameters,
     :reverse_all_default_reversible_transformations, :simplify_sde_system, :simplify_shifts,
     :singular_check, :steady_state_sccprob, :topsort_equations,
@@ -330,7 +330,7 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     :getunshifted, :process_SciMLProblem, :scalarized_vars, :split_indexed_var, :unwrap_vars,
     :wrap_symbolic_linear_interface,
     # ModelingToolkitTearing
-    :backshift_expr, :ClockInference, :DefaultReassembleAlgorithm, :get_time_domain,
+    :backshift_expr, :ClockInference, :ClockVertex, :DefaultReassembleAlgorithm, :get_time_domain,
     :has_time_domain, :infer_clocks!, :Inferred, :InferredDiscrete, :input_timedomain,
     :InputTimeDomainElT, :IOTimeDomainArgsT, :output_timedomain,
     :scalarize_tearing_state_eqs!, :shift_discrete_system, :split_system,

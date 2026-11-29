@@ -71,9 +71,9 @@ function MTKBase.__mtkcompile(
         ]
         # Analytically eliminating `D(x) = 0` causes problems for SDEs.
         # The outer compilation runs postpasses after assembling the noise equations.
-        ode_sys = mtkcompile(
-            sys; inputs, outputs, disturbance_inputs, eliminate_mm_zeros = false,
-            verbose, kwargs..., additional_passes = ()
+        ode_sys = MTKBase._mtkcompile_and_complete(
+            sys, false; inputs, outputs, disturbance_inputs, eliminate_mm_zeros = false,
+            verbose, kwargs...
         )
         eqs = equations(ode_sys)
         sorted_g_rows = fill(COMMON_ZERO, length(eqs), size(g, 2))

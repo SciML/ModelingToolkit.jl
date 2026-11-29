@@ -152,12 +152,9 @@ function mtkcompile!(
     ci = MTKTearing.ClockInference(state)
     ci = MTKTearing.infer_clocks!(ci)
     additional_passes = get(kwargs, :additional_passes, nothing)
-    if any(c -> c isa SciMLBase.PeriodicClock, ci.eq_domain) &&
+    if any(c -> c isa SciMLBase.PeriodicClock && c.dt !== nothing, ci.all_clocks) &&
             additional_passes !== nothing && any(discrete_compile_pass, additional_passes)
-        eqs = get_eqs(ci.ts.sys)
-        eqs .= substitute_sample_time.(eqs, ci.eq_domain)
-        original_eqs = ci.ts.original_eqs
-        original_eqs .= substitute_sample_time.(original_eqs, ci.eq_domain)
+        ci = substitute_sample_time!(ci)
     end
     tss, clocked_inputs, continuous_id, id_to_clock = MTKTearing.split_system(ci)
     if !isempty(tss) && continuous_id == 0

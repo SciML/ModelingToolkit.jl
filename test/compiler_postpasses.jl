@@ -93,7 +93,8 @@ end
     compiler = CaptureDiscreteCompiler() do partitions, inputs, ci, clocks
         push!(calls, :compiler)
         @test clocks[1] == Clock(0.125)
-        @test only(only(partitions).original_eqs) == (x(k) ~ 1)
+        eq = only(only(partitions).original_eqs)
+        @test isequal(eq.rhs - eq.lhs, Symbolics.unwrap(1 - x(k)))
     end
     function count_stochastic_pass(compiled)
         push!(calls, :postpass)
@@ -121,6 +122,7 @@ end
         calls[] += 1
         @test clocks[1] == Clock(0.125)
         part = only(partitions)
+        @test initialization_equations(part.sys) == [x(k) ~ 0.125]
         @test any(isequal(Symbolics.unwrap(sample)), inputs[1])
         @test !any(isequal(st), inputs[1])
         @test any(isequal(initialized_sample_time), inputs[1])
