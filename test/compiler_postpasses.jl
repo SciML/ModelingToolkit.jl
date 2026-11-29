@@ -216,3 +216,93 @@ end
     structural_simplify(sys; additional_passes = [compiler])
     @test calls[] == 1
 end
+
+@testset "SampleTime in initialization values" begin
+    @variables x(t)
+    k = ShiftIndex(0.125)
+    st = SampleTime()
+    for (field, value, expected) in (
+            (:initial_conditions, st, 0.125),
+            (:guesses, 1 + 2st, 1.25),
+        )
+        @testset "$field" begin
+            options = NamedTuple{(field,)}(([x(k) => value],))
+            @named sys = System([x(k) ~ x(k - 1) + st], t; options...)
+            calls = Ref(0)
+            compiler = CaptureDiscreteCompiler() do partitions, inputs, ci, clocks
+                calls[] += 1
+                part = only(partitions)
+                values = field === :initial_conditions ? initial_conditions(part.sys) : guesses(part.sys)
+                @test isequal(SymbolicUtils.unwrap_const(values[Symbolics.unwrap(x(k))]), expected)
+                @test !any(isequal(st), only(inputs))
+                @test !any(isequal(st), part.fullvars)
+                @test only(part.original_eqs) == (x(k) ~ x(k - 1) + 0.125)
+            end
+            structural_simplify(sys; additional_passes = [compiler])
+            @test calls[] == 1
+        end
+    end
+end
+
+@testset "SampleTime in parameter bindings" begin
+    @variables x(t)
+    @parameters gain
+    k = ShiftIndex(0.125)
+    st = SampleTime()
+    @named sys = System([x(k) ~ x(k - 1) + st + gain], t; bindings = [gain => 2st])
+    calls = Ref(0)
+    compiler = CaptureDiscreteCompiler() do partitions, inputs, ci, clocks
+        calls[] += 1
+        part = only(partitions)
+        @test isequal(SymbolicUtils.unwrap_const(bindings(part.sys)[Symbolics.unwrap(gain)]), 0.25)
+        @test !any(isequal(st), only(inputs))
+    end
+    mtkcompile(sys; additional_passes = [compiler])
+    @test calls[] == 1
+end
+
+@testset "SampleTime still used by a nested initialization value" begin
+    @variables x(t)
+    k = ShiftIndex(0.125)
+    st = SampleTime()
+    guess = Hold(st)
+    @named sys = System([x(k) ~ x(k - 1) + st], t; guesses = [x(k) => guess])
+    calls = Ref(0)
+    compiler = CaptureDiscreteCompiler() do partitions, inputs, ci, clocks
+        calls[] += 1
+        part = only(partitions)
+        @test isequal(guesses(part.sys)[Symbolics.unwrap(x(k))], Symbolics.unwrap(guess))
+        @test any(isequal(st), only(inputs))
+        @test any(isequal(st), part.fullvars)
+        @test only(part.original_eqs) == (x(k) ~ x(k - 1) + 0.125)
+    end
+    structural_simplify(sys; additional_passes = [compiler])
+    @test calls[] == 1
+end
+
+@testset "SampleTime in event conditions and affects" begin
+    @variables x(t) y(t)
+    k = ShiftIndex(0.125)
+    st = SampleTime()
+    for (condition, expected_condition, keep_source) in (
+            (t > st, t > 0.125, false),
+            (t > Hold(st), t > Hold(st), true),
+        )
+        @testset "retained source = $keep_source" begin
+            @named sys = System(
+                [x(k) ~ x(k - 1) + st, D(y) ~ -y], t;
+                discrete_events = [condition => [y ~ 2st]],
+            )
+            calls = Ref(0)
+            compiler = CaptureDiscreteCompiler() do partitions, inputs, ci, clocks
+                calls[] += 1
+                event = only(discrete_events(only(partitions).sys))
+                @test isequal(event.conditions, Symbolics.unwrap(expected_condition))
+                @test event.affect.affect == [y ~ 0.25]
+                @test any(isequal(st), inputs[1]) == keep_source
+            end
+            mtkcompile(sys; additional_passes = [compiler])
+            @test calls[] == 1
+        end
+    end
+end
