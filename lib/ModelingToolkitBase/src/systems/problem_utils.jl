@@ -367,8 +367,11 @@ end
 
 # A random-like value of type `T` from the hash `h`. `h % T` reduces the hash into `T` the
 # way `rand(rng, T)` samples from it.
-hashed_value(::Type{Float64}, h::UInt) = h / 0x1p64
-hashed_value(::Type{T}, h::UInt) where {T <: Integer} = h % T
+# Use the high 53 bits for an exact Float64 conversion that stays below 1.
+hashed_value(::Type{Float64}, h::UInt64) = Float64(h >> 11) * 0x1p-53
+hashed_value(::Type{T}, h::UInt64) where {T <: Integer} = h % T
+
+stable_guess_hash(var) = ntoh(first(reinterpret(UInt64, sha256(string(var)))))
 
 # The value of `MissingGuessValue.Constant(val)` for `var`, converted to its declared type
 # when that is an integer type
@@ -388,8 +391,11 @@ numerical problem from a `System`.
 - `MissingGuessValue.Constant(val::Number)`: Missing guesses are set to the given value
   `val`.
 - `MissingGuessValue.Random(rng::AbstractRNG)`: Missing guesses are set to `rand(rng)`.
-- `MissingGuessValue.HashedRandom`: Missing guesses are set to a
-  deterministically determined random-like value based on the hash of the variable name
+- `MissingGuessValue.HashedRandom()`: Missing guesses are derived from a SHA-256
+  digest of each variable's symbolic display string. Floating-point guesses are in
+  `[0, 1)`. The guess stays the same across Julia and SymbolicUtils hash changes as
+  long as that string stays the same. Supply an explicit guess to target a
+  particular solution.
 - `MissingGuessValue.Error()`: Missing guess values cause an error.
 
 For a variable declared with an integer type, such as `Bool` or `Int`, `Constant` converts
@@ -497,10 +503,16 @@ function varmap_to_vars(
             end
             MissingGuessValue.HashedRandom() => begin
                 for var in missing_vars
+                    T = guess_eltype(var)
                     if Symbolics.isarraysymbolic(var)
-                        varmap[var] = [hashed_value(guess_eltype(var), hash(var, hash(i))) for i in SU.stable_eachindex(var)]
+                        varmap[var] = reshape(
+                            [hashed_value(T, stable_guess_hash(var[i])) for i in SU.stable_eachindex(var)],
+                            size(var)
+                        )
                     else
-                        write_possibly_indexed_array!(varmap, var, Symbolics.SConst(hashed_value(guess_eltype(var), hash(var))), COMMON_NOTHING)
+                        write_possibly_indexed_array!(
+                            varmap, var, Symbolics.SConst(hashed_value(T, stable_guess_hash(var))), COMMON_NOTHING
+                        )
                     end
                 end
             end
