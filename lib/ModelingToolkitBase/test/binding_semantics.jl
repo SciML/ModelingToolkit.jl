@@ -271,7 +271,7 @@ end
             root = root_with_binding(Symbol("branch₊middle₊leaf₊p"))
             parameter = only(parameters(root))
             @test ModelingToolkitBase.getname(parameter) === expected_name
-            @test only(keys(bindings(root))) in parameters(root)
+            @test any(isequal(only(keys(bindings(root)))), parameters(root))
             @test isequal(bindings(root_with_binding(Symbol("branch.middle.leaf.p"))), Dict(parameter => SConst(2.0)))
             for system in (root_with_binding(parameter), root)
                 prob = ODEProblem(mtkcompile(system), [], (0.0, 1.0))
