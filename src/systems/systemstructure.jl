@@ -156,11 +156,12 @@ function mtkcompile!(
             additional_passes !== nothing && any(discrete_compile_pass, additional_passes)
         eqs = get_eqs(ci.ts.sys)
         eqs .= substitute_sample_time.(eqs, ci.eq_domain)
+        original_eqs = ci.ts.original_eqs
+        original_eqs .= substitute_sample_time.(original_eqs, ci.eq_domain)
     end
     tss, clocked_inputs, continuous_id, id_to_clock = MTKTearing.split_system(ci)
     if !isempty(tss) && continuous_id == 0
         # do a trait check here - handle fully discrete system
-        additional_passes = get(kwargs, :additional_passes, nothing)
         if !isnothing(additional_passes) && any(discrete_compile_pass, additional_passes)
             # take the first discrete compilation pass given for now
             discrete_pass_idx = findfirst(discrete_compile_pass, additional_passes)
@@ -193,19 +194,16 @@ function mtkcompile!(
             check_consistency, fully_determined, verbose,
             kwargs...
         )
-        additional_passes = get(kwargs, :additional_passes, nothing)
         if !isnothing(additional_passes) && any(discrete_compile_pass, additional_passes)
             discrete_pass_idx = findfirst(discrete_compile_pass, additional_passes)
             discrete_compile = additional_passes[discrete_pass_idx]
             deleteat!(additional_passes, discrete_pass_idx)
             # in the case of a hybrid system, the discrete_compile pass should take the currents of sys.discrete_subsystems
             # and modifies discrete_subsystems to bea tuple of the io and anything else, while adding or manipulating the rest of sys as needed
-            discrete_ids = [i for i in eachindex(tss) if i != continuous_id]
-            for i in discrete_ids
-                original_eqs = tss[i].original_eqs
-                original_eqs .= substitute_sample_time.(original_eqs, Ref(id_to_clock[i]))
-            end
-            return discrete_compile(sys, tss[discrete_ids], clocked_inputs, ci, id_to_clock)
+            return discrete_compile(
+                sys, tss[[i for i in eachindex(tss) if i != continuous_id]],
+                clocked_inputs, ci, id_to_clock
+            )
         end
         throw(
             HybridSystemNotSupportedException(
