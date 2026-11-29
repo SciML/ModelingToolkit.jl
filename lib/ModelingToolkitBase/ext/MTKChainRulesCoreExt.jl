@@ -2,7 +2,7 @@ module MTKChainRulesCoreExt
 
 import ChainRulesCore
 import ChainRulesCore: Tangent, ZeroTangent, NoTangent, zero_tangent, unthunk
-using ModelingToolkitBase: MTKParameters, ParameterIndex, AbstractSystem
+using ModelingToolkitBase: MTKParameters, ParameterIndex, NONNUMERIC_PORTION, AbstractSystem
 import ModelingToolkitBase
 import ModelingToolkitBase as MTK
 import SciMLStructures
@@ -23,8 +23,7 @@ end
 # Positional arguments of `MTKParameters` after `tunables`, in order. `setproperties`
 # (and hence every `@set!`/`SciMLStructures.replace` rebuild) lowers to this
 # constructor, so the pullback has to route each buffer's cotangent back to its own
-# argument — otherwise a rebuild silently zeroes every non-tunable portion. The
-# `nonnumeric` portion holds callables and other non-numeric values and gets no cotangent.
+# argument — otherwise a rebuild silently zeroes every non-tunable portion.
 const MTP_NONTUNABLE_FIELDS = (:initials, :discrete, :constant, :nonnumeric, :caches)
 
 _mtp_tangent(::Nothing) = NoTangent()
@@ -46,7 +45,6 @@ function ChainRulesCore.rrule(::Type{MTKParameters}, tunables, args...)
         end
         dargs = ntuple(length(args)) do i
             field = MTP_NONTUNABLE_FIELDS[i]
-            field === :nonnumeric && return NoTangent()
             # `caches` holds `add_diffcache` scratch space, which is written before it is
             # read, so nothing flows back to the buffers it was built from.
             field !== :caches && hasproperty(dt, field) ?
@@ -137,6 +135,7 @@ function ChainRulesCore.rrule(
     )
     disc_idxs = subset_idxs(idxs, SciMLStructures.Discrete(), oldbuf.discrete)
     const_idxs = subset_idxs(idxs, SciMLStructures.Constants(), oldbuf.constant)
+    nn_idxs = subset_idxs(idxs, NONNUMERIC_PORTION, oldbuf.nonnumeric)
 
     pullback = let idxs = idxs
         function remake_buffer_pullback(buf′)
@@ -148,8 +147,7 @@ function ChainRulesCore.rrule(
             initials = selected_tangents(buf′.initials, initials_idxs)
             discrete = selected_tangents(buf′.discrete, disc_idxs)
             constant = selected_tangents(buf′.constant, const_idxs)
-            # As in the `MTKParameters` rule, the non-numeric portion gets no cotangent.
-            nonnumeric = NoTangent()
+            nonnumeric = selected_tangents(buf′.nonnumeric, nn_idxs)
             oldbuf′ = Tangent{typeof(oldbuf)}(;
                 tunable, initials, discrete, constant, nonnumeric
             )
@@ -159,6 +157,10 @@ function ChainRulesCore.rrule(
             vals′ = map(idxs) do i
                 val′ = MTK._ducktyped_parameter_values(buf′, i)
                 val′ isa SubArray ? copy(val′) : val′
+            end
+            # Mooncake and Zygote both need a `Tuple` cotangent for a `Tuple` of values.
+            if vals isa Tuple
+                vals′ = Tuple(vals′)
             end
             return f′, indp′, oldbuf′, idxs′, vals′
         end
@@ -177,10 +179,11 @@ end
 function ChainRulesCore.rrule(siu::MTK.SetInitialUnknowns, p::MTKParameters, u0)
     p2 = copy(p)
     primal = siu(p2, u0)
-    pullback = let siu = siu, p = p, otheridxs = setdiff(eachindex(p.initials), siu.idxs_in_initials)
+    pullback = let siu = siu, p = p
         function __pullback(ps′)
             ps′ = unthunk(ps′)
-            initials′ = selected_tangents(ps′.initials, otheridxs)
+            # `u0` overwrites these entries, so they get no cotangent.
+            initials′ = selected_tangents(ps′.initials, siu.idxs_in_initials)
             p′ = Tangent{typeof(p)}(; tunable = ps′.tunable, initials = initials′, discrete = ps′.discrete, constant = ps′.constant, nonnumeric = ps′.nonnumeric)
             u0′ = if ps′.initials isa ZeroTangent
                 ZeroTangent()
@@ -196,10 +199,10 @@ end
 function ChainRulesCore.rrule(siu::MTK.SetInitialUnknowns, p::AbstractVector, u0)
     p2 = copy(p)
     primal = siu(p2, u0)
-    pullback = let siu = siu, p = p, otheridxs = setdiff(eachindex(p), siu.idxs_in_initials)
+    pullback = let siu = siu
         function __pullback(ps′)
             ps′ = unthunk(ps′)
-            p′ = selected_tangents(ps′, otheridxs)
+            p′ = selected_tangents(ps′, siu.idxs_in_initials)
             u0′ = if ps′ isa ZeroTangent
                 ZeroTangent()
             else

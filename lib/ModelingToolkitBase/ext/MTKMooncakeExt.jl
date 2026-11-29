@@ -46,6 +46,23 @@ function Mooncake.increment_and_get_rdata!(
     return Mooncake.increment_and_get_rdata!(f, r, NamedTuple{fields}(tangents))
 end
 
+# The methods above leave the non-numeric portion out, so the rules get no cotangent for it
+# either; otherwise they would return a callable's cotangent as a structural `Tangent`,
+# which `@from_rrule` cannot accumulate.
+function Mooncake.to_cr_tangent(
+        t::Mooncake.Tangent{<:NamedTuple{(:tunable, :initials, :discrete, :constant, :nonnumeric, :caches)}}
+    )
+    (; tunable, initials, discrete, constant, caches) = t.fields
+    return CRC.Tangent{Any}(;
+        tunable = Mooncake.to_cr_tangent(tunable),
+        initials = Mooncake.to_cr_tangent(initials),
+        discrete = Mooncake.to_cr_tangent(discrete),
+        constant = Mooncake.to_cr_tangent(constant),
+        nonnumeric = CRC.NoTangent(),
+        caches = Mooncake.to_cr_tangent(caches),
+    )
+end
+
 # Fix StackOverflow in tangent_type for recursive/structural types.
 # These types are model structure descriptors, not differentiable quantities.
 
