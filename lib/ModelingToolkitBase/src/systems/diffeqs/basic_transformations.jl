@@ -196,15 +196,15 @@ Example:
 @independent_variables t
 @variables x(t)
 D = Differential(t)
-tspan = (0., 1.)
+tspan = (0.0, 1.0)
 
 α = 0.5
-eqs = (9*gamma(1 + α)/4) - (3*t^(4 - α/2)*gamma(5 + α/2)/gamma(5 - α/2))
-eqs += (gamma(9)*t^(8 - α)/gamma(9 - α)) + (3/2*t^(α/2)-t^4)^3 - x^(3/2)
+eqs = (9 * gamma(1 + α) / 4) - (3 * t^(4 - α / 2) * gamma(5 + α / 2) / gamma(5 - α / 2))
+eqs += (gamma(9) * t^(8 - α) / gamma(9 - α)) + (3 / 2 * t^(α / 2) - t^4)^3 - x^(3 / 2)
 sys = fractional_to_ordinary(eqs, x, α, 10^-7, 1)
 
 prob = ODEProblem(sys, [], tspan)
-sol = solve(prob, radau5(), abstol = 1e-10, reltol = 1e-10)
+sol = solve(prob, radau5(), abstol = 1.0e-10, reltol = 1.0e-10)
 ```
 """
 function fractional_to_ordinary(
@@ -329,15 +329,15 @@ Example:
 @independent_variables t
 @variables x_0(t)
 D = Differential(t)
-tspan = (0., 5000.)
+tspan = (0.0, 5000.0)
 
 function expect(t)
-    return sqrt(2) * sin(t + pi/4)
+    return sqrt(2) * sin(t + pi / 4)
 end
 
-sys = linear_fractional_to_ordinary([3, 2.5, 2, 1, .5, 0], [1, 1, 1, 4, 1, 4], 6*cos(t), 10^-5, 5000; initials=[1, 1, -1])
+sys = linear_fractional_to_ordinary([3, 2.5, 2, 1, 0.5, 0], [1, 1, 1, 4, 1, 4], 6 * cos(t), 10^-5, 5000; initials = [1, 1, -1])
 prob = ODEProblem(sys, [], tspan)
-sol = solve(prob, radau5(), abstol = 1e-5, reltol = 1e-5)
+sol = solve(prob, radau5(), abstol = 1.0e-5, reltol = 1.0e-5)
 ```
 """
 function linear_fractional_to_ordinary(
@@ -998,6 +998,8 @@ Shorthand for `respecialize(sys, []; all = true)`
 """
 respecialize(sys::AbstractSystem) = respecialize(sys, []; all = true)
 
+_with_callable_type(::Type{<:FnType{X, Y}}, ::Type{T}) where {X, Y, T} = FnType{X, Y, T}
+
 """
     $(TYPEDSIGNATURES)
 
@@ -1006,14 +1008,17 @@ Specialize nonnumeric parameters in `sys` by changing their symtype to a concret
 to a value. If the element is a parameter, it must have a default. Each specified parameter
 is updated to have the symtype of the value associated with it (either in `mapping` or in
 the defaults). This operation can only be performed on nonnumeric, non-array parameters. The
-defaults of respecialized parameters are set to the associated values.
+defaults of respecialized parameters are set to the associated values. A callable parameter,
+such as `(f::AbstractFoo)(..)` or `f(::Real)::Real`, keeps its call signature and takes the
+type of the value as its callable type.
 
 This operation can only be performed on `complete`d systems.
 
 # Keyword arguments
 
 - `all`: Specialize all nonnumeric parameters in the system. This will error if any such
-  parameter does not have a default.
+  parameter does not have a default. Buffers added by `add_diffcache` are left as they are,
+  since `MTKParameters` creates their values.
 """
 function respecialize(sys::AbstractSystem, mapping; all = false)
     if !iscomplete(sys)
@@ -1038,10 +1043,12 @@ function respecialize(sys::AbstractSystem, mapping; all = false)
 
     extras = Union{SymbolicT, Pair}[]
     if all
+        diffcaches = SU.getmetadata(sys, DiffCacheParams, Dict{SymbolicT, Int}())::Dict{SymbolicT, Int}
         for x in filter(!is_variable_numeric, get_ps(sys))
             if any(y -> isequal(x, y) || y isa Pair && isequal(x, y[1]), mapping) ||
                     symbolic_type(x) === ArraySymbolic() ||
-                    iscall(x) && operation(x) === getindex
+                    iscall(x) && operation(x) === getindex ||
+                    haskey(diffcaches, x)
                 continue
             end
             push!(extras, x)
@@ -1054,7 +1061,9 @@ function respecialize(sys::AbstractSystem, mapping; all = false)
     final_defs = copy(defs)
     evaluate_varmap!(final_defs, Iterators.map(x -> x isa Pair ? x[1] : x, ps_to_specialize))
 
-    subrules = Dict()
+    # Concretely typed so that `substitute` can infer the symbolic type and cache
+    # shared subexpressions. With `Dict{Any, Any}` it walks the full expression tree.
+    subrules = Dict{SymbolicT, SymbolicT}()
 
     for element in ps_to_specialize
         if element isa Pair
@@ -1094,6 +1103,8 @@ function respecialize(sys::AbstractSystem, mapping; all = false)
             op = SU.Sym{VartypeT}(nameof(op); type = SU.FnType{Tuple, T, Nothing}, shape = SU.shape(k))
             args = arguments(k)
             new_p = op(args...)
+        elseif SU.is_function_symbolic(k)
+            new_p = SSym(getname(k); type = _with_callable_type(symtype(k), T), shape = SU.shape(k))
         else
             new_p = SSym(getname(k); type = T, shape = SU.shape(v))
         end
