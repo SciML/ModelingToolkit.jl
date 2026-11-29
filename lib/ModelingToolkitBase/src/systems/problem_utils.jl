@@ -2133,14 +2133,19 @@ abstract type ProblemConstructionHook end
 function operating_point_preprocess(
         sys::AbstractSystem, op; name = "operating_point", normalize_keys = identity
     )
-    if op !== nothing && !(eltype(op) <: Pair) && !isempty(op)
-        throw(
-            ArgumentError(
-                """
-                The $name passed to the problem constructor must be a symbolic map.
-                """
+    if op !== nothing && !(eltype(op) <: Pair)
+        # Empty inputs can lack a pair element type. Check them without restarting
+        # the iterator when building the dictionary.
+        for _ in op
+            throw(
+                ArgumentError(
+                    """
+                    The $name passed to the problem constructor must be a symbolic map.
+                    """
+                )
             )
-        )
+        end
+        op = nothing
     end
     op = recursive_unwrap(anydict(normalize_keys(op)))
     symbols_to_symbolics!(sys, op)

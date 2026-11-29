@@ -165,7 +165,7 @@ function ode_operating_point_preprocess(sys, op)
 end
 
 function normalize_ode_observed_keys(sys, op)
-    (op === nothing || isempty(op)) && return op
+    op === nothing && return op
     obs = observed(sys)
     isempty(obs) && return op
 
