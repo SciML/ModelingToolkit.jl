@@ -3078,7 +3078,7 @@ macro namespace(expr)
     return esc(_config(expr, true))
 end
 
-const _HAS_PER_METHOD_COMPILER_OPTIONS = isdefined(Base.Experimental, :set_compile!)
+const _HAS_PER_METHOD_COMPILER_OPTIONS = hasfield(Method, :compile)
 
 function component_post_processing(__source__, expr, isconnector)
     @assert expr isa Expr && (
@@ -3097,10 +3097,18 @@ function component_post_processing(__source__, expr, isconnector)
 
     # On Julia with per-method `@compiler_options` support, wrap both the
     # outer constructor and the inner closure (where the symbolic build
-    # actually happens) so only these methods get cheap-compile, leaving
-    # the rest of the user module at full optimization.
+    # actually happens). Keep inference enabled for callers and keep the
+    # closure out of the caller's native code.
     closure_call = if _HAS_PER_METHOD_COMPILER_OPTIONS
-        :($Base.Experimental.@compiler_options(compile = min, optimize = 0, infer = false, () -> $body)())
+        :(
+            (
+                () -> begin
+                    $Base.Experimental.@compiler_options compile = min
+                    $Base.@noinline
+                    $body
+                end
+            )()
+        )
     else
         :((() -> $body)())
     end
@@ -3109,7 +3117,7 @@ function component_post_processing(__source__, expr, isconnector)
         function $fname($(args...))
             # we need to create a closure to escape explicit return in `body`.
             res = $closure_call
-            if $isdefined(res, :gui_metadata) && $getfield(res, :gui_metadata) === nothing
+            return if $isdefined(res, :gui_metadata) && $getfield(res, :gui_metadata) === nothing
                 __mtk_gui_name = $(Meta.quot(fname))
                 if $isconnector
                     $Setfield.@set!(res.connector_type = $connector_type(res))
@@ -3128,7 +3136,7 @@ function component_post_processing(__source__, expr, isconnector)
     end
     func_expr = fexpr_block.args[end]
     if _HAS_PER_METHOD_COMPILER_OPTIONS
-        func_expr = :($Base.Experimental.@compiler_options compile = min optimize = 0 infer = false $func_expr)
+        func_expr = :($Base.Experimental.@compiler_options compile = min $func_expr)
     end
 
     out = quote
