@@ -795,13 +795,10 @@ function _remake_initialization_data_impl(
         check_initialization_units = false, missing_guess_value = meta.missing_guess_value,
         circular_dependency_max_cycle_length = length(all_symbols(sys)),
     )
-    oldinitprob = oldinitdata.initializeprob
-    linear_initialization_block =
-        oldinitprob isa LinearInitializationSCC ? only(oldinitprob.explicitfuns!) : nothing
     kws = maybe_build_initialization_problem(
         sys, SciMLBase.isinplace(odefn), op, t0, guesses, opts;
         specialize = initialization_specialization(SciMLBase.specialization(typeof(odefn))),
-        linear_initialization_block,
+        linear_initialization_verbosity = meta.linear_initialization_verbosity,
     )
 
     odefn = remake(odefn; kws...)

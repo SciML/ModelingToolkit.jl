@@ -2591,6 +2591,30 @@ end
     )
     failed = @test_logs min_level = Info solve(direct, alg)
     @test failed.retcode == SciMLBase.ReturnCode.Failure
+
+    @variables z(t)
+    @named transition = System(
+        [D(x) ~ -x, D(y) ~ -y, D(z) ~ -z], t, [x, y, z], [k];
+        initialization_eqs = [2x + 2y + 2z ~ 2, 2x + 2k * y + 4z ~ 4]
+    )
+    transition = complete(transition)
+    guesses = [x => 0.3, y => 0.3, z => 0.3]
+    verbose = MTKVerbosity(initialization_verbosity = custom)
+    nonlinear = ODEProblem(transition, [k => 3.0, z => y^2], (0.0, 1.0); guesses, verbose)
+    oldinit = initprob(nonlinear)
+    @test oldinit isa SciMLBase.AbstractNonlinearProblem
+    @test !(oldinit isa SciMLBase.SCCNonlinearProblem && all(p -> p isa SciMLBase.LinearProblem, oldinit.probs))
+    fresh = ODEProblem(transition, [k => 3.0, z => 2y], (0.0, 1.0); guesses, verbose)
+    remade = SciMLBase.remake(nonlinear; u0 = [z => 2y])
+    for outer in (fresh, remade)
+        affine = initprob(outer)
+        @test affine isa SciMLBase.SCCNonlinearProblem && only(affine.probs) isa SciMLBase.LinearProblem
+        sol = @test_logs (:warn, r"BLAS LU factorization .* completed successfully") min_level = Info solve(affine, alg)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x] ≈ 0.25
+        @test sol[y] ≈ 0.25
+        @test sol[z] ≈ 0.5
+    end
 end
 
 @testset "Output arrays from constant RHS under ForwardDiff" begin
