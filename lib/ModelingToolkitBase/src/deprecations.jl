@@ -101,111 +101,66 @@ function ImplicitDiscreteSystem(args...; kwargs...)
     return System(args...; kwargs...)
 end
 
-for T in [
-        :ODEProblem, :DDEProblem, :SDEProblem, :SDDEProblem, :DAEProblem,
-        :BVProblem, :DiscreteProblem, :ImplicitDiscreteProblem,
-    ]
-    @eval @fallback_iip_specialize function SciMLBase.$T{iip, spec}(sys::System, u0, tspan, p; kw...) where {iip, spec}
-        @warn """
-        `$($T)(sys, u0, tspan, p)` is deprecated. Use `$($T)(sys, op, tspan)` instead and provide
-        both unknown and parameter values in the operating point `op`.
-        """
-        if u0 === nothing
-            u0 = Dict()
-        elseif u0 isa AbstractDict
-            u0 = u0
-        elseif u0 isa AbstractArray{<:Pair}
-            u0 = Dict(u0)
-        elseif u0 isa AbstractArray
-            u0 = isempty(u0) ? Dict() : Dict(unknowns(sys) .=> u0)
+function deprecated_problem_map(sys, values, symbols)
+    if values === nothing
+        return Dict()
+    elseif values isa AbstractArray{<:Pair}
+        return Dict(values)
+    elseif values isa AbstractArray
+        return isempty(values) ? Dict() : Dict(symbols(sys) .=> values)
+    end
+    return values
+end
+
+function deprecated_problem(ctor, name, type_parameters, sys, u0, p, tspan...; kw...)
+    ctor_name = isempty(type_parameters) ? name : "$name{$(join(type_parameters, ", "))}"
+    time_arg = isempty(tspan) ? "" : ", tspan"
+    if p === nothing || p isa SciMLBase.NullParameters
+        @warn "`$ctor_name(sys, u0$time_arg, p)` is deprecated. Use `$ctor_name(sys, u0$time_arg)` instead."
+        return ctor(sys, u0, tspan...; kw...)
+    end
+    @warn """
+    `$ctor_name(sys, u0$time_arg, p)` is deprecated. Use `$ctor_name(sys, op$time_arg)` instead and provide
+    both unknown and parameter values in the operating point `op`.
+    """
+    op = merge(deprecated_problem_map(sys, u0, unknowns), deprecated_problem_map(sys, p, parameters))
+    return ctor(sys, op, tspan...; kw...)
+end
+
+for (problems, tspan) in [
+            (
+                (
+                    :ODEProblem, :DDEProblem, :SDEProblem, :SDDEProblem, :DAEProblem,
+                    :BVProblem, :DiscreteProblem, :ImplicitDiscreteProblem,
+                ), (:tspan,),
+            ),
+            (
+                (
+                    :NonlinearProblem, :NonlinearLeastSquaresProblem,
+                    :SCCNonlinearProblem, :OptimizationProblem, :SteadyStateProblem,
+                ), (),
+            ),
+        ], T in problems
+    name = string(T)
+    @eval function SciMLBase.$T(sys::System, u0, $(tspan...), p; kw...)
+        return deprecated_problem($T, $name, (), sys, u0, p, $(tspan...); kw...)
+    end
+    @eval function SciMLBase.$T{iip}(sys::System, u0, $(tspan...), p; kw...) where {iip}
+        return deprecated_problem($T{iip}, $name, (iip,), sys, u0, p, $(tspan...); kw...)
+    end
+    if T !== :OptimizationProblem
+        @eval function SciMLBase.$T{iip, spec}(sys::System, u0, $(tspan...), p; kw...) where {iip, spec}
+            return deprecated_problem($T{iip, spec}, $name, (iip, spec), sys, u0, p, $(tspan...); kw...)
         end
-        if p === nothing || p isa SciMLBase.NullParameters
-            p = Dict()
-        elseif p isa AbstractDict
-            p = p
-        elseif p isa AbstractArray{<:Pair}
-            p = Dict(p)
-        elseif p isa AbstractArray
-            p = isempty(p) ? Dict() : Dict(parameters(sys) .=> p)
-        end
-        return SciMLBase.$T{iip, spec}(sys, merge(u0, p), tspan; kw...)
     end
 end
 
 # Resolve the overlap with SciMLBase's fixed-specialization ODE constructor.
-for (pType, pCanonical) in [
-            (AbstractDict, :p),
-            (AbstractArray{<:Pair}, :(Dict(p))),
-            (AbstractArray, :(isempty(p) ? Dict() : Dict(parameters(sys) .=> p))),
-        ],
-        (uType, uCanonical) in [
-            (Nothing, :(Dict())),
-            (AbstractDict, :u0),
-            (AbstractArray{<:Pair}, :(Dict(u0))),
-            (AbstractArray, :(isempty(u0) ? Dict() : Dict(unknowns(sys) .=> u0))),
-        ]
-
-    @eval function SciMLBase.ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize}(
-            sys::System, u0::$uType, tspan, p::$pType; kw...
-        ) where {iip}
-        ctor = string(ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize})
-        uCan = string($(QuoteNode(uCanonical)))
-        pCan = string($(QuoteNode(pCanonical)))
-        @warn """
-        `$ctor(sys, u0, tspan, p; kw...)` is deprecated. Use
-        `$ctor(sys, merge($uCan, $pCan), tspan)` instead.
-        """
-        return ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize}(
-            sys, merge($uCanonical, $pCanonical), tspan; kw...
-        )
-    end
-end
-
-for pType in [SciMLBase.NullParameters, Nothing], uType in [Any, Nothing]
-    @eval function SciMLBase.ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize}(
-            sys::System, u0::$uType, tspan, p::$pType; kw...
-        ) where {iip}
-        ctor = string(ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize})
-        pT = string($(QuoteNode(pType)))
-        @warn """
-        `$ctor(sys, u0, tspan, p::$pT; kw...)` is deprecated. Use
-        `$ctor(sys, u0, tspan)` instead.
-        """
-        return ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize}(
-            sys, u0, tspan; kw...
-        )
-    end
-end
-
-for T in [
-        :NonlinearProblem, :NonlinearLeastSquaresProblem,
-        :SCCNonlinearProblem, :OptimizationProblem, :SteadyStateProblem,
-    ]
-    @eval @fallback_iip_specialize function SciMLBase.$T{iip, spec}(sys::System, u0, p; kw...) where {iip, spec}
-        @warn """
-        `$($T)(sys, u0, p)` is deprecated. Use `$($T)(sys, op)` instead and provide
-        both unknown and parameter values in the operating point `op`.
-        """
-        if u0 === nothing
-            u0 = Dict()
-        elseif u0 isa AbstractDict
-            u0 = u0
-        elseif u0 isa AbstractArray{<:Pair}
-            u0 = Dict(u0)
-        elseif u0 isa AbstractArray
-            u0 = isempty(u0) ? Dict() : Dict(unknowns(sys) .=> u0)
-        end
-        if p === nothing || p isa SciMLBase.NullParameters
-            p = Dict()
-        elseif p isa AbstractDict
-            p = p
-        elseif p isa AbstractArray{<:Pair}
-            p = Dict(p)
-        elseif p isa AbstractArray
-            p = isempty(p) ? Dict() : Dict(parameters(sys) .=> p)
-        end
-        return SciMLBase.$T{iip, spec}(sys, merge(u0, p); kw...)
-    end
+function SciMLBase.ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize}(
+        sys::System, u0, tspan, p; kw...
+    ) where {iip}
+    spec = SciMLBase.FunctionWrapperSpecialize
+    return deprecated_problem(ODEProblem{iip, spec}, "ODEProblem", (iip, spec), sys, u0, p, tspan; kw...)
 end
 
 """
