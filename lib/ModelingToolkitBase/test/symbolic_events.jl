@@ -2356,26 +2356,41 @@ end
     @test count(==(0.25), sol.t) == 1
     @test count(==(0.25), sol_default.t) == 2
 
+    @variables z(t)
+    increment = ModelingToolkitBase.ImperativeAffect(modified = (; c)) do m, o, ctx, integ
+        (; c = m.c + 1)
+    end
+    sol_saved, sol_nosave = map((true, false)) do save_after
+        ev = SymbolicDiscreteCallback(
+            0.25, increment; discrete_parameters = [c], reinitializealg = SciMLBase.NoInit(),
+            save_positions = (false, save_after)
+        )
+        @mtkcompile sys = System([D(x) ~ -c * x, z ~ x + c], t, [x, z], [c]; discrete_events = [ev])
+        solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5(); saveat = [0.6], abstol = 1.0e-10, reltol = 1.0e-10)
+    end
+    @test SciMLBase.successful_retcode(sol_saved)
+    @test sol_saved(0.6; idxs = c) == 2
+    # c is 0 until 0.25, 1 until 0.5, and 2 until the sample at 0.6.
+    @test sol_saved(0.6; idxs = z) ≈ 2 + exp(-0.45)
+
     # without the save after the event the discrete has no saved values: its timeseries is
     # empty, and reading it (or an observed that depends on it) at some time throws
-    @variables z(t)
-    ev = SymbolicDiscreteCallback(0.25, tick; discrete_parameters = [c], save_positions = (false, false))
-    @mtkcompile sys = System([D(x) ~ -c * x, z ~ x + c], t, [x, z], [c]; discrete_events = [ev])
-    sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5(); saveat = 0.5)
-    @test SciMLBase.successful_retcode(sol)
-    @test isempty(sol.ps[c])
-    @test isempty(sol[c])
-    # the error type depends on the SciMLBase and SymbolicIndexingInterface versions
-    # (older SymbolicIndexingInterface, e.g. 0.3.48, throws `MixedParameterTimeseriesIndexError` for `sol[z]`)
-    missing_value = Union{
-        BoundsError, ArgumentError, ErrorException,
-        ModelingToolkitBase.SymbolicIndexingInterface.MixedParameterTimeseriesIndexError,
-    }
-    @test_throws missing_value sol(0.6; idxs = c)
-    @test_throws missing_value sol(0.6; idxs = z)
-    @test_throws missing_value sol[z]
+    @test SciMLBase.successful_retcode(sol_nosave)
+    @test isempty(sol_nosave.ps[c])
+    @test isempty(sol_nosave[c])
+    @test_throws BoundsError sol_nosave(0.6; idxs = c)
+    @test_throws BoundsError sol_nosave(0.6; idxs = z)
+    # Whole-series indexing can also report mixed timeseries indexes with saved history.
+    @test_throws r"0-element|variables having mixed timeseries indexes" sol_nosave[z]
 
     @test_throws ArgumentError SymbolicDiscreteCallback(0.1, tick; save_positions = (true,))
-    @test SymbolicDiscreteCallback(0.1, tick; save_positions = (false, false)) !=
-        SymbolicDiscreteCallback(0.1, tick)
+    cb_default = SymbolicDiscreteCallback(0.1)
+    cb_explicit = SymbolicDiscreteCallback(0.1; save_positions = (true, true))
+    cb_nosave = SymbolicDiscreteCallback(0.1; save_positions = (false, false))
+    @test cb_default == cb_explicit
+    @test hash(cb_default) == hash(cb_explicit)
+    @test cb_default != cb_nosave
+    modes = Dict(cb_default => :default, cb_nosave => :nosave)
+    @test modes[cb_explicit] === :default
+    @test modes[cb_nosave] === :nosave
 end
