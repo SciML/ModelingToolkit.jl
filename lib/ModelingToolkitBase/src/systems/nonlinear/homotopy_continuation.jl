@@ -221,8 +221,10 @@ function process_polynomial!(data::PolynomialData, x, wrt)
             push!(data.non_polynomial_terms, x)
             push!(data.reasons, NonPolynomialReason.ExponentContainsUnknowns)
         end
-        base_polynomial = is_polynomial!(data, b, wrt)
-        return base_polynomial && !exponent_has_unknowns && is_pow_integer
+        # The entire power is substituted when its exponent is non-polynomial.
+        # Its base then cannot also supply standalone matching terms.
+        (!is_pow_integer || exponent_has_unknowns) && return false
+        return is_polynomial!(data, b, wrt)
     end
     push!(data.non_polynomial_terms, x)
     push!(data.reasons, NonPolynomialReason.UnrecognizedOperation)
@@ -400,6 +402,21 @@ function PolynomialTransformation(sys::System)
     return PolynomialTransformation(subrules, stages, dependencies, new_dvs, polydata)
 end
 
+function homotopy_residual_scale(expr)
+    iscall(expr) || return abs(expr)
+    op = operation(expr)
+    if op === (+) || op === (-)
+        # Use the largest additive term to retain the scale before cancellation.
+        return mapreduce(homotopy_residual_scale, max, arguments(expr))
+    elseif op === (*)
+        return prod(homotopy_residual_scale, arguments(expr))
+    elseif op === (/)
+        numerator, denominator = arguments(expr)
+        return homotopy_residual_scale(numerator) / abs(denominator)
+    end
+    return abs(expr)
+end
+
 function build_validated_homotopy_recovery(sys, sys2, all_solutions, denominator)
     opts = GeneratedFunctionOptions(; expression = Val{false})
     branches = map(all_solutions) do inverse
@@ -407,8 +424,11 @@ function build_validated_homotopy_recovery(sys, sys2, all_solutions, denominator
     end
     eqs = full_equations(sys)
     n = length(eqs)
-    original_sides = build_explicit_observed_function(
-        sys, vcat(getproperty.(eqs, :lhs), getproperty.(eqs, :rhs)), opts
+    lhs = getproperty.(eqs, :lhs)
+    rhs = getproperty.(eqs, :rhs)
+    scales = max.(homotopy_residual_scale.(lhs), homotopy_residual_scale.(rhs))
+    original_equations = build_explicit_observed_function(
+        sys, vcat(lhs, rhs, scales), opts
     )
 
     function recover(branch, u, p)
@@ -419,11 +439,14 @@ function build_validated_homotopy_recovery(sys, sys2, all_solutions, denominator
                 all(isreal, candidate) || return nothing
                 candidate = real.(candidate)
             end
-            sides = original_sides(candidate, p)
-            all(isfinite, sides) || return nothing
+            values = original_equations(candidate, p)
+            all(isfinite, values) || return nothing
             for i in 1:n
-                isapprox(sides[i], sides[n + i]; atol = 1.0e-7, rtol = 1.0e-7) ||
-                    return nothing
+                left, right = values[i], values[n + i]
+                scale = max(abs(left), abs(right), real(values[2n + i]))
+                # Keep the absolute allowance at roundoff scale so small
+                # equations still reject candidates with large relative error.
+                abs(left - right) <= 1.0e-7 * scale + eps(Float64) || return nothing
             end
             return candidate
         catch err

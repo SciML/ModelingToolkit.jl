@@ -111,6 +111,39 @@ end
     @test root[y]^2 - root[y] ≈ 0.0 atol = 1.0e-10
 end
 
+@testset "Polynomial recovery validates residuals at the equation scale" begin
+    @variables x
+    for (label, eq, target) in (
+            ("large residual form", 0 ~ exp(x) - 1.0e12, 1.0e12),
+            ("large equality form", 1.0e12 ~ exp(x), 1.0e12),
+            ("small residual form", 0 ~ exp(x) - 1.0e-12, 1.0e-12),
+        )
+        @testset "$label" begin
+            @named sys = System([eq], [x], [])
+            prob = HomotopyContinuationProblem(complete(sys), [x => log(target) + 0.1])
+            roots = prob.f.unpolynomialize([target], prob.p)
+            @test length(roots) == 1
+            if length(roots) == 1
+                @test only(roots) ≈ [log(target)]
+            end
+            @test !any(iszero, prob.f.denominator([target], prob.p))
+            @test isempty(prob.f.unpolynomialize([2target], prob.p))
+            sol = solve(prob, singlerootalg; seed = 0x00012345)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[x] ≈ log(target)
+        end
+    end
+end
+
+@testset "Opaque powers do not contribute standalone terms" begin
+    @variables x
+    power = MTK.unwrap(x^1.5)
+    data = MTK.PolynomialData()
+    @test !MTK.process_polynomial!(data, power, MTK.unwrap.([x]))
+    @test isempty(data.solo_terms)
+    @test isequal(data.non_polynomial_terms, [power])
+end
+
 @testset "Polynomial transformation chooses unused generated names" begin
     @variables x
     @parameters __mtk_polynomial_1
