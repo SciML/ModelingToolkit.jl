@@ -24,7 +24,7 @@ end
 @parameters g
 @variables x(t) y(t) [state_priority = 10] λ(t) yˍt(t) xˍt(t) xˍtt(t)
 # Manually do index reduction to allow testing with MTKBase
-function index_reduced_pend(; name, inline_linear_sccs = true, kwargs...)
+function index_reduced_pend(; name, inline_linear_sccs = true, initialization_eqs = Equation[], kwargs...)
     @parameters g
     @variables x(t) y(t) [state_priority = 10] λ(t) yˍt(t) xˍt(t) xˍtt(t)
     return if @isdefined(ModelingToolkit)
@@ -34,7 +34,7 @@ function index_reduced_pend(; name, inline_linear_sccs = true, kwargs...)
             x^2 + y^2 ~ 1
         ]
         mtkcompile(
-            System(eqs, t; name);
+            System(eqs, t; name, initialization_eqs);
             reassemble_alg = StructuralTransformations.DefaultReassembleAlgorithm(;
                 inline_linear_sccs
             ), kwargs...
@@ -49,7 +49,10 @@ function index_reduced_pend(; name, inline_linear_sccs = true, kwargs...)
             D(yˍt) ~ -g + y * λ
             0 ~ -2yˍt^2 - 2xˍt^2 - 2x * xˍtt - 2y * (-g + y * λ)
         ]
-        System(eqs, t, [xˍt, y, x, yˍt, λ], [g]; observed = [xˍtt ~ λ * x], name)
+        System(
+            eqs, t, [xˍt, y, x, yˍt, λ], [g];
+            observed = [xˍtt ~ λ * x], name, initialization_eqs
+        )
     end
 end
 @named pend = index_reduced_pend()
@@ -897,6 +900,28 @@ end
     ) |>
         mtkcompile
     @test_nowarn ODEProblem(sys, [D(x) => 1.0], (0.0, 1.0))
+end
+
+@testset "Composite derivative in pendulum initialization" begin
+    @named pend = index_reduced_pend(; initialization_eqs = [D((1 + y)^2) ~ 2])
+    pend = complete(pend)
+    prob = ODEProblem(
+        pend, [y => 0.0, g => 1.0], (0.0, 1.0);
+        guesses = [x => 0.9, λ => 0.0], missing_guess_value
+    )
+    integ = init(prob, Rodas5P(); abstol = 1.0e-12, reltol = 1.0e-12)
+    @test SciMLBase.successful_retcode(SciMLBase.check_error(integ))
+
+    # At y = 0 the unit circle gives x = 1 on the positive branch.
+    # The chain rule gives 2(1 + y)y′ = 2, so y′ = 1.
+    # Differentiating the circle once gives x′ = 0. Differentiating again
+    # gives 0 = x′^2 + y′^2 + x*x″ + y*y″ = 1 + λ.
+    x0, y0 = integ[x], integ[y]
+    @test x0 ≈ 1.0
+    @test y0 ≈ 0.0 atol = 1.0e-10
+    @test integ[D(y)] ≈ 1.0
+    @test integ[λ] ≈ -1.0
+    @test x0^2 + y0^2 ≈ 1.0
 end
 
 # https://github.com/SciML/ModelingToolkit.jl/issues/3049
