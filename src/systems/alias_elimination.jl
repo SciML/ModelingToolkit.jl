@@ -239,8 +239,12 @@ function __substitute_and_update_incidence!(
             v_idx -> fullvars[v_idx] in new_vars || split_indexed_var(fullvars[v_idx])[1] in new_vars,
             𝑠neighbors(graph, e)
         )
-        if check_residuals && isempty(new_row) && !SU._iszero(eqs[e].rhs - eqs[e].lhs)
-            return false
+        if check_residuals && isempty(new_row)
+            residual = eqs[e].rhs - eqs[e].lhs
+            # Proving the residual zero must not assume that any denominator is nonzero.
+            if !SU._iszero(residual) && !SU._iszero(SU.simplify(residual; simplify_fractions = false))
+                return false
+            end
         end
         new_rows[i] = new_row
     end
