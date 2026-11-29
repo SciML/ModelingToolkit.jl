@@ -1,0 +1,8 @@
+# Test groups and Julia version matrix for the SciCompDSL sublibrary.
+# Consumed by SciML/.github sublibrary-tests.yml (compute_affected_sublibraries.jl).
+
+[Core]
+versions = ["lts", "1", "pre"]
+
+[QA]
+versions = ["lts", "1"]
