@@ -579,7 +579,7 @@ function _collapse_into!(decomposition::SCCDecomposition, i::Int, js)
     new_parent = decomposition.subsystems[i] = ConstructionBase.setproperties(
         parent; eqs = new_eqs, unknowns = new_dvs, index_cache = new_ic,
     )
-    if cached_ab isa CachedLinearAb
+    if cached_ab isa CachedLinearAb && decomposition.islinear[i]
         store_to_mutable_cache!(new_parent, CachedLinearAb, cached_ab)
     end
 

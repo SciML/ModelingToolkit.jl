@@ -1,7 +1,9 @@
 using ModelingToolkit, Symbolics, Test
 using ModelingToolkit: t_nounits as t, D_nounits as D
 using SymbolicIndexingInterface: variable_index, parameter_index
-using BipartiteGraphs, Graphs
+import BipartiteGraphs
+using BipartiteGraphs: BipartiteGraph
+using Graphs
 using ConstructionBase
 
 @variables x(t) a(t) b(t) c(t)
@@ -67,6 +69,32 @@ end
     @test_throws ArgumentError ModelingToolkit.scc_decomposition(
         ConstructionBase.setproperties(sys; schedule = nothing)
     )
+end
+
+@testset "Repeated and mixed collapses invalidate caches" begin
+    @variables u[1:3] [irreducible = true]
+    @mtkcompile sys = System(collect(u) .~ [1, 2, 3])
+    dec = ModelingToolkit.scc_decomposition(sys; merge_linear = false)
+    @test length(dec.subsystems) == 3
+    for j in 2:3
+        ModelingToolkit._collapse_into!(dec, 1, [j])
+        block = dec.subsystems[1]
+        @test variable_index.(Ref(block), unknowns(block)) == collect(1:j)
+        A, b = ModelingToolkit.calculate_A_b(block)
+        @test size(A) == (j, j)
+        @test length(b) == j
+    end
+
+    @variables a [irreducible = true] b
+    @mtkcompile sys = System([0 ~ a - 1, 0 ~ b^3 + b - 2])
+    dec = ModelingToolkit.scc_decomposition(sys; merge_linear = false)
+    linear = findfirst(dec.islinear)
+    nonlinear = findfirst(!, dec.islinear)
+    ModelingToolkit._collapse_into!(dec, linear, [nonlinear])
+    block = dec.subsystems[linear]
+    @test !dec.islinear[linear]
+    @test ModelingToolkit.calculate_A_b(block; throw = false) === nothing
+    @test variable_index.(Ref(block), unknowns(block)) == [1, 2]
 end
 
 @testset "Condensation graph partition" begin
