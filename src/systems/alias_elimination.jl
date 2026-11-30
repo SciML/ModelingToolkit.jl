@@ -206,8 +206,8 @@ should correspond to `𝑠vertices(state.structure.graph)`. Also update the inci
 `state.structure.graph` and `state.structure.solvable_graph`.
 
 With `check_residuals = true`, return `false` if an equation would lose all incidences
-and its residual simplifies to a nonzero numeric constant. In that case only the working
-copy `eqs` is modified.
+and its substituted residual is a nonzero numeric constant. In that case only the
+working copy `eqs` is modified.
 
 NOTE: This assumes that the substitution in `state` does not introduce new incidence,
 and that `𝑠neighbors(state.structure.graph, ieq)` after substitution is a subset of its value
@@ -261,12 +261,7 @@ function __substitute_and_update_incidence!(
         eqs[e] = subber(subber(eqs[e]))
         new_row = substituted_neighbors(e)
         if isempty(new_row)
-            residual = eqs[e].rhs - eqs[e].lhs
-            value = SU.unwrap_const(residual)
-            if !(value isa Number)
-                # Preserve the domain of residuals with symbolic denominators.
-                value = SU.unwrap_const(SU.simplify(residual; expand = true, simplify_fractions = false))
-            end
+            value = SU.unwrap_const(eqs[e].rhs - eqs[e].lhs)
             if value isa Number && !iszero(value)
                 return false
             end

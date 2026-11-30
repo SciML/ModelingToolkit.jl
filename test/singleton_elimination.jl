@@ -74,10 +74,10 @@ end
 
         for (name, identity) in ((:identity, abs(t)^2 - t^2), (:parameter_identity, p^2 - abs(p)^2))
             @testset "$name" begin
-                raw = System([0 ~ 2x, 0 ~ 3x + identity], t; name)
+                raw = System([0 ~ 2x, 0 ~ 3x + identity, D(z) ~ -z], t; name)
                 sys = mtkcompile(raw)
-                @test isempty(equations(sys))
-                @test isempty(unknowns(sys))
+                @test isequal(equations(sys), [D(z) ~ -z])
+                @test isequal(unknowns(sys), [z])
                 @test isequal(observed(sys), [x ~ 0])
             end
         end
@@ -89,16 +89,17 @@ end
             @test isequal(equations(sys), [D(z) ~ -z])
             @test isequal(unknowns(sys), [z])
             @test isequal(observed(sys), [x ~ 0])
-
-            raw = System([0 ~ 2x, 0 ~ 3x + identity + 1], t; name = :normalized_contradiction)
-            @test_throws StateSelection.ExtraEquationsSystemException mtkcompile(raw)
         end
 
-        @testset "Parameter-dependent residual" begin
-            raw = System([0 ~ 2x, 0 ~ 3x + p], t; name = :parameter_residual)
+        @testset "Large polynomial identity in a DAE" begin
+            @parameters a b c d e f g h
+            rest = b + c + d + e + f + g + h
+            s = a + rest
+            identity = s^8 - a * s^7 - rest * s^7
+            raw = System([0 ~ 2x, 0 ~ 3x + identity, D(z) ~ -z], t; name = :large_polynomial_identity)
             sys = mtkcompile(raw)
-            @test isempty(equations(sys))
-            @test isempty(unknowns(sys))
+            @test isequal(equations(sys), [D(z) ~ -z])
+            @test isequal(unknowns(sys), [z])
             @test isequal(observed(sys), [x ~ 0])
         end
     end
