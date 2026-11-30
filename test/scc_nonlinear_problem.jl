@@ -418,12 +418,12 @@ end
 @testset "Merged SCC symbolic indices" begin
     @variables a [irreducible = true] b [irreducible = true] c
     @parameters p q
-    @mtkcompile sys = System([0 ~ a - p, 0 ~ b - q, 0 ~ c^3 + c - a - b])
+    @mtkcompile sys = System([0 ~ a - p, 0 ~ b - q, 0 ~ c^3 + c - p - q])
     for combine_sccs in (true, false)
         prob = SCCNonlinearProblem(sys, [a => 0.0, b => 0.0, c => 1.0, p => 2.0, q => 8.0]; combine_sccs)
         @test length(prob.probs) == (combine_sccs ? 2 : 3)
         for subprob in prob.probs
-            block = symbolic_container(subprob)
+            block = symbolic_container(symbolic_container(subprob))
             @test variable_index.(Ref(block), unknowns(block)) ==
                 collect(eachindex(unknowns(block)))
         end
