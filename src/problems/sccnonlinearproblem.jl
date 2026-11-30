@@ -793,7 +793,7 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
                         end
                     end
                     MissingGuessValue.HashedRandom() => begin
-                        newval = [MTKBase.hashed_guess(dvs[vscc[j]]) for j in symbolic_idxs]
+                        newval = [MTKBase.hashed_guess(dvs[vscc[j]], Float64) for j in symbolic_idxs]
                         _u0[symbolic_idxs] .= newval
                         for (idx, j) in enumerate(symbolic_idxs)
                             write_possibly_indexed_array!(

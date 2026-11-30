@@ -27,6 +27,24 @@ function sha_integer(::Type{T}, identifier) where {T <: Integer}
     return reinterpret(T, U(bits))
 end
 
+@testset "Bounded SCC starting iterate for an integer unknown" begin
+    @variables count::UInt reservoir [irreducible = true]
+    @mtkcompile sys = System(
+        [exp(count) + count ~ exp(1) + 1, exp(reservoir) + reservoir ~ count],
+        nothing, [count, reservoir], []
+    )
+
+    prob = SCCNonlinearProblem(sys, []; build_initializeprob = false)
+    @test prob isa SciMLBase.SCCNonlinearProblem
+    @test length(prob.probs) == 2
+    block = only(b for b in prob.probs if any(isequal(count), unknowns(b.f.sys)))
+    @test 0 <= only(block.u0) < 1
+
+    sol = solve(prob, NewtonRaphson(); abstol = 1.0e-10, reltol = 1.0e-10)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[count] ≈ 1.0 atol = 1.0e-8
+end
+
 @testset "Stable fallback for a scalarized initialization unknown (#5454)" begin
     @variables x(t)[1:6]
     w = Symbolics.scalarize(x)[2]
@@ -75,7 +93,7 @@ end
     end
 end
 
-@testset "Hashed guesses retain the declared integer type" begin
+@testset "Hashed guesses for integer-declared unknowns" begin
     policy = MissingGuessValue.HashedRandom()
     for T in (Bool, Int8, UInt, Int)
         @variables typed_scalar::T typed_array[1:2, 1:3]::T
@@ -83,22 +101,24 @@ end
         scalar_guess = only(varmap_to_vars(Dict(), [typed_scalar]; missing_values = policy, tofloat = false))
         scalar_guesses = varmap_to_vars(Dict(), vars; missing_values = policy, tofloat = false)
         array_guesses = only(varmap_to_vars(Dict(), [typed_array]; missing_values = policy, tofloat = false))
-        expected = [sha_integer(T, "typed_array[$i, $j]") for i in 1:2, j in 1:3]
+        array_identifiers = ["typed_array[$i, $j]" for i in 1:2, j in 1:3]
+        expected = sha_integer.(T, array_identifiers)
         @test scalar_guess === sha_integer(T, "typed_scalar")
         @test array_guesses isa Matrix{T}
         @test scalar_guesses isa Vector{T}
         @test array_guesses == expected
         @test scalar_guesses == vec(expected)
 
-        # These are the two constructors selected by initialization's `use_scc` switch.
-        # Both convert the native guesses above to the solver's floating-point iterate.
+        # SCCs use bounded floating-point guesses. The full system converts the
+        # declared integer guesses to the solver's floating-point iterate.
         @variables integer_downstream [irreducible = true]
         targets = [typed_scalar; vars]
         eqs = [0 ~ exp(x) + x - 4 for x in targets]
         push!(eqs, 0 ~ exp(integer_downstream) + integer_downstream - sum(targets))
         @mtkcompile sys = System(eqs, nothing, [targets; integer_downstream], [])
-        expected_iterate = Float64[sha_integer(T, "typed_scalar"); vec(expected)]
-        for use_scc in (true, false)
+        scc_iterate = [sha_guess("typed_scalar"); vec(sha_guess.(array_identifiers))]
+        full_iterate = Float64[sha_integer(T, "typed_scalar"); vec(expected)]
+        for (use_scc, expected_iterate) in ((true, scc_iterate), (false, full_iterate))
             constructor = use_scc ? SCCNonlinearProblem : NonlinearProblem
             prob = constructor(sys, []; is_initializeprob = true, build_initializeprob = false)
             @test (prob isa SciMLBase.SCCNonlinearProblem) == use_scc
