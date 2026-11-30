@@ -4,7 +4,7 @@ using OrdinaryDiffEq
 using OrdinaryDiffEqBDF
 using SteadyStateDiffEq
 using SciMLBase, Symbolics
-using SymbolicIndexingInterface: getu, getp
+using SymbolicIndexingInterface: getu, getp, symbolic_container, variable_index
 using StaticArrays
 using LinearAlgebra, Test
 using SymbolicUtils
@@ -413,6 +413,26 @@ end
     prob = SCCNonlinearProblem(sys, [z => 1])
     sol = solve(prob)
     @test SciMLBase.successful_retcode(sol)
+end
+
+@testset "Merged SCC symbolic indices" begin
+    @variables a [irreducible = true] b [irreducible = true] c
+    @parameters p q
+    @mtkcompile sys = System([0 ~ a - p, 0 ~ b - q, 0 ~ c^3 + c - a - b])
+    for combine_sccs in (true, false)
+        prob = SCCNonlinearProblem(sys, [a => 0.0, b => 0.0, c => 1.0, p => 2.0, q => 8.0]; combine_sccs)
+        @test length(prob.probs) == (combine_sccs ? 2 : 3)
+        for subprob in prob.probs
+            block = symbolic_container(subprob)
+            @test variable_index.(Ref(block), unknowns(block)) ==
+                collect(eachindex(unknowns(block)))
+        end
+        sol = solve(prob, NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[a] ≈ 2.0
+        @test sol[b] ≈ 8.0
+        @test sol[c] ≈ 2.0
+    end
 end
 
 @testset "`subexpressions_not_involving_vars!`" begin
