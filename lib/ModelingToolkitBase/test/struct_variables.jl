@@ -274,6 +274,84 @@ end
     @test is_variable(sys, n.f.y) && !is_variable(sys, D(n.f.y))
 end
 
+@testset "a record root indexes and assigns as one value" begin
+    # A record is a variable whose index knows how to reassemble it, the way an array
+    # variable's index is a range. Reading one gives the struct back, not its leaves.
+    @variables n(t)::Nested
+    sys = mtkcompile(
+        System(
+            [D(n.x) ~ -n.x, D(n.f.x) ~ -n.f.x, D(n.f.y) ~ n.f.x], t, [n], []; name = :root
+        )
+    )
+    prob = ODEProblem(sys, [n.x => 1.0, n.f.x => 2.0, n.f.y => 0.0], (0.0, 1.0))
+
+    @test is_variable(sys, n)
+    @test variable_index(sys, n) isa ModelingToolkitBase.RecordIndex
+
+    # The value has the type the variable was declared with, not a flattened buffer.
+    v = prob[n]
+    @test v isa Nested
+    @test v.x == 1.0
+    @test v.f isa Pair2
+    @test v.f.x == 2.0 && v.f.y == 0.0
+
+    # An intermediate node reassembles too, at its own type.
+    @test prob[n.f] isa Pair2
+    @test prob[n.f] == Pair2(2.0, 0.0)
+
+    # Reading a record agrees with reading its leaves, at every timestep.
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[n] isa Vector{Nested}
+    @test length(sol[n]) == length(sol.t)
+    @test sol[n][end].x ≈ sol[n.x][end]
+    @test sol[n][end].f.x ≈ sol[n.f.x][end]
+    @test sol[n][end].f.y ≈ sol[n.f.y][end]
+    @test sol[n, 2] isa Nested
+    @test sol[n, 2].x ≈ sol[n.x][2]
+
+    # Assigning scatters the fields back over the leaves, the inverse of reading.
+    prob[n] = Nested(7.0, Pair2(8.0, 9.0))
+    @test prob[n.x] == 7.0
+    @test prob[n.f.x] == 8.0
+    @test prob[n.f.y] == 9.0
+    @test prob[n] == Nested(7.0, Pair2(8.0, 9.0))
+
+    # An intermediate node assigns on its own, leaving the rest of the record alone.
+    prob[n.f] = Pair2(10.0, 11.0)
+    @test prob[n.x] == 7.0
+    @test prob[n.f.x] == 10.0 && prob[n.f.y] == 11.0
+end
+
+@testset "a record root with array fields round-trips" begin
+    # Leaves are laid out flat, so reassembly has to restore the shape of an array field
+    # as well as the nesting above it.
+    @variables av(t)::ArrField
+    eqs = [D(av.v[1]) ~ -av.v[1], D(av.v[2]) ~ -2av.v[2], D(av.w) ~ -av.w]
+    sys = mtkcompile(System(eqs, t, [av], []; name = :arrroot))
+    prob = ODEProblem(sys, [av => ArrField([1.0, 2.0], 3.0)], (0.0, 1.0))
+
+    val = prob[av]
+    @test val isa ArrField
+    @test val.v == [1.0, 2.0]
+    @test val.w == 3.0
+
+    prob[av] = ArrField([4.0, 5.0], 6.0)
+    @test prob[av.v[1]] == 4.0 && prob[av.v[2]] == 5.0 && prob[av.w] == 6.0
+    @test prob[av].v == [4.0, 5.0]
+
+    # A matrix field keeps its shape through the round trip rather than coming back flat.
+    @variables q(t)::MatField
+    meqs = vcat([D(q.m[i, j]) ~ -q.m[i, j] for i in 1:2, j in 1:2]..., D(q.w) ~ -q.w)
+    msys = mtkcompile(System(meqs, t, [q], []; name = :matroot))
+    m0 = [1.0 3.0; 2.0 4.0]
+    mprob = ODEProblem(msys, [q => MatField(m0, 5.0)], (0.0, 1.0))
+    @test mprob[q] isa MatField
+    @test size(mprob[q].m) == (2, 2)
+    @test mprob[q].m == m0
+    @test mprob[q].w == 5.0
+end
+
 @testset "namespacing" begin
     @variables s(t)::Pair2
     @named inner = System([D(s.x) ~ -s.x, D(s.y) ~ s.x], t, [s], [])
