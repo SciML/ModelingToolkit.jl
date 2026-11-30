@@ -2,6 +2,7 @@ using ModelingToolkit, Test
 using DynamicQuantities: @us_str
 using LinearAlgebra: I, rank
 using DynamicQuantities: Dimensions, Quantity
+using ModelingToolkitBase: VariableUnit
 
 @testset "Buckingham π examples" begin
     variables = @variables begin
@@ -57,6 +58,21 @@ end
             @test isequal(ModelingToolkit.buckingham_pi(variables), expected)
         end
     end
+end
+
+struct BuckinghamRecord
+    leaf::Float64
+end
+@symstruct BuckinghamRecord
+
+@testset "Buckingham π scalar record fields" begin
+    @variables rec::BuckinghamRecord x [unit = us"m"]
+    # Use the accessor for rec.leaf directly to avoid the generated getproperty method.
+    leaf = Symbolics.SymbolicGetproperty{BuckinghamRecord, :leaf}()(rec)
+    @test isequal(ModelingToolkit.buckingham_pi([leaf]), [leaf])
+
+    leaf = Symbolics.setmetadata(leaf, VariableUnit, us"cm")
+    @test isequal(ModelingToolkit.buckingham_pi([leaf, x]), [leaf / x])
 end
 
 function monomial_exponent(group, variables, index)
