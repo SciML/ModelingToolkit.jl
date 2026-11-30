@@ -578,7 +578,7 @@ function parameter_equation_to_residual(eq::Equation)
     lhs = eq.lhs
     rhs = eq.rhs
     if is_variable_numeric(lhs) && is_variable_numeric(rhs)
-        return Symbolics.COMMON_ZERO ~ (rhs - lhs)
+        return 0 ~ (rhs - lhs)
     end
     throw(ArgumentError(nonnumeric_parameter_equation_message(eq)))
 end
@@ -603,6 +603,15 @@ end
 function nonnumeric_parameter_equation_message(eq::Equation)
     pname = parameter_equation_display_name(eq)
     if is_operating_point_parameter_equation(eq)
+        if is_array_equation(eq)
+            return """
+            Cannot enforce non-numeric parameter equation `$eq` during initialization \
+            because symbolic subtraction is not defined for this type. To supply the \
+            parameter in the operating point, look up the current whole-array symbol \
+            by name in `parameters(sys)` and use it as the key. Pass a complete array \
+            of the expected shape, including values for any indices you want to keep.
+            """
+        end
         if pname === nothing
             return """
             Cannot enforce non-numeric parameter equation `$eq` during initialization \
@@ -624,20 +633,19 @@ function nonnumeric_parameter_equation_message(eq::Equation)
     if pname === nothing
         return """
         Cannot enforce non-numeric parameter equation `$eq` during initialization \
-        because symbolic subtraction is not defined for this type. Non-numeric \
-        parameters cannot appear in initialization equations.
+        because both sides of initialization equations must be numeric-valued.
         """
     end
     return """
     Cannot enforce non-numeric parameter equation `$eq` during initialization \
-    because symbolic subtraction is not defined for this type. Non-numeric \
-    parameter `$pname` cannot appear in initialization equations.
+    because both sides of initialization equations must be numeric-valued. \
+    Non-numeric parameter `$pname` cannot appear as an equation side.
     """
 end
 
 function parameter_equation_display_name(eq::Equation)
     for side in (eq.lhs, eq.rhs)
-        SU.isconst(side) && continue
+        (is_variable_numeric(side) || SU.isconst(side)) && continue
         hasname(side) && return getname(side)
         if iscall(side) && operation(side) === getindex
             arr = arguments(side)[1]

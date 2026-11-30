@@ -494,22 +494,44 @@ medium_gain(m::AbstractMedium, x) = m.k * x
     @test occursin("operating point", msg)
     @test occursin("parameters(sys)", msg)
 
-    # Non-operating-point non-numeric parameter equations get a neutral message.
-    @parameters mdn::AbstractMedium = MED mdn2::AbstractMedium = MED2
+    @parameters mdn::AbstractMedium = MED mdn2::AbstractMedium = MED2 rn = 1.0
     @variables vn = 1.0
-    nlsys_n = mtkcompile(
+    for init_eq in (mdn ~ mdn2, rn ~ mdn, mdn ~ rn)
+        nlsys_n = mtkcompile(
+            System(
+                [0 ~ vn^2 + medium_gain(mdn, vn) - medium_gain(mdn2, vn) - rn],
+                [vn], [mdn, mdn2, rn]; initialization_eqs = [init_eq], name = :neutral_nn
+            )
+        )
+        err = @test_throws ArgumentError NonlinearProblem(nlsys_n, [vn => 1.0])
+        msg = sprint(showerror, err.value)
+        @test occursin("Non-numeric parameter `mdn` cannot appear", msg)
+        @test occursin("initialization equations", msg)
+        @test !occursin("operating point", msg)
+    end
+
+    @parameters b[1:2]::Medium
+    stale_b = only(
+        let b = nothing
+            @parameters b[1:2]::AbstractMedium
+        end
+    )
+    nlsys_b = mtkcompile(
         System(
-            [0 ~ medium_gain(mdn, vn) - medium_gain(mdn2, vn)],
-            [vn], [mdn, mdn2];
-            initialization_eqs = [mdn ~ mdn2],
-            name = :neutral_nn
+            [0 ~ vn^2 - medium_gain(b[1], 1.0) - medium_gain(b[2], 1.0)],
+            [vn], [b]; initial_conditions = [b => [MED, MED]], name = :array_op
         )
     )
-    err = @test_throws ArgumentError NonlinearProblem(nlsys_n, [vn => 1.0])
+    err = @test_throws ArgumentError NonlinearProblem(nlsys_b, [vn => 1.0, stale_b[1] => MED2])
     msg = sprint(showerror, err.value)
-    @test occursin("mdn", msg)
-    @test occursin("initialization equations", msg)
-    @test !occursin("operating point", msg)
+    @test occursin("whole-array symbol", msg)
+    @test occursin("`parameters(sys)`", msg)
+    @test occursin("complete array of the expected shape", msg)
+    @test occursin("indices you want to keep", msg)
+    current_b = only(parameters(nlsys_b))
+    prob_b = NonlinearProblem(nlsys_b, [vn => 1.0, current_b => [MED2, MED]])
+    @test prob_b.ps[current_b] == [MED2, MED]
+
     # `MTKParameters` creates the value of a buffer added by `add_diffcache`, so it has no default.
     sysd, buffer = ModelingToolkitBase.add_diffcache(sys1, 4)
     sysd = complete(sysd)
@@ -521,6 +543,13 @@ medium_gain(m::AbstractMedium, x) = m.k * x
     @test symtype(ps[findfirst(isequal(rp2), ps)]) <: Baz
     prob = ODEProblem(sys2, [q => [Bar(), Bar()], r => 1], (0.0, 1.0))
     @test prob.p.caches[1] isa Vector{ModelingToolkitBase.DiffCacheAllocatorAPIWrapper{Float64}}
+end
+
+@testset "Scalar parameter equation residual" begin
+    @parameters a
+    residual = ModelingToolkitBase.parameter_equation_to_residual(a ~ 3)
+    evaluated = substitute(residual, Dict(a => 5))
+    @test isequal(evaluated, 0 ~ -2)
 end
 
 struct Gain <: AbstractFoo
