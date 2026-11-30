@@ -2,6 +2,17 @@ using ModelingToolkitBase, Test
 using ModelingToolkitBase: get_iv, getunit, value
 import DynamicQuantities as Units
 
+Units.@register_unit MTKSerializationTestMetre (2.0 * Units.u"m")
+Units.@register_unit MTKSerializationHalfMetre (0.5 * Units.u"m")
+Units.@register_unit MTKSerializationScaledMetre (2.0 * Units.u"m")
+
+function eval_unit_source(source)
+    fresh = Module(gensym(:UnitRoundTrip))
+    Core.eval(fresh, :(using ModelingToolkitBase; import DynamicQuantities))
+    return source isa Expr ? Core.eval(fresh, source) :
+        Base.include_string(fresh, source, "written_system.jl")
+end
+
 @testset "Unit metadata in system source" begin
     @independent_variables t [unit = Units.u"s"]
     @parameters (σ = 28.0) [unit = Units.u"kHz"]
@@ -21,10 +32,7 @@ import DynamicQuantities as Units
 
     for (entry, source) in ((:toexpr, toexpr(sys)), (:write, sprint(write, sys)))
         @testset "$entry" begin
-            fresh = Module(gensym(:UnitRoundTrip))
-            Core.eval(fresh, :(using ModelingToolkitBase; import DynamicQuantities))
-            rebuilt = source isa Expr ? Core.eval(fresh, source) :
-                Base.include_string(fresh, source, "written_system.jl")
+            rebuilt = eval_unit_source(source)
 
             rt = get_iv(rebuilt)
             rstates = unknowns(rebuilt)
@@ -46,6 +54,48 @@ import DynamicQuantities as Units
     end
 end
 
+@testset "Custom unit normalization in system source" begin
+    @independent_variables t [unit = Units.u"s"]
+    D = Differential(t)
+
+    @testset "Integer-backed custom unit" begin
+        @parameters k = 1.0
+        half_unit = Units.Quantity(
+            1, Units.SymbolicDimensions(MTKSerializationHalfMetre = 1)
+        )
+        @variables x(t) [unit = half_unit]
+        sys = System(
+            [D(x) ~ -k * x], t, [x], [k]; name = :integer_custom_unit, checks = false
+        )
+
+        for (entry, source) in ((:toexpr, toexpr(sys)), (:write, sprint(write, sys)))
+            @testset "$entry" begin
+                rebuilt = eval_unit_source(source)
+                @test isequal(getunit(only(unknowns(rebuilt))), 0.5 * Units.u"m")
+            end
+        end
+    end
+
+    @testset "Scaled custom unit validation" begin
+        scaled_unit = Units.sym_uparse("3*MTKSerializationScaledMetre")
+        velocity_unit = (2.0 * Units.u"m") / Units.u"s"
+        @parameters v [unit = velocity_unit]
+        @variables x(t) [unit = scaled_unit]
+        sys = System(
+            [D(x) ~ v], t, [x], [v]; name = :scaled_custom_unit, checks = true
+        )
+        @test ModelingToolkitBase.validate(equations(sys))
+
+        for (entry, source) in ((:toexpr, toexpr(sys)), (:write, sprint(write, sys)))
+            @testset "$entry" begin
+                rebuilt = eval_unit_source(source)
+                @test isequal(getunit(only(unknowns(rebuilt))), 2.0 * Units.u"m")
+                @test ModelingToolkitBase.validate(equations(rebuilt))
+            end
+        end
+    end
+end
+
 function check_unit_source_in_subprocess(sys, code)
     return mktempdir() do directory
         path = joinpath(directory, "written_system.jl")
@@ -55,8 +105,6 @@ function check_unit_source_in_subprocess(sys, code)
         return success(run(ignorestatus(cmd)))
     end
 end
-
-Units.@register_unit MTKSerializationTestMetre (2.0 * Units.u"m")
 
 @testset "Unit metadata in a fresh Julia process" begin
     @independent_variables t [unit = Units.u"s"]

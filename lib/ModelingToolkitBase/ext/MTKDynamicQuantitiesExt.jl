@@ -109,7 +109,10 @@ function MTK.unit_toexpr(unit::DQ.Quantity{T, D}, packages) where {
     dimensions = DQ.dimension(unit)
     if dimensions isa DQ.SymbolicDimensions &&
             any(key -> !iszero(dimensions[key]) && !is_builtin_symbolic_unit(key), keys(dimensions))
-        unit = DQ.uexpand(unit)
+        normalized = oneunit(unit)
+        unit = DQ.uexpand(
+            DQ.Quantity(float(DQ.ustrip(normalized)), DQ.dimension(normalized))
+        )
         dimensions = DQ.dimension(unit)
     end
     kwargs = Expr(:parameters)
