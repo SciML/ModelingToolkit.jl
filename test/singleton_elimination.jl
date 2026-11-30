@@ -81,6 +81,26 @@ end
                 @test isequal(observed(sys), [x ~ 0])
             end
         end
+
+        @testset "Polynomial identity in a DAE" begin
+            identity = (p + 1)^2 - p^2 - 2p - 1
+            raw = System([0 ~ 2x, 0 ~ 3x + identity, D(z) ~ -z], t; name = :polynomial_identity)
+            sys = mtkcompile(raw)
+            @test isequal(equations(sys), [D(z) ~ -z])
+            @test isequal(unknowns(sys), [z])
+            @test isequal(observed(sys), [x ~ 0])
+
+            raw = System([0 ~ 2x, 0 ~ 3x + identity + 1], t; name = :normalized_contradiction)
+            @test_throws StateSelection.ExtraEquationsSystemException mtkcompile(raw)
+        end
+
+        @testset "Parameter-dependent residual" begin
+            raw = System([0 ~ 2x, 0 ~ 3x + p], t; name = :parameter_residual)
+            sys = mtkcompile(raw)
+            @test isempty(equations(sys))
+            @test isempty(unknowns(sys))
+            @test isequal(observed(sys), [x ~ 0])
+        end
     end
 end
 

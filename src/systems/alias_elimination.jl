@@ -206,7 +206,8 @@ should correspond to `𝑠vertices(state.structure.graph)`. Also update the inci
 `state.structure.graph` and `state.structure.solvable_graph`.
 
 With `check_residuals = true`, return `false` if an equation would lose all incidences
-without becoming identically zero. In that case only the working copy `eqs` is modified.
+and its residual simplifies to a nonzero numeric constant. In that case only the working
+copy `eqs` is modified.
 
 NOTE: This assumes that the substitution in `state` does not introduce new incidence,
 and that `𝑠neighbors(state.structure.graph, ieq)` after substitution is a subset of its value
@@ -261,8 +262,12 @@ function __substitute_and_update_incidence!(
         new_row = substituted_neighbors(e)
         if isempty(new_row)
             residual = eqs[e].rhs - eqs[e].lhs
-            # Proving the residual zero must not assume that any denominator is nonzero.
-            if !SU._iszero(residual) && !SU._iszero(SU.simplify(residual; simplify_fractions = false))
+            value = SU.unwrap_const(residual)
+            if !(value isa Number)
+                # Preserve the domain of residuals with symbolic denominators.
+                value = SU.unwrap_const(SU.simplify(residual; expand = true, simplify_fractions = false))
+            end
+            if value isa Number && !iszero(value)
                 return false
             end
         end
@@ -727,7 +732,7 @@ function eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixCLI
 
     __add_unscalarized_array_subs!(subrules)
     # Consistency checking skips rows without incidences. Keep the original pivots
-    # and constraints if substituting them would hide a residual from that check.
+    # and constraints if substituting them would hide a numeric contradiction.
     __substitute_and_update_incidence!(
         eqs, original_eqs, state, eqs_to_substitute, subrules; check_residuals = true
     ) || return mm, false
