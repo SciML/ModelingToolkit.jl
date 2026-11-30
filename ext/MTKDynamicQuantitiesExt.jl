@@ -43,19 +43,19 @@ function ModelingToolkit.buckingham_pi(variables)
     variables isa Union{AbstractVector, Tuple} ||
         throw(ArgumentError("buckingham_pi expects a vector or tuple of scalar symbolic variables"))
     isempty(variables) && return Num[]
-    variables = collect(variables)
 
     seen = Set{BasicSymbolic}()
-    for variable in variables
+    symbolic_variables = map(collect(variables)) do variable
         symbolic = unwrap(variable)
         symbolic isa BasicSymbolic && symtype(symbolic) <: Number && hasname(symbolic) ||
             throw(ArgumentError("buckingham_pi expects a scalar symbolic variable, received $variable"))
         symbolic in seen &&
             throw(ArgumentError("buckingham_pi requires distinct variables and received $variable more than once"))
         push!(seen, symbolic)
+        return symbolic
     end
 
-    dimensions = buckingham_dimensions.(unwrap.(variables))
+    dimensions = buckingham_dimensions.(symbolic_variables)
     powers = [
         Rational{BigInt}(getfield(d, i)) for i in 1:fieldcount(Dimensions), d in dimensions
     ]
@@ -71,7 +71,7 @@ function ModelingToolkit.buckingham_pi(variables)
     for c in eachcol(coeffs)
         c .= c .÷ gcd(c)
     end
-    return vec(prod(variables .^ coeffs; dims = 1))
+    return vec(prod(Num.(symbolic_variables) .^ coeffs; dims = 1))
 end
 
 end
