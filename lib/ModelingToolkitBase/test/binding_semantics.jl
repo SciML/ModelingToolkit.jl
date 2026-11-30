@@ -305,16 +305,67 @@ end
     @parameters p
     leaf(name) = System(Equation[], t, [], [p]; name)
     literal = leaf(:outer₊leaf)
+    scoped_literal = System(Equation[], t, [], [GlobalScope(p)]; name = :outer₊leaf)
     nested = System(Equation[], t; name = :outer, systems = [leaf(:leaf)])
     empty_literal = System(Equation[], t; name = :outer₊leaf)
     for key in (:outer₊leaf₊p, Symbol("outer.leaf.p"))
         root(systems) = System(Equation[], t; name = :root, systems, guesses = [key => 2])
         @test isequal(guesses(root([literal])), Dict(literal.p => SConst(2)))
         @test isequal(guesses(root([empty_literal, nested])), Dict(nested.leaf.p => SConst(2)))
-        @test_throws ArgumentError(
-            "Ambiguous System keyword name $key. It matches (:outer₊leaf, :p) and (:outer, :leaf, :p)."
-        ) root([nested, literal])
+        @test isequal(guesses(root([nested, literal])), Dict(literal.p => SConst(2)))
+        @test_throws ["Ambiguous", "(:outer₊leaf, :p) => p", "(:outer, :leaf, :p) => outer₊leaf₊p"] root([nested, scoped_literal])
     end
+end
+
+@testset "Qualified array names collect all scoped candidates" begin
+    @parameters xx[1:2]
+    scoped_parameters = [ParentScope(xx[1]), xx[2]]
+    diagnostic = ArgumentError("Ambiguous System keyword name arr0₊xx. It matches (:arr0, :xx) => arr0₊xx and (:arr0, :xx) => xx.")
+    for ps in (scoped_parameters, reverse(scoped_parameters))
+        child = System(Equation[], t, [], ps; name = :arr0)
+        @test_throws diagnostic System(Equation[], t; name = :root, systems = [child], guesses = [:arr0₊xx => [2.0, 3.0]])
+    end
+
+    # Different projections of an ordinary array resolve to one namespaced key.
+    child = System(Equation[], t, [], [xx[1], xx[2]]; name = :arr0)
+    sys = System(Equation[], t; name = :root, systems = [child], guesses = [:arr0₊xx => [2.0, 3.0]])
+    @test isequal(guesses(sys), Dict(child.xx => SConst([2.0, 3.0])))
+end
+
+@testset "Qualified keyword names preserve literal dots in child names" begin
+    @parameters p
+    dotted = System(Equation[], t, [], [p]; name = Symbol("a.b"))
+    namespaced = System(Equation[], t, [], [p]; name = :a₊b)
+    key = Symbol("a.b₊p")
+    root(systems) = System(Equation[], t; name = :root, systems, guesses = [key => 2])
+    @test isequal(guesses(root([dotted])), Dict(dotted.p => SConst(2)))
+    @test isequal(guesses(root([namespaced])), Dict(namespaced.p => SConst(2)))
+    for children in ([dotted, namespaced], [namespaced, dotted])
+        @test_throws ArgumentError root(children)
+        @test_throws ["Ambiguous", "=> a.b₊p", "=> a₊b₊p"] root(children)
+    end
+end
+
+@testset "Only surviving keyword entries discover variables" begin
+    @variables x(t) z
+    @parameters p q
+    for entries in ([:p => 2], Pair[:p => q, :p => 2], [p => q, p => 2])
+        sys = System(D(x) ~ -p * x, t; name = :sys, bindings = entries, initial_conditions = [:x => 3.0])
+        @test isequal(parameters(sys), [ModelingToolkitBase.unwrap(p)])
+        prob = ODEProblem(mtkcompile(sys), [], (0.0, 1.0))
+        sol = solve(prob, Tsit5(); abstol = 1.0e-9, reltol = 1.0e-9)
+        @test only(sol.u[end]) ≈ 3exp(-2) rtol = 1.0e-7
+    end
+    sys = System(z ~ p; name = :sys, bindings = Pair[:p => q, :p => 2])
+    @test isequal(parameters(sys), [ModelingToolkitBase.unwrap(p)])
+end
+
+@testset "Time-independent child unknown bindings fail at construction" begin
+    @variables z
+    leaf = System(z ~ 1; name = :leaf)
+    root(key) = System(Equation[]; name = :root, systems = [leaf], bindings = [key => 2])
+    @test_throws ArgumentError root(leaf.z)
+    @test_throws ArgumentError root(:leaf₊z)
 end
 
 @testset "Explicit symbolic identity keys keep their overwrite order" begin
@@ -366,11 +417,20 @@ end
             end
 
             @testset "Vector{Any} entries follow Dict" begin
-                for probe in (Any[(p, 2)], Any[Any[p, 2]], Any[(key = p, value = 2)], Any[(p, 2, 3)])
+                three_tuple_value = VERSION < v"1.11" ? 2 : nothing
+                for (probe, value) in (
+                        (Any[(p, 2)], 2), (Any[Any[p, 2]], 2),
+                        (Any[(key = p, value = 2)], 2), (Any[(p, 2, 3)], three_tuple_value),
+                    )
                     expected = try
                         Dict(probe)
                     catch err
                         err
+                    end
+                    if value === nothing
+                        @test expected isa ArgumentError
+                    else
+                        @test isequal(expected, Dict(p => value))
                     end
                     if expected isa Exception
                         @test_throws typeof(expected) with_keyword(probe)
