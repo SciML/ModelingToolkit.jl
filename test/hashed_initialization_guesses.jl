@@ -1,6 +1,6 @@
 using ModelingToolkit, NonlinearSolve, OrdinaryDiffEqBDF, OrdinaryDiffEqNonlinearSolve, Test
 using ModelingToolkit: Symbolics, t_nounits as t, D_nounits as D, renamespace
-using ModelingToolkitBase: Shift, SymmapT, varmap_to_vars, write_guess_identifier
+using ModelingToolkitBase: Shift, varmap_to_vars, write_guess_identifier
 import SciMLBase
 using SHA: sha256
 import SymbolicUtils as SU
@@ -410,66 +410,21 @@ end
     @test encode(xs[i]) == "xs[@index(i)]"
 end
 
-@testset "Hashed guesses for declared offset axes" begin
-    @variables ox(t)[0:2] om(t)[0:1, 3:4]
-    policy = MissingGuessValue.HashedRandom()
-    for (var, elements, identifiers) in (
-            (ox, [ox[i] for i in 0:2], ["(ox(t))[$i]" for i in 0:2]),
-            (
-                om,
-                vec([om[i, j] for i in 0:1, j in 3:4]),
-                vec(["(om(t))[$i, $j]" for i in 0:1, j in 3:4]),
-            ),
+@testset "Offset-array initial values use consistent storage indices" begin
+    @variables x(t)[0:2] y(t)
+    @parameters idx::Int
+    @mtkcompile sys = System([D(x[1]) ~ -x[1], D(y) ~ -y], t, [x[1], y], [idx])
+
+    # The dense value uses one-based storage, so index 1 reads its first entry.
+    direct, symbolic = map((x[1], x[idx])) do initial_value
+        prob = ODEProblem(
+            sys, [x => [10.0, 20.0, 30.0], idx => 1, y => initial_value],
+            (0.0, 1.0); build_initializeprob = false
         )
-        @test [sprint(write_guess_identifier, Symbolics.unwrap(x)) for x in elements] == identifiers
-        expected = reshape(sha_guess.(identifiers), size(var))
-        whole_map = SymmapT()
-        whole = only(varmap_to_vars(whole_map, [var]; missing_values = policy))
-        stored = SU.unwrap_const(whole_map[Symbolics.unwrap(var)])
-        @test size(stored) == size(var)
-        @test axes(stored) == map(Base.OneTo, size(var))
-        @test whole == stored == expected
-        @test varmap_to_vars(whole_map, elements; missing_values = policy) == vec(expected)
-        @test varmap_to_vars(Dict(), elements; missing_values = policy) == vec(expected)
-
-        # A supplied element uses the same declared index as the hashed fallback.
-        guesses = varmap_to_vars(Dict(first(elements) => 2.0), elements; missing_values = policy)
-        @test guesses == [2.0; vec(expected)[2:end]]
+        @test prob[x[1]] == 10.0
+        return prob[y]
     end
-end
-
-@testset "Offset-axis initial values and guesses" begin
-    @variables x(t)[0:2] downstream(t)
-    elements = [x[i] for i in 0:2]
-    values = [0.25, 0.5, 0.75]
-    equations = [D(w) ~ exp(w) + w - exp(1.0) - 1.0 for w in elements]
-    @mtkcompile sys = System(equations, t)
-    for op in ([x => values], elements .=> values)
-        prob = ODEProblem(sys, op, (0.0, 1.0); build_initializeprob = false)
-        @test [prob[w] for w in elements] == values
-    end
-
-    @mtkcompile init_sys = System(
-        [equations; D(downstream) ~ exp(downstream) + downstream - sum(elements)], t;
-        initialization_eqs = [D(w) ~ 0 for w in [elements; downstream]],
-        guesses = [downstream => 0.6]
-    )
-    hashed = [sha_guess("(x(t))[$i]") for i in 0:2]
-    for (guesses, expected) in (
-                ([x => values], values), (elements .=> values, values), (Pair[], hashed),
-            ), use_scc in (true, false)
-        prob = ODEProblem(init_sys, [], (0.0, 1.0); guesses, use_scc)
-        ip = prob.f.initialization_data.initializeprob
-        @test (ip isa SciMLBase.SCCNonlinearProblem) == use_scc
-        blocks = use_scc ? ip.probs : (ip,)
-        actual = map(elements) do w
-            block = only(b for b in blocks if any(isequal(w), unknowns(b.f.sys)))
-            return block.u0[findfirst(isequal(w), unknowns(block.f.sys))]
-        end
-        @test actual == expected
-        integrator = init(prob, FBDF(); abstol = 1.0e-9, reltol = 1.0e-9)
-        @test [integrator[w] for w in elements] ≈ ones(3) atol = 1.0e-8
-    end
+    @test direct == symbolic == 10.0
 end
 
 @testset "Symbolic products retain operand order when it matters" begin

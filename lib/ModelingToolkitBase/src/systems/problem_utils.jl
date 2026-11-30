@@ -244,7 +244,7 @@ function lookup_observed(varmap::AtomicArrayDict{SymbolicT}, buffers::Dict{Symbo
     buffer = get(buffers, arr, nothing)
     if buffer !== nothing
         if isarr && ndims(x) == 0 && has_const_int_indices(x)
-            return buffer[array_storage_index(arr, axes(buffer), get_stable_index(x))]
+            return buffer[get_stable_index(x)]
         end
         store_observed_buffer!(varmap, buffers, x)
     end
@@ -262,6 +262,7 @@ function write_observed!(varmap::AtomicArrayDict{SymbolicT}, buffers::Dict{Symbo
     # As in `write_possibly_indexed_array!`, elements of an empty array are not
     # written and do not create the key.
     isempty(SU.stable_eachindex(arr)) && return
+    idx = get_stable_index(k)
     buffer = get(buffers, arr, nothing)
     if buffer === nothing
         if haskey(varmap, arr)
@@ -274,7 +275,7 @@ function write_observed!(varmap::AtomicArrayDict{SymbolicT}, buffers::Dict{Symbo
         end
         buffers[arr] = buffer
     end
-    buffer[array_storage_index(arr, axes(buffer), get_stable_index(k))] = v
+    buffer[idx] = v
     return
 end
 
@@ -889,7 +890,7 @@ function evaluate_varmap!(
         k = unwrap(k)
         buffer = pending_element_buffer!(pending, k)
         if buffer !== nothing
-            idx = array_storage_index(arguments(k)[1], axes(buffer), get_stable_index(k))
+            idx = get_stable_index(k)
             v = buffer[idx]::SymbolicT
             if v !== varmap.default
                 if !SU.isconst(v)

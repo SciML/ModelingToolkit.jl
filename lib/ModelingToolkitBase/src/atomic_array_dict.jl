@@ -163,19 +163,6 @@ Base.empty!(dd::AtomicArrayDict) = empty!(dd.dict)
 
 Base.delete!(dd::AtomicArrayDict, k) = delete!(dd.dict, k)
 
-function array_storage_index(root, storage_axes, idx)
-    # Symbolic indices use the declared axes. Dense values in the map use storage axes.
-    declared_axes = SU.shape(root)
-    declared_axes isa SU.ShapeVecT || return idx
-    length(declared_axes) == length(storage_axes) == length(idx) || return idx
-    all(i -> first(declared_axes[i]) == first(storage_axes[i]), eachindex(declared_axes)) && return idx
-    return SU.StableIndex(
-        [
-            idx[i] - first(declared_axes[i]) + first(storage_axes[i]) for i in eachindex(declared_axes)
-        ]
-    )
-end
-
 """
     $TYPEDSIGNATURES
 
@@ -218,7 +205,7 @@ function as_atomic_dict_with_defaults(dict::AbstractDict{SymbolicT, SymbolicT}, 
         end
         isempty(buffer) && continue
         for (si, v) in writes
-            buffer[array_storage_index(root, axes(buffer), si)] = v
+            buffer[si] = v
         end
         if all(SU.isconst, buffer)
             __unsafe_aad_setindex!(dd, BSImpl.Const{VartypeT}(unwrap_const.(buffer)), root)
@@ -308,7 +295,7 @@ function write_possibly_indexed_array!(dd::AtomicArrayDict{SymbolicT}, k::Symbol
         end
         isempty(buffer) && return dd
         if ndims(k) == 0
-            buffer[array_storage_index(root, axes(buffer), get_stable_index(k))] = v
+            buffer[get_stable_index(k)] = v
         else
             indices = unwrap_const.(arguments(k)[2:end])
             buffer[indices...] = collect(v)
@@ -553,10 +540,6 @@ function get_possibly_indexed(
         return index_substituted_array(res, k)
     end
     idx = get_stable_index(k)
-    storage_axes = SU.shape(res)
-    if storage_axes isa SU.ShapeVecT
-        idx = array_storage_index(arr, storage_axes, idx)
-    end
     return res[idx]
 end
 
