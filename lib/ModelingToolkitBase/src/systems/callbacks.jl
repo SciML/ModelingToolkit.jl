@@ -143,14 +143,15 @@ function (s::SymbolicUtils.Substituter)(aff::AffectSystem)
     return AffectSystem(sys, s(aff.unknowns), s(aff.parameters), s(aff.discretes))
 end
 
-function AffectSystem(spec::SymbolicAffect; iv = nothing, alg_eqs = Equation[], kwargs...)
+function AffectSystem(spec::SymbolicAffect, declaration_sys = nothing; iv = nothing, alg_eqs = Equation[], kwargs...)
     affect = spec.affect
     if !isempty(alg_eqs)
         depwarn_alg_eqs()
         affect = [affect; alg_eqs]
     end
     return AffectSystem(
-        affect, spec.assignment_targets; iv, discrete_parameters = spec.discrete_parameters, kwargs...
+        affect, spec.assignment_targets, declaration_sys;
+        iv, discrete_parameters = spec.discrete_parameters, kwargs...
     )
 end
 
@@ -158,11 +159,15 @@ function AffectSystem(affect::Vector{Equation}; kwargs...)
     return AffectSystem(affect, SymbolicT[]; kwargs...)
 end
 
-function validate_assignment_targets(targets, states, parameters, discrete_parameters)
+function validate_assignment_targets(targets, parent_states, declaration_sys, discrete_parameters)
+    states = Set{SymbolicT}(parent_states)
+    declared_parameters = Set{SymbolicT}(parameters(declaration_sys))
+    binding_graph = get_parameter_bindings_graph(declaration_sys)
+    binding_graph === nothing || union!(declared_parameters, binding_graph.bound_ps)
     for target in targets
         root, _ = split_indexed_var(target)
         (target in states || root in states) && continue
-        if (target in parameters || root in parameters) &&
+        if (target in declared_parameters || root in declared_parameters) &&
                 !(target in discrete_parameters || root in discrete_parameters)
             throw(ArgumentError(lazy"Cannot assign to non-discrete parameter $target in a callback. Declare the target with `@discretes`."))
         end
@@ -171,8 +176,8 @@ function validate_assignment_targets(targets, states, parameters, discrete_param
 end
 
 function AffectSystem(
-        affect::Vector{Equation}, assignment_targets::Vector{SymbolicT}; discrete_parameters = SymbolicT[],
-        iv = nothing, parent_sys, kwargs...
+        affect::Vector{Equation}, assignment_targets::Vector{SymbolicT}, declaration_sys = nothing;
+        discrete_parameters = SymbolicT[], iv = nothing, parent_sys, kwargs...
     )
     isempty(affect) && return nothing
     if isnothing(iv)
@@ -193,21 +198,15 @@ function AffectSystem(
             error("Non-time dependent parameter $p passed in as a discrete. Must be declared as @parameters $p(t).")
     end
 
+    parent_states = [unknowns(parent_sys); observables(parent_sys)]
+    # Affect equation analysis also needs array roots. Pair validation uses the declared roles.
     parent_dvs = Set{SymbolicT}()
-    for var in [unknowns(parent_sys); observables(parent_sys)]
+    for var in parent_states
         push!(parent_dvs, var)
         push!(parent_dvs, split_indexed_var(var)[1])
     end
     for var in values(analytically_integrated(parent_sys))
         push!(discrete_parameters, var)
-    end
-    parent_parameters = parameters(parent_sys)
-    parent_ps = Set{SymbolicT}(parent_parameters)
-    binding_graph = get_parameter_bindings_graph(parent_sys)
-    binding_graph === nothing || union!(parent_ps, binding_graph.bound_ps)
-    for p in parent_parameters
-        p in parent_dvs && continue
-        push!(parent_ps, split_indexed_var(p)[1])
     end
     iv = get_iv(parent_sys)::SymbolicT
 
@@ -241,8 +240,13 @@ function AffectSystem(
     pre_params = filter(haspre, params)
     sys_params = SymbolicT[]
     disc_ps_set = Set{SymbolicT}(discrete_parameters)
+    if !isempty(assignment_targets)
+        validate_assignment_targets(
+            assignment_targets, parent_states, isnothing(declaration_sys) ? parent_sys : declaration_sys,
+            disc_ps_set
+        )
+    end
     disc_ps_set = gather_array_params(disc_ps_set)
-    validate_assignment_targets(assignment_targets, parent_dvs, parent_ps, disc_ps_set)
     discrete_parameters = collect(disc_ps_set)
     for p in params
         p in disc_ps_set && continue
@@ -515,16 +519,20 @@ function SymbolicContinuousCallback(cb::Tuple, args...; kwargs...)
     end
 end
 
-function complete(cb::SymbolicContinuousCallback; kwargs...)
+function complete(cb::SymbolicContinuousCallback, declaration_sys = nothing; kwargs...)
     return SymbolicContinuousCallback(
-        cb.conditions, make_affect(cb.affect; kwargs...),
-        make_affect(cb.affect_neg; kwargs...), make_affect(cb.initialize; kwargs...),
-        make_affect(cb.finalize; kwargs...), cb.rootfind, cb.reinitializealg,
+        cb.conditions, make_affect(cb.affect, declaration_sys; kwargs...),
+        make_affect(cb.affect_neg, declaration_sys; kwargs...),
+        make_affect(cb.initialize, declaration_sys; kwargs...),
+        make_affect(cb.finalize, declaration_sys; kwargs...), cb.rootfind, cb.reinitializealg,
         cb.zero_crossing_id, cb.initialize_save_discretes
     )
 end
 
-make_affect(affect::SymbolicAffect; kwargs...) = AffectSystem(affect; kwargs...)
+make_affect(affect, declaration_sys; kwargs...) = make_affect(affect; kwargs...)
+make_affect(affect::SymbolicAffect, declaration_sys = nothing; kwargs...) =
+    AffectSystem(affect, declaration_sys; kwargs...)
+
 make_affect(affect::Nothing; kwargs...) = nothing
 make_affect(affect::Tuple; kwargs...) = ImperativeAffect(affect...)
 make_affect(affect::NamedTuple; kwargs...) = ImperativeAffect(; affect...)
@@ -692,11 +700,11 @@ function SymbolicDiscreteCallback(cb::Tuple, args...; kwargs...)
     end
 end
 
-function complete(cb::SymbolicDiscreteCallback; kwargs...)
+function complete(cb::SymbolicDiscreteCallback, declaration_sys = nothing; kwargs...)
     return SymbolicDiscreteCallback(
-        cb.conditions, make_affect(cb.affect; kwargs...),
-        make_affect(cb.initialize; kwargs...),
-        make_affect(cb.finalize; kwargs...), cb.reinitializealg,
+        cb.conditions, make_affect(cb.affect, declaration_sys; kwargs...),
+        make_affect(cb.initialize, declaration_sys; kwargs...),
+        make_affect(cb.finalize, declaration_sys; kwargs...), cb.reinitializealg,
         cb.initialize_save_discretes
     )
 end

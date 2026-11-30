@@ -1783,6 +1783,25 @@ end
     end
 end
 
+@testset "Pair targets in a mixed state and parameter array" begin
+    @variables a(t)[1:2]
+    eqs = [D(a[1]) ~ a[2]]
+
+    @test_throws ArgumentError("Cannot assign to non-discrete parameter $(a[2]) in a callback. Declare the target with `@discretes`.") @mtkcompile sys = System(
+        eqs, t, [a[1]], [a[2]]; discrete_events = [[0.5] => [a[2] => t]]
+    )
+
+    @mtkcompile sys = System(
+        eqs, t, [a[1]], [a[2]]; discrete_events = [[0.5] => [a[1] => 0.0]]
+    )
+    sol = solve(ODEProblem(sys, [a[1] => 0.0, a[2] => 2.0], (0.0, 1.0)), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test only(sol(0.5; continuity = :left)) ≈ 1.0
+    @test only(sol(0.5; continuity = :right)) ≈ 0.0 atol = 1.0e-12
+    @test only(sol.u[end]) ≈ 1.0
+    @test sol.ps[a[2]] == 2.0
+end
+
 mutable struct ParamTest
     y::Any
 end

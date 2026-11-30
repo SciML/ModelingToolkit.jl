@@ -674,6 +674,8 @@ function complete(
         newsys = expand_connections(sys)
         newsys = ModelingToolkitBase.flatten(newsys)
         newsys = discrete_unknowns_to_parameters(newsys)
+        # Preserve the declared parameter elements for Pair affect validation.
+        declaration_sys = newsys
         if split
             @set! newsys.ps = gather_array_param_elements(get_ps(newsys))
         end
@@ -694,7 +696,7 @@ function complete(
             cevts = SymbolicContinuousCallback[]
             for ev in get_continuous_events(sys)
                 ev = complete(
-                    ev; iv = get_iv(sys)::SymbolicT, parent_sys = sys
+                    ev, declaration_sys; iv = get_iv(sys)::SymbolicT, parent_sys = sys
                 )
                 push!(cevts, ev)
             end
@@ -704,7 +706,7 @@ function complete(
             devts = SymbolicDiscreteCallback[]
             for ev in get_discrete_events(sys)
                 ev = complete(
-                    ev; iv = get_iv(sys)::SymbolicT, parent_sys = sys
+                    ev, declaration_sys; iv = get_iv(sys)::SymbolicT, parent_sys = sys
                 )
                 push!(devts, ev)
             end
