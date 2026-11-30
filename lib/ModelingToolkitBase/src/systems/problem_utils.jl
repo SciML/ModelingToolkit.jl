@@ -2719,7 +2719,16 @@ $PROBLEM_INTERNAL_KWARGS
 All other keyword arguments are passed as-is to `constructor`.
 """
 Base.@nospecializeinfer function process_SciMLProblem(
-        @nospecialize(constructor), sys::AbstractSystem, @nospecialize(op);
+        @nospecialize(constructor), sys::AbstractSystem, @nospecialize(op); kwargs...
+    )
+    opts, kwargs = _scimlproblem_options(sys; kwargs...)
+    process_SciMLProblem(constructor, sys, op, opts; kwargs...)
+end
+
+# Kept apart from `process_SciMLProblem` because Julia drops `@nospecialize` on arguments
+# past the 32nd, and the keyword body method puts these keywords before `constructor` and `op`.
+function _scimlproblem_options(
+        sys::AbstractSystem;
         u0_eltype = nothing, u0_constructor = identity, p_constructor = identity,
         symbolic_u0 = false,
         build_initializeprob = supports_initialization(sys),
@@ -2750,7 +2759,7 @@ Base.@nospecializeinfer function process_SciMLProblem(
         is_initializeprob, is_steadystateprob, return_operating_point, init_compiler_options,
     )
 
-    process_SciMLProblem(constructor, sys, op, opts; kwargs...)
+    return opts, kwargs
 end
 
 """
@@ -3022,7 +3031,8 @@ event_codegen_kwargs(kwargs) = filter(kv -> first(kv) in EVENT_CODEGEN_OPTIONS, 
 function process_kwargs(
         sys::System, problem_type = nothing; expression = Val{false}, callback = nothing,
         eval_expression = false, eval_module = @__MODULE__,
-        _skip_events = false, _skip_tstops = false, tspan = nothing, kwargs...
+        _skip_events = false, _skip_tstops = false, tspan = nothing,
+        affect_transform = nothing, kwargs...
     )
     # Read before `filter_kwargs`, which removes an `MTKVerbosity` value.
     mtk_verbosity = _problem_verbosity(kwargs)
@@ -3036,6 +3046,7 @@ function process_kwargs(
             cbs = if _has_symbolic_events(sys)
                 @invokelatest process_events(
                     sys; callback, eval_expression, eval_module, tspan, mtk_verbosity,
+                    affect_transform,
                     kwargs..., codegen_kwargs...
                 )
             else
