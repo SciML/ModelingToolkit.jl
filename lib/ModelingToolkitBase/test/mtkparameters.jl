@@ -658,7 +658,7 @@ end
     @parameters k = 2.0
     @discretes g(t)[1:2] = [1.0, 3.0]
     event = ModelingToolkitBase.SymbolicDiscreteCallback(
-        [0.4], [g[1] ~ Pre(g[1]) + 1]; discrete_parameters = [g]
+        [0.4], [g[1] ~ Pre(g[1]) + 1]; discrete_parameters = [g[1]]
     )
     @mtkcompile sys = System(
         [D(x) ~ -k * (g[1] + g[2]) * x], t, [x], [k, g]; discrete_events = [event]
