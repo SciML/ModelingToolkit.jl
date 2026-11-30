@@ -172,6 +172,34 @@ rhs(eq) = simplify(eq.rhs)
         @test isequal(only(g), x)
     end
 
+    @testset "Reconstruction after expansion" begin
+        @variables x y u
+        sign = ifelse(x > 0, 1, -1)
+        dynamics = sign * (ifelse(x > 0, u + 1, u - 1) - u)
+
+        result = try
+            input_affine_form([D(y) ~ dynamics], [u])
+        catch err
+            err
+        end
+        if result isa Exception
+            @test result == ErrorException("The system is not affine in the inputs.")
+        else
+            f, g = result
+            @test iszero(only(g))
+        end
+
+        for x_value in (-1, 1)
+            point = Dict(x => x_value, u => 2)
+            @test Symbolics.value(substitute(dynamics, point; fold = Val(true))) == 1
+            if !(result isa Exception)
+                f, g = result
+                reconstruction = only(f) + only(g) * u
+                @test Symbolics.value(substitute(reconstruction, point; fold = Val(true))) == 1
+            end
+        end
+    end
+
     @testset "Array equations" begin
         @variables X(t)[1:2] Y(t)[1:2] u(t)
         y = Symbolics.scalarize(Y)
