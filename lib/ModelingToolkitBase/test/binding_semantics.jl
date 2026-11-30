@@ -301,6 +301,22 @@ end
     end
 end
 
+@testset "Qualified keyword paths through literal subsystem names" begin
+    @parameters p
+    leaf(name) = System(Equation[], t, [], [p]; name)
+    literal = leaf(:outer₊leaf)
+    nested = System(Equation[], t; name = :outer, systems = [leaf(:leaf)])
+    empty_literal = System(Equation[], t; name = :outer₊leaf)
+    for key in (:outer₊leaf₊p, Symbol("outer.leaf.p"))
+        root(systems) = System(Equation[], t; name = :root, systems, guesses = [key => 2])
+        @test isequal(guesses(root([literal])), Dict(literal.p => SConst(2)))
+        @test isequal(guesses(root([empty_literal, nested])), Dict(nested.leaf.p => SConst(2)))
+        @test_throws ArgumentError(
+            "Ambiguous System keyword name $key. It matches (:outer₊leaf, :p) and (:outer, :leaf, :p)."
+        ) root([nested, literal])
+    end
+end
+
 @testset "Explicit symbolic identity keys keep their overwrite order" begin
     @variables x(t)
     @parameters p
@@ -349,11 +365,20 @@ end
                 @test_throws ArgumentError with_keyword(Pair[p => 1, :p => 1, p => 2])
             end
 
-            @testset "Vector{Any} entry shape" begin
-                @test isequal(read_map(with_keyword(Any[(p, 2)])), Dict(p => SConst(2)))
+            @testset "Vector{Any} entries follow Dict" begin
+                for probe in (Any[(p, 2)], Any[Any[p, 2]], Any[(key = p, value = 2)], Any[(p, 2, 3)])
+                    expected = try
+                        Dict(probe)
+                    catch err
+                        err
+                    end
+                    if expected isa Exception
+                        @test_throws typeof(expected) with_keyword(probe)
+                    else
+                        @test isequal(read_map(with_keyword(probe)), Dict(k => SConst(v) for (k, v) in expected))
+                    end
+                end
                 @test isequal(read_map(with_keyword(Any[(:p, 2)])), Dict(p => SConst(2)))
-                @test_throws ArgumentError with_keyword(Any[(p, 2, 3)])
-                @test_throws ArgumentError with_keyword(Any[p => 2, (:p, 2, 3)])
             end
         end
     end
