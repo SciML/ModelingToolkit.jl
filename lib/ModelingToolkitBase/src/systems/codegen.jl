@@ -663,12 +663,14 @@ mutable struct LazyGeneratedFunction
     const eval_expression::Bool
     const eval_module::Module
     const compiler_options::CompilerOptions
+    const lock::ReentrantLock
     @atomic f::Any
 end
 
 function LazyGeneratedFunction(expr::Expr, opts::GeneratedFunctionOptions)
     return LazyGeneratedFunction(
-        expr, opts.eval_expression, opts.eval_module, opts.compiler_options, nothing
+        expr, opts.eval_expression, opts.eval_module, opts.compiler_options,
+        ReentrantLock(), nothing
     )
 end
 
@@ -678,9 +680,16 @@ Base.:(==)(a::LazyGeneratedFunction, b::LazyGeneratedFunction) = a.expr == b.exp
 function (lf::LazyGeneratedFunction)(args...)
     f = @atomic lf.f
     if f === nothing
-        (; eval_expression, eval_module, compiler_options) = lf
-        f = eval_or_rgf(lf.expr; eval_expression, eval_module, compiler_options)
-        @atomic lf.f = f
+        # only the first of concurrent callers generates the function
+        f = @lock lf.lock begin
+            f = @atomic lf.f
+            if f === nothing
+                (; eval_expression, eval_module, compiler_options) = lf
+                f = eval_or_rgf(lf.expr; eval_expression, eval_module, compiler_options)
+                @atomic lf.f = f
+            end
+            f
+        end
     end
     return Base.invokelatest(f, args...)
 end
