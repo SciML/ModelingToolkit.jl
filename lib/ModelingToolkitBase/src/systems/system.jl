@@ -470,30 +470,68 @@ function unwrap_vars(vars::AbstractArray)
     return result
 end
 
-defsdict(x::SymmapT, resolve_symbol = identity) = x
-function defsdict(x::Union{AbstractArray{<:Pair}, Vector{Any}}, resolve_symbol = identity)
-    # Keep the last value for each original key before comparing distinct aliases.
-    return defsdict(Dict(x), resolve_symbol)
-end
-function defsdict(x::AbstractDict, resolve_symbol = identity)
+defsdict(x::SymmapT) = x
+defsdict(x::Vector{Any}) = isempty(x) ? SymmapT() : defsdict(Dict(x))
+function defsdict(x::Union{AbstractDict, AbstractArray{<:Pair}})
     result = SymmapT()
     for (k, v) in x
         k = unwrap(k)
-        k isa Symbol && (k = resolve_symbol(k))
         # This is where a user's own map enters the system, so it gets the strict check:
         # a projection of a composite is not a key, whether that composite is an array or
         # a record. A `SymmapT` passes through the method above instead, which is how
         # initialization hands back maps keyed on the leaves `Initial` is defined for.
         validate_given_atomic_array_key(k)
-        value = SU.Const{VartypeT}(v)
-        previous = get(result, k, nothing)
-        if previous === nothing
-            result[k] = value
-        elseif !isequal(previous, value)
-            throw(ArgumentError("Conflicting values for $k in a System keyword map."))
-        end
+        result[k] = SU.Const{VartypeT}(v)
     end
     return result
+end
+
+defsdict(x::SymmapT, resolve_symbol) = defsdict(x)
+function defsdict(x::Vector{Any}, resolve_symbol)
+    for entry in x
+        entry isa Union{Pair, Tuple{Any, Any}} ||
+            throw(ArgumentError("System keyword map entries must be pairs or 2-tuples."))
+    end
+    isempty(x) && return defsdict(x)
+    return defsdict(Dict(x), resolve_symbol)
+end
+function defsdict(x::AbstractArray{<:Pair}, resolve_symbol)
+    any(entry -> first(entry) isa Symbol, x) || return defsdict(x)
+    # Keep the last value for each original key before comparing distinct aliases.
+    return defsdict(Dict(x), resolve_symbol)
+end
+function defsdict(x::AbstractDict, resolve_symbol)
+    any(k -> k isa Symbol, keys(x)) || return defsdict(x)
+    named_values = SymmapT()
+    for (k, v) in x
+        k isa Symbol || continue
+        key = resolve_symbol(k)
+        validate_given_atomic_array_key(key)
+        value = SU.Const{VartypeT}(v)
+        check_system_keyword_alias(named_values, key, value)
+        named_values[key] = value
+    end
+
+    # Compare each explicit key against resolved names. Explicit keys still overwrite
+    # one another in input order when no name is supplied for their variable.
+    result = copy(named_values)
+    for (k, v) in x
+        k isa Symbol && continue
+        key = unwrap(k)
+        validate_given_atomic_array_key(key)
+        value = SU.Const{VartypeT}(v)
+        check_system_keyword_alias(named_values, key, value)
+        result[key] = value
+    end
+    return result
+end
+
+function check_system_keyword_alias(named_values, key, value)
+    previous = get(named_values, key, nothing)
+    if previous !== nothing && !isequal(previous, value)
+        throw(ArgumentError("Conflicting values for $key in a System keyword map."))
+    end
+    return nothing
 end
 
 function system_keyword_variables(sys::System)
@@ -512,7 +550,7 @@ function resolve_qualified_system_keyword_key(systems, child_name::Symbol, path:
         end
     end
 
-    segments = split(path, (NAMESPACE_SEPARATOR, '.'); limit = 2)
+    segments = split(path, NAMESPACE_SEPARATOR; limit = 2)
     length(segments) == 2 || return nothing
     var = resolve_qualified_system_keyword_key(get_systems(child), Symbol(first(segments)), last(segments))
     # Apply the scope at each boundary, since a variable can skip an enclosing namespace.
@@ -536,7 +574,12 @@ function resolve_system_keyword_key(key::Symbol, local_names, systems, system_na
     local_var = get(local_names, key, nothing)
     local_var === nothing || return local_var
 
-    path = split(string(key), (NAMESPACE_SEPARATOR, '.'); limit = 2)
+    # Flattened subsystems store qualified variable names using the namespace separator.
+    qualified = replace(string(key), '.' => NAMESPACE_SEPARATOR)
+    normalized_local = get(local_names, Symbol(qualified), nothing)
+    normalized_local === nothing || return normalized_local
+
+    path = split(qualified, NAMESPACE_SEPARATOR; limit = 2)
     if length(path) == 2
         var = resolve_qualified_system_keyword_key(systems, Symbol(first(path)), last(path))
         var === nothing || return var
@@ -621,8 +664,8 @@ The `initial_conditions`, `guesses`, and `bindings` maps accept symbolic keys an
 names. Names refer to unknowns, parameters, or observed left-hand sides. An unqualified
 name refers to a variable at this system's level. Use `.` or `₊` to qualify the path to a
 subsystem variable. The variable's scope determines its resulting name. In a sequence of
-entries, the last value for each original key is used. Distinct keys that resolve to the
-same variable must agree on that value.
+entries, the last value for each original key is used. When a name resolves to the same
+variable as another key, their values must agree.
 
 # Returns
 
