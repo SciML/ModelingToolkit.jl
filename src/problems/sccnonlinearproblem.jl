@@ -220,10 +220,14 @@ function SCCDecomposition(
     if length(var_sccs) != length(eq_sccs)
         throw(ArgumentError("SCC variable and equation block counts must match."))
     end
-    for (vscc, escc) in zip(var_sccs, eq_sccs)
-        if !all(v -> v in eachindex(unknowns(sys)), vscc) ||
-                !all(e -> e in eachindex(equations(sys)), escc)
-            throw(ArgumentError("SCC indices must refer to system unknowns and equations."))
+    nunk = length(unknowns(sys))
+    neqs = length(equations(sys))
+    for (i, (vscc, escc)) in enumerate(zip(var_sccs, eq_sccs))
+        if !all(v -> v in 1:nunk, vscc)
+            throw(ArgumentError("SCC block $i has unknown indices $vscc outside 1:$nunk."))
+        end
+        if !all(e -> e in 1:neqs, escc)
+            throw(ArgumentError("SCC block $i has equation indices $escc outside 1:$neqs."))
         end
     end
     icg = scc_condensation_graph(graph, var_sccs)

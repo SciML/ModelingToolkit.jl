@@ -131,5 +131,6 @@ end
         end
     end
     @test_throws ArgumentError ModelingToolkit.SCCDecomposition(sys, [[1]], Vector{Int}[])
-    @test_throws ArgumentError ModelingToolkit.SCCDecomposition(sys, [[1]], [[0]])
+    @test_throws ["SCC block 1", "equation indices [0]", "outside 1:$(length(equations(sys)))"] ModelingToolkit.SCCDecomposition(sys, [[1]], [[0]])
+    @test_throws ["SCC block 1", "unknown indices [0]", "outside 1:$(length(unknowns(sys)))"] ModelingToolkit.SCCDecomposition(sys, [[0]], [[1]])
 end
