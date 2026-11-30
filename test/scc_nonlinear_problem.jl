@@ -4,7 +4,7 @@ using OrdinaryDiffEq
 using OrdinaryDiffEqBDF
 using SteadyStateDiffEq
 using SciMLBase, Symbolics
-using SymbolicIndexingInterface: getu, getp
+using SymbolicIndexingInterface: getu, getp, variable_index
 using StaticArrays
 using LinearAlgebra, Test
 using SymbolicUtils
@@ -609,16 +609,39 @@ end
     @test SciMLBase.successful_retcode(sol)
     @test sol[r] ≈ [-1, -2] atol = 1.0e-8
 
-    @parameters k = 2.0
-    @variables q(t)[1:3]
-    @mtkcompile sys = System(
-        [D(q[1]) ~ q[1]^2 + q[2]^2 - k, D(q[2]) ~ q[1] - q[2], q[3] ~ q[1] + q[2]], t
-    )
-    prob = SteadyStateProblem(sys, [q[1] => 0.9, q[2] => 0.8])
-    prob = remake(prob; u0 = [q[1] => -0.9, q[2] => -0.8], p = [k => 8.0])
-    sol = solve(SCCNonlinearProblem(prob), NewtonRaphson())
-    @test SciMLBase.successful_retcode(sol)
-    @test sol[[q[1], q[2], q[3]]] ≈ [-2, -2, -4] atol = 1.0e-8
+    @testset "Output-only observation" begin
+        diagnostic_domain(x) = log(x)
+        @register_symbolic diagnostic_domain(x)
+        @variables x(t) z(t) y(t)
+        @mtkcompile sys = System(
+            [D(x) ~ x^3 + x + z - 3, D(z) ~ z^3 - x, y ~ diagnostic_domain(x)], t
+        )
+        prob = SteadyStateProblem(sys, [x => 0.5, z => 0.5])
+        u0 = copy(prob.u0)
+        u0[variable_index(sys, x)] = -0.5
+        prob = remake(prob; u0)
+        @test getu(prob, [x, z])(prob) == [-0.5, 0.5]
+        sccprob = SCCNonlinearProblem(prob)
+        for problem in (sccprob, prob)
+            sol = solve(problem, NewtonRaphson())
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[[x, z, y]] ≈ [1, 1, 0] atol = 1.0e-8
+        end
+    end
+
+    @testset "Partially modeled array" begin
+        @parameters k = 2.0
+        @variables q(t)[1:4]
+        @mtkcompile sys = System(
+            [D(q[1]) ~ q[1]^2 + q[2]^2 - k, D(q[2]) ~ q[1] - q[2], q[3] ~ q[1] + q[2]], t
+        )
+        prob = SteadyStateProblem(sys, [q[1] => 0.9, q[2] => 0.8])
+        prob = remake(prob; u0 = [q[1] => -0.9, q[2] => -0.8], p = [k => 8.0])
+        @test getu(prob, q[3])(prob) ≈ -1.7
+        sol = solve(SCCNonlinearProblem(prob), NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[[q[1], q[2], q[3]]] ≈ [-2, -2, -4] atol = 1.0e-8
+    end
 
     # https://github.com/SciML/ModelingToolkit.jl/issues/5162
     @parameters α = 1.3 β = 0.9 γ = 0.8 δ = 1.8

@@ -834,7 +834,9 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
     end
 end
 
-function calculate_op_from_u0_p(sys::System, u0::Union{Nothing, AbstractVector}, p::MTKParameters)
+function calculate_op_from_u0_p(
+        sys::System, u0::Union{Nothing, AbstractVector}, p::MTKParameters; include_observed = true
+    )
     op = SymmapT()
     if u0 !== nothing
         for (var, val) in zip(unknowns(sys), u0)
@@ -852,9 +854,10 @@ function calculate_op_from_u0_p(sys::System, u0::Union{Nothing, AbstractVector},
         end
     end
 
-    _ss = MTKBase.reverse_all_default_reversible_transformations(sys)
-    for eq in observed(_ss)
-        write_possibly_indexed_array!(op, eq.lhs, eq.rhs, COMMON_NOTHING)
+    if include_observed
+        for eq in observed(MTKBase.reverse_all_default_reversible_transformations(sys))
+            write_possibly_indexed_array!(op, eq.lhs, eq.rhs, COMMON_NOTHING)
+        end
     end
     # Bound parameters are excluded: their values come from the lowered system's own
     # `bindings`, and having them in `op` trips the "Cannot merge without overriding"
@@ -942,28 +945,30 @@ function MTKBase.steady_state_sccprob(sys::System, op; kwargs...)
                 prob.f, state_values(prob), parameter_values(prob)
             )
         end
-        op = calculate_op_from_u0_p(
-            prob.f.sys, state_values(prob), parameter_values(prob)
-        )
+        rsys = ref[]
+        odesys = prob.f.sys
+        op = calculate_op_from_u0_p(odesys, state_values(prob), parameter_values(prob); include_observed = false)
         # The ODE's operating point contains symbols the residual system lacks (derivative
         # unknowns, `Initial(D(x))`), which its initialization would treat as solvable.
-        known = Set{SymbolicT}(unknowns(ref[]))
-        union!(known, observables(ref[]))
-        rsys = ref[]
+        known = Set{SymbolicT}(unknowns(rsys))
+        union!(known, observables(rsys))
         filter!(op) do (k, _)
             is_parameter(rsys, k) || _contains_variable(known, k)
         end
-        # Seeds of ODE observed variables are expressions that may refer to the symbols
-        # filtered out above, so read their values from the ODE problem.
-        derived = Set{SymbolicT}(observables(prob.f.sys))
-        seeds = filter(collect(keys(op))) do k
-            !is_parameter(rsys, k) && _contains_variable(derived, k)
+        seeds = SymbolicT[]
+        for obs in observables(odesys)
+            shape = SU.shape(obs)
+            elements = shape isa SU.Unknown || isempty(shape) ? (obs,) : Symbolics.scalarize(wrap(obs))
+            for elem in elements
+                k = unwrap(elem)
+                SymbolicIndexingInterface.is_variable(rsys, k) && push!(seeds, k)
+            end
         end
         if !isempty(seeds)
             for (k, val) in zip(seeds, getu(prob, seeds)(prob))
-                op[k] = SU.Const{VartypeT}(val)
+                write_possibly_indexed_array!(op, k, Symbolics.SConst(val), COMMON_NOTHING)
             end
         end
-        return SCCNonlinearProblem(ref[], op)
+        return SCCNonlinearProblem(rsys, op)
     end
 end
