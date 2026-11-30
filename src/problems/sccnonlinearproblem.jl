@@ -285,8 +285,13 @@ whether each block is linear. Blocks containing differential equations are skipp
 works for both nonlinear and time-dependent systems. Unknown and equation indices refer to
 `unknowns(sys)` and `equations(sys)`.
 
-`sys` must be the result of `mtkcompile`. Throws an `ArgumentError` if it is not, or if
-it has no block schedule.
+`sys` must be a complete result of `mtkcompile` with a block schedule whose total
+block size equals the number of equations. This supports nonlinear systems and the
+algebraic part of time-dependent systems with square solve blocks. Overdetermined and
+underdetermined schedules are not supported, even when compiled with
+`fully_determined = false`. A system containing only differential equations returns an
+empty decomposition. An `ArgumentError` is thrown if the completeness, schedule, or
+schedule-coverage requirements are not met.
 
 # Keyword arguments
 
@@ -305,7 +310,7 @@ function scc_decomposition(sys::System; merge_linear::Bool = true)
     end
     var_sccs, eq_sccs = schedule_sccs(get_schedule(sys)::Schedule)
     eqs = equations(sys)
-    if (isempty(eq_sccs) ? 0 : last(last(eq_sccs))) != length(eqs)
+    if sum(length, eq_sccs; init = 0) != length(eqs)
         throw(
             ArgumentError(
                 "The block schedule of the system does not cover its equations."

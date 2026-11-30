@@ -2,6 +2,7 @@ using ModelingToolkit, Symbolics, Test
 using ModelingToolkit: t_nounits as t, D_nounits as D
 using SymbolicIndexingInterface: variable_index, parameter_index
 using BipartiteGraphs, Graphs
+using ConstructionBase
 
 @variables x(t) a(t) b(t) c(t)
 @parameters p q
@@ -48,6 +49,24 @@ eqvars(i) = Set(Symbolics.get_variables(eqs[only(dec.eq_sccs[i])]))
         end
         @test variable_index.(Ref(sys), unknowns(sys)) == collect(eachindex(unknowns(sys)))
     end
+end
+
+@testset "Supported schedules" begin
+    @variables a b
+    for eqs in ([0 ~ a^3 + a - 1, 0 ~ a^3 + 2a - 3], [0 ~ a^3 + b^3 - 1])
+        @named model = System(eqs)
+        sys = mtkcompile(model; fully_determined = false)
+        @test ModelingToolkit.get_schedule(sys) !== nothing
+        @test_throws ["block schedule", "does not cover its equations"] ModelingToolkit.scc_decomposition(sys)
+    end
+    @variables x(t)
+    @named model = System([D(x) ~ -x], t)
+    @test_throws ArgumentError ModelingToolkit.scc_decomposition(model)
+    sys = mtkcompile(model)
+    @test isempty(ModelingToolkit.scc_decomposition(sys).subsystems)
+    @test_throws ArgumentError ModelingToolkit.scc_decomposition(
+        ConstructionBase.setproperties(sys; schedule = nothing)
+    )
 end
 
 @testset "Condensation graph partition" begin
