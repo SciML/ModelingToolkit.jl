@@ -44,6 +44,21 @@ end
     @test_throws ArgumentError ModelingToolkit.buckingham_pi((y, z))
 end
 
+@testset "Buckingham π input representations" begin
+    @variables a [unit = us"m"] b [unit = us"cm"] y
+    raw_a, raw_b = Symbolics.unwrap.((a, b))
+    for (description, variables, expected) in (
+            ("Unwrapped vector", [raw_a, raw_b], [a / b]),
+            ("Unwrapped tuple", (raw_a, raw_b), [a / b]),
+            ("Mixed tuple", (a, raw_b), [a / b]),
+            ("Unitless unwrapped singleton", [Symbolics.unwrap(y)], [y]),
+        )
+        @testset "$description" begin
+            @test isequal(ModelingToolkit.buckingham_pi(variables), expected)
+        end
+    end
+end
+
 function monomial_exponent(group, variables, index)
     # Evaluate at 2 for this variable and 1 for every other variable.
     values = Dict(v => (big(i == index ? 2 : 1) // 1) for (i, v) in enumerate(variables))
@@ -74,12 +89,17 @@ end
         @variables c [unit = us"m^50000*cm^50000"] w [unit = wide_length]
         @test_throws ArgumentError("The symbolic unit of c expands inexactly to SI dimensions") ModelingToolkit.buckingham_pi([c, w])
         @variables indexed[1:2] [unit = us"m^50000*cm^50000"]
-        @test_throws ArgumentError ModelingToolkit.buckingham_pi([indexed[2], w])
+        @test_throws ArgumentError("The symbolic unit of indexed expands inexactly to SI dimensions") ModelingToolkit.buckingham_pi([indexed[2], w])
 
         # The same expansion fits at 40_000 + 40_000.
         exact_length = Quantity(1.0, Dimensions{Rational{BigInt}}(length = 80_000))
         @variables a [unit = us"m^40000*cm^40000"] b [unit = exact_length]
         test_ratio_basis([a, b], BigInt[80_000 80_000])
+    end
+
+    @testset "Indexed variable unit inheritance" begin
+        @variables indexed[1:2] [unit = us"m"] x [unit = us"cm"]
+        @test isequal(ModelingToolkit.buckingham_pi([indexed[2], x]), [indexed[2] / x])
     end
 
     @testset "Eight high-power quantities" begin
