@@ -346,18 +346,28 @@ end
     end
 end
 
-@testset "Only surviving keyword entries discover variables" begin
+@testset "Repeated keyword entries preserve symbolic discovery" begin
     @variables x(t) z
-    @parameters p q
-    for entries in ([:p => 2], Pair[:p => q, :p => 2], [p => q, p => 2])
-        sys = System(D(x) ~ -p * x, t; name = :sys, bindings = entries, initial_conditions = [:x => 3.0])
+    @parameters p q = 7 r s
+    equations = [D(x) ~ -p * x]
+    for entries in ([:p => 2], Pair[:p => q, :p => 2], Any[(:p, q), (key = :p, value = 2)])
+        sys = System(equations, t; name = :sys, bindings = entries, initial_conditions = [x => 3.0])
         @test isequal(parameters(sys), [ModelingToolkitBase.unwrap(p)])
         prob = ODEProblem(mtkcompile(sys), [], (0.0, 1.0))
         sol = solve(prob, Tsit5(); abstol = 1.0e-9, reltol = 1.0e-9)
         @test only(sol.u[end]) ≈ 3exp(-2) rtol = 1.0e-7
     end
-    sys = System(z ~ p; name = :sys, bindings = Pair[:p => q, :p => 2])
-    @test isequal(parameters(sys), [ModelingToolkitBase.unwrap(p)])
+    for entries in ([p => q, p => 2], Any[p => q, p => 2])
+        sys = System(equations, t; name = :sys, bindings = entries, initial_conditions = [x => 3.0])
+        @test isequal(parameters(sys), ModelingToolkitBase.unwrap.([p, q]))
+        prob = ODEProblem(mtkcompile(sys), [], (0.0, 1.0))
+        @test prob.ps[q] == 7.0
+        sol = solve(prob, Tsit5(); abstol = 1.0e-9, reltol = 1.0e-9)
+        @test only(sol.u[end]) ≈ 3exp(-2) rtol = 1.0e-7
+    end
+
+    sys = System(z ~ p; name = :sys, bindings = Pair[:p => r, s => q, s => 3, :p => 2])
+    @test Set(parameters(sys)) == Set(ModelingToolkitBase.unwrap.([p, s, q]))
 end
 
 @testset "Time-independent child unknown bindings fail at construction" begin
@@ -366,6 +376,20 @@ end
     root(key) = System(Equation[]; name = :root, systems = [leaf], bindings = [key => 2])
     @test_throws ArgumentError root(leaf.z)
     @test_throws ArgumentError root(:leaf₊z)
+end
+
+@testset "Time-independent child unknowns allow omitted bindings" begin
+    @variables z
+    leaf = System(z ~ 1; name = :leaf)
+    root(key, value) = System(Equation[], nothing, [], []; name = :root, systems = [leaf], bindings = [key => value])
+    for key in (leaf.z, :leaf₊z)
+        for value in (nothing, ModelingToolkitBase.COMMON_NOTHING)
+            sys = root(key, value)
+            @test isempty(bindings(sys))
+            @test isempty(bindings(ModelingToolkitBase.flatten(sys)))
+        end
+        @test_throws ArgumentError root(key, 2.0)
+    end
 end
 
 @testset "Explicit symbolic identity keys keep their overwrite order" begin
@@ -422,20 +446,12 @@ end
                         (Any[(p, 2)], 2), (Any[Any[p, 2]], 2),
                         (Any[(key = p, value = 2)], 2), (Any[(p, 2, 3)], three_tuple_value),
                     )
-                    expected = try
-                        Dict(probe)
-                    catch err
-                        err
-                    end
                     if value === nothing
-                        @test expected isa ArgumentError
+                        @test_throws ArgumentError Dict(probe)
+                        @test_throws ArgumentError with_keyword(probe)
                     else
-                        @test isequal(expected, Dict(p => value))
-                    end
-                    if expected isa Exception
-                        @test_throws typeof(expected) with_keyword(probe)
-                    else
-                        @test isequal(read_map(with_keyword(probe)), Dict(k => SConst(v) for (k, v) in expected))
+                        @test isequal(Dict(probe), Dict(p => value))
+                        @test isequal(read_map(with_keyword(probe)), Dict(p => SConst(value)))
                     end
                 end
                 @test isequal(read_map(with_keyword(Any[(:p, 2)])), Dict(p => SConst(2)))
