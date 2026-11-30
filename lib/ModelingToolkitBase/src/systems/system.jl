@@ -535,27 +535,31 @@ function system_keyword_variables(sys::System)
     return (first(split_field_access(var)) for var in vars)
 end
 
+function system_keyword_name_options(path::AbstractString)
+    literal = Symbol(path)
+    normalized = Symbol(replace(path, '.' => NAMESPACE_SEPARATOR))
+    return literal === normalized ? (literal,) : (literal, normalized)
+end
+
 function collect_qualified_system_keyword_matches!(matches, systems, path::AbstractString, parents = ())
     isempty(systems) && return nothing
-    # Try the longest prefix first, since a child name can contain the separator.
-    for separator in Iterators.reverse(findall(==(NAMESPACE_SEPARATOR), path))
-        child_name = Symbol(SubString(path, firstindex(path), prevind(path, separator)))
-        index = findfirst(sys -> nameof(sys) === child_name, systems)
-        index === nothing && continue
-
-        child = systems[index]
-        children = (parents..., child)
+    # Try full names before shorter prefixes, retaining literal dots as well as normalized names.
+    for separator in Iterators.reverse(findall(c -> c == NAMESPACE_SEPARATOR || c == '.', path))
+        prefix = SubString(path, firstindex(path), prevind(path, separator))
         suffix = SubString(path, nextind(path, separator))
-        name = Symbol(suffix)
-        for var in system_keyword_variables(child)
-            if hasname(var) && getname(var) === name
-                # Apply scope at each boundary, starting at the owning subsystem.
-                qualified_var = foldr((sys, var) -> namespace_expr(var, sys), children; init = var)
-                push!(matches, (map(nameof, children)..., name) => qualified_var)
-                break
+        names = system_keyword_name_options(suffix)
+        for child_name in system_keyword_name_options(prefix), child in systems
+            nameof(child) === child_name || continue
+            children = (parents..., child)
+            for var in system_keyword_variables(child)
+                if hasname(var) && getname(var) in names
+                    # Apply scope at each boundary, starting at the owning subsystem.
+                    qualified_var = foldr((sys, var) -> namespace_expr(var, sys), children; init = var)
+                    push!(matches, (map(nameof, children)..., getname(var)) => qualified_var)
+                end
             end
+            collect_qualified_system_keyword_matches!(matches, get_systems(child), suffix, children)
         end
-        collect_qualified_system_keyword_matches!(matches, get_systems(child), suffix, children)
     end
     return nothing
 end
@@ -574,23 +578,24 @@ function collect_system_keyword_paths!(paths, sys::System, key::Symbol, suffix, 
 end
 
 function resolve_system_keyword_key(key::Symbol, local_names, systems, system_name)
-    local_var = get(local_names, key, nothing)
-    local_var === nothing || return local_var
-
-    # Flattened subsystems store qualified variable names using the namespace separator.
-    qualified = replace(string(key), '.' => NAMESPACE_SEPARATOR)
-    normalized_local = get(local_names, Symbol(qualified), nothing)
-    normalized_local === nothing || return normalized_local
-
-    if occursin(NAMESPACE_SEPARATOR, qualified)
+    path = string(key)
+    if occursin(NAMESPACE_SEPARATOR, path) || occursin('.', path)
         matches = Pair{Tuple, SymbolicT}[]
-        collect_qualified_system_keyword_matches!(matches, systems, qualified)
-        if length(matches) > 1
-            paths = join(first.(matches), " and ")
+        for name in system_keyword_name_options(path)
+            var = get(local_names, name, nothing)
+            var === nothing || push!(matches, (name,) => var)
+        end
+        collect_qualified_system_keyword_matches!(matches, systems, path)
+        variables = Set(last.(matches))
+        if length(variables) > 1
+            descriptions = sort!(unique!(["$route => $var" for (route, var) in matches]))
+            paths = join(descriptions, " and ")
             throw(ArgumentError("Ambiguous System keyword name $key. It matches $paths."))
         end
-        isempty(matches) || return last(only(matches))
+        isempty(variables) || return only(variables)
     else
+        local_var = get(local_names, key, nothing)
+        local_var === nothing || return local_var
         candidates = Set{Symbol}()
         suffix = string(NAMESPACE_SEPARATOR, key)
         for child in systems
@@ -671,8 +676,9 @@ The `initial_conditions`, `guesses`, and `bindings` maps accept symbolic keys an
 names. Names refer to unknowns, parameters, or observed left-hand sides. An unqualified
 name refers to a variable at this system's level. Use `.` or `₊` to qualify the path to a
 subsystem variable. The variable's scope determines its resulting name. In a sequence of
-entries, the last value for each original key is used. When a name resolves to the same
-variable as another key, their values must agree.
+entries, only the last value for each original key is used, including when discovering
+variables. When a name resolves to the same variable as another key, their values must
+agree.
 
 # Returns
 
@@ -781,9 +787,13 @@ function System(
     initial_conditions = defsdict(initial_conditions, resolve_key)
     guesses = defsdict(guesses, resolve_key)
     all_dvs = as_atomic_array_set(dvs)
-    if iv === nothing
+    if iv === nothing && !isempty(bindings)
+        binding_unknowns = isempty(systems) ? all_dvs : copy(all_dvs)
+        for child in systems, var in namespace_variables(child)
+            push_as_atomic_array!(binding_unknowns, var)
+        end
         for k in keys(bindings)
-            k in all_dvs || continue
+            k in binding_unknowns || continue
             throw(
                 ArgumentError(
                     """
@@ -982,6 +992,15 @@ function System(eqs::Vector{Equation}, dvs, ps; kwargs...)
     return System(eqs, nothing, dvs, ps; kwargs...)
 end
 
+system_keyword_discovery_entries(entries) = entries
+system_keyword_discovery_entries(entries::Vector{Any}) = Dict(entries)
+function system_keyword_discovery_entries(entries::AbstractArray{<:Pair})
+    length(entries) <= 1 && return entries
+    any(entry -> first(entry) isa Symbol, entries) && return Dict(entries)
+    # Keep iteration order for explicit symbolic keys and merge wrappers of the same key.
+    return OrderedDict(unwrap(k) => v for (k, v) in entries)
+end
+
 """
     $(TYPEDSIGNATURES)
 
@@ -1127,10 +1146,10 @@ function System(eqs::Vector{Equation}, iv; kwargs...)
         collect_vars!(allunknowns, ps, arguments(v)[1], iv)
     end
 
-    for pair in get(kwargs, :initial_conditions, ())
+    for pair in system_keyword_discovery_entries(get(kwargs, :initial_conditions, ()))
         collect_vars!(allunknowns, ps, pair, iv)
     end
-    for pair in get(kwargs, :bindings, ())
+    for pair in system_keyword_discovery_entries(get(kwargs, :bindings, ()))
         collect_vars!(allunknowns, ps, pair, iv)
     end
 
@@ -1182,10 +1201,10 @@ function System(eqs::Vector{Equation}; kwargs...)
         collect_vars!(allunknowns, ps, eq, nothing)
     end
 
-    for pair in get(kwargs, :initial_conditions, ())
+    for pair in system_keyword_discovery_entries(get(kwargs, :initial_conditions, ()))
         collect_vars!(allunknowns, ps, pair, nothing)
     end
-    for pair in get(kwargs, :bindings, ())
+    for pair in system_keyword_discovery_entries(get(kwargs, :bindings, ()))
         collect_vars!(allunknowns, ps, pair, nothing)
     end
 
