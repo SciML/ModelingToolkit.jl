@@ -880,9 +880,10 @@ function _flow_equations_from_idxs!(sys::AbstractSystem, eqs::Vector{Equation}, 
     len = length(representative)::Int
     iszero(len) && return
     sh = SU.shape(representative)::SU.ShapeVecT
-    # `array_residual_maker` reads a vector residual from index 1.
-    offset_vector = length(sh) == 1 && first(only(sh)) != 1
-    if SU.is_array_shape(sh) && !offset_vector && all(cset) do cvert
+    # Residual codegen indexes vectors from 1, and symbolic broadcast can drop offset axes.
+    supports_block = all(isone ∘ first, sh) ||
+        (length(sh) > 1 && length(cset) == 1 && !only(cset).isouter)
+    if SU.is_array_shape(sh) && supports_block && all(cset) do cvert
             v = variable_from_vertex(sys, cvert)::SymbolicT
             isequal(SU.shape(v), sh)
         end

@@ -105,7 +105,7 @@ function InitializationProblem{iip, specialize}(
     end
 
     if !is_split(sys)
-        @set! isys.ps = mapreduce(collect, vcat, get_ps(isys))
+        @set! isys.ps = scalarized_vars(get_ps(isys))
     end
     if is_steadystateprob && time_dependent_init
         @set! isys.ps = filter(!isequal(get_iv(sys)::SymbolicT), get_ps(isys))

@@ -2966,6 +2966,8 @@ of each array equation.
 accepts_array_equations(::Type{<:SciMLBase.ODEFunction}) = true
 accepts_array_equations(::Type{<:SciMLBase.DAEFunction}) = true
 accepts_array_equations(::Type{<:SciMLBase.DDEFunction}) = true
+accepts_array_equations(::Type{<:SciMLBase.SDEFunction}) = true
+accepts_array_equations(::Type{<:SciMLBase.SDDEFunction}) = true
 accepts_array_equations(::Type{<:SciMLBase.ImplicitDiscreteFunction}) = true
 accepts_array_equations(::Type{<:SciMLBase.NonlinearFunction}) = true
 accepts_array_equations(::Any) = false

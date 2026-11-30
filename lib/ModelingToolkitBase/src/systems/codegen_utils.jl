@@ -976,17 +976,32 @@ Base.@nospecializeinfer function build_function_wrapper(
     end
     # turn delayed unknowns into calls to the history function
     if wrap_delays
-        param_arg = is_split(sys) ? MTKPARAMETERS_ARG : generated_argument_name(p_start)
+        param_arg = is_split(sys) ? MTKPARAMETERS_ARG : generated_argument_name(p_start + 1)
         delayfn_expr = STerm(
             Base.Fix1, SArgsT((histfn_symbolic, param_arg));
             type = SU.FnType{Tuple, Vector{Real}, Any}, shape = SU.Unknown(1)
         )
-        for (i, var) in enumerate(unknowns(sys))
+        state = flat_unknowns(sys)
+        array_slots = compute_array_variable_buffer_idxs([state])
+        for (var, slots) in Iterators.flatten((zip(state, eachindex(state)), pairs(array_slots)))
             Moshi.Match.@match var begin
                 BSImpl.Term(; f) && if f isa SymbolicT end => begin
+                    sh = SU.shape(var)
+                    if slots isa Int
+                        select = Base.Fix2(getindex, slots)
+                    else
+                        any(iszero ∘ first, slots) && continue
+                        indices = map(last, slots)
+                        contiguous = first(indices):last(indices)
+                        indices = indices == contiguous ? contiguous : indices
+                        select = Base.Fix2(reshape, size(var)) ∘ Base.Fix2(getindex, indices)
+                        if any(!isone ∘ first, sh)
+                            select = Origin(first.(axes(var))...) ∘ select
+                        end
+                    end
                     rhs = STerm(
-                        ComposedFunction, SArgsT((Base.Fix2(getindex, i), delayfn_expr));
-                        type = SU.FnType{Tuple, Real, Any}, shape = UnitRange{Int}[]
+                        ComposedFunction, SArgsT((select, delayfn_expr));
+                        type = SU.FnType{Tuple, symtype(var), Any}, shape = sh
                     )
                     push!(assignments, Assignment(f, rhs))
                 end

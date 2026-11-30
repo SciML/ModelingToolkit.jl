@@ -174,3 +174,16 @@ end
         @test diag(prob.f.mass_matrix) == [1.0, 1.0, 0.0, 0.0]
     end
 end
+
+@testset "Signed offset matrix flow conservation" begin
+    flow_axes = (0:1, -1:0)
+    @named a = ArrayFlowPort(; rows = 2, columns = 2, flow_axes)
+    @named b = ArrayFlowPort(; rows = 2, columns = 2, flow_axes)
+    @named inner = System(Equation[], t; systems = [a])
+    @named network = System([connect(inner.a, b)], t; systems = [inner, b])
+
+    eqs = Set(equations(expand_connections(network)))
+    for i in flow_axes[1], j in flow_axes[2]
+        @test (0 ~ inner.a.flow[i, j] - b.flow[i, j]) in eqs
+    end
+end

@@ -313,7 +313,13 @@ function generate_rhs(
                 is_zero_lhs(eq) ? distribute_shift(D(eq.rhs)) : (eq.rhs - eq.lhs)
             end
             # Handle observables in algebraic equations, since they are shifted
-            shifted_obs = Equation[distribute_shift(D(eq)) for eq in obs]
+            shifted_obs = Equation[]
+            for eq in obs
+                if is_array_equation(eq)
+                    append!(shifted_obs, (distribute_shift(D(row)) for row in Symbolics.scalarize(eq)))
+                end
+                push!(shifted_obs, distribute_shift(D(eq)))
+            end
             obsidxs = observed_equations_used_by(sys, rhss; obs = shifted_obs)
             ddvs = map(D, dvs)
 

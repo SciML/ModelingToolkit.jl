@@ -252,3 +252,39 @@ end
     sol = solve(prob, MethodOfSteps(Tsit5()); reltol = 1.0e-10, abstol = 1.0e-10)
     @test sol[y(t)][end] ≈ 0.125 rtol = 1.0e-6
 end
+
+@testset "Direct DDE history with array unknowns" begin
+    @variables z(t)[1:2] x(..) y(..)[1:2] m(..)[1:2, 1:2]
+    scalar_delay = [D(z) ~ 2 .* z, D(x(t)) ~ x(t - 1)]
+    vector_delay = [D(y(t)) ~ 2 .* y(t - 1)]
+    matrix_delay = [D(m(t)) ~ 2 .* m(t - 1)]
+
+    @testset "$kind delay with split=$split" for split in (true, false), (kind, eqs, vars, op, past, expected) in (
+                (:scalar, scalar_delay, [z, x(t)], [z => [2.0, 5.0], x(t) => 1.0], [2.0, 5.0, 11.0], [4.0, 10.0, 11.0]),
+                (:vector, vector_delay, [y(t)], [y(t) => zeros(2)], [2.0, 5.0], [4.0, 10.0]),
+                (:matrix, matrix_delay, [m(t)], [m(t) => zeros(2, 2)], [2.0, 5.0, 11.0, 13.0], [4.0, 10.0, 22.0, 26.0]),
+            )
+        @named sys = System(eqs, t, vars, [])
+        prob = DDEProblem(complete(sys; split), op, (0.0, 1.0))
+        h = (p, t) -> past
+        @test prob.f(prob.u0, h, prob.p, 0.0) == expected
+        out = fill(NaN, length(expected))
+        prob.f(out, prob.u0, h, prob.p, 0.0)
+        @test out == expected
+    end
+end
+
+@testset "Direct SDDE with array drift" begin
+    @variables x(..)[1:2]
+    @named sys = System([D(x(t)) ~ 2 .* x(t - 1)], t, [x(t)], []; noise_eqs = [0.25, 0.5])
+    prob = SDDEProblem(complete(sys), [x(t) => [1.0, 3.0]], (0.0, 1.0))
+    h = (p, t) -> [2.0, 5.0]
+    @test prob.f(prob.u0, h, prob.p, 0.0) == [4.0, 10.0]
+    @test prob.g(prob.u0, h, prob.p, 0.0) == [0.25, 0.5]
+    drift = fill(NaN, 2)
+    diffusion = fill(NaN, 2)
+    prob.f(drift, prob.u0, h, prob.p, 0.0)
+    prob.g(diffusion, prob.u0, h, prob.p, 0.0)
+    @test drift == [4.0, 10.0]
+    @test diffusion == [0.25, 0.5]
+end
