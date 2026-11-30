@@ -342,7 +342,7 @@ end
     @test isequal(guesses(root([namespaced])), Dict(namespaced.p => SConst(2)))
     for children in ([dotted, namespaced], [namespaced, dotted])
         @test_throws ArgumentError root(children)
-        @test_throws ["Ambiguous", "=> a.b₊p", "=> a₊b₊p"] root(children)
+        @test_throws ["Ambiguous", "Symbol(\"a.b\"), :p)", "=> a₊b₊p"] root(children)
     end
 end
 
