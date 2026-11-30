@@ -200,6 +200,39 @@ rhs(eq) = simplify(eq.rhs)
         end
     end
 
+    @testset "Reconstruction above branch thresholds" begin
+        @variables x y u
+        b = ifelse(x > 10, 2, 1)
+        rhs = b * (ifelse(x > 10, u + 2, u + 1) - u)
+        points = ((20, 0), (20, 20), (0, 0), (0, 20))
+
+        @testset "$label" for (label, dynamics, expected) in (
+                ("State threshold", rhs, (4, 4, 1, 1)),
+                ("State and input thresholds", ifelse(u > 10, rhs, b), (2, 4, 1, 1)),
+            )
+            result = try
+                input_affine_form([D(y) ~ dynamics], [u])
+            catch err
+                err
+            end
+            reconstruction = if result isa Exception
+                @test result == ErrorException("The system is not affine in the inputs.")
+                nothing
+            else
+                f, g = result
+                only(f) + only(g) * u
+            end
+
+            for ((x_value, u_value), expected_value) in zip(points, expected)
+                point = Dict(x => x_value, u => u_value)
+                @test Symbolics.value(substitute(dynamics, point; fold = Val(true))) == expected_value
+                if reconstruction !== nothing
+                    @test Symbolics.value(substitute(reconstruction, point; fold = Val(true))) == expected_value
+                end
+            end
+        end
+    end
+
     @testset "Array equations" begin
         @variables X(t)[1:2] Y(t)[1:2] u(t)
         y = Symbolics.scalarize(Y)

@@ -49,8 +49,8 @@ An expression can be rejected even if it is mathematically affine.
 A whole array, slice, or unresolved index can alias a selected element of the same array.
 Only terms the check can prove derivative-free on the right-hand side and input-free
 in the drift and gain are accepted, including dependencies in operator data.
-The reconstruction is checked symbolically when possible and at deterministic
-numeric points otherwise.
+The reconstruction must be proven equal to the original right-hand side
+symbolically. Unprovable reconstructions are rejected.
 The decomposition is valid on the original expression's domain, since simplification
 may cancel removable singularities.
 """
@@ -81,30 +81,27 @@ end
 function affine_reconstruction_matches(rhs, drift, gain, inputs)
     reconstruction = sum(j -> gain[j] * inputs[j], eachindex(inputs); init = drift)
     try
-        _iszero(simplify(reconstruction - rhs)) && return true
-    catch err
-        err isa InterruptException && rethrow()
-    end
+        residual = simplify(reconstruction - rhs)
+        _iszero(residual) && return true
+        _iszero(simplify(residual; expand = true)) && return true
 
-    try
-        variables = sort!(collect(union(get_variables(rhs), get_variables(reconstruction))); by = string)
-        all(var -> SU.symtype(var) <: Number, variables) || return false
-        # Keep integrals symbolic to preserve the binding of their integration variables.
-        can_evaluate(term) = !(iscall(term) && operation(term) isa Integral)
-        for sample in (-2, -1, 1, 2)
-            # Use distinct values and sample both signs to exercise simple branch conditions.
-            point = Dict(var => sample * (1 + i / (length(variables) + 1)) for (i, var) in enumerate(variables))
-            original, rebuilt = map((rhs, reconstruction)) do expr
-                unwrap_const(substitute(expr, point; fold = Val(true), filterer = can_evaluate))
-            end
-            original isa Number && rebuilt isa Number && isfinite(original) && isfinite(rebuilt) &&
-                isapprox(original, rebuilt; atol = 1.0e-12, rtol = 1.0e-10) || return false
+        # Split on one condition. Leave integrals and scoped array expressions intact.
+        can_split(term) = iscall(term) && !SU.isarrayop(term) && !(operation(term) isa Integral)
+        condition = Ref{SymbolicT}()
+        found = SU.query(residual; recurse = can_split) do term
+            SU.isterm(term) && operation(term) === ifelse || return false
+            condition[] = first(arguments(term))
+            return true
+        end
+        found || return false
+        return all((false, true)) do branch
+            residual_in_branch = substitute(residual, Dict(condition[] => branch); filterer = can_split)
+            _iszero(simplify(residual_in_branch; expand = true))
         end
     catch err
         err isa InterruptException && rethrow()
         return false
     end
-    return true
 end
 
 # Return true for a proven absence, false for a derivative or input, and missing
