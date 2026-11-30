@@ -3,7 +3,7 @@ module MTKDynamicQuantitiesExt
 using DynamicQuantities: AbstractQuantity, AbstractSymbolicDimensions, Dimensions, Quantity,
     SymbolicDimensions, dimension, uexpand
 import ModelingToolkit
-using ModelingToolkitBase: get_unit, getunit
+using ModelingToolkitBase: getunit
 using StateSelection: bareiss
 using SymbolicIndexingInterface: hasname
 using Symbolics: Num
@@ -20,11 +20,14 @@ function buckingham_dimensions(variable)
             return buckingham_dimensions(first(arguments(indexed)))
         end
     end
-    dims = dimension(get_unit(variable))
-    unit isa AbstractQuantity{<:Any, <:AbstractSymbolicDimensions} || return dims
+    isnothing(unit) && return Dimensions()
+    unit isa AbstractQuantity{<:Any, <:Dimensions} && return dimension(unit)
+    unit isa AbstractQuantity{<:Any, <:AbstractSymbolicDimensions} ||
+        throw(ArgumentError("The unit of $variable must be a DynamicQuantities quantity with SI or symbolic dimensions"))
 
     # Expand each unit at power one, before applying its exponent or adding
     # contributions from different symbols to the same SI dimension.
+    dims = dimension(uexpand(oneunit(unit)))
     symbolic_dims = dimension(unit)
     wide = Dimensions{Rational{BigInt}}
     expected = wide()

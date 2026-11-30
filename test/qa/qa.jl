@@ -400,7 +400,6 @@ using DynamicQuantities
     run_explicit_imports(
         ext, SciMLTesting.ExplicitImports;
         ei_kwargs = (;
-            all_explicit_imports_are_public = (; ignore = (:get_unit,)),
             # StateSelection.bareiss.nullspace computes an exact integer kernel and has no public entry point.
             all_qualified_accesses_are_public = (; ignore = (:nullspace,)),
         ),
