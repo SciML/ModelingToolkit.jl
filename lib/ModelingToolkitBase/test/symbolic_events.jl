@@ -1758,6 +1758,31 @@ end
     end
 end
 
+@testset "Pair resets and shared prebuilt callbacks" begin
+    @testset "Explicit unknown role takes precedence" begin
+        @variables x(t) = 0.0
+        x = ModelingToolkitBase.toparam(x)
+        @mtkcompile sys = System(
+            [D(x) ~ 1.0], t, [x], []; discrete_events = [[0.5] => [x => 0.0]]
+        )
+        sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol(0.5; idxs = x, continuity = :left) ≈ 0.5
+        @test sol(0.5; idxs = x, continuity = :right) ≈ 0.0 atol = 1.0e-12
+        @test sol[x][end] ≈ 0.5
+    end
+
+    @testset "Shared prebuilt affect equality" begin
+        @variables x(t)
+        affect = AssignmentAffect([x => 0.0])
+        first = SymbolicDiscreteCallback([0.5], affect)
+        second = SymbolicDiscreteCallback([0.5], affect)
+        @test first == second
+        @test isequal(first, second)
+        @test hash(first) == hash(second)
+    end
+end
+
 mutable struct ParamTest
     y::Any
 end

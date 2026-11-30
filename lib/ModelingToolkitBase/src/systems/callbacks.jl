@@ -47,13 +47,14 @@ function SymbolicAffect(affect::SymbolicAffect; kwargs...)
         affect.affect; discrete_parameters = affect.discrete_parameters, kwargs...
     )
     inferred_discretes = filter(affect.assignment_targets) do target
+        any(isequal(target), spec.discrete_parameters) && return false
         root, _ = split_indexed_var(target)
         source = getmetadata(root, Symbolics.VariableSource, nothing)
         return source !== nothing && first(source) === :discretes
     end
-    return SymbolicAffect(
-        spec.affect, union(spec.discrete_parameters, inferred_discretes), affect.assignment_targets
-    )
+    discrete_parameters = isempty(inferred_discretes) ?
+        spec.discrete_parameters : union(spec.discrete_parameters, inferred_discretes)
+    return SymbolicAffect(spec.affect, discrete_parameters, affect.assignment_targets)
 end
 SymbolicAffect(affect; kwargs...) = make_affect(affect; kwargs...)
 
@@ -157,10 +158,11 @@ function AffectSystem(affect::Vector{Equation}; kwargs...)
     return AffectSystem(affect, SymbolicT[]; kwargs...)
 end
 
-function validate_assignment_targets(targets, parameters, discrete_parameters)
+function validate_assignment_targets(targets, states, parameters, discrete_parameters)
     for target in targets
         root, _ = split_indexed_var(target)
-        if (target in parameters || root in parameters || isparameter(root)) &&
+        (target in states || root in states) && continue
+        if (target in parameters || root in parameters) &&
                 !(target in discrete_parameters || root in discrete_parameters)
             throw(ArgumentError(lazy"Cannot assign to non-discrete parameter $target in a callback. Declare the target with `@discretes`."))
         end
@@ -240,7 +242,7 @@ function AffectSystem(
     sys_params = SymbolicT[]
     disc_ps_set = Set{SymbolicT}(discrete_parameters)
     disc_ps_set = gather_array_params(disc_ps_set)
-    validate_assignment_targets(assignment_targets, parent_ps, disc_ps_set)
+    validate_assignment_targets(assignment_targets, parent_dvs, parent_ps, disc_ps_set)
     discrete_parameters = collect(disc_ps_set)
     for p in params
         p in disc_ps_set && continue

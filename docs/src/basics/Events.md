@@ -453,10 +453,7 @@ The solution object can also be interpolated with the discrete variables
 sol([1.0, 2.0], idxs = [c, c * cos(x)])
 ```
 
-Note that only time-dependent parameters that are explicitly passed as `discrete_parameters`
-will be saved. The `discrete_parameters` argument is also required for the callback to compile
-successfully - omitting it will result in an error because the equation modifying the discrete
-would have no unknowns/observables.
+Discrete targets are saved when declared through `discrete_parameters` or inferred from `@discretes` in a `Pair` affect.
 
 ## [(Experimental) Imperative affects](@id imp_affects)
 
