@@ -617,12 +617,13 @@ function chunked_sparse_jacobian(
     chunk_size == 0 && return nothing
     # Optimization rules given by the caller are written for the sparse matrix.
     opts.codegen.optimize === nothing || return nothing
+    # Only one of the two functions was asked for.
+    opts.codegen.iip_config == (true, true) || return nothing
     vals = SymbolicT[unwrap(val) for val in nonzeros(jac)]
     chunked = build_function_wrapper(
         sys, vals, copy(args), BuildFunctionWrapperOptions(;
             u_arg = 1, chunk_size, require_chunking = true,
-            # the out-of-place function is generated from the sparse matrix below
-            codegen_function_options = setproperties(opts.codegen, (; iip_config = (false, true)))
+            codegen_function_options = opts.codegen
         )
     )
     chunked === nothing && return nothing
