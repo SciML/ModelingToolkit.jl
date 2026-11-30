@@ -282,6 +282,47 @@ end
     end
 end
 
+@testset "Flattened subsystem keyword names accept both separators" begin
+    @variables x(t)
+    @parameters p
+    leaf = System([D(x) ~ -p * x], t; name = :leaf)
+    branch = ModelingToolkitBase.flatten(System(Equation[], t; name = :branch, systems = [leaf]))
+    @test isempty(ModelingToolkitBase.get_systems(branch))
+    parameter = only(parameters(branch))
+    @test ModelingToolkitBase.getname(parameter) === :leaf₊p
+    for (keyword, read_map) in ((:initial_conditions, initial_conditions), (:guesses, guesses), (:bindings, bindings))
+        @testset "$keyword" begin
+            root(entries) = System(Equation[], t; name = :root, systems = [branch], keyword => entries)
+            expected = Dict(only(parameters(root(Any[]))) => SConst(2.0))
+            for key in (:branch₊leaf₊p, Symbol("branch.leaf.p"), Symbol("branch₊leaf.p"))
+                @test isequal(read_map(root([key => 2.0])), expected)
+            end
+        end
+    end
+end
+
+@testset "Explicit symbolic identity keys keep their overwrite order" begin
+    @variables x(t)
+    @parameters p
+    raw = ModelingToolkitBase.unwrap(x)
+    entries = IdDict{Any, Any}(x => 1.0, raw => 2.0)
+    @test length(entries) == 2
+    # The constructor visits the identity dictionary in its iteration order.
+    expected = SConst(last(collect(values(entries))))
+    for (keyword, read_map) in ((:initial_conditions, initial_conditions), (:guesses, guesses), (:bindings, bindings))
+        @testset "$keyword" begin
+            with_keyword(entries) = System([D(x) ~ -p * x], t; name = :sys, keyword => entries)
+            @test isequal(read_map(with_keyword(entries)), Dict(x => expected))
+            mixed = copy(entries)
+            mixed[:p] = 3.0
+            expected_mixed = SConst(last([v for (k, v) in mixed if k !== :p]))
+            @test isequal(read_map(with_keyword(mixed)), Dict(x => expected_mixed, p => SConst(3.0)))
+            mixed[:x] = 2.0
+            @test_throws ArgumentError with_keyword(mixed)
+        end
+    end
+end
+
 @testset "System keyword aliases must agree" begin
     @variables x(t)
     @parameters p
@@ -310,7 +351,9 @@ end
 
             @testset "Vector{Any} entry shape" begin
                 @test isequal(read_map(with_keyword(Any[(p, 2)])), Dict(p => SConst(2)))
+                @test isequal(read_map(with_keyword(Any[(:p, 2)])), Dict(p => SConst(2)))
                 @test_throws ArgumentError with_keyword(Any[(p, 2, 3)])
+                @test_throws ArgumentError with_keyword(Any[p => 2, (:p, 2, 3)])
             end
         end
     end
