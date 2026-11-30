@@ -187,6 +187,27 @@ function SCCDecomposition()
     )
 end
 
+# InducedCondensationGraph requires a partition of *all* destination vertices and a
+# completed graph. Keep the solve blocks first so their indices are unchanged.
+function scc_condensation_graph(graph, var_sccs::Vector{Vector{Int}})
+    covered = falses(ndsts(graph))
+    for vscc in var_sccs
+        isempty(vscc) && throw(ArgumentError("SCC blocks must be nonempty."))
+        for v in vscc
+            if !(v in eachindex(covered))
+                throw(ArgumentError("SCC variable index $v is outside the graph destinations."))
+            end
+            covered[v] && throw(ArgumentError("SCC variable index $v occurs in multiple blocks."))
+            covered[v] = true
+        end
+    end
+    partition = copy(var_sccs)
+    for v in eachindex(covered)
+        covered[v] || push!(partition, [v])
+    end
+    return BipartiteGraphs.InducedCondensationGraph(BipartiteGraphs.complete(graph), partition)
+end
+
 function SCCDecomposition(
         sys::System, var_sccs::Vector{Vector{Int}}, eq_sccs::Vector{Vector{Int}};
         combine_sccs = true
@@ -196,15 +217,16 @@ function SCCDecomposition(
     available_vars = Set{SymbolicT}()
     ts = get_tearing_state(sys)::TearingState
     graph = ts.structure.graph
-    # Variables outside every block (e.g. differential states) are assigned to block `0`,
-    # which is never active.
-    scc_assignment = zeros(Int, ndsts(graph))
-    for (i, vscc) in enumerate(var_sccs), v in vscc
-        scc_assignment[v] = i
+    if length(var_sccs) != length(eq_sccs)
+        throw(ArgumentError("SCC variable and equation block counts must match."))
     end
-    icg = BipartiteGraphs.InducedCondensationGraph(
-        graph, Vector{Union{Int, Vector{Int}}}(var_sccs), scc_assignment
-    )
+    for (vscc, escc) in zip(var_sccs, eq_sccs)
+        if !all(v -> v in eachindex(unknowns(sys)), vscc) ||
+                !all(e -> e in eachindex(equations(sys)), escc)
+            throw(ArgumentError("SCC indices must refer to system unknowns and equations."))
+        end
+    end
+    icg = scc_condensation_graph(graph, var_sccs)
     active = Set{Int}()
     for (i, (escc, vscc)) in enumerate(zip(eq_sccs, var_sccs))
         nbors = Set{Int}(collect(Graphs.inneighbors(icg, i)))

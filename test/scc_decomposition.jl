@@ -1,6 +1,7 @@
 using ModelingToolkit, Symbolics, Test
 using ModelingToolkit: t_nounits as t, D_nounits as D
 using SymbolicIndexingInterface: variable_index, parameter_index
+using BipartiteGraphs, Graphs
 
 @variables x(t) a(t) b(t) c(t)
 @parameters p q
@@ -47,4 +48,41 @@ eqvars(i) = Set(Symbolics.get_variables(eqs[only(dec.eq_sccs[i])]))
         end
         @test variable_index.(Ref(sys), unknowns(sys)) == collect(eachindex(unknowns(sys)))
     end
+end
+
+@testset "Condensation graph partition" begin
+    # Include excluded destinations before, between and after the solve variables.
+    # Also exercise a graph constructed without stored backward adjacency.
+    for complete_graph in (true, false)
+        graph = BipartiteGraph([[1, 2, 3], [3, 4, 5]], 5)
+        complete_graph && (graph = BipartiteGraphs.complete(graph))
+        blocks = [[2], [4]]
+        icg = ModelingToolkit.scc_condensation_graph(graph, blocks)
+        @test blocks == [[2], [4]]
+        @test nv(icg) == 5
+        for v in vertices(icg), neighbors in (inneighbors, outneighbors)
+            @test all(n -> n in vertices(icg), neighbors(icg, v))
+        end
+        @test isempty(collect(inneighbors(icg, 1)))
+        @test all(n -> n > 2, outneighbors(icg, 1))
+        for blocks in ([[0]], [[6]], [[2], [2]], [[2, 2]], [Int[]])
+            @test_throws ArgumentError ModelingToolkit.scc_condensation_graph(graph, blocks)
+        end
+        @test nv(ModelingToolkit.scc_condensation_graph(graph, Vector{Int}[])) == 5
+    end
+
+    @variables x(t) a(t) [irreducible = true] b(t) [irreducible = true]
+    @parameters p q
+    @mtkcompile sys = System([D(x) ~ -x, 0 ~ a + x - p, 0 ~ b + 2x - q], t)
+    values = Dict(x => 1, p => 3, q => 10, a => 2, b => 8)
+    for merge_linear in (true, false)
+        dec = ModelingToolkit.scc_decomposition(sys; merge_linear)
+        @test length(dec.subsystems) == (merge_linear ? 1 : 2)
+        @test issetequal(unknowns(sys)[reduce(vcat, dec.var_sccs)], [a, b])
+        for block in dec.subsystems, eq in equations(block)
+            @test Symbolics.value(substitute(eq.rhs - eq.lhs, values)) == 0
+        end
+    end
+    @test_throws ArgumentError ModelingToolkit.SCCDecomposition(sys, [[1]], Vector{Int}[])
+    @test_throws ArgumentError ModelingToolkit.SCCDecomposition(sys, [[1]], [[0]])
 end
