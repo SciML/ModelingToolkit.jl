@@ -909,17 +909,23 @@ end
         pend, [y => 0.0, g => 1.0], (0.0, 1.0);
         guesses = [x => 0.9, λ => 0.0], missing_guess_value
     )
+    initsys = prob.f.initialization_data.initializeprob.f.sys
+    @test !any(
+        eq -> ModelingToolkitBase.recursive_hasoperator(Differential, eq.lhs) ||
+            ModelingToolkitBase.recursive_hasoperator(Differential, eq.rhs),
+        Iterators.flatten((equations(initsys), observed(initsys)))
+    )
     integ = init(prob, Rodas5P(); abstol = 1.0e-12, reltol = 1.0e-12)
     @test SciMLBase.successful_retcode(SciMLBase.check_error(integ))
 
-    # At y = 0 the unit circle gives x = 1 on the positive branch.
+    # At y = 0 the unit circle gives x = ±1.
     # The chain rule gives 2(1 + y)y′ = 2, so y′ = 1.
     # Differentiating the circle once gives x′ = 0. Differentiating again
-    # gives 0 = x′^2 + y′^2 + x*x″ + y*y″ = 1 + λ.
+    # gives 0 = x′^2 + y′^2 + x*x″ + y*y″ = 1 + λ on either branch.
     x0, y0 = integ[x], integ[y]
-    @test x0 ≈ 1.0
+    @test abs(x0) ≈ 1.0
     @test y0 ≈ 0.0 atol = 1.0e-10
-    @test integ[D(y)] ≈ 1.0
+    @test 2 * (1 + y0) * integ[D(y)] ≈ 2.0
     @test integ[λ] ≈ -1.0
     @test x0^2 + y0^2 ≈ 1.0
 end
