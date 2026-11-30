@@ -676,9 +676,9 @@ The `initial_conditions`, `guesses`, and `bindings` maps accept symbolic keys an
 names. Names refer to unknowns, parameters, or observed left-hand sides. An unqualified
 name refers to a variable at this system's level. Use `.` or `₊` to qualify the path to a
 subsystem variable. The variable's scope determines its resulting name. In a sequence of
-entries, only the last value for each original key is used, including when discovering
-variables. When a name resolves to the same variable as another key, their values must
-agree.
+entries, the last value for each original key is stored. Variable discovery uses only
+the last entry for each `Symbol` name and still visits all entries with explicit symbolic
+keys. When a name resolves to the same variable as another key, their values must agree.
 
 # Returns
 
@@ -792,8 +792,10 @@ function System(
         for child in systems, var in namespace_variables(child)
             push_as_atomic_array!(binding_unknowns, var)
         end
-        for k in keys(bindings)
-            k in binding_unknowns || continue
+        for (k, v) in bindings
+            # Keep the local check and ignore child entries that the binding filter drops.
+            unknowns_to_check = v === COMMON_NOTHING ? all_dvs : binding_unknowns
+            k in unknowns_to_check || continue
             throw(
                 ArgumentError(
                     """
@@ -992,13 +994,20 @@ function System(eqs::Vector{Equation}, dvs, ps; kwargs...)
     return System(eqs, nothing, dvs, ps; kwargs...)
 end
 
+system_keyword_entry_uses_name(entry::Pair) = first(entry) isa Symbol
+function system_keyword_entry_uses_name(entry)
+    applicable(iterate, entry) || return false
+    item = iterate(entry)
+    return item !== nothing && first(item) isa Symbol
+end
+
 system_keyword_discovery_entries(entries) = entries
-system_keyword_discovery_entries(entries::Vector{Any}) = Dict(entries)
-function system_keyword_discovery_entries(entries::AbstractArray{<:Pair})
-    length(entries) <= 1 && return entries
-    any(entry -> first(entry) isa Symbol, entries) && return Dict(entries)
-    # Keep iteration order for explicit symbolic keys and merge wrappers of the same key.
-    return OrderedDict(unwrap(k) => v for (k, v) in entries)
+function system_keyword_discovery_entries(entries::Union{AbstractArray{<:Pair}, Vector{Any}})
+    any(system_keyword_entry_uses_name, entries) || return entries
+    # Only name-based entries are pruned. Discover variables from all explicit entries.
+    explicit = Iterators.filter(!system_keyword_entry_uses_name, entries)
+    named = Dict(Iterators.filter(system_keyword_entry_uses_name, entries))
+    return Iterators.flatten((explicit, named))
 end
 
 """
