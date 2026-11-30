@@ -222,7 +222,8 @@ inputs, parameters, and independent variable.
 - `simplify::Bool = false`: Forwarded to `mtkcompile` when `sys` is unscheduled.
 - `split::Bool = true`: Forwarded to `mtkcompile` to select split-system generation.
 - `reassemble_alg = nothing`: Forwarded to `mtkcompile` when `sys` is unscheduled.
-  Supplying an algorithm requires the ModelingToolkit compiler. Use
+  Supplying an algorithm requires the ModelingToolkit compiler and raises an
+  `ArgumentError` when compiling a system with jumps. Use
   `ModelingToolkit.default_reassemble_algorithm` to configure the default algorithm.
   When `nothing`, compilation uses the active compiler's defaults.
 - `eval_expression::Bool = false`: Evaluate generated code in `eval_module` instead of

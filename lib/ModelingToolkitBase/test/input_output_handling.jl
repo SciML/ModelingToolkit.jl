@@ -1,9 +1,11 @@
 using ModelingToolkitBase, Symbolics, Test
+using JumpProcesses: ConstantRateJump
 using ModelingToolkitBase: get_namespace, has_var, inputs, outputs, is_bound, bound_inputs,
     unbound_inputs, bound_outputs, unbound_outputs, isinput, isoutput,
     ExtraVariablesSystemException
 using NonlinearSolve
 using SymbolicIndexingInterface: is_parameter
+using SymbolicUtils: unwrap_const
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 
 @variables xx(t) some_input(t) [input = true]
@@ -511,6 +513,32 @@ end
         @test_throws ArgumentError("`reassemble_alg` requires the ModelingToolkit compiler.") ModelingToolkitBase.generate_control_function(
             sys, [u]; reassemble_alg = :invalid
         )
+    end
+end
+
+@testset "Reassembly option on systems with jumps" begin
+    @variables x(t) u(t) [input = true]
+    jump = ConstantRateJump(1.0, [x ~ Pre(x) + 1])
+    @named sys = System([D(x) ~ u - x], t; jumps = [jump])
+    reassemble_alg = if @isdefined(ModelingToolkit)
+        ModelingToolkit.default_reassemble_algorithm(; inline_linear_sccs = true)
+    else
+        :invalid
+    end
+    err = ArgumentError("`reassemble_alg` is unsupported for systems with jumps.")
+
+    @test_throws err mtkcompile(sys; inputs = [u], reassemble_alg)
+    @test_throws err ModelingToolkitBase.generate_control_function(sys, [u]; reassemble_alg)
+
+    (; f) = ModelingToolkitBase.generate_control_function(sys, [u])
+    @test f[1]([1.0], [3.5], [], 0.0) ≈ [2.5]
+
+    if @isdefined(ModelingToolkit)
+        @parameters k
+        @named drift = System([D(x) ~ k - x], t; jumps = [jump])
+        (; A, B), _ = ModelingToolkit.linearize_symbolic(drift, [k], [x])
+        @test unwrap_const(Symbolics.unwrap(only(A))) == -1
+        @test unwrap_const(Symbolics.unwrap(only(B))) == 1
     end
 end
 

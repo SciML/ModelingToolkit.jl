@@ -101,6 +101,8 @@ once — calling `mtkcompile` on an already-compiled system throws
 - `split = true`: Whether the compiled system uses the split parameter representation,
   which stores parameters in type-homogeneous buffers indexed by an `IndexCache`. Pass
   `false` to use a flat parameter vector instead.
+- `reassemble_alg`: Reassembly algorithm for the ModelingToolkit compiler. Supplying
+  an algorithm for a system with jumps raises an `ArgumentError`.
 - `homotopy = true`: Whether Modelica [`homotopy`](@ref)`(actual, simplified)` operators
   are kept for lowering to a continuation solve. Pass `false` to replace every such node
   by its `actual` branch before compilation: the generated code then contains only
@@ -239,6 +241,8 @@ function _mtkcompile(
     # For systems with jumps, skip full structural simplification to preserve
     # variables that only appear in jumps.
     if !isempty(jumps(sys))
+        get(kwargs, :reassemble_alg, nothing) === nothing ||
+            throw(ArgumentError("`reassemble_alg` is unsupported for systems with jumps."))
         # If brownians are present, extract them to noise_eqs for SDEProblem construction.
         # If noise_eqs is already set, return as-is (no need to convert).
         if !isempty(brownians(sys))
