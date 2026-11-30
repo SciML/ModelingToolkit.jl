@@ -488,10 +488,6 @@ end
 
 defsdict(x::SymmapT, resolve_symbol) = defsdict(x)
 function defsdict(x::Vector{Any}, resolve_symbol)
-    for entry in x
-        entry isa Union{Pair, Tuple{Any, Any}} ||
-            throw(ArgumentError("System keyword map entries must be pairs or 2-tuples."))
-    end
     isempty(x) && return defsdict(x)
     return defsdict(Dict(x), resolve_symbol)
 end
@@ -539,22 +535,29 @@ function system_keyword_variables(sys::System)
     return (first(split_field_access(var)) for var in vars)
 end
 
-function resolve_qualified_system_keyword_key(systems, child_name::Symbol, path::AbstractString)
-    index = findfirst(sys -> nameof(sys) === child_name, systems)
-    index === nothing && return nothing
-    child = systems[index]
-    name = Symbol(path)
-    for var in system_keyword_variables(child)
-        if hasname(var) && getname(var) === name
-            return namespace_expr(var, child)
-        end
-    end
+function collect_qualified_system_keyword_matches!(matches, systems, path::AbstractString, parents = ())
+    isempty(systems) && return nothing
+    # Try the longest prefix first, since a child name can contain the separator.
+    for separator in Iterators.reverse(findall(==(NAMESPACE_SEPARATOR), path))
+        child_name = Symbol(SubString(path, firstindex(path), prevind(path, separator)))
+        index = findfirst(sys -> nameof(sys) === child_name, systems)
+        index === nothing && continue
 
-    segments = split(path, NAMESPACE_SEPARATOR; limit = 2)
-    length(segments) == 2 || return nothing
-    var = resolve_qualified_system_keyword_key(get_systems(child), Symbol(first(segments)), last(segments))
-    # Apply the scope at each boundary, since a variable can skip an enclosing namespace.
-    return var === nothing ? nothing : namespace_expr(var, child)
+        child = systems[index]
+        children = (parents..., child)
+        suffix = SubString(path, nextind(path, separator))
+        name = Symbol(suffix)
+        for var in system_keyword_variables(child)
+            if hasname(var) && getname(var) === name
+                # Apply scope at each boundary, starting at the owning subsystem.
+                qualified_var = foldr((sys, var) -> namespace_expr(var, sys), children; init = var)
+                push!(matches, (map(nameof, children)..., name) => qualified_var)
+                break
+            end
+        end
+        collect_qualified_system_keyword_matches!(matches, get_systems(child), suffix, children)
+    end
+    return nothing
 end
 
 function collect_system_keyword_paths!(paths, sys::System, key::Symbol, suffix, prefix = nameof(sys))
@@ -579,10 +582,14 @@ function resolve_system_keyword_key(key::Symbol, local_names, systems, system_na
     normalized_local = get(local_names, Symbol(qualified), nothing)
     normalized_local === nothing || return normalized_local
 
-    path = split(qualified, NAMESPACE_SEPARATOR; limit = 2)
-    if length(path) == 2
-        var = resolve_qualified_system_keyword_key(systems, Symbol(first(path)), last(path))
-        var === nothing || return var
+    if occursin(NAMESPACE_SEPARATOR, qualified)
+        matches = Pair{Tuple, SymbolicT}[]
+        collect_qualified_system_keyword_matches!(matches, systems, qualified)
+        if length(matches) > 1
+            paths = join(first.(matches), " and ")
+            throw(ArgumentError("Ambiguous System keyword name $key. It matches $paths."))
+        end
+        isempty(matches) || return last(only(matches))
     else
         candidates = Set{Symbol}()
         suffix = string(NAMESPACE_SEPARATOR, key)
