@@ -367,206 +367,70 @@ end
 
 # A random-like value of type `T` from the hash `h`. `h % T` reduces the hash into `T` the
 # way `rand(rng, T)` samples from it.
-# Use the high 53 bits for an exact Float64 conversion that stays below 1.
-hashed_value(::Type{Float64}, h::UInt64) = Float64(h >> 11) * 0x1p-53
-hashed_value(::Type{T}, h::UInt64) where {T <: Integer} = h % T
+hashed_value(::Type{Float64}, h::UInt) = h / 0x1p64
+hashed_value(::Type{T}, h::UInt) where {T <: Integer} = h % T
 
-# The name grammar uses `(...)` for calls, `[...]` for indices, `.` for fields and `@`
-# for tagged leaves. Quote name components containing a delimiter. Symbolics stores
-# qualified variable names as a single Symbol with namespace separators already in place.
-function write_guess_name(io, name::Symbol; qualified = false)
-    raw_name = String(name)
-    if qualified && occursin(NAMESPACE_SEPARATOR, raw_name)
-        for (i, component) in enumerate(eachsplit(raw_name, NAMESPACE_SEPARATOR))
-            i == 1 || print(io, NAMESPACE_SEPARATOR)
-            write_guess_name_component(io, component)
-        end
-        return nothing
-    end
-    return write_guess_name_component(io, raw_name)
+function guess_name_and_iv(var::SymbolicT)
+    SU.issym(var) && return (getname(var), nothing)
+    SU.isterm(var) || return nothing
+    f = operation(var)
+    f isa SymbolicT && SU.issym(f) || return nothing
+    args = arguments(var)
+    length(args) == 1 && SU.issym(only(args)) || return nothing
+    return (getname(f), getname(only(args)))
 end
 
-function write_guess_name_component(io, name)
-    reserved = ('\\', '"', '(', ')', '[', ']', ',', '.', '@', NAMESPACE_SEPARATOR)
-    if !isempty(name) && !any(in(reserved), name)
-        return print(io, name)
-    end
-    print(io, "var\"")
-    for char in name
-        char in ('\\', '"') && print(io, '\\')
-        print(io, char)
-    end
-    return print(io, '"')
-end
-
-function write_guess_identifier(io::IO, var::SymbolicT)
-    return Moshi.Match.@match var begin
-        BSImpl.Sym(; name) => write_guess_name(io, name; qualified = true)
-        BSImpl.Const(; val) => write_guess_identifier(io, val)
-        BSImpl.Term(; f, args) => write_guess_call(io, f, args)
-        BSImpl.ArrayOp(; term) && if term isa SymbolicT end => write_guess_identifier(io, term)
-        BSImpl.AddMul() => begin
-            op = operation(var)
-            args = arguments(var)
-            if op !== (+) && symtype(var) <: AbstractArray
-                return write_guess_call(io, op, args)
-            end
-            write_guess_identifier(io, op)
-            print(io, '(')
-            # Sort the encoded operands independently of SymbolicUtils' expression ordering.
-            join(io, sort!([sprint(write_guess_identifier, arg) for arg in args]), ", ")
-            print(io, ')')
-        end
-        BSImpl.Div() => write_guess_call(io, /, arguments(var))
-        _ => write_guess_fallback(io, var)
-    end
-end
-
-# Preserve the structural-hash fallback for opaque leaves without invoking a printer.
-function write_guess_fallback(io, value)
-    return write_guess_tag(io, :fallback, nameof(typeof(value)), hash(value))
-end
-
-# The discrete operators are defined after this file is included.
-function write_guess_identifier(io::IO, value)
-    if value isa Shift
-        return write_guess_tag(io, :Shift, value.t, value.steps)
-    elseif value isa Sample
-        return write_guess_tag(io, :Sample, value.clock)
-    elseif value isa SampleTime
-        return write_guess_tag(io, :SampleTime, value.k, value.init)
-    elseif value isa Hold
-        return write_guess_tag(io, :Hold)
-    elseif value isa ShiftIndex
-        return write_guess_tag(io, :ShiftIndex, value.clock, value.steps)
-    elseif value isa IntegerSequence
-        return write_guess_tag(io, :IntegerSequence)
-    end
-    return write_guess_fallback(io, value)
-end
-
-write_guess_identifier(io::IO, value::Num) = write_guess_identifier(io, unwrap(value))
-write_guess_identifier(io::IO, ::Nothing) = print(io, "@nothing")
-write_guess_identifier(io::IO, ::Irrational{name}) where {name} = write_guess_tag(io, :irrational, name)
-write_guess_identifier(io::IO, value::Tuple) = write_guess_tag(io, :tuple, value...)
-
-function write_guess_identifier(io::IO, value::Char)
-    isvalid(value) || return write_guess_fallback(io, value)
-    return write_guess_tag(io, :char, UInt32(value))
-end
-
-function write_guess_identifier(io::IO, value::AbstractString)
-    print(io, "@string(\"")
-    escape_string(io, value, "\"")
-    return print(io, "\")")
-end
-
-function write_guess_identifier(io::IO, value::Complex)
-    isequal(imag(value), 0) && return write_guess_identifier(io, real(value))
-    return write_guess_tag(io, :complex, real(value), imag(value))
-end
-
-function write_guess_identifier(io::IO, value::Symbol)
-    print(io, "@symbol(")
-    write_guess_name(io, value)
-    return print(io, ')')
-end
-
-function write_guess_identifier(io::IO, value::Union{Integer, Rational, AbstractFloat})
-    print(io, '@')
-    if !isfinite(value) || (iszero(value) && signbit(value))
-        return print(io, Float64(value))
-    elseif value isa Integer
-        return print(io, BigInt(value))
-    end
-    # Use exact rational components so equal numeric arguments have equal encodings.
-    exact = Rational{BigInt}(value)
-    print(io, numerator(exact))
-    isone(denominator(exact)) || print(io, '/', denominator(exact))
-    return nothing
-end
-
-function write_guess_identifier(io::IO, f::Function)
-    mod, name = parentmodule(f), nameof(f)
-    isdefined(mod, name) && getfield(mod, name) === f || return write_guess_fallback(io, f)
-    print(io, "@function(")
-    for component in fullname(mod)
-        write_guess_name(io, component)
-        print(io, '.')
-    end
-    write_guess_name(io, name)
-    return print(io, ')')
-end
-
-function write_guess_tag(io, tag::Symbol, args...)
-    print(io, '@')
-    write_guess_name(io, tag)
-    print(io, '(')
-    write_guess_arguments(io, args)
-    return print(io, ')')
-end
-
-write_guess_identifier(io::IO, op::Differential) = write_guess_tag(io, :Differential, op.x, op.order)
-write_guess_identifier(io::IO, op::EvalAt) = write_guess_tag(io, :EvalAt, op.t)
-function write_guess_identifier(io::IO, op::Union{Initial, Pre})
-    return write_guess_tag(io, nameof(typeof(op)))
-end
-
-function write_guess_identifier(io::IO, clock::TimeDomain)
-    if SciMLBase.isclock(clock)
-        return write_guess_tag(io, :PeriodicClock, clock.dt, clock.phase)
-    elseif SciMLBase.issolverstepclock(clock)
-        return write_guess_tag(io, :SolverStepClock)
-    elseif SciMLBase.iscontinuous(clock)
-        return write_guess_tag(io, :ContinuousClock)
-    elseif SciMLBase.iseventclock(clock)
-        return write_guess_tag(io, :EventClock, clock.id)
-    end
-    return write_guess_fallback(io, clock)
-end
-
-function write_guess_arguments(io, args)
-    for (i, arg) in enumerate(args)
-        i == 1 || print(io, ", ")
-        write_guess_identifier(io, arg)
-    end
-    return nothing
-end
-
-function write_guess_call(io, f, args)
-    write_guess_identifier(io, f)
-    print(io, '(')
-    write_guess_arguments(io, args)
-    return print(io, ')')
-end
-
-function write_guess_call(io, ::typeof(getindex), args)
-    parent_var = args[1]
-    needs_parens = iscall(parent_var)
-    needs_parens && print(io, '(')
-    write_guess_identifier(io, parent_var)
-    needs_parens && print(io, ')')
-    print(io, '[')
-    for i in 2:length(args)
-        idx = unwrap_const(args[i])
-        i == 2 || print(io, ", ")
-        if idx isa Integer
-            print(io, BigInt(idx))
+function write_guess_name(io, name::Symbol)
+    # Qualified names are stored as a Symbol with namespace separators in place.
+    reserved = ('\\', '"', '(', ')', '[', ']', ',', '.')
+    for (i, component) in enumerate(eachsplit(String(name), NAMESPACE_SEPARATOR; keepempty = true))
+        i == 1 || print(io, NAMESPACE_SEPARATOR)
+        if isempty(component) || any(in(reserved), component)
+            print(io, "var\"")
+            escape_string(io, component, "\"")
+            print(io, '"')
         else
-            write_guess_tag(io, :index, idx)
+            print(io, component)
         end
     end
-    return print(io, ']')
+    return nothing
 end
 
-function write_guess_call(io, f::Symbolics.SymbolicGetproperty, args)
-    write_guess_identifier(io, only(args))
-    print(io, '.')
-    return write_guess_name(io, Symbolics.field_name(f))
+function stable_guess_hash(var::SymbolicT)
+    indices = nothing
+    if SU.isterm(var) && operation(var) === getindex
+        args = arguments(var)
+        var = args[1]
+        indices = args[2:end]
+        all(i -> unwrap_const(i) isa Integer, indices) || return nothing
+    end
+    parts = guess_name_and_iv(var)
+    parts === nothing && return nothing
+    name, iv = parts
+
+    io = IOBuffer()
+    iv !== nothing && indices !== nothing && print(io, '(')
+    write_guess_name(io, name)
+    if iv !== nothing
+        print(io, '(')
+        write_guess_name(io, iv)
+        print(io, ')')
+        indices !== nothing && print(io, ')')
+    end
+    if indices !== nothing
+        print(io, '[')
+        join(io, (BigInt(unwrap_const(i)) for i in indices), ", ")
+        print(io, ']')
+    end
+    return ntoh(first(reinterpret(UInt64, sha256(take!(io)))))
 end
 
-stable_guess_hash(var) = ntoh(first(reinterpret(UInt64, sha256(sprint(write_guess_identifier, var)))))
-hashed_guess(var, T = guess_eltype(var)) = hashed_value(T, stable_guess_hash(var))
+function hashed_guess(var, T = guess_eltype(var))
+    h = stable_guess_hash(var)
+    h === nothing && return hashed_value(T, hash(var))
+    # Take the high 53 bits so the Float64 conversion is exact and below 1.
+    return T === Float64 ? Float64(h >> 11) * 0x1p-53 : h % T
+end
 
 # The value of `MissingGuessValue.Constant(val)` for `var`, converted to its declared type
 # when that is an integer type
@@ -586,17 +450,18 @@ numerical problem from a `System`.
 - `MissingGuessValue.Constant(val::Number)`: Missing guesses are set to the given value
   `val`.
 - `MissingGuessValue.Random(rng::AbstractRNG)`: Missing guesses are set to `rand(rng)`.
-- `MissingGuessValue.HashedRandom()`: Missing guesses are derived from a SHA-256
-  digest of each variable's qualified symbolic identifier, including its indices.
-  Floating-point guesses are in `[0, 1)`. Canonically encoded nodes are independent
-  of display aliases and changes to Julia or SymbolicUtils hashing. Opaque nodes
-  fall back to `Base.hash`, so guesses involving them are only as stable as that hash.
-  Supply an explicit guess to target a particular solution.
+- `MissingGuessValue.HashedRandom()`: Missing guesses for named unknowns and their
+  integer-indexed elements use a SHA-256 seed based on the qualified name, a named
+  independent variable if present, and the indices. These guesses are independent of
+  display aliases and structural hashing. Other symbolic forms use the legacy
+  structural hash and numeric conversion. Supply an explicit guess to target a
+  particular solution.
 - `MissingGuessValue.Error()`: Missing guess values cause an error.
 
 For a variable declared with an integer type, such as `Bool` or `Int`, `Constant` converts
 `val` to that type and throws an error if it cannot, while `Random` and `HashedRandom`
-produce a value of that type.
+produce a value of that type on the full-system route. SCCs use floating-point
+`HashedRandom` guesses.
 
 # Returns
 
@@ -701,10 +566,12 @@ function varmap_to_vars(
                 for var in missing_vars
                     if Symbolics.isarraysymbolic(var)
                         T = guess_eltype(var)
-                        varmap[var] = reshape(
-                            [hashed_guess(var[i], T) for i in SU.stable_eachindex(var)],
-                            size(var)
-                        )
+                        indices = SU.stable_eachindex(var)
+                        varmap[var] = if guess_name_and_iv(var) === nothing
+                            [hashed_value(T, hash(var, hash(i))) for i in indices]
+                        else
+                            reshape([hashed_guess(var[i], T) for i in indices], size(var))
+                        end
                     else
                         write_possibly_indexed_array!(
                             varmap, var, Symbolics.SConst(hashed_guess(var)), COMMON_NOTHING

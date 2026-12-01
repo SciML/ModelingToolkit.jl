@@ -312,10 +312,13 @@ Mutation of bindings without copying them is undefined behavior and can lead to 
 
 ## Stable fallback initialization guesses
 
-The default `MissingGuessValue.HashedRandom()` policy now uses SHA-256 to generate implicit
-initialization guesses. Upgrading can select a different root or cause initialization to
-fail, for example if a new guess falls outside the domain of a logarithm or square root.
-Pass the previous starting values as explicit `guesses` to restore the previous behavior.
+The default `MissingGuessValue.HashedRandom()` policy now uses SHA-256 for named unknowns
+and their integer-indexed elements, including variables that depend on a single named
+independent variable. Other symbolic forms keep their previous hash-based guesses.
+
+Upgrading can select a different root or cause initialization to fail, for example if a
+new guess falls outside the domain of a logarithm or square root. Pass the previous
+starting values as explicit `guesses` to restore the previous behavior.
 
 ## Array variables as inputs
 

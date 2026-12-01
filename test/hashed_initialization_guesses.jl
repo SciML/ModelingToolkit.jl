@@ -1,6 +1,6 @@
 using ModelingToolkit, NonlinearSolve, OrdinaryDiffEqBDF, OrdinaryDiffEqNonlinearSolve, Test
 using ModelingToolkit: Symbolics, t_nounits as t, D_nounits as D, renamespace
-using ModelingToolkitBase: Shift, varmap_to_vars, write_guess_identifier
+using ModelingToolkitBase: varmap_to_vars
 import SciMLBase
 using SHA: sha256
 import SymbolicUtils as SU
@@ -53,7 +53,7 @@ end
     )
 
     # A fixed guess and root catch changes to the fallback across dependency versions.
-    expected_guess = 0.6652790603755636
+    expected_guess = sha_guess("(x(t))[2]")
     prob = ODEProblem(sys, [], (0.0, 1.0))
     @test only(prob.f.initialization_data.initializeprob.u0) == expected_guess
 
@@ -63,6 +63,12 @@ end
     integrator = init(prob, FBDF(); abstol = 1.0e-8, reltol = 1.0e-8)
     @test only(reference.u) ≈ 0.7 atol = 1.0e-8
     @test only(integrator.u) ≈ only(reference.u) atol = 1.0e-8
+
+    explicit_guess = ODEProblem(sys, [], (0.0, 1.0); guesses = [w => 0.3])
+    @test only(explicit_guess.f.initialization_data.initializeprob.u0) == 0.3
+    @test only(init(explicit_guess, FBDF()).u) ≈ 0.3 atol = 1.0e-8
+    explicit_u0 = ODEProblem(sys, [w => 0.3], (0.0, 1.0))
+    @test only(init(explicit_u0, FBDF()).u) ≈ 0.3 atol = 1.0e-8
 end
 
 @testset "Hashed initialization guesses agree with and without SCCs" begin
@@ -75,7 +81,7 @@ end
 
     # SHA-256 of "(coldstart(t))[3]" starts with bfae939529207eb3.
     # Taking the high 53 bits and dividing by 2^53 gives this exact Float64.
-    expected_guess = 0.7487575759088275
+    expected_guess = sha_guess("(coldstart(t))[3]")
     scc = ODEProblem(sys, [], (0.0, 0.1))
     full = ODEProblem(sys, [], (0.0, 0.1); use_scc = false)
     scc_init = scc.f.initialization_data.initializeprob
@@ -216,198 +222,37 @@ end
     end
 end
 
-struct HashedGuessInner
-    b::Float64
-end
-@symstruct HashedGuessInner
-
-struct HashedGuessOuter
-    a::HashedGuessInner
-    var"a.b"::Float64
-end
-@symstruct HashedGuessOuter
-
-function hashed_guess_fields(s)
-    # Construct the same projections as `s.a.b` and `getproperty(s, Symbol("a.b"))`.
-    # The operator API also works on Symbolics 7.47 with Julia's stricter world ages.
-    a = Symbolics.SymbolicGetproperty{HashedGuessOuter, :a}()(s)
-    nested = Symbolics.SymbolicGetproperty{HashedGuessInner, :b}()(a)
-    dotted = Symbolics.SymbolicGetproperty{HashedGuessOuter, Symbol("a.b")}()(s)
-    return nested, dotted
-end
-
-@testset "Canonical hashed guess identifiers" begin
-    @variables u
-    plain = only(@variables x)
-    state = only(@variables x(t))
+@testset "Named guess identifiers distinguish names and indices" begin
+    @variables b literal_time
+    @variables var"a.b" var"x(t)"
+    named = only(@variables x(t))
+    other_time = only(@variables x(literal_time))
     vector = only(@variables x[1:12])
     matrix = only(@variables x[1:2, 1:2])
-    literal_call = only(@variables var"x(t)")
-    @variables s(t)::HashedGuessOuter
-    p, q = hashed_guess_fields(s)
-    aliased_t, aliased_u = with_display_alias.((t, u))
-    Dₜ, Dᵤ = Differential.((aliased_t, aliased_u))
-    nested = Dₜ(Dₜ(state))
-    second = Differential(aliased_t, 2)(state)
-    fixtures = (
-        with_display_alias(plain) => "x",
-        with_display_alias(state) => "x(t)",
-        with_display_alias(vector[1]) => "x[1]",
-        with_display_alias(matrix[1, 2]) => "x[1, 2]",
-        with_display_alias(vector[12]) => "x[12]",
-        with_display_alias(renamespace(:sys, plain)) => "sys₊x",
-        with_display_alias(literal_call) => "var\"x(t)\"",
-        with_display_alias(p) => "s(t).a.b",
-        with_display_alias(q) => "s(t).var\"a.b\"",
-        Dₜ(state) => "@Differential(t, @1)(x(t))",
-        second => "@Differential(t, @2)(x(t))",
-        Dₜ(Dᵤ(state)) => "@Differential(t, @1)(@Differential(u, @1)(x(t)))",
-        Shift(aliased_t, -1)(state) => "@Shift(t, @-1)(x(t))",
-    )
-    policy = MissingGuessValue.HashedRandom()
-    @test isequal(nested, second)
-    try
-        for enabled in (false, true)
-            guess_display_alias_enabled[] = enabled
-            bytes = [sprint(write_guess_identifier, Symbolics.unwrap(var)) for (var, _) in fixtures]
-            @test allunique(bytes)
-            @test bytes == collect(last.(fixtures))
-            @test sprint(write_guess_identifier, Symbolics.unwrap(nested)) == bytes[11]
-            for (var, name) in fixtures
-                @test only(varmap_to_vars(Dict(), [var]; missing_values = policy)) == sha_guess(name)
-            end
-        end
-    finally
-        guess_display_alias_enabled[] = false
-    end
-end
-
-@testset "Literal dots in fields retain distinct initialization guesses" begin
-    @variables s(t)::HashedGuessOuter downstream(t)
-    p, q = hashed_guess_fields(s)
-    @test !isequal(p, q)
-    expected = [sha_guess("s(t).a.b"), sha_guess("s(t).var\"a.b\"")]
+    vars = [renamespace(:a, b), var"a.b", named, var"x(t)", other_time, vector[12], matrix[1, 2]]
+    identifiers = ["a₊b", "var\"a.b\"", "x(t)", "var\"x(t)\"", "x(literal_time)", "x[12]", "x[1, 2]"]
+    expected = sha_guess.(identifiers)
     @test allunique(expected)
-    policy = MissingGuessValue.HashedRandom()
-    @test varmap_to_vars(Dict(), [p, q]; missing_values = policy) == expected
-
-    @named raw = System(
-        [
-            D(p) ~ log((p - q)^2) - log(0.36), D(q) ~ exp(p + q) - exp(1.0),
-            D(downstream) ~ downstream^3 + downstream - p - 1.2,
-        ],
-        t, [s, downstream], []; initialization_eqs = [D(p) ~ 0, D(q) ~ 0, D(downstream) ~ 0],
-        guesses = [downstream => 1.0]
-    )
-    # On Julia 1.12+, Symbolics 7.47's generated getproperty cannot see its
-    # later-defined _literal_getproperty when diff2term lowers a record derivative.
-    floor_world_age = VERSION >= v"1.12" && pkgversion(Symbolics) == v"7.47.0" &&
-        pkgversion(SU) == v"4.55.0"
-    sys = try
-        mtkcompile(raw)
-    catch err
-        floor_world_age && err isa UndefVarError && err.var === :_literal_getproperty &&
-            isdefined(err, :scope) && err.scope === Symbolics || rethrow()
-        nothing
-    end
-    if floor_world_age && isnothing(sys)
-        @test_broken sys isa System
-    else
-        for opts in ((;), (; use_scc = false))
-            prob = ODEProblem(sys, [], (0.0, 1.0); opts...)
-            ip = prob.f.initialization_data.initializeprob
-            @test (ip isa SciMLBase.SCCNonlinearProblem) == isempty(opts)
-            blocks = isempty(opts) ? ip.probs : (ip,)
-            block = only(b for b in blocks if any(isequal(p), unknowns(b.f.sys)))
-            indices = Int[findfirst(isequal(v), unknowns(block.f.sys)) for v in (p, q)]
-            @test block.u0[indices] == expected
-            integrator = init(prob, FBDF(); abstol = 1.0e-10, reltol = 1.0e-10)
-            @test integrator[p] ≈ 0.8 atol = 1.0e-8
-            @test integrator[q] ≈ 0.2 atol = 1.0e-8
-        end
-    end
+    @test varmap_to_vars(Dict(), vars; missing_values = MissingGuessValue.HashedRandom()) == expected
 end
 
-struct HashedGuessCallable end
-(::HashedGuessCallable)(x) = sin(x)
-@register_symbolic (f::HashedGuessCallable)(x)
-
-@testset "Hashed guesses for symbolic calls with literal and opaque arguments" begin
-    @variables component(..) downstream(t)
-    for (argument, identifier) in (
-            (π, "@irrational(@symbol(π))"),
-            ("left", "@string(\"left\")"),
-            (HashedGuessCallable()(t), nothing),
-        )
-        @testset "Argument $(typeof(argument))" begin
-            w = component(t, argument)
-            @mtkcompile sys = System(
-                [D(w) ~ exp(w) + w - (exp(1.0) + 1), D(downstream) ~ exp(downstream) + downstream - w],
-                t; initialization_eqs = [D(w) ~ 0, D(downstream) ~ 0]
-            )
-            guesses = Float64[]
-            for opts in ((;), (; use_scc = false))
-                prob = ODEProblem(sys, [], (0.0, 0.1); opts...)
-                ip = prob.f.initialization_data.initializeprob
-                @test (ip isa SciMLBase.SCCNonlinearProblem) == isempty(opts)
-                blocks = isempty(opts) ? ip.probs : (ip,)
-                block = only(b for b in blocks if any(isequal(w), unknowns(b.f.sys)))
-                i = findfirst(isequal(w), unknowns(block.f.sys))
-                guess = block.u0[i]
-                @test 0 <= guess < 1
-                push!(guesses, guess)
-                integrator = init(prob, FBDF(); abstol = 1.0e-9, reltol = 1.0e-9)
-                @test integrator[w] ≈ 1.0 atol = 1.0e-8
-            end
-            @test guesses[1] == guesses[2]
-            if identifier !== nothing
-                @test guesses[1] == sha_guess("component(t, $identifier)")
-            end
-        end
-    end
-
-    @variables y [irreducible = true]
-    for (argument, identifier) in ((π, "@irrational(@symbol(π))"), ("left", "@string(\"left\")"))
-        w = component(argument)
-        @mtkcompile sys = System(
-            [0 ~ exp(w) + w - (exp(1.0) + 1), 0 ~ exp(y) + y - w], nothing, [w, y], []
-        )
-        prob = SCCNonlinearProblem(sys, [])
-        @test prob isa SciMLBase.SCCNonlinearProblem
-        block = only(b for b in prob.probs if any(isequal(w), unknowns(b.f.sys)))
-        @test 0 <= only(block.u0) < 1
-        @test only(block.u0) == sha_guess("component($identifier)")
-        sol = solve(prob, NewtonRaphson(); abstol = 1.0e-10, reltol = 1.0e-10)
-        @test sol[w] ≈ 1.0 atol = 1.0e-8
-    end
-end
-
-@testset "Canonical literals and opaque fallback encodings" begin
-    @variables a xs[1:2] i::Int
-    encode(x) = sprint(write_guess_identifier, Symbolics.unwrap(x))
-    malformed = reinterpret(Char, 0xff000000)
-    literals = (
-        "left" => "@string(\"left\")",
-        "a\"b" => "@string(\"a\\\"b\")",
-        π => "@irrational(@symbol(π))",
-        ℯ => "@irrational(@symbol(ℯ))",
-        'a' => "@char(@97)",
-        malformed => "@fallback(@symbol(Char), @$(hash(malformed)))",
-        :left => "@symbol(left)",
-        SU.Const{Symbolics.VartypeT}(1 + 2im) => "@complex(@1, @2)",
-        ("left", :left) => "@tuple(@string(\"left\"), @symbol(left))",
+@testset "Other symbolic forms retain the legacy seed" begin
+    @variables sensor(..) downstream(t)
+    w = sensor(t, 2)
+    @mtkcompile sys = System(
+        [D(w) ~ exp(w) + w - exp(1) - 1, D(downstream) ~ exp(downstream) + downstream - w],
+        t; initialization_eqs = [D(w) ~ 0, D(downstream) ~ 0]
     )
-    codes = [encode(value) for (value, _) in literals]
-    @test codes == collect(last.(literals))
-    @test allunique(codes)
-
-    closure = let amount = 2
-        x -> x + amount
+    expected = Base.hash(Symbolics.unwrap(w)) / 0x1p64
+    for use_scc in (true, false)
+        prob = ODEProblem(sys, [], (0.0, 1.0); use_scc)
+        ip = prob.f.initialization_data.initializeprob
+        @test (ip isa SciMLBase.SCCNonlinearProblem) == use_scc
+        blocks = use_scc ? ip.probs : (ip,)
+        block = only(b for b in blocks if any(isequal(w), unknowns(b.f.sys)))
+        idx = findfirst(isequal(w), unknowns(block.f.sys))
+        @test block.u0[idx] == expected
     end
-    opaque = Symbolics.term(closure, Symbolics.unwrap(a); type = Real)
-    @test startswith(encode(opaque), "@fallback(")
-    @test encode(opaque) == encode(opaque)
-    @test encode(xs[i]) == "xs[@index(i)]"
 end
 
 @testset "Offset-array initial values use consistent storage indices" begin
@@ -425,11 +270,4 @@ end
         return prob[y]
     end
     @test direct == symbolic == 10.0
-end
-
-@testset "Symbolic products retain operand order when it matters" begin
-    @variables A[1:2, 1:2] B[1:2, 1:2] a b
-    encode(x) = sprint(write_guess_identifier, Symbolics.unwrap(x))
-    @test encode(A * B) != encode(B * A)
-    @test encode(a * b) == encode(b * a)
 end
