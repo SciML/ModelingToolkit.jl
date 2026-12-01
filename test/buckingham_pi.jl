@@ -45,6 +45,11 @@ end
     @test_throws ArgumentError ModelingToolkit.buckingham_pi((y, z))
 end
 
+@testset "Buckingham π unsupported symbolic variant" begin
+    @syms s vartype = SafeReal
+    @test_throws ArgumentError ModelingToolkit.buckingham_pi([s])
+end
+
 @testset "Buckingham π input representations" begin
     @variables a [unit = us"m"] b [unit = us"cm"] y
     raw_a, raw_b = Symbolics.unwrap.((a, b))

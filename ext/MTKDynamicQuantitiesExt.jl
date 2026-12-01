@@ -7,7 +7,7 @@ using ModelingToolkitBase: getunit
 using StateSelection: bareiss
 using SymbolicIndexingInterface: hasname
 using Symbolics: Num
-using SymbolicUtils: BasicSymbolic, symtype, unwrap
+using SymbolicUtils: BasicSymbolic, infer_vartype, symtype, unwrap, vartype
 using TermInterface: arguments, iscall, operation
 
 function buckingham_dimensions(variable)
@@ -47,11 +47,14 @@ function ModelingToolkit.buckingham_pi(variables)
         throw(ArgumentError("buckingham_pi expects a vector or tuple of scalar symbolic variables"))
     isempty(variables) && return Num[]
 
+    variant = infer_vartype(Num)
     seen = Set{BasicSymbolic}()
     symbolic_variables = map(collect(variables)) do variable
         symbolic = unwrap(variable)
         symbolic isa BasicSymbolic && symtype(symbolic) <: Number && hasname(symbolic) ||
             throw(ArgumentError("buckingham_pi expects a scalar symbolic variable, received $variable"))
+        symbolic isa BasicSymbolic{variant} ||
+            throw(ArgumentError("buckingham_pi received $(vartype(symbolic)) variable $variable, expected the configured Symbolics variant ($variant)"))
         symbolic in seen &&
             throw(ArgumentError("buckingham_pi requires distinct variables and received $variable more than once"))
         push!(seen, symbolic)
