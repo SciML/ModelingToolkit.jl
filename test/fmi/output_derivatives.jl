@@ -29,7 +29,7 @@ function cubic_output_derivative_fmi3(instance, refs, nrefs, orders, values, nva
     return cubic_output_derivative(instance, refs, nrefs, orders, values)
 end
 
-function cubic_fmu(::Val{2}, path; with_input = false, mixed = false, unused_output = false)
+function cubic_fmu(::Val{2}, path; with_input = false, mixed = false, unused_output = false, stateful = false)
     input = with_input ? """
         <ScalarVariable name="u" valueReference="19" causality="input" variability="continuous">
             <Real start="0"/>
@@ -38,6 +38,12 @@ function cubic_fmu(::Val{2}, path; with_input = false, mixed = false, unused_out
     bias = mixed ? """<ScalarVariable name="bias" valueReference="20" causality="output" variability="constant"><Real start="4"/></ScalarVariable>""" : ""
     unused = unused_output ? """<ScalarVariable name="other" valueReference="21" causality="output" variability="continuous"><Real/></ScalarVariable>""" : ""
     extra = join("""<Unknown index="$idx"/>""" for idx in 3:(2 + mixed + unused_output))
+    state_index = 3 + mixed + unused_output + with_input
+    states = stateful ? """
+        <ScalarVariable name="s" valueReference="22" variability="continuous" initial="exact"><Real start="0"/></ScalarVariable>
+        <ScalarVariable name="der(s)" valueReference="23" variability="continuous"><Real derivative="$state_index"/></ScalarVariable>
+        """ : ""
+    derivatives = stateful ? """<Derivatives><Unknown index="$(state_index + 1)"/></Derivatives>""" : ""
     write(
         path,
         """
@@ -53,8 +59,9 @@ function cubic_fmu(::Val{2}, path; with_input = false, mixed = false, unused_out
                 $bias
                 $unused
                 $input
+                $states
             </ModelVariables>
-            <ModelStructure><Outputs><Unknown index="1"/>$extra</Outputs></ModelStructure>
+            <ModelStructure><Outputs><Unknown index="1"/>$extra</Outputs>$derivatives</ModelStructure>
         </fmiModelDescription>
         """
     )
@@ -70,13 +77,18 @@ function cubic_fmu(::Val{2}, path; with_input = false, mixed = false, unused_out
     return fmu
 end
 
-function cubic_fmu(::Val{3}, path; with_input = false, mixed = false, unused_output = false)
+function cubic_fmu(::Val{3}, path; with_input = false, mixed = false, unused_output = false, stateful = false)
     input = with_input ? """
         <Float64 name="u" valueReference="19" causality="input" variability="continuous" start="0"/>
         """ : ""
     bias = mixed ? """<Float64 name="bias" valueReference="20" causality="output" variability="constant" start="4"/>""" : ""
     unused = unused_output ? """<Float64 name="other" valueReference="21" causality="output" variability="continuous"/>""" : ""
     extra = (mixed ? """<Output valueReference="20"/>""" : "") * (unused_output ? """<Output valueReference="21"/>""" : "")
+    states = stateful ? """
+        <Float64 name="s" valueReference="22" variability="continuous" initial="exact" start="0"/>
+        <Float64 name="der(s)" valueReference="23" variability="continuous" derivative="22"/>
+        """ : ""
+    derivatives = stateful ? """<ContinuousStateDerivative valueReference="23"/>""" : ""
     write(
         path,
         """
@@ -88,8 +100,9 @@ function cubic_fmu(::Val{3}, path; with_input = false, mixed = false, unused_out
                 $bias
                 $unused
                 $input
+                $states
             </ModelVariables>
-            <ModelStructure><Output valueReference="17"/>$extra</ModelStructure>
+            <ModelStructure><Output valueReference="17"/>$extra$derivatives</ModelStructure>
         </fmiModelDescription>
         """
     )

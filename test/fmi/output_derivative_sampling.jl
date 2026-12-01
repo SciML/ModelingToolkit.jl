@@ -60,8 +60,8 @@ mock_set_float64(instance, refs, nrefs, values, _) = mock_set_real(instance, ref
 function mock_get_real(_, refs, nrefs, values)
     for i in 1:nrefs
         ref = unsafe_load(refs, i)
-        ref in (17, 20, 21) || return FMI.fmi2StatusError
-        unsafe_store!(values, ref == 17 ? 1.0 : 4.0, i)
+        ref in (17, 20, 21, 22) || return FMI.fmi2StatusError
+        unsafe_store!(values, ref == 22 ? 0.0 : ref == 17 ? 1.0 : 4.0, i)
     end
     return mock_ok()
 end
@@ -361,6 +361,82 @@ end
             @test sort(only(CUBIC_BATCHES)) == [1, 2]
             @test sol[x][end] ≈ 0.15
             @test sol[z][end] ≈ 0.3
+        end
+    end
+end
+
+@testset "Stateful CoSimulation value-only initialization" begin
+    @testset "FMI $version" for version in (2, 3)
+        mktempdir() do dir
+            empty!(SAMPLED_POINTS)
+            fmu = install_sampling_mock!(
+                cubic_fmu(Val(version), joinpath(dir, "modelDescription.xml"); with_input = true, unused_output = true, stateful = true)
+            )
+            component = FMIComponent(Val(version); fmu, type = :CS, name = :stateful, communication_step_size = 0.1)
+            @variables x(t)
+            sys = mtkcompile(
+                System([D(x) ~ component.y + component.other, component.u ~ 2.0], t; systems = [component], name = :parent)
+            )
+            # Leave the FMU's internal state unspecified.
+            prob = ODEProblem(sys, [x => 0.0], (1.0, 1.15))
+            sol = ModelingToolkit.solve(prob, Tsit5())
+            @test sol[x][end] ≈ 0.75
+            @test isempty(SAMPLED_POINTS)
+        end
+    end
+end
+
+const FATAL_DERIVATIVE_INSTANCE = Ref(C_NULL)
+const TERMINATED_FATAL_INSTANCE = Ref(false)
+
+function mock_fatal_derivative(instance, _, _, _, _)
+    FATAL_DERIVATIVE_INSTANCE[] = instance
+    return FMI.fmi2StatusFatal
+end
+
+function mock_fatal_derivative(instance, _, _, _, _, _)
+    FATAL_DERIVATIVE_INSTANCE[] = instance
+    return FMI.fmi3StatusFatal
+end
+
+function mock_terminate_after_read(instance)
+    TERMINATED_FATAL_INSTANCE[] |= instance == FATAL_DERIVATIVE_INSTANCE[]
+    return mock_ok()
+end
+
+function install_fatal_getter!(fmu::FMI.FMU2)
+    fmu.cGetRealOutputDerivatives = @cfunction(
+        mock_fatal_derivative, FMI.fmi2Status,
+        (FMI.fmi2Component, Ptr{FMI.fmi2ValueReference}, Csize_t, Ptr{FMI.fmi2Integer}, Ptr{FMI.fmi2Real})
+    )
+    fmu.cTerminate = @cfunction(mock_terminate_after_read, FMI.fmi2Status, (FMI.fmi2Component,))
+    return fmu.components
+end
+
+function install_fatal_getter!(fmu::FMI.FMU3)
+    fmu.cGetOutputDerivatives = @cfunction(
+        mock_fatal_derivative, FMI.fmi3Status,
+        (FMI.fmi3Instance, Ptr{FMI.fmi3ValueReference}, Csize_t, Ptr{FMI.fmi3Int32}, Ptr{FMI.fmi3Float64}, Csize_t)
+    )
+    fmu.cTerminate = @cfunction(mock_terminate_after_read, FMI.fmi3Status, (FMI.fmi3Instance,))
+    return fmu.instances
+end
+
+@testset "Fatal CoSimulation derivative read frees the instance" begin
+    @testset "FMI $version" for version in (2, 3)
+        mktempdir() do dir
+            FATAL_DERIVATIVE_INSTANCE[] = C_NULL
+            TERMINATED_FATAL_INSTANCE[] = false
+            fmu = install_sampling_mock!(cubic_fmu(Val(version), joinpath(dir, "modelDescription.xml")))
+            instances = install_fatal_getter!(fmu)
+            component = FMIComponent(Val(version); fmu, type = :CS, name = :fatal, communication_step_size = 0.1)
+            @variables x(t)
+            sys = mtkcompile(System([D(x) ~ D(component.y)], t; systems = [component], name = :parent))
+            prob = ODEProblem(sys, [x => 0.0], (1.0, 1.15))
+            @test_throws ["fmi$(version)StatusFatal"] init(prob, Tsit5())
+            @test FATAL_DERIVATIVE_INSTANCE[] != C_NULL
+            @test isempty(instances)
+            @test !TERMINATED_FATAL_INSTANCE[]
         end
     end
 end

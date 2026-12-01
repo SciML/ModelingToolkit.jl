@@ -108,9 +108,11 @@ end
 
 A component that wraps an FMU loaded via FMI.jl. The FMI version (2 or 3) should be
 provided as a `Val` to the function. Supports Model Exchange and CoSimulation FMUs.
-CoSimulation output derivatives are sampled at the FMU communication point, including when
-queried between communication points. Derivative samples are available from the first
-integrator step. Initialization equations must not depend on these derivatives.
+CoSimulation output derivatives return the sample from the latest completed communication
+point. Derivative samples are available from the first integrator step. Initialization
+equations must not depend on these derivatives. This includes automatically generated
+initialization equations, for example after index reduction when initial values are only
+specified as guesses.
 All inputs, continuous variables and outputs must be `FMI.fmi2Real` or `FMI.fmi3Float64`.
 Does not support events or discrete variables in the FMU. Does not support automatic
 differentiation. Parameters of the FMU will have defaults corresponding to their initial
@@ -312,16 +314,13 @@ function MTK.FMIComponent(
         else
             FMI3CSFunctor(state_value_references, output_value_references, Base.Ref{FMI.fmi3Float64}(something(stop_time, NaN)))
         end
-        @parameters (functor::typeof(_functor))(..) = _functor
-        diffeqs = Equation[]
         noutputs = length(outputs)
+        @parameters (functor::typeof(_functor))(..)[1:noutputs] = _functor
+        diffeqs = Equation[]
         derivative_outputs = maximum_output_derivative_order(fmu) > 0 ?
             findall(ref -> eligible_output(fmu, ref), output_value_references) : Int[]
         if noutputs > 0
-            initial = SymbolicUtils.term(
-                initial_outputs, functor, wrapper, __mtk_internal_u, __mtk_internal_x,
-                __mtk_internal_p, t; type = Vector{Float64}, shape = SymbolicUtils.shape(__mtk_internal_o)
-            )
+            initial = functor(wrapper, __mtk_internal_u, __mtk_internal_x, __mtk_internal_p, t)
             for (i, x) in enumerate(collect(__mtk_internal_o))
                 push!(initialization_eqs, x ~ initial[i])
             end
@@ -956,7 +955,7 @@ end
     wrapper::FMI2InstanceWrapper, states::Vector{<:Real},
     inputs::Vector{<:Real}, params::Vector{<:Real}, t::Real
 ) begin
-    size = (length(states) + length(fn.output_value_references),)
+    size = (length(fn.output_value_references),)
     eltype = eltype(states)
     ndims = 1
 end
@@ -1099,7 +1098,7 @@ end
     wrapper::FMI3InstanceWrapper, states::Vector{<:Real},
     inputs::Vector{<:Real}, params::Vector{<:Real}, t::Real
 ) begin
-    size = (length(states) + length(fn.output_value_references),)
+    size = (length(fn.output_value_references),)
     eltype = eltype(states)
     ndims = 1
 end
@@ -1179,7 +1178,22 @@ end
 
 function sample_output_derivatives!(wrapper, samples)
     if !isempty(samples.refs)
-        sample_output_derivative_order!(wrapper, samples.refs, Csize_t(length(samples.refs)), samples.orders, samples.values)
+        try
+            sample_output_derivative_order!(wrapper, samples.refs, Csize_t(length(samples.refs)), samples.orders, samples.values)
+        catch
+            # FMIImport can throw on a fatal status before @statuscheck sees it.
+            # A fatal instance can only be freed.
+            instance = wrapper.instance
+            if instance !== nothing
+                if wrapper isa FMI2InstanceWrapper
+                    FMI.fmi2FreeInstance!(instance)
+                else
+                    FMI.fmi3FreeInstance!(instance)
+                end
+                wrapper.instance = nothing
+            end
+            rethrow()
+        end
     end
     return samples
 end
@@ -1190,16 +1204,6 @@ function update_derivative_samples(wrapper, m)
     # Saved discrete values can still refer to the previous communication point.
     next = OutputDerivativeSamples(previous.refs, previous.orders, similar(previous.values), previous.slots)
     return merge(m, (; output_derivatives = sample_output_derivatives!(wrapper, next)))
-end
-
-initial_outputs(fn, wrapper, states, inputs, params, t) = fn(wrapper, states, inputs, params, t)
-
-@register_array_symbolic initial_outputs(
-    fn::Any, wrapper::Any, states::AbstractVector, inputs::AbstractVector,
-    params::AbstractVector, t
-) begin
-    eltype = Float64
-    ndims = 1
 end
 
 function getOutputDerivative(wrapper, ref, order, time, samples, component)
