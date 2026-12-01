@@ -144,6 +144,24 @@ sol_map = solve(prob_map, FunctionMap());
         tspan = (9_007_199_254_740_992, 9_007_199_254_740_993)
         prob = DiscreteProblem(doubling, history, tspan; dt = 0.25)
         @test prob.tspan === tspan
+        @test_throws InexactError solve(prob, FunctionMap())
+    end
+
+    @testset "Exactly representable endpoints with an unresolvable step" begin
+        tspan = (9_007_199_254_740_992, 9_007_199_254_740_994)
+        prob = DiscreteProblem(doubling, history, tspan; dt = 0.25)
+        @test_throws ArgumentError("dt = 0.25 cannot advance across tspan = $tspan in Float64") solve(prob, FunctionMap())
+        sol = solve(prob, FunctionMap(); dt = 1)
+        @test sol.t == [9_007_199_254_740_992, 9_007_199_254_740_993, 9_007_199_254_740_994]
+        @test sol[x] == [1, 2, 4]
+    end
+
+    @testset "A solve-time rational step selects the time type" begin
+        prob = DiscreteProblem(doubling, history, (0, 1); dt = Float16(0.25))
+        sol = solve(prob, FunctionMap(); dt = 1 // 10)
+        @test eltype(sol.t) === Rational{Int}
+        @test sol.t == [0 // 1, 1 // 10, 1 // 5, 3 // 10, 2 // 5, 1 // 2, 3 // 5, 7 // 10, 4 // 5, 9 // 10, 1 // 1]
+        @test sol[x] == [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
     end
 
     sol = solve(DiscreteProblem(doubling, history, (0, 1)), FunctionMap())

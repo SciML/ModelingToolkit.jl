@@ -65,6 +65,48 @@ function try_exact_discrete_time_conversion(::Type{T}, time) where {T}
     end
 end
 
+# Keep the constructor's span eligibility after SciMLBase normalizes it to a tuple.
+struct ObservedWithDiscreteTimeCheck{F}
+    observed::F
+end
+(f::ObservedWithDiscreteTimeCheck)(args...) = f.observed(args...)
+with_discrete_time_check(f) = remake(f; observed = ObservedWithDiscreteTimeCheck(f.observed))
+
+function SciMLBase.get_updated_symbolic_problem(
+        sys::System, prob::DiscreteProblem;
+        u0 = state_values(prob), p = parameter_values(prob), kwargs...
+    )
+    updated = invoke(SciMLBase.get_updated_symbolic_problem, Tuple{AbstractSystem, Any}, sys, prob; u0, p, kwargs...)
+    updated.f isa DiscreteFunction && updated.f.observed isa ObservedWithDiscreteTimeCheck || return updated
+    haskey(kwargs, :tspan) && return updated
+    original_span = updated.tspan
+    original_span isa Tuple{Real, Real} && first(original_span) != last(original_span) || return updated
+    dt = get(kwargs, :dt, get(updated.kwargs, :dt, nothing))
+    dt isa Real && symbolic_type(dt) isa NotSymbolic && isfinite(dt) && !iszero(dt) || return updated
+    if updated !== prob
+        u0, p = state_values(updated), parameter_values(updated)
+    end
+
+    span = SciMLBase.promote_tspan(u0, p, original_span, updated, kwargs)
+    time_type = eltype(span)
+    widen_span = !haskey(kwargs, :dt) && !(time_type <: AbstractFloat) &&
+        try_exact_discrete_time_conversion(time_type, dt) === nothing
+    if widen_span
+        widened_type = promote_type(time_type, typeof(dt))
+        isconcretetype(widened_type) || return updated
+        start = try_exact_discrete_time_conversion(widened_type, first(span))
+        stop = try_exact_discrete_time_conversion(widened_type, last(span))
+        (start === nothing || stop === nothing || try_exact_discrete_time_conversion(widened_type, dt) === nothing) && return updated
+        span = (start, stop)
+    end
+    t0, tf = span
+    step = eltype(span)(dt)
+    if t0 + step == t0 || tf - step == tf
+        throw(ArgumentError("dt = $dt cannot advance across tspan = $original_span in $(eltype(span))"))
+    end
+    return widen_span ? remake(updated; tspan = span, u0, p) : updated
+end
+
 """$(problem_docstring(SciMLBase.DiscreteProblem, DiscreteFunction, true))"""
 @fallback_iip_specialize function SciMLBase.DiscreteProblem{iip, spec}(
         sys::System, op, tspan = default_tspan(sys);
@@ -72,24 +114,6 @@ end
     ) where {iip, spec}
     check_complete(sys, DiscreteProblem)
     check_compatibility && check_compatible_system(DiscreteProblem, sys)
-
-    # The solver converts a stored dt to the span's common time type.
-    dt = get(kwargs, :dt, nothing)
-    if dt isa Real && symbolic_type(dt) isa NotSymbolic &&
-            tspan isa Union{Tuple, AbstractVector} && length(tspan) == 2 &&
-            all(t -> t isa Real && !(t isa AbstractFloat) && symbolic_type(t) isa NotSymbolic, tspan)
-        t0, tf = first(tspan), last(tspan)
-        time_type = promote_type(typeof(t0), typeof(tf))
-        if try_exact_discrete_time_conversion(time_type, dt) === nothing
-            widened_type = promote_type(time_type, typeof(dt))
-            widened_start = try_exact_discrete_time_conversion(widened_type, t0)
-            widened_end = try_exact_discrete_time_conversion(widened_type, tf)
-            if isconcretetype(widened_type) && widened_start !== nothing && widened_end !== nothing &&
-                    try_exact_discrete_time_conversion(widened_type, dt) !== nothing
-                tspan = (widened_start, widened_end)
-            end
-        end
-    end
 
     _iip = resolve_iip(iip, op)
     dvs = flat_unknowns(sys)
@@ -101,6 +125,13 @@ end
         t = tspan !== nothing ? tspan[1] : tspan, check_compatibility, expression,
         kwargs...
     )
+
+    dt = get(kwargs, :dt, nothing)
+    if dt isa Real && symbolic_type(dt) isa NotSymbolic &&
+            tspan isa Union{Tuple, AbstractVector} && length(tspan) == 2 &&
+            all(t -> t isa Real && symbolic_type(t) isa NotSymbolic, tspan)
+        f = expression == Val{true} ? Expr(:call, with_discrete_time_check, f) : with_discrete_time_check(f)
+    end
 
     if expression == Val{true}
         u0 = :(f($u0, p, tspan[1]))
