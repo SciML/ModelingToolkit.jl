@@ -1822,6 +1822,31 @@ end
     @test sol.ps[a[2]] == 2.0
 end
 
+@testset "Shared equation affects deduplicate through extend" begin
+    @variables x(t)
+    @discretes d(t)
+    equations = [D(x) ~ d]
+    affect = [d ~ Pre(d) + 1]
+    declared = [unwrap(d)]
+    first = SymbolicDiscreteCallback([0.5], affect; discrete_parameters = declared)
+    second = SymbolicDiscreteCallback([0.5], affect; discrete_parameters = declared)
+
+    @test first == second
+    @test isequal(first, second)
+    @test hash(first) == hash(second)
+
+    @named base = System(equations, t, [x], [d]; discrete_events = [first])
+    @named child = System(equations, t, [x], [d]; discrete_events = [second])
+    extended = extend(child, base)
+    @test length(ModelingToolkitBase.discrete_events(extended)) == 1
+
+    sys = mtkcompile(extended)
+    sol = solve(ODEProblem(sys, [x => 0.0, d => 1.0], (0.0, 1.0)), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[d] == [1.0, 2.0]
+    @test sol[x][end] ≈ 1.5
+end
+
 mutable struct ParamTest
     y::Any
 end
@@ -2116,9 +2141,9 @@ if !@isdefined(ModelingToolkit)
         prob = ODEProblem(sys, [x => 0, y => 0, d => 1], (0.0, 2.0))
         sol = solve(prob, Tsit5())
         event_time = only(sol.t[i] for i in 2:length(sol.t) if sol.t[i] == sol.t[i - 1])
-        d_before, d_after = sol[d]
-        @test [sol(event_time; idxs = [x, y], continuity = :left); d_before] ≈ [1.0, 3.0, 1.0]
-        @test [sol(event_time; idxs = [x, y], continuity = :right); d_after] ≈ [3.0, 4.0, 6.0]
+        # The state slopes (1, 3) become (1, 8) after the reset to (3, 4).
+        @test sol(event_time - 0.01; idxs = [x, y, d], continuity = :left) ≈ [0.99, 2.97, 1.0]
+        @test sol(event_time + 0.01; idxs = [x, y, d], continuity = :right) ≈ [3.01, 4.08, 6.0]
     end
 end
 

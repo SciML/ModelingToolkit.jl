@@ -19,7 +19,7 @@ SymbolicAffect(affect, discrete_parameters, assignment_targets) =
 
 function Base.isequal(a::SymbolicAffect, b::SymbolicAffect)
     return a.affect === b.affect &&
-        a.assignment_targets === b.assignment_targets &&
+        isequal(a.assignment_targets, b.assignment_targets) &&
         a.discrete_parameter_source === b.discrete_parameter_source &&
         isequal(a.discrete_parameters, b.discrete_parameters)
 end
@@ -28,7 +28,7 @@ Base.:(==)(a::SymbolicAffect, b::SymbolicAffect) = isequal(a, b)
 
 function Base.hash(a::SymbolicAffect, h::UInt)
     return hash(
-        (objectid(a.affect), objectid(a.assignment_targets), objectid(a.discrete_parameter_source)), h
+        (objectid(a.affect), a.assignment_targets, objectid(a.discrete_parameter_source)), h
     )
 end
 
