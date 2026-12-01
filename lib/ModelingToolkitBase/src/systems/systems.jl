@@ -228,26 +228,22 @@ function scalarized_vars(vars)
     return scal
 end
 
-function is_redundant_model_equation(eq::Equation, sys::System)
+function is_redundant_literal_equation(eq::Equation)
     lhs, rhs = eq.lhs, eq.rhs
-    if isconst(lhs) && isconst(rhs)
-        left, right = unwrap_const(lhs), unwrap_const(rhs)
-        left isa Number && right isa Number || return false
-        isfinite(left) && isfinite(right) ||
-            throw(ArgumentError(lazy"Equation $eq has a non-finite constant."))
-        (isequal(lhs, rhs) || left == right) && return true
-        throw(ArgumentError(lazy"Inconsistent equation $eq has unequal numeric literals."))
-    end
-    # Only a bare scalar parameter can be discarded without evaluating an expression.
-    return issym(lhs) && isequal(lhs, rhs) && isparameter(lhs) && !is_array_equation(eq) &&
-        !isequal(lhs, get_iv(sys)) && any(isequal(lhs), get_ps(sys))
+    isconst(lhs) && isconst(rhs) || return false
+    left, right = unwrap_const(lhs), unwrap_const(rhs)
+    left isa Number && right isa Number || return false
+    isfinite(left) && isfinite(right) ||
+        throw(ArgumentError(lazy"Equation $eq has a non-finite constant."))
+    left == right && return true
+    throw(ArgumentError(lazy"Inconsistent equation $eq has unequal numeric literals."))
 end
 
-function remove_constant_model_equations(sys::System)
+function remove_redundant_literal_equations(sys::System)
     eqs = get_eqs(sys)
     retained = eqs
     for (i, eq) in pairs(eqs)
-        if is_redundant_model_equation(eq, sys)
+        if is_redundant_literal_equation(eq)
             if retained === eqs
                 retained = eqs[1:(i - 1)]
             end
@@ -262,7 +258,7 @@ function remove_constant_model_equations(sys::System)
     systems = get_systems(sys)
     children = systems
     for (i, child) in pairs(systems)
-        updated = remove_constant_model_equations(child)
+        updated = remove_redundant_literal_equations(child)
         updated === child && continue
         if children === systems
             children = copy(systems)
@@ -299,7 +295,7 @@ function _mtkcompile(
         sys = noise_to_brownians(sys; names = :αₘₜₖ)
     end
     if is_time_dependent(sys)
-        sys = remove_constant_model_equations(sys)
+        sys = remove_redundant_literal_equations(sys)
     end
     if !has_some_equations(sys) && !is_time_dependent(sys) && !_iszero(cost(sys))
         return simplify_optimization_system(sys; verbose, kwargs...)::System
