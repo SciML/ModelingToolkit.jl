@@ -17,11 +17,27 @@ end
 
 run_expr(ex, args...) = Base.invokelatest(eval(ex), args...)
 
-n = cld(MTKB.JACOBIAN_ARRAYMAKER_MIN, 4) + 10
+# The matrix of expressions of a large dense Jacobian takes minutes to compile, so the tests
+# lower the number of entries from which the `ArrayMaker` is used.
+const ARRAYMAKER_MIN = 60
+n = cld(ARRAYMAKER_MIN, 4) + 10
 sys = ring_system(n)
 p = MTKB.MTKParameters(sys, [only(parameters(sys)) => 0.7])
 u = rand(n)
-jac(; kwargs...) = MTKB.generate_jacobian(sys; expression = Val{true}, chunk_size = 0, kwargs...)
+function with_min(f, min)
+    old = MTKB.JACOBIAN_ARRAYMAKER_MIN[]
+    MTKB.JACOBIAN_ARRAYMAKER_MIN[] = min
+    try
+        return f()
+    finally
+        MTKB.JACOBIAN_ARRAYMAKER_MIN[] = old
+    end
+end
+function jac(; kwargs...)
+    return with_min(ARRAYMAKER_MIN) do
+        MTKB.generate_jacobian(sys; expression = Val{true}, chunk_size = 0, kwargs...)
+    end
+end
 # The entries of an `ArrayMaker` that are not constants are written in batches.
 uses_arraymaker(ex) = occursin("batched_setindex!", string(ex))
 
@@ -30,7 +46,7 @@ if hasfield(MTKB.Symbolics.CodegenFunctionOptions, :eager_scalar_writes)
         oop, iip = jac(; sparse = true)
         @test uses_arraymaker(iip)
         Jref = run_expr(oop, u, p, 0.0)
-        @test nnz(Jref) >= MTKB.JACOBIAN_ARRAYMAKER_MIN
+        @test nnz(Jref) >= ARRAYMAKER_MIN
         J = copy(Jref)
         fill!(nonzeros(J), NaN)
         @test run_expr(iip, J, u, p, 0.0) === J
@@ -54,9 +70,9 @@ if hasfield(MTKB.Symbolics.CodegenFunctionOptions, :eager_scalar_writes)
 
     @testset "dense" begin
         # A Jacobian with too few entries that are not zero.
-        m = cld(MTKB.JACOBIAN_ARRAYMAKER_MIN, 8)
-        small = ring_system(m; name = :small)
-        @test !uses_arraymaker(MTKB.generate_jacobian(small; expression = Val{true})[2])
+        @test MTKB.JACOBIAN_ARRAYMAKER_MIN[] > 4n
+        @test !uses_arraymaker(MTKB.generate_jacobian(sys; expression = Val{true})[2])
+        @test !uses_arraymaker(MTKB.generate_jacobian(sys; expression = Val{true}, sparse = true)[2])
 
         oop, iip = jac()
         @test uses_arraymaker(iip)
@@ -92,7 +108,9 @@ if hasfield(MTKB.Symbolics.CodegenFunctionOptions, :eager_scalar_writes)
 
     @testset "through ODEProblem" begin
         for sparse in (false, true)
-            prob = ODEProblem(sys, [unknowns(sys) .=> u; only(parameters(sys)) => 0.7], (0.0, 1.0); jac = true, sparse)
+            prob = with_min(ARRAYMAKER_MIN) do
+                ODEProblem(sys, [unknowns(sys) .=> u; only(parameters(sys)) => 0.7], (0.0, 1.0); jac = true, sparse)
+            end
             Jref = run_expr(jac(; sparse)[1], prob.u0, prob.p, 0.0)
             J = sparse ? copy(prob.f.jac_prototype) : zeros(n, n)
             prob.f.jac(J, prob.u0, prob.p, 0.0)
