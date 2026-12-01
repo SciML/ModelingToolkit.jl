@@ -150,6 +150,31 @@ end
     end
 end
 
+@testset "Additional passes traverse lazy iterators once" begin
+    @variables x(t) y(t)
+    @brownians w
+    k = ShiftIndex(0.125)
+    @named continuous = System([D(y) ~ -y], t)
+    @named mixed = System([D(y) ~ -y + 2w, x(k) ~ SampleTime()], t)
+    for (sys, discrete) in ((continuous, false), (mixed, true))
+        @testset "$(nameof(sys))" begin
+            predicate_calls = Ref(0)
+            pass_calls = Ref(0)
+            function count_postpass(compiled)
+                pass_calls[] += 1
+                return compiled
+            end
+            pass = discrete ?
+                CaptureDiscreteCompiler((partitions, inputs, ci, clocks) -> (pass_calls[] += 1)) :
+                count_postpass
+            passes = Iterators.filter(_ -> (predicate_calls[] += 1) == 1, (pass,))
+            @test mtkcompile(sys; additional_passes = passes) isa System
+            @test pass_calls[] == 1
+            @test predicate_calls[] == 1
+        end
+    end
+end
+
 @testset "SampleTime is removed from the discrete compiler inputs and structure" begin
     @variables x(t) z(t)
     k = ShiftIndex(0.125)
