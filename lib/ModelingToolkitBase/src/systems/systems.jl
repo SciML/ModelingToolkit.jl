@@ -169,7 +169,7 @@ function mtkcompile(
     outputs = canonicalize_io(unwrap_vars(outputs), "output")
     disturbance_inputs = canonicalize_io(unwrap_vars(disturbance_inputs), "disturbance input")
     # Clocked compilation removes the selected discrete compiler from this local list.
-    postpasses = isempty(additional_passes) ? () : collect(additional_passes)
+    postpasses = collect(additional_passes)
     newsys = _mtkcompile(
         sys;
         inputs, outputs, disturbance_inputs, additional_passes = postpasses, verbose,
