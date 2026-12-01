@@ -168,15 +168,17 @@ function mtkcompile(
     inputs = canonicalize_io(unwrap_vars(inputs), "input")
     outputs = canonicalize_io(unwrap_vars(outputs), "output")
     disturbance_inputs = canonicalize_io(unwrap_vars(disturbance_inputs), "disturbance input")
+    # Clocked compilation removes the selected discrete compiler from this local list.
+    postpasses = isempty(additional_passes) ? () : collect(additional_passes)
     newsys = _mtkcompile(
         sys;
-        inputs, outputs, disturbance_inputs, additional_passes, verbose,
+        inputs, outputs, disturbance_inputs, additional_passes = postpasses, verbose,
         kwargs...
     )
     # Diagnostics that have no `verbose` keyword (passes, `remake`, ...) read this value
     # with `_system_verbosity`.
     newsys = _set_system_verbosity(newsys, verbose)
-    for pass in additional_passes
+    for pass in postpasses
         newsys = pass(newsys)
     end
     # a pass can return a system without this metadata
