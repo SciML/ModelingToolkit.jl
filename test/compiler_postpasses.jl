@@ -117,6 +117,39 @@ end
     end
 end
 
+@testset "Mixed Brownian compilation reuses additional_passes" begin
+    @variables x(t) y(t)
+    @brownians w
+    k = ShiftIndex(0.125)
+    @named sys = System([D(y) ~ -y + 2w, x(k) ~ SampleTime()], t)
+    calls = Symbol[]
+    compiler = CaptureDiscreteCompiler() do partitions, inputs, ci, clocks
+        push!(calls, :compiler)
+    end
+    function count_stochastic_pass(compiled)
+        push!(calls, :postpass)
+        @test equations(compiled) == [D(y) ~ -y]
+        @test map(SymbolicUtils.unwrap_const, ModelingToolkit.get_noise_eqs(compiled)) == [2;;]
+        return compiled
+    end
+
+    for passes in ((compiler, count_stochastic_pass), [compiler, count_stochastic_pass])
+        @testset "$(passes isa Tuple ? "Tuple" : "Vector")" begin
+            original = passes
+            for attempt in 1:2
+                @testset "compilation $attempt" begin
+                    empty!(calls)
+                    @test mtkcompile(sys; additional_passes = passes) isa System
+                    @test calls == [:compiler, :postpass]
+                    @test passes === original
+                    @test length(passes) == 2
+                    @test Tuple(passes) === (compiler, count_stochastic_pass)
+                end
+            end
+        end
+    end
+end
+
 @testset "SampleTime is removed from the discrete compiler inputs and structure" begin
     @variables x(t) z(t)
     k = ShiftIndex(0.125)
