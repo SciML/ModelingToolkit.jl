@@ -140,6 +140,22 @@ sol_map = solve(prob_map, FunctionMap());
         @test sol[x] == [1, 2]
     end
 
+    @testset "The solver clips the last rational step" for span in (
+            ((typemax(Int) - 1) // 1, typemax(Int) // 1),
+            (typemax(Int) - 1, typemax(Int)),
+        )
+        sol = solve(DiscreteProblem(doubling, history, span; dt = 3 // 2), FunctionMap())
+        @test sol.t == [(typemax(Int) - 1) // 1, typemax(Int) // 1]
+        @test sol[x] == [1, 2]
+    end
+
+    @testset "A floating-point endpoint near the precision limit" begin
+        span = (9_007_199_254_740_994.0, 9_007_199_254_740_996.0)
+        sol = solve(DiscreteProblem(doubling, history, span; dt = 1.0), FunctionMap())
+        @test sol.t == [9_007_199_254_740_994.0, 9_007_199_254_740_996.0]
+        @test sol[x] == [1, 1]
+    end
+
     @testset "Widening would round an endpoint" begin
         tspan = (9_007_199_254_740_992, 9_007_199_254_740_993)
         prob = DiscreteProblem(doubling, history, tspan; dt = 0.25)
@@ -154,6 +170,9 @@ sol_map = solve(prob_map, FunctionMap());
         sol = solve(prob, FunctionMap(); dt = 1)
         @test sol.t == [9_007_199_254_740_992, 9_007_199_254_740_993, 9_007_199_254_740_994]
         @test sol[x] == [1, 2, 4]
+
+        half_ulp_span = (4_503_599_627_370_497, 4_503_599_627_370_500)
+        @test_throws ArgumentError solve(DiscreteProblem(doubling, history, half_ulp_span; dt = 0.5), FunctionMap())
     end
 
     @testset "A solve-time rational step selects the time type" begin
