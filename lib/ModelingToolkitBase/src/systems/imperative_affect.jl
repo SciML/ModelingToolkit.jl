@@ -261,9 +261,8 @@ On a delay system the readers also take the history function,
 - `obs_sym_tuple`: `Val` of the `NTuple{M, Symbol}` naming the observed values
 - `upd_funs`: `NamedTuple` of setter callables mapping each modified variable name to its setter
 - `hook_free_upd_funs`: setters without parameter hooks, or `nothing` when `upd_funs` is hook-free
-- `clock_key`: identifies this event to its solver save hook, or `nothing` for an untracked affect
 """
-struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF, K}
+struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF}
     user_affect::UF
     ctx::CTX
     reset_jumps::Bool
@@ -273,8 +272,11 @@ struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF, K}
     obs_sym_tuple::OST
     upd_funs::UPS
     hook_free_upd_funs::HF
-    clock_key::K
 end
+
+# Distinguish an imperative no-op from a replacement affect that happens to
+# return nothing. A forwarding affect_transform passes this result through.
+struct SkipAffectClockSave end
 
 @inline function (fa::FunctionalAffect)(integ)
     # Read through the SII getters, so any value provider works, not just an integrator
@@ -292,10 +294,8 @@ end
     if !isnothing(upd_vals)
         _generated_writeback(integ, fa.upd_funs, upd_vals)
     end
-    if fa.clock_key !== nothing && affect_clock_saving_enabled(integ)
-        record_affect_clock_result!(integ, fa.clock_key, isnothing(upd_vals))
-    end
-    return fa.reset_jumps && reset_aggregated_jumps!(integ)
+    fa.reset_jumps && reset_aggregated_jumps!(integ)
+    return isnothing(upd_vals) ? SkipAffectClockSave() : upd_vals
 end
 
 """
@@ -325,7 +325,7 @@ Two parts of the affect still see the value provider itself:
 function without_parameter_hooks(fa::FunctionalAffect)
     return FunctionalAffect(
         fa.user_affect, fa.ctx, fa.reset_jumps, fa.mod_og_val_fun, fa.obs_fun,
-        fa.mod_names, fa.obs_sym_tuple, hook_free_setters(fa), nothing, fa.clock_key
+        fa.mod_names, fa.obs_sym_tuple, hook_free_setters(fa), nothing
     )
 end
 
@@ -450,7 +450,7 @@ hook-free setters use the value-provider interface.
 A `FunctionalAffect` struct callable as `f(integrator)`.
 """
 function compile_functional_affect(
-        affect::ImperativeAffect, sys; reset_jumps = false, clock_key = nothing,
+        affect::ImperativeAffect, sys; reset_jumps = false,
         mtk_verbosity::MTKVerbosity = DEFAULT_MTK_VERBOSE, kwargs...
     )
     #=
@@ -543,7 +543,7 @@ function compile_functional_affect(
 
     return FunctionalAffect(
         func(affect), context(affect), reset_jumps,
-        mod_og_val_fun, obs_fun, Val(mod_names), Val(obs_sym_tuple), upd_funs, hook_free_upd_funs, clock_key
+        mod_og_val_fun, obs_fun, Val(mod_names), Val(obs_sym_tuple), upd_funs, hook_free_upd_funs
     )
 end
 
