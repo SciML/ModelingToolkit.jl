@@ -91,6 +91,44 @@ end
     end
 end
 
+@testset "Homotopy recovery inverts coordinates independently of the equations" begin
+    @variables x
+
+    @testset "Nested sine at zero" begin
+        @named sys = System([sin(exp(x) - 3) ~ 0], [x], [])
+        prob = HomotopyContinuationProblem(complete(sys), [x => 1.0])
+        roots = prob.f.unpolynomialize([0.0], prob.p)
+        @test any(root -> only(root) ≈ log(3), roots)
+        @test !any(iszero, prob.f.denominator([0.0], prob.p))
+
+        sol = solve(prob, singlerootalg; seed = 0x00012345)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x] ≈ log(3)
+    end
+
+    @testset "Exponential at a non-root coordinate" begin
+        @named sys = System([exp(x) ~ 2], [x], [])
+        prob = HomotopyContinuationProblem(complete(sys), [x => 1.0])
+        @test prob.f.unpolynomialize([3.0], prob.p) ≈ [[log(3)]]
+        @test !any(iszero, prob.f.denominator([3.0], prob.p))
+    end
+end
+
+@testset "Homotopy construction allows unused coordinates with check_length=false" begin
+    @variables x y
+    for (eq, recovered_x) in ((x^2 ~ 4, 2.0), (exp(x) ~ 2, log(2)))
+        @testset "$eq" begin
+            @named sys = System([eq], [x, y], [])
+            prob = HomotopyContinuationProblem(
+                complete(sys), [x => 1.0, y => 5.0]; check_length = false
+            )
+            @test prob isa NonlinearProblem
+            @test prob.u0 == [1.0, 5.0]
+            @test only(prob.f.unpolynomialize([2.0, 7.0], prob.p)) ≈ [recovered_x, 7.0]
+        end
+    end
+end
+
 @testset "Polynomial recovery rejects a singular inverse" begin
     @variables x y
     @named sys = System([exp(x * y) ~ 2, y^2 - y ~ 0], [x, y], [])
@@ -98,8 +136,6 @@ end
     @test isempty(prob.f.unpolynomialize([2.0, 0.0], prob.p))
     @test any(iszero, prob.f.denominator([2.0, 0.0], prob.p))
     @test only(prob.f.unpolynomialize([2.0, 1.0], prob.p)) ≈ [log(2), 1.0]
-    # Finite inputs can also produce a finite candidate that does not solve the original system.
-    @test isempty(prob.f.unpolynomialize([3.0, 1.0], prob.p))
     @test isempty(prob.f.unpolynomialize([-2.0, 1.0], prob.p))
 
     sol = solve(prob, allrootsalg; seed = 0x00012345)
@@ -127,7 +163,6 @@ end
                 @test only(roots) ≈ [log(target)]
             end
             @test !any(iszero, prob.f.denominator([target], prob.p))
-            @test isempty(prob.f.unpolynomialize([2target], prob.p))
             sol = solve(prob, singlerootalg; seed = 0x00012345)
             @test SciMLBase.successful_retcode(sol)
             @test sol[x] ≈ log(target)
@@ -135,8 +170,8 @@ end
     end
 end
 
-@testset "Polynomial recovery round-trips substituted coordinates" begin
-    @variables x y
+@testset "Polynomial recovery handles repeated and tiny roots" begin
+    @variables x
     @testset "Repeated root with multiplier $multiplier" for multiplier in (1.0, 1.0e20)
         @named sys = System([0 ~ multiplier * (exp(x) - 3)^2], [x], [])
         prob = HomotopyContinuationProblem(complete(sys), [x => 1.0])
@@ -156,15 +191,6 @@ end
         @named sys = System([exp(x) ~ rhs], [x], ps)
         prob = HomotopyContinuationProblem(complete(sys), op)
         @test only(prob.f.unpolynomialize([1.0e-20], prob.p)) ≈ [log(1.0e-20)]
-        @test isempty(prob.f.unpolynomialize([2.0e-20], prob.p))
-        @test any(iszero, prob.f.denominator([2.0e-20], prob.p))
-    end
-
-    @testset "Finite inverse loses the substituted coordinate" begin
-        @named sys = System([0 ~ 1.0e-20 * (exp(x - y) - 3)^2, y ~ 1.0e20], [x, y], [])
-        prob = HomotopyContinuationProblem(complete(sys), [x => 0.0, y => 1.0e20])
-        # y + log(3) rounds to y, so exp(x - y) would be 1 at this candidate.
-        @test isempty(prob.f.unpolynomialize([3.0, 1.0e20], prob.p))
     end
 end
 

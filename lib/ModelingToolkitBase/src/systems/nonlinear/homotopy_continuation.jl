@@ -288,7 +288,7 @@ struct PolynomialTransformation
     polydata::Vector{PolynomialData}
 end
 
-function PolynomialTransformation(sys::System)
+function PolynomialTransformation(sys::System; allow_unused_unknowns = false)
     # we need to consider `full_equations` because observed also should be
     # polynomials (if used in equations) and we don't know if observed is used
     # in denominator.
@@ -330,6 +330,15 @@ function PolynomialTransformation(sys::System)
         dst = Graphs.add_vertex!(graph, BipartiteGraphs.DST)
         for (i, var) in enumerate(dvs)
             SU.query(isequal(var), term) && add_edge!(graph, i, dst)
+        end
+    end
+
+    if allow_unused_unknowns
+        for i in 𝑠vertices(graph)
+            isempty(𝑠neighbors(graph, i)) || continue
+            push!(terms, dvs[i])
+            dst = Graphs.add_vertex!(graph, BipartiteGraphs.DST)
+            add_edge!(graph, i, dst)
         end
     end
 
@@ -402,57 +411,10 @@ function PolynomialTransformation(sys::System)
     return PolynomialTransformation(subrules, stages, dependencies, new_dvs, polydata)
 end
 
-function matches_homotopy_coordinate(value, target, sensitivity = 0)
-    T = typeof(float(real(target)))
-    return isfinite(value) && isfinite(target) && isfinite(sensitivity) &&
-        abs(value - target) <=
-        sqrt(eps(T)) * max(abs(target), floatmin(T)) + eps(T) * sensitivity
-end
-
-# Some transformed equations directly prescribe a coordinate a*u + b = 0.
-# An arbitrary input can round-trip through an inverse even if it violates this target.
-function prescribed_homotopy_coordinates(sys, substitution_rules)
-    dvs = unknowns(sys)
-    coordinates = Dict(var => i for (i, var) in enumerate(dvs))
-    substituted = Set(values(substitution_rules))
-    indices = Int[]
-    targets = BasicSymbolic[]
-    vars = Set{BasicSymbolic}()
-    for eq in equations(sys)
-        empty!(vars)
-        SU.search_variables!(vars, eq.rhs)
-        intersect!(vars, keys(coordinates))
-        length(vars) == 1 || continue
-        var = only(vars)
-        var in substituted || continue
-        a, b, linear = linear_expansion(eq.rhs, var)
-        linear && SU.isconst(a) && !_iszero(a) || continue
-        push!(indices, coordinates[var])
-        push!(targets, -b / a)
-    end
-    return indices, targets
-end
-
-function build_validated_homotopy_recovery(
-        sys, sys2, all_solutions, polynomialize, polynomialize_terms, substitution_rules, denominator
-    )
+function build_homotopy_recovery(sys2, all_solutions, denominator)
     opts = GeneratedFunctionOptions(; expression = Val{false})
     branches = map(all_solutions) do inverse
         return build_explicit_observed_function(sys2, inverse, opts)
-    end
-    indices, targets = prescribed_homotopy_coordinates(sys2, substitution_rules)
-    prescribed = build_explicit_observed_function(sys2, targets, opts)
-    cosine_scales = map(polynomialize_terms) do term
-        if iscall(term) && operation(term) === cos
-            # A relative ulp in the phase changes cos(phase) by approximately
-            # eps(T) * abs(phase * sin(phase)), even at a cosine zero.
-            phase = only(arguments(term))
-            return abs(phase * sin(phase))
-        end
-        return Symbolics.COMMON_ZERO
-    end
-    cosine_sensitivity = if !all(_iszero, cosine_scales)
-        build_explicit_observed_function(sys, cosine_scales, opts)
     end
 
     function recover(branch, u, p)
@@ -462,21 +424,6 @@ function build_validated_homotopy_recovery(
             if eltype(u) <: Real && !(eltype(candidate) <: Real)
                 all(isreal, candidate) || return nothing
                 candidate = real.(candidate)
-            end
-            # Reapply the forward substitutions in solver coordinate order.
-            forward = polynomialize(candidate, p)
-            if !all(i -> matches_homotopy_coordinate(forward[i], u[i]), eachindex(u))
-                cosine_sensitivity === nothing && return nothing
-                scales = cosine_sensitivity(candidate, p)
-                for i in eachindex(u)
-                    matches_homotopy_coordinate(forward[i], u[i], scales[i]) || return nothing
-                end
-            end
-            if !isempty(indices)
-                fixed = prescribed(u, p)
-                for (i, target) in zip(indices, fixed)
-                    matches_homotopy_coordinate(target, u[i]) || return nothing
-                end
             end
             return candidate
         catch err
@@ -657,12 +604,12 @@ end
 @fallback_iip_specialize function SciMLBase.HomotopyNonlinearFunction{iip, specialize}(
         sys::System; eval_expression = false, eval_module = @__MODULE__,
         p = nothing, fraction_cancel_fn = SymbolicUtils.simplify_fractions,
-        kwargs...
+        allow_unused_unknowns = false, kwargs...
     ) where {iip, specialize}
     if !iscomplete(sys)
         error("A completed `System` is required. Call `complete` or `mtkcompile` on the system before creating a `HomotopyContinuationFunction`")
     end
-    transformation = PolynomialTransformation(sys)
+    transformation = PolynomialTransformation(sys; allow_unused_unknowns)
     if transformation isa NotPolynomialError
         throw(transformation)
     end
@@ -699,10 +646,7 @@ end
             sys2, all_solutions, GeneratedFunctionOptions(; expression = Val{false})
         )
     else
-        unpolynomialize, denominator = build_validated_homotopy_recovery(
-            sys, sys2, all_solutions, polynomialize, polynomialize_terms,
-            transformation.substitution_rules, denominator
-        )
+        unpolynomialize, denominator = build_homotopy_recovery(sys2, all_solutions, denominator)
     end
 
     return HomotopyNonlinearFunction{iip, specialize}(
@@ -753,14 +697,14 @@ end
 
 function HomotopyContinuationProblem{iip, spec}(
         sys::System, op;
-        kwargs...
+        check_length = true, kwargs...
     ) where {iip, spec}
     if !iscomplete(sys)
         error("A completed `System` is required. Call `complete` or `mtkcompile` on the system before creating a `HomotopyContinuationProblem`")
     end
     # Generic problem setup checks the equation count before building the
     # homotopy function. Give unmatched unknowns their specific diagnostic.
-    if count_equation_rows(equations(sys)) < length(unknowns(sys))
+    if check_length && count_equation_rows(equations(sys)) < length(unknowns(sys))
         transformation = PolynomialTransformation(sys)
         if transformation isa NotPolynomialError &&
                 transformation.transformation_err isa UnmatchedUnknowns
@@ -769,7 +713,8 @@ function HomotopyContinuationProblem{iip, spec}(
     end
     f, u0,
         p = process_SciMLProblem(
-        HomotopyNonlinearFunction{iip, spec}, sys, op; kwargs...
+        HomotopyNonlinearFunction{iip, spec}, sys, op;
+        check_length, allow_unused_unknowns = !check_length, kwargs...
     )
 
     kwargs = _solver_kwargs(NonlinearProblem, filter_kwargs(kwargs))
