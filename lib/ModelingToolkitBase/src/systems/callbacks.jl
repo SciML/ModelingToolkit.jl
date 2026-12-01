@@ -1127,70 +1127,6 @@ end
 is_discrete(cb::AbstractCallback) = cb isa SymbolicDiscreteCallback
 is_discrete(cb::Vector{<:AbstractCallback}) = eltype(cb) isa SymbolicDiscreteCallback
 
-# Imperative affects decide whether to save from their return value. The callback
-# keeps all partitions for solver initialization, finalization, and inspection.
-struct AffectClockPartitions{Kind, T, A} <: AbstractVector{T}
-    partitions::Vector{T}
-    automatic::A
-end
-
-function AffectClockPartitions{Kind}(partitions::Vector{T}, automatic::A = ()) where {Kind, T, A}
-    return AffectClockPartitions{Kind, T, A}(partitions, automatic)
-end
-
-Base.size(clocks::AffectClockPartitions) = size(clocks.partitions)
-Base.getindex(clocks::AffectClockPartitions, i::Int) = clocks.partitions[i]
-
-function SciMLBase.save_discretes!(
-        integ::SciMLBase.DEIntegrator,
-        cb::ContinuousCallback{F1, F2, F3, F4, F5, T, T2, T3, T4, I, R, C}; skip_duplicates = false
-    ) where {F1, F2, F3, F4, F5, T, T2, T3, T4, I, R, C <: AffectClockPartitions{:continuous}}
-    return save_affect_clocks!(integ, skip_duplicates ? cb.saved_clock_partitions : (); skip_duplicates)
-end
-
-function SciMLBase.save_discretes!(
-        integ::SciMLBase.DEIntegrator,
-        cb::DiscreteCallback{F1, F2, F3, F4, F5, C}; skip_duplicates = false
-    ) where {F1, F2, F3, F4, F5, C <: AffectClockPartitions{:discrete}}
-    return save_affect_clocks!(integ, skip_duplicates ? cb.saved_clock_partitions : (); skip_duplicates)
-end
-
-function SciMLBase.save_discretes!(
-        integ::SciMLBase.DEIntegrator,
-        cb::VectorContinuousCallback{F1, F2, F4, F5, T, T2, T3, T4, I, R, C}, i;
-        skip_duplicates = false
-    ) where {F1, F2, F4, F5, T, T2, T3, T4, I, R, C <: AffectClockPartitions{:vector}}
-    clocks = cb.saved_clock_partitions
-    return save_affect_clocks!(integ, skip_duplicates ? clocks[i] : clocks.automatic[i]; skip_duplicates)
-end
-
-function save_affect_clocks!(integ, partitions; skip_duplicates = false)
-    for idx in partitions
-        SciMLBase.save_discretes!(integ, idx; skip_duplicates)
-    end
-    return
-end
-
-function clock_saving_affect(affect, partitions)
-    (affect === nothing || affect === EMPTY_AFFECT) && return affect
-    return function (integ)
-        result = affect(integ)
-        affect isa FunctionalAffect && isnothing(result) && return result
-        if !hasproperty(integ, :opts) || !hasproperty(integ.opts, :save_discretes) || integ.opts.save_discretes
-            save_affect_clocks!(integ, partitions)
-        end
-        return result
-    end
-end
-
-function manage_affect_clocks(affect, affect_neg, cb, partitions)
-    managed = !isempty(partitions) && (
-        cb.affect isa ImperativeAffect || (!is_discrete(cb) && cb.affect_neg isa ImperativeAffect)
-    )
-    managed || return affect, affect_neg, false
-    return clock_saving_affect(affect, partitions), clock_saving_affect(affect_neg, partitions), true
-end
-
 """
     generate_continuous_callbacks(sys, dvs, ps; kwargs...)
 
@@ -1343,20 +1279,8 @@ function compile_vector_callback_affects(cbs, sys, ic; kwargs...)
     inits = []
     finals = []
     saved_clock_partitions = Vector{Int}[]
-    automatic_clock_partitions = Vector{Int}[]
-    any_managed = false
     for cb in cbs
         affect, affect_neg = compile_affect_pair(cb, sys; kwargs...)
-        if ic !== nothing
-            save_idxs = get(ic.callback_to_clocks, cb, Int[])
-            affect, affect_neg, managed = manage_affect_clocks(affect, affect_neg, cb, save_idxs)
-            any_managed |= managed
-            automatic = managed ? Int[] : save_idxs
-            for _ in flatten_equations(equations(cb))
-                push!(saved_clock_partitions, save_idxs)
-                push!(automatic_clock_partitions, automatic)
-            end
-        end
         push!(affects, affect)
         push!(affect_negs, affect_neg)
         push!(
@@ -1367,9 +1291,12 @@ function compile_vector_callback_affects(cbs, sys, ic; kwargs...)
             finals,
             compile_affect(cb.finalize, cb, sys; default = nothing, role = :finalize, kwargs...)
         )
-    end
-    if any_managed
-        saved_clock_partitions = AffectClockPartitions{:vector}(saved_clock_partitions, automatic_clock_partitions)
+        if ic !== nothing
+            save_idxs = get(ic.callback_to_clocks, cb, Int[])
+            for _ in flatten_equations(equations(cb))
+                push!(saved_clock_partitions, save_idxs)
+            end
+        end
     end
     return (; affects, affect_negs, inits, finals, saved_clock_partitions)
 end
@@ -1427,11 +1354,6 @@ function generate_callback(
         get(get_index_cache(sys).callback_to_clocks, cb, ())
     else
         ()
-    end
-    affect, affect_neg, managed = manage_affect_clocks(affect, affect_neg, cb, saved_clock_partitions)
-    if managed
-        kind = is_discrete(cb) ? :discrete : :continuous
-        saved_clock_partitions = AffectClockPartitions{kind}(saved_clock_partitions)
     end
     if is_discrete(cb)
         if is_timed && conditions(cb) isa AbstractVector

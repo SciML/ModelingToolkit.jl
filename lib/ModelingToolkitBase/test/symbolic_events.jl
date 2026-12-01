@@ -2702,10 +2702,10 @@ end
 @testset "ImperativeAffect skips writing back when nothing is returned" begin
     @discretes y(t) = 1.0
     @variables x(t) = 0.0
-    @testset "$name" for (name, observed, result, history) in (
-            ("tuple observation", (; mypars = (x, 2 * x)), nothing, [1.0]),
-            ("scalar observation", (; x), nothing, [1.0]),
-            ("empty named tuple", (; x), (;), [1.0, 1.0]),
+    @testset "$name" for (name, observed, result) in (
+            ("tuple observation", (; mypars = (x, 2 * x)), nothing),
+            ("scalar observation", (; x), nothing),
+            ("empty named tuple", (; x), (;)),
         )
         calls = Ref(0)
         affect = ModelingToolkitBase.ImperativeAffect(observed = observed, modified = (; y)) do m, o, c, i
@@ -2717,10 +2717,7 @@ end
         @test SciMLBase.successful_retcode(sol)
         @test calls[] == 1
         @test sol[x][end] ≈ 1.0
-        if isnothing(result)
-            @test length(sol.ps[sys.y]) == 1
-        end
-        @test sol.ps[sys.y] == history
+        @test sol.ps[sys.y] == [1.0, 1.0]
     end
 end
 
