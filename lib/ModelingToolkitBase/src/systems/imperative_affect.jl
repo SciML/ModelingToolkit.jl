@@ -274,10 +274,6 @@ struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF}
     hook_free_upd_funs::HF
 end
 
-# Distinguish an imperative no-op from a replacement affect that happens to
-# return nothing. A forwarding affect_transform passes this result through.
-struct SkipAffectClockSave end
-
 @inline function (fa::FunctionalAffect)(integ)
     # Read through the SII getters, so any value provider works, not just an integrator
     u = state_values(integ)
@@ -295,7 +291,7 @@ struct SkipAffectClockSave end
         _generated_writeback(integ, fa.upd_funs, upd_vals)
     end
     fa.reset_jumps && reset_aggregated_jumps!(integ)
-    return isnothing(upd_vals) ? SkipAffectClockSave() : upd_vals
+    return upd_vals
 end
 
 """
@@ -401,14 +397,7 @@ function affect_modified_getter(sys, expr::Array)
 end
 
 function affect_observation_getter(sys, expr)
-    if is_time_dependent(sys) && symbolic_type(expr) == ScalarSymbolic() &&
-            SymbolicIndexingInterface.is_observed(sys, expr) &&
-            !(ContinuousTimeseries() in SymbolicIndexingInterface.get_all_timeseries_indexes(sys, expr))
-        # The parameter timeseries getter captures the system. An affect reads one
-        # point in time, so retain only the generated expression reader.
-        reader = SymbolicIndexingInterface.observed(sys, expr; checkbounds = false)
-        return provider -> reader(state_values(provider), parameter_values(provider), current_time(provider))
-    elseif symbolic_type(expr) != NotSymbolic() || is_array_of_symbolics(expr)
+    if symbolic_type(expr) != NotSymbolic() || is_array_of_symbolics(expr)
         return getsym(sys, expr)
     end
     return Returns(expr)
