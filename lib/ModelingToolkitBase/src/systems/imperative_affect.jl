@@ -80,9 +80,14 @@ function ImperativeAffect(; f, kwargs...)
     return ImperativeAffect(f; kwargs...)
 end
 
+substitute_affect_observation(s, expr) = s(expr)
+function substitute_affect_observation(s, expr::Union{Tuple, NamedTuple})
+    return map(Base.Fix1(substitute_affect_observation, s), expr)
+end
+
 function (s::SymbolicUtils.Substituter)(aff::ImperativeAffect)
     return ImperativeAffect(
-        aff.f, s(aff.obs), aff.obs_syms,
+        aff.f, map(Base.Fix1(substitute_affect_observation, s), aff.obs), aff.obs_syms,
         s(aff.modified), aff.mod_syms, aff.ctx, aff.skip_checks
     )
 
@@ -391,14 +396,18 @@ function grouped_affect_array_getter(compile_getter, sys, expr::Array)
     return provider -> reshape(collect(map(getter -> getter(provider), getters)), dims)
 end
 
-affect_modified_getter(sys, expr) = getsym(sys, expr)
+# Symbolic array getters can return a view into the parameter buffer.
+snapshot_affect_value(value) = value
+snapshot_affect_value(value::AbstractArray) = copy(value)
+
+affect_modified_getter(sys, expr) = snapshot_affect_value ∘ getsym(sys, expr)
 function affect_modified_getter(sys, expr::Array)
     return grouped_affect_array_getter(affect_modified_getter, sys, expr)
 end
 
 function affect_observation_getter(sys, expr)
     if symbolic_type(expr) != NotSymbolic() || is_array_of_symbolics(expr)
-        return getsym(sys, expr)
+        return snapshot_affect_value ∘ getsym(sys, expr)
     end
     return Returns(expr)
 end

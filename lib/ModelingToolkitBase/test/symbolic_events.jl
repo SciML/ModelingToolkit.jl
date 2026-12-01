@@ -2723,3 +2723,45 @@ end
         @test sol.ps[sys.y] == history
     end
 end
+
+@testset "ImperativeAffect reads detached symbolic arrays" begin
+    @parameters gain[1:2] = [1.0, 2.0] [tunable = true]
+    @variables x(t) = 0.0
+    @testset "$argument argument" for argument in (:observed, :modified)
+        arguments = argument === :observed ? (; observed = (; gain)) : (; modified = (; gain))
+        values = Vector{Float64}[]
+        affect = ModelingToolkitBase.ImperativeAffect(; arguments...) do m, o, ctx, integ
+            readback = argument === :observed ? o.gain : m.gain
+            push!(values, collect(readback))
+            readback[1] = 99
+            return argument === :observed ? nothing : (;)
+        end
+        event = SymbolicDiscreteCallback([0.5], affect)
+        @mtkcompile sys = System([D(x) ~ gain[1] + gain[2]], t; discrete_events = [event])
+        prob = ODEProblem(sys, [], (0.0, 1.0); build_initializeprob = false)
+        sol = solve(prob, Tsit5(); saveat = [0.0, 0.5, 1.0], alias = SciMLBase.ODEAliasSpecifier(alias_p = true))
+        @test SciMLBase.successful_retcode(sol)
+        @test values == [[1.0, 2.0]]
+        @test prob.ps[gain] == [1.0, 2.0]
+        @test sol.prob.ps[gain] == [1.0, 2.0]
+        @test sol(1.0; idxs = x) ≈ 3.0
+    end
+end
+
+@testset "ImperativeAffect substitutes tuple observations" begin
+    @parameters p = 1.0 q = 3.0
+    @variables x(t) = 0.0
+    values = []
+    affect = ModelingToolkitBase.ImperativeAffect(
+        observed = (; pair = (p, 2p), nested = (; scaled = (2p, 2), literal = 2))
+    ) do m, o, ctx, integ
+        push!(values, o)
+        return (;)
+    end
+    substitute = SymbolicUtils.DefaultSubstituter{true}(Dict(unwrap(p) => unwrap(q)))
+    event = SymbolicDiscreteCallback([0.5], substitute(affect))
+    @mtkcompile sys = System([D(x) ~ p + q], t; discrete_events = [event])
+    sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test values == [(; pair = (3.0, 6.0), nested = (; scaled = (6.0, 2), literal = 2))]
+end
