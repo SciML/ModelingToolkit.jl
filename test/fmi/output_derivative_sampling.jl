@@ -247,7 +247,30 @@ end
                 sol = ModelingToolkit.solve(ODEProblem(sys, [x => 0.5], (1.0, 1.25)), Tsit5())
                 @test sol.u[end][1] ≈ 2.2
                 @test SAMPLED_POINTS ≈ [1.0, 1.1, 1.2]
+                held = held_parameter(sys)
+                @test only(sol(1.05; idxs = held).values) ≈ 2.0
+                @test only(sol(1.15; idxs = held).values) ≈ 8.0
             end
+        end
+    end
+end
+
+@testset "CoSimulation derivatives during problem initialization" begin
+    @testset "FMI $version" for version in (2, 3)
+        mktempdir() do dir
+            fmu = install_sampling_mock!(cubic_fmu(Val(version), joinpath(dir, "modelDescription.xml"); with_input = true))
+            component = FMIComponent(Val(version); fmu, type = :CS, name = :source, communication_step_size = 0.1)
+            @variables x(t) z(t)
+            sys = mtkcompile(
+                System(
+                    [D(x) ~ x, z ~ D(component.y), component.u ~ 2.0], t;
+                    initialization_eqs = [x ~ z], systems = [component], name = :parent
+                )
+            )
+            @test_throws [
+                "FMI CoSimulation component \"source\"", "output \"y\"", "derivative order 1",
+                "derivative samples are available from the first integrator step",
+            ] ODEProblem(sys, [], (1.0, 1.15))
         end
     end
 end

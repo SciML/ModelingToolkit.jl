@@ -109,7 +109,8 @@ end
 A component that wraps an FMU loaded via FMI.jl. The FMI version (2 or 3) should be
 provided as a `Val` to the function. Supports Model Exchange and CoSimulation FMUs.
 CoSimulation output derivatives are sampled at the FMU communication point, including when
-queried between communication points.
+queried between communication points. Derivative samples are available from the first
+integrator step. Initialization equations must not depend on these derivatives.
 All inputs, continuous variables and outputs must be `FMI.fmi2Real` or `FMI.fmi3Float64`.
 Does not support events or discrete variables in the FMU. Does not support automatic
 differentiation. Parameters of the FMU will have defaults corresponding to their initial
@@ -332,7 +333,7 @@ function MTK.FMIComponent(
                 defs[__mtk_internal_yd] = OutputDerivativeSamples()
                 for i in derivative_outputs
                     ref = output_value_references[i]
-                    push!(diffeqs, D(__mtk_internal_o[i]) ~ getOutputDerivative(wrapper, ref, 1, t, __mtk_internal_yd))
+                    push!(diffeqs, D(__mtk_internal_o[i]) ~ getOutputDerivative(wrapper, ref, 1, t, __mtk_internal_yd, string(name)))
                 end
             end
         end
@@ -358,7 +359,11 @@ function MTK.FMIComponent(
         init_observed = cb_observed
         init_modified = cb_modified
         if !isempty(derivative_outputs)
-            init_observed = (; cb_observed..., wrapper_identity = WrapperIdentity(SymbolicUtils.unwrap(wrapper)))
+            wrapper_identity = SymbolicUtils.term(
+                WrapperIdentity, wrapper; type = WrapperIdentity{typeof(SymbolicUtils.unwrap(wrapper))},
+                shape = SymbolicUtils.shape(t)
+            )
+            init_observed = (; cb_observed..., wrapper_identity)
             init_modified = (; cb_modified..., instance_wrapper = wrapper)
         end
         initialize_affect = MTKBase.ImperativeAffect(
@@ -1127,12 +1132,10 @@ function prepare_cs_initialization(o, integrator)
     return live, samples
 end
 
-# Keep the symbolic identity alongside the evaluated wrapper in the initialization affect.
+# Scalarizing the callback's observed expressions captures the namespaced wrapper
+# symbol before code generation replaces the symbol with its numerical value.
 struct WrapperIdentity{S}
     symbol::S
-end
-function MTKBase.namespace_expr(id::WrapperIdentity, sys::MTKBase.AbstractSystem, n::Symbol = nameof(sys); kwargs...)
-    return WrapperIdentity(MTKBase.namespace_expr(id.symbol, sys, n; kwargs...))
 end
 
 struct OutputDerivativeSamples
@@ -1162,7 +1165,7 @@ end
 
 function initial_derivative_samples(sys, wrapper_identity, wrapper)
     pairs = Set{Tuple{UInt32, Int}}()
-    for eqs in (MTKBase.equations(sys), MTKBase.observed(sys), MTKBase.initialization_equations(sys)), eq in eqs
+    for eqs in (MTKBase.equations(sys), MTKBase.observed(sys)), eq in eqs
         collect_derivatives!(pairs, eq.lhs, wrapper_identity.symbol)
         collect_derivatives!(pairs, eq.rhs, wrapper_identity.symbol)
     end
@@ -1199,19 +1202,27 @@ initial_outputs(fn, wrapper, states, inputs, params, t) = fn(wrapper, states, in
     ndims = 1
 end
 
-function getOutputDerivative(wrapper, ref, order, time, samples)
+function getOutputDerivative(wrapper, ref, order, time, samples, component)
     return SymbolicUtils.term(
-        getOutputDerivative, wrapper, ref, order, time, samples; type = Real, shape = SymbolicUtils.shape(time)
+        getOutputDerivative, wrapper, ref, order, time, samples, component; type = Real, shape = SymbolicUtils.shape(time)
     )
 end
 
 function getOutputDerivative(
         wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper}, ref::UInt32,
-        order::Integer, ::Real, samples::OutputDerivativeSamples
+        order::Integer, ::Real, samples::OutputDerivativeSamples, component = wrapper.fmu.modelDescription.modelName
     )
     validate_output_derivative_order(wrapper.fmu, ref, order)
     i = get(samples.slots, (ref, order), nothing)
-    isnothing(i) && throw(ArgumentError("No communication-point sample is available for FMI output $ref, derivative order $order."))
+    if isnothing(i)
+        output = join(FMI.valueReferenceToString(wrapper.fmu.modelDescription, ref), ", ")
+        throw(
+            ArgumentError(
+                "FMI CoSimulation component \"$component\", output \"$output\", derivative order $order has no sample. " *
+                    "CoSimulation derivative samples are available from the first integrator step."
+            )
+        )
+    end
     return samples.values[i]
 end
 
