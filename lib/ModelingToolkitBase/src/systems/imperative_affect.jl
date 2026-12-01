@@ -6,7 +6,7 @@ ensure that modified values are correctly written back into the system. The affe
 the signature
 
 ```
-    f(modified::NamedTuple, observed::NamedTuple, ctx, integrator)::NamedTuple
+    f(modified::NamedTuple, observed::NamedTuple, ctx, integrator)::Union{NamedTuple, Nothing}
 ```
 
 The function `f` will be called with `observed` and `modified` `NamedTuple`s that are derived from their respective `NamedTuple` definitions.
@@ -26,6 +26,7 @@ The NamedTuple returned from `f` includes the values to be written back to the s
 Where we use Setfield to copy the tuple `m` with a new value for `x`, then return the modified value of `m`. All values updated by the tuple must have names originally declared in
 `modified`; a runtime error will be produced if a value is written that does not appear in `modified`. The user can dynamically decide not to write a value back by not including it
 in the returned tuple, in which case the associated field will not be updated.
+Returning `nothing` or an empty named tuple `(;)` skips writeback.
 """
 struct ImperativeAffect
     f::Any
@@ -77,9 +78,14 @@ function ImperativeAffect(; f, kwargs...)
     return ImperativeAffect(f; kwargs...)
 end
 
+substitute_affect_observation(s, expr) = s(expr)
+function substitute_affect_observation(s, expr::Union{Tuple, NamedTuple})
+    return map(Base.Fix1(substitute_affect_observation, s), expr)
+end
+
 function (s::SymbolicUtils.Substituter)(aff::ImperativeAffect)
     return ImperativeAffect(
-        aff.f, s(aff.obs), aff.obs_syms,
+        aff.f, map(Base.Fix1(substitute_affect_observation, s), aff.obs), aff.obs_syms,
         s(aff.modified), aff.mod_syms, aff.ctx, aff.skip_checks
     )
 
@@ -128,6 +134,11 @@ function Base.hash(a::ImperativeAffect, s::UInt)
     return hash(a.ctx, s)::UInt
 end
 
+namespace_affect_observation(expr, sys) = namespace_expr(expr, sys)
+function namespace_affect_observation(expr::Union{Tuple, NamedTuple}, sys)
+    return map(Base.Fix2(namespace_affect_observation, sys), expr)
+end
+
 namespace_affects(af::ImperativeAffect, s) = namespace_affect(af, s)
 function namespace_affect(affect::ImperativeAffect, s)
     rmn = []
@@ -144,7 +155,7 @@ function namespace_affect(affect::ImperativeAffect, s)
     end
     return ImperativeAffect(
         func(affect),
-        namespace_expr.(observed(affect), (s,)),
+        namespace_affect_observation.(observed(affect), (s,)),
         observed_syms(affect),
         rmn,
         modified_syms(affect),
@@ -153,8 +164,18 @@ function namespace_affect(affect::ImperativeAffect, s)
     )
 end
 
+search_affect_variables!(vars, expr; kwargs...) = SU.search_variables!(vars, expr; kwargs...)
+function search_affect_variables!(vars, expr::Union{Tuple, NamedTuple}; kwargs...)
+    for entry in expr
+        search_affect_variables!(vars, entry; kwargs...)
+    end
+    return
+end
+
 function invalid_variables(sys, expr)
-    return setdiff!(SU.search_variables(expr), all_symbols(sys))
+    vars = Set{SymbolicT}()
+    search_affect_variables!(vars, expr)
+    return setdiff!(vars, all_symbols(sys))
 end
 
 function unassignable_variables(sys, expr)
@@ -227,7 +248,7 @@ reads current modified and observed values from the integrator (through `state_v
 `parameter_values` and `current_time`), calls the user function, and writes back the
 returned values. Created by `compile_functional_affect`.
 
-On a delay system the generated readers also take the history function,
+On a delay system the readers also take the history function,
 `(u, history, p, t)`, which this callable does not pass, so calling it there throws a
 `MethodError`. Build the call from [`functional_affect_parts`](@ref) instead.
 
@@ -272,7 +293,8 @@ end
     if !isnothing(upd_vals)
         _generated_writeback(integ, fa.upd_funs, upd_vals)
     end
-    return fa.reset_jumps && reset_aggregated_jumps!(integ)
+    fa.reset_jumps && reset_aggregated_jumps!(integ)
+    return upd_vals
 end
 
 """
@@ -318,7 +340,7 @@ check whether it can run somewhere other than the integrator it was compiled for
 
 - `user_affect`, `ctx`: the function passed to `ImperativeAffect` and its context.
 - `modified_names`, `observed_names`: the names in the `NamedTuple`s it is called with.
-- `modified_values`, `observed_values`: generated readers returning tuples of modified
+- `modified_values`, `observed_values`: readers returning tuples of modified
   variables and observed expressions, respectively. Call each as `(u, p, t)` without
   delays or `(u, history, p, t)` on delay systems.
 - `setters`: a `NamedTuple` of the setters writing back the values it returns, without the
@@ -365,13 +387,55 @@ function group_affect_setters(setters::Tuple)
     end
 end
 
+# Keep the scalar getters in a tuple so hook-free grouped readers can be isbits.
+function grouped_affect_array_getter(compile_getter, sys, expr::Array)
+    getters = map(Base.Fix1(compile_getter, sys), Tuple(expr))
+    dims = size(expr)
+    return provider -> reshape(collect(map(getter -> getter(provider), getters)), dims)
+end
+
+# Symbolic array getters can return a view into the parameter buffer.
+snapshot_affect_value(value) = value
+snapshot_affect_value(value::AbstractArray) = copy(value)
+
+affect_modified_getter(sys, expr) = snapshot_affect_value ∘ getsym(sys, expr)
+function affect_modified_getter(sys, expr::Array)
+    return grouped_affect_array_getter(affect_modified_getter, sys, expr)
+end
+
+function affect_observation_getter(sys, expr)
+    if symbolic_type(expr) != NotSymbolic() || is_array_of_symbolics(expr)
+        return snapshot_affect_value ∘ getsym(sys, expr)
+    end
+    return Returns(expr)
+end
+
+function affect_observation_getter(sys, expr::Array)
+    is_array_of_symbolics(expr) || return Returns(expr)
+    return grouped_affect_array_getter(affect_observation_getter, sys, expr)
+end
+
+function affect_observation_getter(sys, expr::Union{Tuple, NamedTuple})
+    getters = map(Base.Fix1(affect_observation_getter, sys), expr)
+    return provider -> map(getter -> getter(provider), getters)
+end
+
+struct AffectValueReader{G}
+    getters::G
+end
+
+@inline function (reader::AffectValueReader)(u, p, t)
+    provider = ProblemState(; u, p, t)
+    return map(getter -> getter(provider), reader.getters)
+end
+
 """
     compile_functional_affect(affect::ImperativeAffect, sys; reset_jumps, kwargs...)
 
 Compile an `ImperativeAffect` into a [`FunctionalAffect`](@ref) callable struct. Generates
-OOP observed and modified-value reader functions via `build_explicit_observed_function`,
-setters via `setu`, and hook-free setters via the value-provider interface. All captures are
-encoded as typed struct fields for type stability.
+Observed and modified-value readers use `getsym` by default. Delay systems and
+non-default code-generation options use generated readers. Setters use `setu` and
+hook-free setters use the value-provider interface.
 
 # Arguments
 - `affect`: the `ImperativeAffect` specification
@@ -452,27 +516,21 @@ function compile_functional_affect(
         )
     end
 
-    # sanity checks done! now build the data and update function for observed values
-    mkzero(sz) =
-    if sz === ()
-        0.0
+    obs_sym_tuple = Tuple(obs_syms)
+    mod_names = Tuple(mod_syms)
+    codegen_function_options = Symbolics.CodegenFunctionOptions(; kwargs...)
+    if is_dde(sys) || codegen_function_options !== Symbolics.CodegenFunctionOptions()
+        opts = GeneratedFunctionOptions(; expression = Val{false}, codegen_function_options)
+        obs_fun = build_explicit_observed_function(
+            sys, Symbolics.scalarize.(obs_exprs), opts; output_type = Tuple
+        )
+        mod_og_val_fun = build_explicit_observed_function(
+            sys, Symbolics.scalarize.(mod_exprs), opts; output_type = Tuple
+        )
     else
-        zeros(sz)
+        obs_fun = AffectValueReader(map(Base.Fix1(affect_observation_getter, sys), Tuple(obs_exprs)))
+        mod_og_val_fun = AffectValueReader(map(Base.Fix1(affect_modified_getter, sys), Tuple(mod_exprs)))
     end
-    opts = GeneratedFunctionOptions(;
-        expression = Val{false},
-        codegen_function_options = Symbolics.CodegenFunctionOptions(; kwargs...)
-    )
-    obs_fun = build_explicit_observed_function(
-        sys, Symbolics.scalarize.(obs_exprs), opts; output_type = Tuple
-    )
-    obs_sym_tuple = (obs_syms...,)
-
-    # okay so now to generate the stuff to assign it back into the system
-    mod_names = (mod_syms...,)
-    mod_og_val_fun = build_explicit_observed_function(
-        sys, Symbolics.scalarize.(mod_exprs), opts; output_type = Tuple
-    )
 
     upd_funs = NamedTuple{mod_names}(Tuple(setu(sys, sym) for sym in mod_exprs))
     hook_free_upd_funs = NamedTuple{mod_names}(
@@ -490,7 +548,7 @@ scalarize_affects(affects::ImperativeAffect) = affects
 function SU.search_variables!(vars, aff::ImperativeAffect; kwargs...)
     for var in Iterators.flatten((observed(aff), modified(aff)))
         if symbolic_type(var) == NotSymbolic()
-            SU.search_variables!(vars, var; kwargs...)
+            search_affect_variables!(vars, var; kwargs...)
         end
     end
     return

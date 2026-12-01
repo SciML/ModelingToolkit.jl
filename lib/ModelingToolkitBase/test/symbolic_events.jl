@@ -2638,3 +2638,127 @@ end
         @test ran == Dict(slot => 1 for slot in lifecycle_slots)
     end
 end
+
+@testset "Tuples in ImperativeAffect arguments" begin
+    @discretes y(t) = 1.0
+    @variables x(t) = 0.0
+    values = Tuple{Float64, Float64}[]
+    affect = ModelingToolkitBase.ImperativeAffect(
+        observed = (; mypars = (x, 2 * x)), modified = (; y)
+    ) do m, o, c, i
+        push!(values, o.mypars)
+        return (; y = 2 * o.mypars[1] + o.mypars[2])
+    end
+    vars = Set{ModelingToolkitBase.SymbolicT}()
+    SymbolicUtils.search_variables!(vars, affect)
+    @test unwrap(x) in vars
+
+    @named child = System([D(x) ~ y], t; continuous_events = [[x ~ 0.5] => affect])
+    parent = compose(System(Equation[], t; name = :parent), child)
+    @testset "$name" for (name, model, xout, yout) in (
+            ("top-level event", child, x, y),
+            ("child event", parent, child.x, child.y),
+        )
+        empty!(values)
+        sys = mtkcompile(model)
+        sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+        @test length(values) == 1
+        @test only(values)[1] ≈ 0.5
+        @test only(values)[2] ≈ 1.0
+        @test sol[xout][end] ≈ 1.5
+        @test sol.ps[yout] ≈ [1.0, 2.0]
+    end
+end
+
+@testset "Literal ImperativeAffect observations" begin
+    @discretes y(t) = 1.0
+    @variables x(t) = 0.0 z(t) = 7.0
+    @testset "gain = $gain" for gain in (2.0, 2, (x, 2.0, 2))
+        values = []
+        state2 = Float64[]
+        affect = ModelingToolkitBase.ImperativeAffect(
+            observed = (; gain), modified = (; y)
+        ) do m, o, c, i
+            push!(values, o.gain)
+            push!(state2, i.u[2])
+            return (; y = 2.0)
+        end
+        @mtkcompile sys = System([D(x) ~ y, D(z) ~ 1], t; continuous_events = [[x ~ 0.5] => affect])
+        sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+        @test length(values) == 1
+        @test only(state2) != 2.0
+        if gain isa Tuple
+            @test only(values)[1] ≈ 0.5
+            @test only(values)[2] === 2.0
+            @test only(values)[3] === 2
+        else
+            @test only(values) === gain
+        end
+    end
+end
+
+@testset "ImperativeAffect skips writing back when nothing is returned" begin
+    @discretes y(t) = 1.0
+    @variables x(t) = 0.0
+    @testset "$name" for (name, observed, result) in (
+            ("tuple observation", (; mypars = (x, 2 * x)), nothing),
+            ("scalar observation", (; x), nothing),
+            ("empty named tuple", (; x), (;)),
+        )
+        calls = Ref(0)
+        affect = ModelingToolkitBase.ImperativeAffect(observed = observed, modified = (; y)) do m, o, c, i
+            calls[] += 1
+            return result
+        end
+        @mtkcompile sys = System([D(x) ~ y], t; continuous_events = [[x ~ 0.5] => affect])
+        sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+        @test calls[] == 1
+        @test sol[x][end] ≈ 1.0
+        @test sol.ps[sys.y] == [1.0, 1.0]
+    end
+end
+
+@testset "ImperativeAffect reads detached symbolic arrays" begin
+    @parameters gain[1:2] = [1.0, 2.0] [tunable = true]
+    @variables x(t) = 0.0
+    @testset "$argument argument" for argument in (:observed, :modified)
+        arguments = argument === :observed ? (; observed = (; gain)) : (; modified = (; gain))
+        values = Vector{Float64}[]
+        affect = ModelingToolkitBase.ImperativeAffect(; arguments...) do m, o, ctx, integ
+            readback = argument === :observed ? o.gain : m.gain
+            push!(values, collect(readback))
+            readback[1] = 99
+            return argument === :observed ? nothing : (;)
+        end
+        event = SymbolicDiscreteCallback([0.5], affect)
+        @mtkcompile sys = System([D(x) ~ gain[1] + gain[2]], t; discrete_events = [event])
+        prob = ODEProblem(sys, [], (0.0, 1.0); build_initializeprob = false)
+        sol = solve(prob, Tsit5(); saveat = [0.0, 0.5, 1.0], alias = SciMLBase.ODEAliasSpecifier(alias_p = true))
+        @test SciMLBase.successful_retcode(sol)
+        @test values == [[1.0, 2.0]]
+        @test prob.ps[gain] == [1.0, 2.0]
+        @test sol.prob.ps[gain] == [1.0, 2.0]
+        @test sol(1.0; idxs = x) ≈ 3.0
+    end
+end
+
+@testset "ImperativeAffect substitutes tuple observations" begin
+    @parameters p = 1.0 q = 3.0
+    @variables x(t) = 0.0
+    values = []
+    affect = ModelingToolkitBase.ImperativeAffect(
+        observed = (; pair = (p, 2p), nested = (; scaled = (2p, 2), literal = 2))
+    ) do m, o, ctx, integ
+        push!(values, o)
+        return (;)
+    end
+    substitute = SymbolicUtils.DefaultSubstituter{true}(Dict(unwrap(p) => unwrap(q)))
+    event = SymbolicDiscreteCallback([0.5], substitute(affect))
+    @mtkcompile sys = System([D(x) ~ p + q], t; discrete_events = [event])
+    sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test values == [(; pair = (3.0, 6.0), nested = (; scaled = (6.0, 2), literal = 2))]
+end

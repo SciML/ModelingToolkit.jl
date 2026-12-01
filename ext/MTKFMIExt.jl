@@ -320,7 +320,7 @@ function MTK.FMIComponent(
         # use `ImperativeAffect` for instance management here
         cb_observed = (;
             inputs = __mtk_internal_x, params = copy(params),
-            t, wrapper, dt = communication_step_size,
+            t, wrapper,
         )
         cb_modified = (;)
         # modify the outputs if present
@@ -333,12 +333,13 @@ function MTK.FMIComponent(
         end
         initialize_affect = MTKBase.ImperativeAffect(
             fmiCSInitialize!; observed = cb_observed,
-            modified = cb_modified, ctx = _functor
+            modified = cb_modified, ctx = (_functor, communication_step_size)
         )
         finalize_affect = MTKBase.ImperativeAffect(fmiFinalize!; observed = (; wrapper))
         # the callback affect performs the stepping
         step_affect = MTKBase.ImperativeAffect(
-            fmiCSStep!; observed = cb_observed, modified = cb_modified, ctx = _functor
+            fmiCSStep!; observed = cb_observed, modified = cb_modified,
+            ctx = (_functor, communication_step_size)
         )
         instance_management_callback = MTKBase.SymbolicDiscreteCallback(
             communication_step_size, step_affect; initialize = initialize_affect,
@@ -937,25 +938,26 @@ the value being the output vector if the FMU has output variables. `o` should co
 
 Initializes the FMU. Only for use with CoSimulation FMUs.
 """
-function fmiCSInitialize!(m, o, ctx::FMI2CSFunctor, integrator)
+function fmiCSInitialize!(m, o, ctx::Tuple{FMI2CSFunctor, Real}, integrator)
+    functor = first(ctx)
     states = isdefined(m, :states) ? m.states : ()
     inputs = o.inputs
     params = o.params
     t = o.t
     wrapper = o.wrapper
-    if isnan(ctx.t_end[])
-        ctx.t_end[] = integrator.sol.prob.tspan[2]
+    if isnan(functor.t_end[])
+        functor.t_end[] = integrator.sol.prob.tspan[2]
     end
     if wrapper.instance !== nothing
         reset_instance!(wrapper)
     end
 
-    instance = get_instance_CS!(wrapper, states, inputs, params, t, ctx.t_end[])
+    instance = get_instance_CS!(wrapper, states, inputs, params, t, functor.t_end[])
     if isdefined(m, :states)
-        @statuscheck FMI.fmi2GetReal!(instance, ctx.state_value_references, m.states)
+        @statuscheck FMI.fmi2GetReal!(instance, functor.state_value_references, m.states)
     end
     if isdefined(m, :outputs)
-        @statuscheck FMI.fmi2GetReal!(instance, ctx.output_value_references, m.outputs)
+        @statuscheck FMI.fmi2GetReal!(instance, functor.output_value_references, m.outputs)
     end
 
     return m
@@ -966,18 +968,18 @@ end
 
 An affect function designed for use with `ImperativeAffect`. Should be triggered
 periodically to communicte with the CoSimulation FMU. Has the same requirements as
-`fmiCSInitialize!` for `m` and `o`, with the addition that `o` should have a key
-`:dt` with the value being the communication step size.
+`fmiCSInitialize!` for `m` and `o`. The context contains the functor and the
+communication step size.
 """
-function fmiCSStep!(m, o, ctx::FMI2CSFunctor, integrator)
+function fmiCSStep!(m, o, ctx::Tuple{FMI2CSFunctor, Real}, integrator)
+    functor, dt = ctx
     wrapper = o.wrapper
     states = isdefined(m, :states) ? m.states : ()
     inputs = o.inputs
     params = o.params
     t = o.t
-    dt = o.dt
 
-    instance = get_instance_CS!(wrapper, states, inputs, params, integrator.t, ctx.t_end[])
+    instance = get_instance_CS!(wrapper, states, inputs, params, integrator.t, functor.t_end[])
     if !isempty(inputs)
         FMI.fmi2SetReal(
             instance, wrapper.input_value_references, Csize_t(length(inputs)), inputs
@@ -986,10 +988,10 @@ function fmiCSStep!(m, o, ctx::FMI2CSFunctor, integrator)
     @statuscheck FMI.fmi2DoStep(instance, integrator.t - dt, dt, FMI.fmi2True)
 
     if isdefined(m, :states)
-        @statuscheck FMI.fmi2GetReal!(instance, ctx.state_value_references, m.states)
+        @statuscheck FMI.fmi2GetReal!(instance, functor.state_value_references, m.states)
     end
     if isdefined(m, :outputs)
-        @statuscheck FMI.fmi2GetReal!(instance, ctx.output_value_references, m.outputs)
+        @statuscheck FMI.fmi2GetReal!(instance, functor.output_value_references, m.outputs)
     end
 
     return m
@@ -1045,24 +1047,25 @@ end
 """
     $(TYPEDSIGNATURES)
 """
-function fmiCSInitialize!(m, o, ctx::FMI3CSFunctor, integrator)
+function fmiCSInitialize!(m, o, ctx::Tuple{FMI3CSFunctor, Real}, integrator)
+    functor = first(ctx)
     states = isdefined(m, :states) ? m.states : ()
     inputs = o.inputs
     params = o.params
     t = o.t
     wrapper = o.wrapper
-    if isnan(ctx.t_end[])
-        ctx.t_end[] = integrator.sol.prob.tspan[2]
+    if isnan(functor.t_end[])
+        functor.t_end[] = integrator.sol.prob.tspan[2]
     end
     if wrapper.instance !== nothing
         reset_instance!(wrapper)
     end
-    instance = get_instance_CS!(wrapper, states, inputs, params, t, ctx.t_end[])
+    instance = get_instance_CS!(wrapper, states, inputs, params, t, functor.t_end[])
     if isdefined(m, :states)
-        @statuscheck FMI.fmi3GetFloat64!(instance, ctx.state_value_references, m.states)
+        @statuscheck FMI.fmi3GetFloat64!(instance, functor.state_value_references, m.states)
     end
     if isdefined(m, :outputs)
-        @statuscheck FMI.fmi3GetFloat64!(instance, ctx.output_value_references, m.outputs)
+        @statuscheck FMI.fmi3GetFloat64!(instance, functor.output_value_references, m.outputs)
     end
 
     return m
@@ -1071,15 +1074,15 @@ end
 """
     $(TYPEDSIGNATURES)
 """
-function fmiCSStep!(m, o, ctx::FMI3CSFunctor, integrator)
+function fmiCSStep!(m, o, ctx::Tuple{FMI3CSFunctor, Real}, integrator)
+    functor, dt = ctx
     wrapper = o.wrapper
     states = isdefined(m, :states) ? m.states : ()
     inputs = o.inputs
     params = o.params
     t = o.t
-    dt = o.dt
 
-    instance = get_instance_CS!(wrapper, states, inputs, params, integrator.t, ctx.t_end[])
+    instance = get_instance_CS!(wrapper, states, inputs, params, integrator.t, functor.t_end[])
     if !isempty(inputs)
         FMI.fmi3SetFloat64(instance, wrapper.input_value_references, inputs)
     end
@@ -1096,10 +1099,10 @@ function fmiCSStep!(m, o, ctx::FMI3CSFunctor, integrator)
     @assert earlyReturn[] == FMI.fmi3False
 
     if isdefined(m, :states)
-        @statuscheck FMI.fmi3GetFloat64!(instance, ctx.state_value_references, m.states)
+        @statuscheck FMI.fmi3GetFloat64!(instance, functor.state_value_references, m.states)
     end
     if isdefined(m, :outputs)
-        @statuscheck FMI.fmi3GetFloat64!(instance, ctx.output_value_references, m.outputs)
+        @statuscheck FMI.fmi3GetFloat64!(instance, functor.output_value_references, m.outputs)
     end
 
     return m
