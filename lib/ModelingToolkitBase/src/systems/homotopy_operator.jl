@@ -259,12 +259,6 @@ and guesses. Symbolic events and jumps are left as-is; a `homotopy` node inside
 them evaluates as `actual` through the numeric fallback.
 """
 function strip_homotopy(sys::System)
-    return _strip_homotopy(IdDict{System, System}(), sys)
-end
-
-function _strip_homotopy(rewritten::IdDict{System, System}, sys::System)
-    haskey(rewritten, sys) && return rewritten[sys]
-    original = sys
     ir = get_irstructure(sys)
     rew(x::SymbolicT) = _strip_homotopy(ir, x)
     rew(x) = rew(unwrap(x))
@@ -290,13 +284,7 @@ function _strip_homotopy(rewritten::IdDict{System, System}, sys::System)
     @set! sys.bindings = rew_map(parent(get_bindings(sys)))
     @set! sys.initial_conditions = rew_map(get_initial_conditions(sys))
     @set! sys.guesses = rew_map(get_guesses(sys))
-    children = get_systems(original)
-    stripped_children = sizehint!(System[], length(children))
-    @set! sys.systems = stripped_children
-    rewritten[original] = sys
-    for child in children
-        push!(stripped_children, _strip_homotopy(rewritten, child))
-    end
+    @set! sys.systems = map(strip_homotopy, get_systems(sys))
     return sys
 end
 

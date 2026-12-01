@@ -601,9 +601,8 @@ function System(
         initial_conditions = __legacy_defaults__
     end
 
-    if !(systems isa Vector{System})
-        systems = Vector{System}(systems)
-    end
+    # Keep an independent vector even when the elements are already Systems.
+    systems = Vector{System}(systems)
     if !(eqs isa Vector{Equation})
         eqs = Equation[eqs]
     end
@@ -1238,39 +1237,6 @@ function _check_if_dde(eqs::Vector{Equation}, iv::SymbolicT, subsystems::Vector{
         SU.query(pred, eq.rhs) && return true
     end
     return false
-end
-
-# Keep the hierarchy while detaching the vectors that determine its structure.
-# A replacement supplies updated fields without changing how incoming edges identify the node.
-function copy_subsystem_collections(sys::System, replacement::Pair{System, System} = sys => sys)
-    source, updated = replacement
-    copies = IdDict{System, System}()
-    pending = System[sys]
-    while !isempty(pending)
-        node = pop!(pending)
-        haskey(copies, node) && continue
-        template = node === source ? updated : node
-        parent = get_parent(template)
-        parent_copy = parent === nothing ? nothing : get(copies, parent, nothing)
-        if parent !== nothing && parent_copy === nothing
-            # The immutable parent field must be set when the snapshot is constructed.
-            push!(pending, node, parent)
-            continue
-        end
-        children = get_systems(template)
-        systems = sizehint!(System[], length(children))
-        copies[node] = setproperties(template, (; systems, parent = parent_copy))
-        append!(pending, children)
-    end
-
-    # All nodes exist before wiring edges that can close a cycle.
-    for (node, snapshot) in copies
-        template = node === source ? updated : node
-        for child in get_systems(template)
-            push!(get_systems(snapshot), copies[child])
-        end
-    end
-    return copies[sys]
 end
 
 """

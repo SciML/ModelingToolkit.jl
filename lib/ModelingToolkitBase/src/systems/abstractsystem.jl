@@ -668,18 +668,6 @@ function complete(
         sys::T; split = true, flatten = true, add_initial_parameters = true,
         allow_parameter_eqs = false
     ) where {T <: AbstractSystem}
-    return _complete(sys, nothing; split, flatten, add_initial_parameters, allow_parameter_eqs)
-end
-
-function _complete(
-        sys::T, replacement::Union{Nothing, Pair{T, T}};
-        split = true, flatten = true, add_initial_parameters = true, allow_parameter_eqs = false
-    ) where {T <: AbstractSystem}
-    original = sys
-    if flatten && sys isa System && get_parent(sys) !== nothing
-        sys = replacement === nothing ? copy_subsystem_collections(sys) :
-            copy_subsystem_collections(sys, replacement)
-    end
     sys = discover_globalscoped(sys)
 
     if flatten
@@ -693,8 +681,7 @@ function _complete(
         newsys = remove_bound_parameters_from_ps(newsys)
         check_no_bound_initial_conditions(newsys)
         if has_parent(newsys) && get_parent(sys) === nothing
-            retained = original isa System ? original : sys
-            @set! newsys.parent = complete(retained; split = false, flatten = false)::T
+            @set! newsys.parent = complete(sys; split = false, flatten = false)::T
         end
         sys = newsys
         allow_parameter_eqs || check_no_parameter_equations(sys)
@@ -783,10 +770,7 @@ function _complete(
         end
     end
     sys = toggle_namespacing(sys, false; safe = true)
-    if isdefined(sys, :complete)
-        @set! sys.complete = true
-    end
-    return !flatten && original isa System ? copy_subsystem_collections(original, original => sys) : sys
+    return isdefined(sys, :complete) ? (@set! sys.complete = true) : sys
 end
 
 """
