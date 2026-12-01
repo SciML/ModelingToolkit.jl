@@ -1,5 +1,5 @@
 using ModelingToolkit, Test
-using DynamicQuantities: @us_str
+using DynamicQuantities: @u_str, @us_str, dimension
 using LinearAlgebra: I, rank
 using DynamicQuantities: Dimensions, Quantity
 using ModelingToolkitBase: VariableUnit
@@ -100,6 +100,11 @@ function test_ratio_basis(
 end
 
 @testset "Buckingham π regression" begin
+    @testset "Integer-backed symbolic centimetres" begin
+        variables = @variables a [unit = Quantity(1, dimension(us"cm"))] b [unit = u"m"]
+        test_ratio_basis(variables, [1 1])
+    end
+
     @testset "SI expansion of compound symbolic units" begin
         wide_length = Quantity(1.0, Dimensions{Rational{BigInt}}(length = 100_000))
         @variables c [unit = us"m^50000*cm^50000"] w [unit = wide_length]

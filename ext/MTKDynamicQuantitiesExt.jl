@@ -27,8 +27,8 @@ function buckingham_dimensions(variable)
 
     # Expand each unit at power one, before applying its exponent or adding
     # contributions from different symbols to the same SI dimension.
-    dims = dimension(uexpand(oneunit(unit)))
     symbolic_dims = dimension(unit)
+    dims = dimension(uexpand(Quantity(1.0, symbolic_dims)))
     wide = Dimensions{Rational{BigInt}}
     expected = wide()
     for name in keys(symbolic_dims)
