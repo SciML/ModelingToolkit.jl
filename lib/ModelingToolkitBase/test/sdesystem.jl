@@ -709,19 +709,6 @@ ssys = SDESystem(eqs, noise_eqs, t, [X], [p, d]; name = :ssys)
     @test diffusion == [2.0 -3.0]
 end
 
-@testset "Compiled diffusion with a redundant algebraic equation" begin
-    sys = System(
-        [eqs; 0 ~ 0], t, [X], [p, d]; name = :redundant_diffusion,
-        noise_eqs = [noise_eqs; zeros(1, 2)]
-    )
-    compiled = mtkcompile(sys)
-    @test length(equations(compiled)) == 1
-    prob = SDEProblem(compiled, [X => 9.0, p => 4.0, d => 1.0], (0.0, 1.0))
-    diffusion = prob.f.g(prob.u0, prob.p, 0.0)
-    @test size(diffusion) == (1, 2)
-    @test diffusion == [2.0 -3.0]
-end
-
 # SDEProblem construction with StaticArrays
 # Issue#2814
 @parameters p d

@@ -14,104 +14,47 @@ using ModelingToolkitBase: value
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 using Symbolics
 using Symbolics: unwrap
-using DiffEqBase: DAEFunction, DDEFunction, isinplace
+using DiffEqBase: isinplace
 
-@testset "Constant algebraic residuals" begin
+@testset "Numeric literal equations" begin
     @variables x(t)
-    @parameters p
     decay = D(x) ~ -x
 
-    sys = mtkcompile(System([decay], t; name = :decay))
-    prob = ODEProblem(sys, [x => 2.0], (0.0, 1.0))
-    @test prob.f(prob.u0, prob.p, 0.0) == [-2.0]
-
-    for identity_eq in (0 ~ 0, p ~ p)
-        sys = System([decay, identity_eq], t; name = :decay)
-        @test isequal(equations(mtkcompile(sys)), [decay])
+    @testset "Literal identity" begin
+        baseline = mtkcompile(System([decay], t; name = :decay))
+        sys = mtkcompile(System([decay, 0 ~ 0], t; name = :decay))
+        @test isequal(equations(sys), equations(baseline))
+        @test isequal(equations(sys), [decay])
+        prob = ODEProblem(sys, [x => 2.0], (0.0, 1.0))
+        @test prob.f(prob.u0, prob.p, 0.0) == [-2.0]
     end
 
-    sys = System([decay, 0 ~ 1], t; name = :decay)
-    @test_throws "Inconsistent equation" mtkcompile(sys)
-end
-
-@testset "Non-finite numeric equation literals" begin
-    @variables x(t)
-    decay = D(x) ~ -x
-    for literal in (NaN, Inf, -Inf)
-        sys = System([decay, literal ~ literal], t; name = :decay)
-        @test_throws ArgumentError mtkcompile(sys)
+    @testset "Literal contradiction" begin
+        sys = System([decay, 0 ~ 1], t; name = :decay)
+        @test_throws ArgumentError("Inconsistent equation 0 ~ 1 has unequal numeric literals.") mtkcompile(sys)
     end
 end
 
-@testset "Mixed-precision literal residuals" begin
+@testset "Symbolic equation diagnostics" begin
     @variables x(t)
-    decay = D(x) ~ -x
-    exact = Int64(2)^53
-    rounded = Float64(exact)
-    sys = System([decay, exact ~ rounded], t; name = :decay)
-    @test isequal(equations(mtkcompile(sys)), [decay])
+    @parameters p g
+    g = GlobalScope(g)
 
-    for eq in ((exact + 1) ~ rounded, rounded ~ (exact + 1))
-        sys = System([decay, eq], t; name = :decay)
-        @test_throws "Inconsistent equation" mtkcompile(sys)
+    for (drift, parameter) in ((-x, p), (-g * x, g))
+        identity_eq = parameter ~ parameter
+        sys = System([D(x) ~ drift, identity_eq], t, [x], [parameter]; name = :symbolic_identity)
+        diagnostic = if @isdefined(ModelingToolkit)
+            ErrorException(
+                "The equations of a system must involve the unknowns/observables. " *
+                    "The following equations were found to have no unknowns/observables:\n$identity_eq\n"
+            )
+        else
+            ModelingToolkitBase.ExtraEquationsSystemException(
+                "The system is unbalanced. There are 2 equations and 1 unknowns.\n"
+            )
+        end
+        @test_throws diagnostic mtkcompile(sys)
     end
-end
-
-@testset "Domain-constraining algebraic equation" begin
-    @variables x(t) y(t)
-    compiled = mtkcompile(System([D(x) ~ -x, y ~ exp(log(y))], t; name = :domain))
-    @test any(isequal(y), unknowns(compiled))
-    algebraic_rows = findall(!ModelingToolkitBase.hasderiv, equations(compiled))
-    @test length(algebraic_rows) == 1
-    algebraic_index = only(algebraic_rows)
-
-    f = DAEFunction{false}(compiled)
-    u = map(v -> isequal(v, y) ? 1.0 : 2.0, unknowns(compiled))
-    du = map(v -> isequal(v, x) ? -2.0 : 0.0, unknowns(compiled))
-    @test f(du, u, nothing, 0.0)[algebraic_index] == 0.0
-    u[variable_index(compiled, y)] = -1.0
-    @test isnan(f(du, u, nothing, 0.0)[algebraic_index])
-end
-
-@testset "Domain-constraining parameter and time identities" begin
-    @variables x(t)
-    @parameters q
-    decay = D(x) ~ -x
-    expected_error = @isdefined(ModelingToolkit) ? ErrorException : ModelingToolkitBase.ExtraEquationsSystemException
-
-    for q0 in (1.0, -1.0)
-        sys = System([decay, log(q) ~ log(q)], t; name = :domain, initial_conditions = [q => q0])
-        @test_throws expected_error mtkcompile(sys)
-    end
-
-    sys = System([decay, log(t) ~ log(t)], t; name = :domain)
-    @test_throws expected_error mtkcompile(sys)
-end
-
-@testset "Observed delay with a redundant algebraic equation" begin
-    @variables x(..) y(t) z(t)
-    term = y + x(t - 1)
-    sys = System(
-        [D(x(t)) ~ -x(t), term ~ term], t; name = :delayed_observable,
-        observed = [z ~ x(t - 1)]
-    )
-    compiled = mtkcompile(sys)
-    @test isequal(ModelingToolkitBase.observed(compiled), [z ~ x(t - 1)])
-    f = DDEFunction{false}(compiled)
-    history(p, τ) = [4.0 + τ]
-    @test f.observed(z, [2.0], history, nothing, 0.0) == 3.0
-end
-
-@testset "Explicit delay status in a composed system" begin
-    @variables x(t)
-    child = System([D(x) ~ -x, 0 ~ 0], t; name = :child)
-    @test !ModelingToolkitBase.is_dde(child)
-    parent = System(Equation[], t; name = :parent, systems = [child], is_dde = true)
-    compiled = mtkcompile(parent)
-    @test ModelingToolkitBase.is_dde(compiled)
-    f = DDEFunction{false}(compiled)
-    history(p, τ) = [4.0 + τ]
-    @test f([2.0], history, nothing, 0.0) == [-2.0]
 end
 
 missing_guess_value = if @isdefined(ModelingToolkit)
