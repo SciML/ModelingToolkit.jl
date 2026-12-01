@@ -578,8 +578,11 @@ function generate_jacobian(
         args = (args..., t)
         nargs = 3
     end
+    # A large in-place Jacobian is generated from an `ArrayMaker` if Symbolics can write its
+    # entries as they are computed, and a sparse one in chunks otherwise.
+    eager_writes = hasfield(typeof(opts.codegen), :eager_scalar_writes)
     res = nothing
-    if jac isa SparseMatrixCSC
+    if jac isa SparseMatrixCSC && !eager_writes
         res = chunked_sparse_jacobian(sys, jac, collect(Any, args), opts, chunk_size)
     end
     if res === nothing
@@ -597,6 +600,9 @@ function generate_jacobian(
         iip = arraymaker_jacobian_iip(sys, jac, collect(Any, args), opts, res[2])
         if iip !== nothing
             res = (res[1], iip)
+        elseif jac isa SparseMatrixCSC && eager_writes
+            chunked = chunked_sparse_jacobian(sys, jac, collect(Any, args), opts, chunk_size)
+            chunked === nothing || (res = chunked)
         end
     end
     return maybe_compile_function(
@@ -644,9 +650,9 @@ end
 """
 Fewest entries an in-place Jacobian has to write for it to be generated as an `ArrayMaker`
 by [`arraymaker_jacobian_iip`](@ref). Below this the two forms take the same time to
-compile.
+compile. A `Ref` so that the tests can lower it.
 """
-const JACOBIAN_ARRAYMAKER_MIN = 1000
+const JACOBIAN_ARRAYMAKER_MIN = Ref(1000)
 
 """
     $(TYPEDEF)
@@ -738,7 +744,7 @@ share memory with one of the other arguments, they are written to a copy that is
 back at the end.
 
 This needs a version of Symbolics with the `eager_scalar_writes` option. It is not done
-for a Jacobian with fewer than `JACOBIAN_ARRAYMAKER_MIN` entries to write, nor if the
+for a Jacobian with fewer than `JACOBIAN_ARRAYMAKER_MIN[]` entries to write, nor if the
 options ask for something that only the matrix of expressions is generated with: bounds
 checks of the writes, `skipzeros`, `outputidxs`, wrappers of the generated code or
 optimization rules.
@@ -766,7 +772,7 @@ function arraymaker_jacobian_iip(
             push!(regions, [k:k])
             push!(values, SU.Const{VartypeT}(SymbolicT[unwrap(val)]))
         end
-        length(values) >= JACOBIAN_ARRAYMAKER_MIN || return nothing
+        length(values) >= JACOBIAN_ARRAYMAKER_MIN[] || return nothing
         target = Expr(:., out, QuoteNode(:nzval))
         if codegen.checkbounds
             # checking the indices of a sparse `J` at runtime is expensive for large systems
@@ -785,7 +791,7 @@ function arraymaker_jacobian_iip(
             push!(regions, [i:i, j:j])
             push!(values, SU.Const{VartypeT}(reshape(SymbolicT[val], 1, 1)))
         end
-        length(values) > JACOBIAN_ARRAYMAKER_MIN || return nothing
+        length(values) > JACOBIAN_ARRAYMAKER_MIN[] || return nothing
         target = out
     else
         return nothing
