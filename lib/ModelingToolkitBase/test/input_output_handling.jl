@@ -608,12 +608,17 @@ end
 
     @testset "a subset of an array input" begin
         @variables y(t) = 2.0 v(t)[1:2] [input = true]
-        sys = mtkcompile(System([D(y) ~ -y + 3v[1]], t; name = :sys); inputs = [v])
+        # ModelingToolkit's `mtkcompile` takes whole arrays whose elements all appear
+        sys = mtkcompile(
+            System([D(y) ~ -y + 3v[1] + 7v[2]], t; name = :sys); inputs = [v]
+        )
         p = ModelingToolkitBase.get_p(sys, Dict(v => [0.0, 0.0]))
-        # f = -2 + 3*5 = 13, df/dv[1] = 3
-        f = InputFn(sys; inputs = [v[1]])
+        # v[2] is a disturbance, zero in f: f = -2 + 3*5 = 13, df/dv[1] = 3
+        f = InputFn(sys; inputs = [v[1]], disturbance_inputs = [v[2]])
         @test f([2.0], [5.0], p, 0.0) ≈ [13.0]
-        fc = InputFn(sys; inputs = [v[1]], controljac = true)
+        fc = InputFn(
+            sys; inputs = [v[1]], disturbance_inputs = [v[2]], controljac = true
+        )
         @test fc([2.0], [5.0], p, 0.0) ≈ [13.0]
         @test fc.controljac([2.0], [5.0], p, 0.0) ≈ [3.0;;]
     end
