@@ -402,10 +402,11 @@ function PolynomialTransformation(sys::System)
     return PolynomialTransformation(subrules, stages, dependencies, new_dvs, polydata)
 end
 
-function matches_homotopy_coordinate(value, target)
+function matches_homotopy_coordinate(value, target, sensitivity = 0)
     T = typeof(float(real(target)))
-    return isfinite(value) && isfinite(target) &&
-        abs(value - target) <= sqrt(eps(T)) * max(abs(target), floatmin(T))
+    return isfinite(value) && isfinite(target) && isfinite(sensitivity) &&
+        abs(value - target) <=
+        sqrt(eps(T)) * max(abs(target), floatmin(T)) + eps(T) * sensitivity
 end
 
 # Some transformed equations directly prescribe a coordinate a*u + b = 0.
@@ -433,7 +434,7 @@ function prescribed_homotopy_coordinates(sys, substitution_rules)
 end
 
 function build_validated_homotopy_recovery(
-        sys2, all_solutions, polynomialize, substitution_rules, denominator
+        sys, sys2, all_solutions, polynomialize, polynomialize_terms, substitution_rules, denominator
     )
     opts = GeneratedFunctionOptions(; expression = Val{false})
     branches = map(all_solutions) do inverse
@@ -441,6 +442,18 @@ function build_validated_homotopy_recovery(
     end
     indices, targets = prescribed_homotopy_coordinates(sys2, substitution_rules)
     prescribed = build_explicit_observed_function(sys2, targets, opts)
+    cosine_scales = map(polynomialize_terms) do term
+        if iscall(term) && operation(term) === cos
+            # A relative ulp in the phase changes cos(phase) by approximately
+            # eps(T) * abs(phase * sin(phase)), even at a cosine zero.
+            phase = only(arguments(term))
+            return abs(phase * sin(phase))
+        end
+        return Symbolics.COMMON_ZERO
+    end
+    cosine_sensitivity = if !all(_iszero, cosine_scales)
+        build_explicit_observed_function(sys, cosine_scales, opts)
+    end
 
     function recover(branch, u, p)
         try
@@ -452,7 +465,13 @@ function build_validated_homotopy_recovery(
             end
             # Reapply the forward substitutions in solver coordinate order.
             forward = polynomialize(candidate, p)
-            all(i -> matches_homotopy_coordinate(forward[i], u[i]), eachindex(u)) || return nothing
+            if !all(i -> matches_homotopy_coordinate(forward[i], u[i]), eachindex(u))
+                cosine_sensitivity === nothing && return nothing
+                scales = cosine_sensitivity(candidate, p)
+                for i in eachindex(u)
+                    matches_homotopy_coordinate(forward[i], u[i], scales[i]) || return nothing
+                end
+            end
             if !isempty(indices)
                 fixed = prescribed(u, p)
                 for (i, target) in zip(indices, fixed)
@@ -681,7 +700,8 @@ end
         )
     else
         unpolynomialize, denominator = build_validated_homotopy_recovery(
-            sys2, all_solutions, polynomialize, transformation.substitution_rules, denominator
+            sys, sys2, all_solutions, polynomialize, polynomialize_terms,
+            transformation.substitution_rules, denominator
         )
     end
 

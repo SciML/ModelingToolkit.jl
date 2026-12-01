@@ -168,6 +168,21 @@ end
     end
 end
 
+@testset "Polynomial recovery at a cosine zero" begin
+    @variables x
+    @named sys = System([cos(x) ~ 0], [x], [])
+    prob = HomotopyContinuationProblem(complete(sys), [x => 1.0])
+
+    roots = prob.f.unpolynomialize([0.0], prob.p)
+    @test any(root -> only(root) ≈ π / 2, roots)
+    @test all(root -> abs(cos(only(root))) <= 1.0e-15, roots)
+    @test !any(iszero, prob.f.denominator([0.0], prob.p))
+
+    sol = solve(prob, singlerootalg; seed = 0x00012345)
+    @test SciMLBase.successful_retcode(sol)
+    @test abs(cos(sol[x])) <= 1.0e-15
+end
+
 @testset "Opaque powers do not contribute standalone terms" begin
     @variables x
     power = MTK.unwrap(x^1.5)
