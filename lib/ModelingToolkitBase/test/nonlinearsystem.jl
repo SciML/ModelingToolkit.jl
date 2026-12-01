@@ -891,6 +891,30 @@ if @isdefined(ModelingToolkit)
             @test solve(prob).retcode == SciMLBase.ReturnCode.InitialFailure
         end
 
+        @testset "Explicit indexed initial value: $Problem" for Problem in [
+                NonlinearProblem, NonlinearLeastSquaresProblem,
+            ]
+            @variables x[1:2] y
+            @parameters p = missing [guess = 0.0]
+            eqs = [x[1]^3 ~ x[1], x[2] ~ 2]
+            obs = [y ~ p + x[1]]
+            explicit = p ~ Initial(x)[1]
+            @mtkcompile sys = System(eqs, [x], [p]; observed = obs, initialization_eqs = [explicit])
+            for seed in (x => [1.0, 2.0], x[1] => 1.0)
+                op = [seed, y => 6.0]
+                @test isequal(equations(generate_initializesystem(sys; op)), [explicit])
+                sol = solve(Problem(sys, op))
+                @test sol.retcode == SciMLBase.ReturnCode.Success
+                @test sol.ps[p] == 1.0
+            end
+
+            @mtkcompile sys = System(
+                eqs, [x], [p]; observed = obs, initialization_eqs = [p ~ Initial(x)[2]]
+            )
+            op = [x[1] => 1.0, y => 6.0]
+            @test isequal(equations(generate_initializesystem(sys; op)), [Initial(y) ~ p + Initial(x[1])])
+        end
+
         @testset "Lorenz equilibrium from retained seeds" begin
             @variables x = 8.0 y = 0.0 z = 25.0
             @parameters σ = 10.0 ρ = 26.0 β = 8 / 3

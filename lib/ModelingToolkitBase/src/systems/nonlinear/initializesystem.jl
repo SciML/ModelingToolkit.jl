@@ -437,6 +437,7 @@ function generate_initializesystem_timeindependent(
     end
     infer_from_observed = !isempty(missing_ps) && !isempty(trueobs)
     explicit_parameters = SymbolicT[]
+    seed_op = op
     initialization_eqs = filter(initialization_eqs) do eq
         empty!(vs)
         SU.search_variables!(vs, eq; is_atomic = OperatorIsAtomic{Initial}())
@@ -445,7 +446,13 @@ function generate_initializesystem_timeindependent(
         if !isempty(non_params)
             throw(UnknownsInTimeIndependentInitializationError(eq, non_params))
         end
-        all(v -> !isinitial(v) || v in valid_initial_parameters, vs) || return false
+        # An array entry can supply some elements and leave holes for others.
+        all(vs) do v
+            isinitial(v) || return true
+            _, indexed = split_indexed_var(v)
+            return indexed ? has_concrete_initial_seed(seed_op, valid_initial_parameters, v) :
+                v in valid_initial_parameters
+        end || return false
         infer_from_observed && append!(explicit_parameters, vs)
         return true
     end
