@@ -72,8 +72,9 @@ well-defined individual eigenvector. Such eigenvalues are grouped with their nea
 eigenvalues into the smallest cluster whose spectral projector `Π` is well-conditioned, and
 the participation of unknown `i` in each mode of the cluster is `|Π[i, i]|` (normalized),
 the participation in the invariant subspace of the cluster. The same applies to coincident
-eigenvalues (closer than `10 ϵ ‖J‖`, e.g. a repeated eigenvalue of two identical subsystems),
-whose individual eigenvectors are not determined; their eigenvalues and damping remain accurate. `cluster_sizes`
+eigenvalues (closer than `10 ϵ ‖J‖`, or exactly equal for a diagonal Jacobian; e.g. a
+repeated eigenvalue of two identical subsystems), whose individual eigenvectors are not
+determined; their eigenvalues and damping remain accurate. `cluster_sizes`
 reports the size of the cluster of each mode.
 
 # Numerical resolution
@@ -330,17 +331,17 @@ function _rhs_jacobian(f, u0, u, p, t, autodiff)
     T = float(real(eltype(u0)))
     x0 = u isa Number ? [float(u)] : collect(float.(vec(u)))
     precision = max(eps(T), eps(Float64))
-    if autodiff === nothing && SciMLBase.has_jac(f) && !(f isa SciMLBase.SplitFunction) &&
-            !(u0 isa Number)
-        J = if SciMLBase.isinplace(f)
-            Jbuf = f.jac_prototype === nothing ? zeros(eltype(u), length(u), length(u)) :
-                fill!(similar(f.jac_prototype, eltype(u)), 0)
+    if autodiff === nothing && SciMLBase.has_jac(f) && !(f isa SciMLBase.SplitFunction)
+        J = if u0 isa Number
+            fill(f.jac(u, p, t), 1, 1)
+        elseif SciMLBase.isinplace(f)
+            Jbuf = _jacobian_buffer(f.jac_prototype, u)
             f.jac(Jbuf, u, p, t)
             Jbuf
         else
             f.jac(u, p, t)
         end
-        return Matrix{Float64}(J), precision
+        return Matrix{Float64}(Matrix(J)), precision
     end
     backend = autodiff === nothing ? ADTypes.AutoForwardDiff() : autodiff
     J = DI.jacobian(_rhs_function(f, u0, p, t), backend, x0)
@@ -348,6 +349,11 @@ function _rhs_jacobian(f, u0, u, p, t, autodiff)
     fd = dense isa Union{ADTypes.AutoFiniteDiff, ADTypes.AutoFiniteDifferences}
     return Matrix{Float64}(J), fd ? sqrt(precision) : precision
 end
+
+# An operator prototype is copied: it carries its update rule and `jac` mutates it.
+_jacobian_buffer(::Nothing, u) = zeros(eltype(u), length(u), length(u))
+_jacobian_buffer(proto::AbstractMatrix, u) = fill!(similar(proto, eltype(u)), 0)
+_jacobian_buffer(proto, u) = deepcopy(proto)
 
 # `x` in the array type and shape of `template`, with the element type of `x`.
 function _restructure(template::StaticArrays.StaticArray, x)
@@ -360,9 +366,9 @@ function _restructure(template, x)
 end
 
 # Indices of the differential unknowns: those with a nonzero diagonal mass-matrix entry
-# (all unknowns for an identity or nonsingular non-diagonal mass matrix).
+# (all unknowns for a nonsingular non-diagonal mass matrix).
 function _differential_indices(M, n)
-    M isa UniformScaling && return collect(1:n)
+    M isa UniformScaling && return iszero(M.λ) ? Int[] : collect(1:n)
     Md = Matrix(M)
     LinearAlgebra.isdiag(Md) || return collect(1:n)
     return findall(!iszero, LinearAlgebra.diag(Md))
@@ -377,17 +383,18 @@ end
 # relative accuracy `δ` of the Jacobian.
 function _reduced_jacobian(J, M, diffidxs, t, δ)
     n = size(J, 1)
-    if M isa UniformScaling
-        return J ./ M.λ
-    end
-    Md = Matrix{Float64}(M)
+    M isa UniformScaling && !iszero(M.λ) && return J ./ M.λ
+    Md = M isa UniformScaling ? zeros(n, n) : Matrix{Float64}(M)
     if !LinearAlgebra.isdiag(Md)
-        LinearAlgebra.cond(Md) * eps(Float64) < 1.0e-2 || throw(
+        # Equations of unit norm, so that the test does not depend on their scaling.
+        rows = [LinearAlgebra.norm(@view Md[i, :]) for i in 1:n]
+        Ms = Md ./ rows
+        (!any(iszero, rows) && LinearAlgebra.cond(Ms) * eps(Float64) < 1.0e-2) || throw(
             ArgumentError(
                 "`analyze_solution_jacobian` supports singular mass matrices only when they are diagonal."
             )
         )
-        return Md \ J
+        return Ms \ (J ./ rows)
     end
     m = LinearAlgebra.diag(Md)
     d = diffidxs
@@ -412,6 +419,33 @@ function _reduced_jacobian(J, M, diffidxs, t, δ)
     return (J[d, d] .- J[d, a] * (Jaa \ J[a, d])) ./ m[d]
 end
 
+# The scaling step of LAPACK's `gebal`: a diagonal similarity `D⁻¹ B D` in place, with powers
+# of two (hence exact), that brings the norms of each column and its row close together.
+function _balance!(B)
+    converged = false
+    while !converged
+        converged = true
+        for i in axes(B, 1)
+            c = LinearAlgebra.norm(@view B[:, i])
+            r = LinearAlgebra.norm(@view B[i, :])
+            (iszero(c) || iszero(r) || !isfinite(c + r)) && continue
+            s = c + r
+            f = 1.0
+            while c < r / 2
+                f, c, r = 2f, 2c, r / 2
+            end
+            while c / 2 >= r
+                f, c, r = f / 2, c / 2, 2r
+            end
+            c + r < 0.95 * s || continue
+            converged = false
+            B[i, :] ./= f
+            B[:, i] .*= f
+        end
+    end
+    return B
+end
+
 # Modes of `J`: the eigenvalues sorted from fastest to slowest (decreasing `|λ|`, ties broken
 # by decreasing `|real(λ)|`, conjugate pairs adjacent with positive imaginary part first),
 # the matrix of normalized participation factors (column `k` for mode `k`), the condition
@@ -434,8 +468,7 @@ end
 function _modes(J)
     n = size(J, 1)
     n == 0 && return ComplexF64[], zeros(0, 0), Float64[], Int[], BitVector()
-    B = Matrix{Float64}(J)
-    LinearAlgebra.LAPACK.gebal!('S', B)
+    B = _balance!(Matrix{Float64}(J))
     # Unsorted, LAPACK returns each conjugate pair of a real matrix consecutively, as exact
     # conjugates with conjugate eigenvectors. Julia's default sorting by (real, imag) would
     # separate repeated pairs, e.g. [a - bi, a - bi, a + bi, a + bi].
@@ -463,8 +496,9 @@ function _modes(J)
     end
     # Eigenvalues closer than the eigenvector perturbation bound `ϵ ‖J‖ / gap` permits do not
     # determine their individual eigenvectors (e.g. a repeated eigenvalue of two identical
-    # subsystems, split by rounding errors), so they are always treated as a cluster.
-    tolc = 10 * eps(Float64) * LinearAlgebra.norm(B)
+    # subsystems, split by rounding errors), so they are always treated as a cluster. The
+    # eigenvalues of a diagonal matrix are exact.
+    tolc = LinearAlgebra.isdiag(B) ? 0.0 : 10 * eps(Float64) * LinearAlgebra.norm(B)
     for k in 1:n
         count(l -> abs(l - λ[k]) <= tolc, λ) > 1 && (κ[k] = Inf)
     end

@@ -52,6 +52,9 @@ resnl = analyze_solution_jacobian(solnl; verbose = false)
 for (u, l) in zip(solnl.u, resnl.eigenvalues)
     @test only(l) ≈ -3 * u[1]^2 rtol = 1.0e-5
 end
+# Off the saved grid, the interpolated state z(0.5) = 2 / √5 gives λ = -2.4.
+resnl_ts = analyze_solution_jacobian(solnl; ts = [0.5], verbose = false)
+@test only(only(resnl_ts.eigenvalues)) ≈ -2.4 rtol = 1.0e-3
 
 # An unstable oscillator: the modes are a complex pair with positive real part, negative
 # relative damping, and participation shared by position and velocity.
@@ -144,6 +147,38 @@ fpart = ODEFunction(
 respart = analyze_solution_jacobian(solve(ODEProblem(fpart, [1.0, 1.0], (0.0, 1.0)), Rodas5P()); verbose = false)
 @test all(J -> J == [-1.0 0; 0 -2], respart.jacobians)
 
+opproto = SciMLBase.MatrixOperator(
+    zeros(2, 2); (update_func!) = (A, u, p, t) -> (A .= [-2 - t 0; 0 -3]; nothing)
+)
+fop = ODEFunction(
+    (du, u, p, t) -> (du[1] = (-2 - t) * u[1]; du[2] = -3u[2]; nothing);
+    jac_prototype = opproto
+)
+probop = ODEProblem(fop, [1.0, 1.0], (0.0, 1.0))
+solop = SciMLBase.build_solution(
+    probop, nothing, [0.0, 0.5, 0.0], [[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]]
+)
+resop = analyze_solution_jacobian(solop; verbose = false)
+@test resop.jacobians == [[-2.0 0; 0 -3], [-2.5 0; 0 -3], [-2.0 0; 0 -3]]
+@test opproto.A == zeros(2, 2)
+
+fscalarjac = ODEFunction((u::Float64, p, t) -> -u^2; jac = (u, p, t) -> -2u)
+solscalarjac = SciMLBase.build_solution(
+    ODEProblem(fscalarjac, 1.0, (0.0, 1.0)), nothing, [0.0], [1.0]
+)
+resscalarjac = analyze_solution_jacobian(solscalarjac; verbose = false)
+@test only(only(resscalarjac.eigenvalues)) == -2
+
+for M0 in (0I, zeros(2, 2))
+    f0 = ODEFunction((u, p, t) -> -u; mass_matrix = M0)
+    sol0 = SciMLBase.build_solution(
+        ODEProblem(f0, [0.0, 0.0], (0.0, 1.0)), nothing, [0.0], [[0.0, 0.0]]
+    )
+    res0 = analyze_solution_jacobian(sol0; verbose = false)
+    @test isempty(res0.unknowns)
+    @test size(only(res0.jacobians)) == (0, 0)
+end
+
 # Repeated conjugate pairs (two identical uncoupled oscillators): the coincident eigenvalues
 # have no unique individual eigenvectors and form clusters involving both oscillators; their
 # eigenvalues remain resolved.
@@ -171,9 +206,9 @@ resld = analyze_solution_jacobian(
 # Nearly defective one-way coupling: the modes are individual in any units of the unknowns.
 # An exactly defective pair forms a cluster in any units of the unknowns.
 for c in (1.0, 1.0e-4)
-    _, Pn, _, cn, _ = ModelingToolkit._modes([-1 c; 0 -1 - 1.0e-8])
-    @test cn == [1, 1]
-    @test sort([participants(Pn, 1), participants(Pn, 2)]) == [[1], [2]]
+    _, Pnear, _, cnear, _ = ModelingToolkit._modes([-1 c; 0 -1 - 1.0e-8])
+    @test cnear == [1, 1]
+    @test sort([participants(Pnear, 1), participants(Pnear, 2)]) == [[1], [2]]
 end
 for c in (1.0, 1.0e-11)
     _, Pj, _, cj, rj = ModelingToolkit._modes([-1 c; 0 -1])
@@ -202,11 +237,18 @@ solidisc = SciMLBase.build_solution(probidisc, nothing, [0.0], [[1.0]])
 
 # Distinct slow eigenvalues of a stiff system are resolved individually and are not
 # merged as coincident because of the large norm of the Jacobian.
-for Jst in (Diagonal([-1.0e13, -1, -1.1, -3]), Diagonal([-1.0e12, -0.01, -0.1]))
+for Jst in (
+        Diagonal([-1.0e13, -1, -1.1, -3]), Diagonal([-1.0e12, -0.01, -0.1]),
+        Diagonal([-1.0e15, -1, -2]),
+    )
     λst, Pst, κst, cst, rst = ModelingToolkit._modes(Matrix(Jst))
     @test all(==(1), cst)
     @test Pst ≈ I(size(Jst, 1))[:, sortperm(abs.(LinearAlgebra.diag(Jst)); rev = true)]
 end
+# Exactly repeated eigenvalues of a diagonal Jacobian still form a cluster.
+_, Prd, _, crd, rrd = ModelingToolkit._modes(Matrix(Diagonal([-1.0e15, -1, -1])))
+@test crd == [1, 2, 2] && all(rrd)
+@test participants(Prd, 1) == [1] && all(k -> participants(Prd, k) == [2, 3], 2:3)
 
 # Two identical subsystems with a nearly defective complex eigenvalue (split by rounding
 # errors), permuted and scaled: every mode is attributed to the subsystems that have its
@@ -360,6 +402,14 @@ end
 Mnd = [1.0 1; 0 1.0e-8]
 @test ModelingToolkit._reduced_jacobian(-Mnd, Mnd, [1, 2], 0.0, eps()) ≈ -I
 @test size(ModelingToolkit._reduced_jacobian(ones(1, 1), zeros(1, 1), Int[], 0.0, eps())) == (0, 0)
+# The singularity test does not depend on the scaling of the equations.
+Mrow = [1.0 1; 0 1.0e-15]
+@test ModelingToolkit._reduced_jacobian(-Mrow, Mrow, [1, 2], 0.0, eps()) ≈ -I
+for Msing in ([1.0 1; 1 1], [1.0 1; 0 0])
+    @test_throws ArgumentError ModelingToolkit._reduced_jacobian(
+        ones(2, 2), Msing, [1, 2], 0.0, eps()
+    )
+end
 
 # Solutions saved with `save_idxs` do not hold the complete state vector; for a problem
 # with a symbolic system, any `save_idxs` is recorded and rejected, including a
