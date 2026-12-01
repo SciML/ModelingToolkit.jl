@@ -9,9 +9,28 @@ struct SymbolicAffect
     discrete_parameters::Vector{SymbolicT}
     # Pair targets retained for discrete declaration inference and compilation.
     assignment_targets::Vector{SymbolicT}
+    # Keep the original declarations for equality when inference allocates a merged vector.
+    discrete_parameter_source::Vector{SymbolicT}
 end
 
 SymbolicAffect(affect, discrete_parameters) = SymbolicAffect(affect, discrete_parameters, SymbolicT[])
+SymbolicAffect(affect, discrete_parameters, assignment_targets) =
+    SymbolicAffect(affect, discrete_parameters, assignment_targets, discrete_parameters)
+
+function Base.isequal(a::SymbolicAffect, b::SymbolicAffect)
+    return a.affect === b.affect &&
+        a.assignment_targets === b.assignment_targets &&
+        a.discrete_parameter_source === b.discrete_parameter_source &&
+        isequal(a.discrete_parameters, b.discrete_parameters)
+end
+
+Base.:(==)(a::SymbolicAffect, b::SymbolicAffect) = isequal(a, b)
+
+function Base.hash(a::SymbolicAffect, h::UInt)
+    return hash(
+        (objectid(a.affect), objectid(a.assignment_targets), objectid(a.discrete_parameter_source)), h
+    )
+end
 
 @noinline function depwarn_alg_eqs()
     return Base.depwarn(
@@ -54,7 +73,11 @@ function SymbolicAffect(affect::SymbolicAffect; kwargs...)
     end
     discrete_parameters = isempty(inferred_discretes) ?
         spec.discrete_parameters : union(spec.discrete_parameters, inferred_discretes)
-    return SymbolicAffect(spec.affect, discrete_parameters, affect.assignment_targets)
+    discrete_parameter_source = spec.discrete_parameters === affect.discrete_parameters ?
+        affect.discrete_parameter_source : spec.discrete_parameters
+    return SymbolicAffect(
+        spec.affect, discrete_parameters, affect.assignment_targets, discrete_parameter_source
+    )
 end
 SymbolicAffect(affect; kwargs...) = make_affect(affect; kwargs...)
 
@@ -164,12 +187,18 @@ function validate_assignment_targets(targets, parent_states, declaration_sys, di
     declared_parameters = Set{SymbolicT}(parameters(declaration_sys))
     binding_graph = get_parameter_bindings_graph(declaration_sys)
     binding_graph === nothing || union!(declared_parameters, binding_graph.bound_ps)
-    for target in targets
-        root, _ = split_indexed_var(target)
-        (target in states || root in states) && continue
-        if (target in declared_parameters || root in declared_parameters) &&
-                !(target in discrete_parameters || root in discrete_parameters)
-            throw(ArgumentError(lazy"Cannot assign to non-discrete parameter $target in a callback. Declare the target with `@discretes`."))
+    for assignment_target in targets
+        root, indexed = split_indexed_var(assignment_target)
+        shape = SU.shape(assignment_target)
+        covered_targets = !indexed && shape isa SU.ShapeVecT && !isempty(shape) ?
+            (assignment_target[i] for i in SU.stable_eachindex(assignment_target)) :
+            (assignment_target,)
+        for target in covered_targets
+            (target in states || root in states) && continue
+            if (target in declared_parameters || root in declared_parameters) &&
+                    !(target in discrete_parameters || root in discrete_parameters)
+                throw(ArgumentError(lazy"Cannot assign to non-discrete parameter $target in a callback. Declare the target with `@discretes`."))
+            end
         end
     end
     return nothing
