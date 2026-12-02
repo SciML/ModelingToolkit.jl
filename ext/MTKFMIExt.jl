@@ -114,23 +114,27 @@ values in the FMU specification. All other variables will not have a default. Hi
 names in the FMU of the form `namespace.variable` are transformed into symbolic variables
 with the name `namespace__variable`.
 
+For FMI 3 Co-Simulation, a successful step without early return completes the requested
+communication point even if the FMU reports a different internal time. Early return is
+unsupported.
+
 # Keyword Arguments
 
 - `fmu`: The FMU loaded via `FMI.loadFMU`.
 - `tolerance`: The tolerance to provide to the FMU. Not used for v3 FMUs since it is not
   supported by FMI.jl.
 - `communication_step_size`: The periodic interval at which communication with CoSimulation
-  FMUs will occur. Required for Co-Simulation. A shorter final interval is supported
-  when the FMU accepts variable communication step sizes. Fixed-step FMUs hold the
-  last sample when the solve endpoint is between communication points.
+  FMUs will occur, converted to `Float64`. Required for Co-Simulation. Variable-step FMUs
+  can take a shorter final step. Fixed-step FMUs take full steps and hold the last sample
+  through any remaining interval.
 - `reinitializealg`: The DAE initialization algorithm to use for the callback managing the
   FMU. For CoSimulation FMUs whose states/outputs are used in algebraic equations of the
   system, this needs to be an algorithm that will solve for the new algebraic variables.
   For example, `OrdinaryDiffEqCore.BrownFullBasicInit()`.
-- `stop_time`: The Co-Simulation experiment limit. By default it covers the solve
-  endpoint and, for fixed-step FMUs, the last native communication request if it
-  rounds past that endpoint. An explicit limit must cover the solve endpoint for
-  variable-step FMUs and the last native request for fixed-step FMUs.
+- `stop_time`: An optional hard limit passed to the Co-Simulation FMU at initialization.
+  The native experiment stop time is undefined when `stop_time` is omitted or `NaN`.
+  Communication ends at the solve endpoint or an earlier explicit limit. The host solve
+  continues to its endpoint using the last FMU sample.
 - `type`: Either `:ME` or `:CS` depending on whether `fmu` is a Model Exchange or
   CoSimulation FMU respectively.
 - `name`: The name of the system.
@@ -147,7 +151,8 @@ function MTK.FMIComponent(
         if communication_step_size === nothing
             throw(ArgumentError("`communication_step_size` must be specified for Co-Simulation FMUs."))
         end
-        if !(communication_step_size isa Real && isfinite(communication_step_size) && communication_step_size > 0)
+        communication_step_size = communication_step_size isa Real ? Float64(communication_step_size) : NaN
+        if !(isfinite(communication_step_size) && communication_step_size > 0)
             throw(ArgumentError("`communication_step_size` must be positive and finite for Co-Simulation FMUs."))
         end
     end
@@ -280,7 +285,6 @@ function MTK.FMIComponent(
 
     # any additional initialization equations for the system
     initialization_eqs = Equation[]
-    discrete_events = MTKBase.SymbolicDiscreteCallback[]
 
     if type == :ME
         # the wrapper is a callable struct which returns the state derivative and
@@ -308,7 +312,9 @@ function MTK.FMIComponent(
         push!(params, wrapper)
         append!(observed, der_observed)
     elseif type == :CS
-        _functor = CSFunctor(length(output_value_references), something(stop_time, NaN), communication_step_size)
+        experiment_stop = Float64(something(stop_time, NaN))
+        native_stop = isnan(experiment_stop) ? nothing : experiment_stop
+        _functor = CSFunctor(length(output_value_references), native_stop, communication_step_size)
         @parameters (functor::CSFunctor)(..)[1:length(__mtk_internal_o)] = _functor
         # for co-simulation, we need to ensure the output buffer is solved for
         # during initialization
@@ -325,7 +331,7 @@ function MTK.FMIComponent(
 
         # use `ImperativeAffect` for instance management here
         cb_observed = (;
-            inputs = __mtk_internal_x, params = __mtk_internal_p, t, wrapper,
+            inputs = __mtk_internal_x, params = __mtk_internal_p, t, wrapper, functor,
         )
         cb_modified = (;)
         # modify the outputs if present
@@ -338,24 +344,18 @@ function MTK.FMIComponent(
         end
         initialize_affect = MTKBase.ImperativeAffect(
             fmiCSInitialize!; observed = cb_observed,
-            modified = cb_modified, ctx = _functor
+            modified = cb_modified
         )
         finalize_affect = MTKBase.ImperativeAffect(fmiFinalize!; observed = (; wrapper))
         # the callback affect performs the stepping
         step_affect = MTKBase.ImperativeAffect(
-            fmiCSStep!; observed = cb_observed, modified = cb_modified, ctx = _functor
+            fmiCSStep!; observed = cb_observed, modified = cb_modified
         )
+        @parameters (step_due::CSStepDue)(..) = CSStepDue()
+        push!(params, step_due)
         instance_management_callback = MTKBase.SymbolicDiscreteCallback(
-            communication_step_size, step_affect; initialize = initialize_affect,
+            step_due(functor, t) > 0.5, step_affect; initialize = initialize_affect,
             finalize = finalize_affect, reinitializealg
-        )
-
-        @parameters (final_step_due::CSFinalStepDue)(..) = CSFinalStepDue()
-        push!(params, final_step_due)
-        push!(
-            discrete_events, MTKBase.SymbolicDiscreteCallback(
-                final_step_due(functor, t) > 0.5, step_affect; reinitializealg
-            )
         )
 
         # guarded in case there are no outputs/states and the variable is `[]`.
@@ -369,7 +369,7 @@ function MTK.FMIComponent(
     bindings = [eq.lhs => eq.rhs for eq in parameter_dependencies]
     return System(
         eqs, t, states, params; bindings, initial_conditions = defs,
-        discrete_events = [instance_management_callback; discrete_events], name, initialization_eqs
+        discrete_events = [instance_management_callback], name, initialization_eqs
     )
 end
 
@@ -893,71 +893,48 @@ function fmiFinalize!(m, o, ctx, integrator)
     return (;)
 end
 
-"""
-    $(TYPEDEF)
+struct CSStepDue end
 
-The condition of a CoSimulation FMU's last step, as a callable parameter: 1.0 once the solve
-has reached its final time and the FMU has not been stepped there. The periodic callback
-that steps the FMU does not fire at the final time, so without this the solution's last
-values would be one communication step behind (or short of a final time that is not a
-multiple of the step).
-"""
-struct CSFinalStepDue end
-
-function (::CSFinalStepDue)(functor, t)
-    t == functor.solve_end[] || return 0.0
-    if isnan(functor.grid_start[])
-        return t > functor.t_last[] ? 1.0 : 0.0
-    end
-    functor.step_index[] < functor.final_step_index[] || return 0.0
-    final_time = fixed_grid_time(functor.grid_start[], functor.dt, functor.final_step_index[])
-    return final_time == t ? 1.0 : 0.0
-end
+(::CSStepDue)(functor, t) = t == functor.step_time[] ? 1.0 : 0.0
 
 variable_communication_step(wrapper) =
     wrapper.fmu.modelDescription.coSimulation.canHandleVariableCommunicationStepSize === true
 
-fixed_grid_time(start, dt, step) = start + dt * step
-
-function fixed_grid_steps(start, finish, dt)
-    duration = finish - start
-    duration < 0 &&
-        throw(ArgumentError("The solve endpoint must be after the start time for a fixed-step Co-Simulation FMU."))
-    steps = max(0, floor(Int, duration / dt))
-    while steps > 0 && fixed_grid_time(start, dt, steps) > finish
-        steps -= 1
+function schedule_cs_step!(ctx, wrapper, integrator)
+    ctx.step_time[] = NaN
+    from = ctx.t_last[]
+    finish = ctx.communication_end[]
+    from < finish || return nothing
+    to = ctx.grid_start[] + ctx.dt * (ctx.step_index[] + 1)
+    if variable_communication_step(wrapper)
+        to = min(to, finish)
+    else
+        to <= finish || return nothing
+        # The native sum can round above the host grid point.
+        ctx.stop_time !== nothing && from + ctx.dt > ctx.stop_time && return nothing
     end
-    while fixed_grid_time(start, dt, steps + 1) <= finish
-        steps += 1
+    to > from ||
+        throw(ArgumentError("The FMU communication period must advance time at $from."))
+    ctx.step_time[] = to
+    if to < last(integrator.sol.prob.tspan)
+        SciMLBase.add_tstop!(integrator, to)
     end
-    return steps
+    return nothing
 end
 
 function initialize_cs_times!(ctx, o, integrator)
     start, finish = integrator.sol.prob.tspan
-    implicit_limit = isnan(ctx.stop_time)
-    experiment_end = implicit_limit ? finish : ctx.stop_time
-    if variable_communication_step(o.wrapper)
-        experiment_end >= finish || throw(ArgumentError("The FMU experiment stop_time must be at or after the solve endpoint."))
-        ctx.grid_start[] = NaN
-        ctx.final_step_index[] = typemax(Int)
-    else
-        ctx.grid_start[] = Float64(start)
-        ctx.final_step_index[] = fixed_grid_steps(start, finish, ctx.dt)
-        final_step = ctx.final_step_index[]
-        minimum_end = iszero(final_step) ? ctx.grid_start[] :
-            fixed_grid_time(ctx.grid_start[], ctx.dt, final_step - 1) + ctx.dt
-        if implicit_limit
-            experiment_end = max(experiment_end, minimum_end)
-        elseif experiment_end < minimum_end
-            throw(ArgumentError("The FMU experiment stop_time must be at least $minimum_end to cover the last native fixed step."))
-        end
+    finish >= start ||
+        throw(ArgumentError("The solve endpoint must be at or after the start time for a Co-Simulation FMU."))
+    stop_time = ctx.stop_time
+    if stop_time !== nothing && stop_time < start
+        throw(ArgumentError("The FMU experiment stop_time must be at or after the solve start time."))
     end
+    ctx.grid_start[] = start
     ctx.step_index[] = 0
-    ctx.solve_end[] = finish
+    ctx.communication_end[] = min(Float64(finish), something(stop_time, Inf))
     ctx.t_last[] = o.t
-    ctx.experiment_end[] = experiment_end
-    return experiment_end
+    return schedule_cs_step!(ctx, o.wrapper, integrator)
 end
 
 """
@@ -968,22 +945,20 @@ communication point and experiment limit during a solve.
 """
 struct CSFunctor
     output_count::Int
-    solve_end::Base.RefValue{Float64}
-    experiment_end::Base.RefValue{Float64}
+    communication_end::Base.RefValue{Float64}
     t_last::Base.RefValue{Float64}
-    stop_time::Float64
+    stop_time::Union{Nothing, Float64}
     grid_start::Base.RefValue{Float64}
     step_index::Base.RefValue{Int}
-    final_step_index::Base.RefValue{Int}
+    step_time::Base.RefValue{Float64}
     dt::Float64
 end
 
 CSFunctor(output_count, stop_time, dt) =
-    CSFunctor(output_count, Ref(NaN), Ref(NaN), Ref(NaN), stop_time, Ref(NaN), Ref(0), Ref(0), dt)
+    CSFunctor(output_count, Ref(NaN), Ref(NaN), stop_time, Ref(NaN), Ref(0), Ref(NaN), dt)
 
 function (fn::CSFunctor)(wrapper, states, inputs, params, t)
-    stop_time = isnan(fn.stop_time) ? nothing : fn.stop_time
-    get_instance_CS!(wrapper, as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params), t, stop_time)
+    get_instance_CS!(wrapper, as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params), t, fn.stop_time)
     out = zeros(eltype(states), fn.output_count)
     isempty(out) || get_cs_outputs!(wrapper, out)
     return out
@@ -1001,12 +976,13 @@ as_fmi_vector(values) = Vector{Float64}(values)
     ndims = 1
 end
 
-function fmiCSInitialize!(m, o, ctx, integrator)
+function fmiCSInitialize!(m, o, _, integrator)
+    ctx = o.functor
     wrapper = o.wrapper
     reset_instance!(wrapper)
-    experiment_end = initialize_cs_times!(ctx, o, integrator)
+    initialize_cs_times!(ctx, o, integrator)
     states = haskey(m, :states) ? m.states : ()
-    get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, experiment_end)
+    get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, ctx.stop_time)
     return read_cs_values!(m, wrapper)
 end
 
@@ -1032,31 +1008,17 @@ function read_cs_values!(m, wrapper)
     return m
 end
 
-function fmiCSStep!(m, o, ctx, integrator)
+function fmiCSStep!(m, o, _, integrator)
+    ctx = o.functor
     from = ctx.t_last[]
-    stop = Float64(integrator.t)
-    stop > from || return (;)
+    to = ctx.step_time[]
     wrapper = o.wrapper
     variable_step = variable_communication_step(wrapper)
-    if variable_step
-        to = stop
-        h = to - from
-    else
-        ctx.step_index[] < ctx.final_step_index[] || return (;)
-        to = fixed_grid_time(ctx.grid_start[], ctx.dt, ctx.step_index[] + 1)
-        to <= stop || return (;)
-        h = ctx.dt
+    h = variable_step ? to - from : ctx.dt
+    if variable_step && from + h > ctx.communication_end[]
+        h = prevfloat(h)
     end
     requested = from + h
-    experiment_end = ctx.experiment_end[]
-    if variable_step && to <= experiment_end < requested
-        h = prevfloat(h)
-        requested = from + h
-    end
-    if requested > experiment_end
-        reset_instance!(wrapper)
-        throw(ArgumentError("FMI Co-Simulation step to $requested exceeds the FMU experiment stop_time of $experiment_end."))
-    end
     if requested != to
         grid_tol = 4 * max(eps(to), eps(requested), eps(from), variable_step ? 0.0 : eps(ctx.grid_start[]))
         if abs(requested - to) > grid_tol
@@ -1065,27 +1027,24 @@ function fmiCSStep!(m, o, ctx, integrator)
         end
     end
     states = haskey(m, :states) ? m.states : ()
-    get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, experiment_end)
-    achieved = do_cs_step!(wrapper, from, h)
-    if wrapper isa FMI3InstanceWrapper &&
-            !(isfinite(achieved) && abs(achieved - requested) <= min(4max(eps(requested), eps(achieved)), h / 4))
-        reset_instance!(wrapper)
-        error("FMI 3 Co-Simulation requested time $requested, but the FMU reached $achieved (lastSuccessfulTime).")
-    end
+    get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, ctx.stop_time)
+    do_cs_step!(wrapper, from, h)
     ctx.t_last[] = to
-    variable_step || (ctx.step_index[] += 1)
+    ctx.step_index[] += 1
+    schedule_cs_step!(ctx, wrapper, integrator)
     return read_cs_values!(m, wrapper)
 end
 
 function do_cs_step!(wrapper::FMI2InstanceWrapper, from, h)
     @statuscheck FMI.fmi2DoStep(wrapper.instance, from, h, FMI.fmi2True)
-    return from + h
+    return nothing
 end
 
 function do_cs_step!(wrapper::FMI3InstanceWrapper, from, h)
     event_encountered = Ref(FMI.fmi3False)
     terminate_simulation = Ref(FMI.fmi3False)
     early_return = Ref(FMI.fmi3False)
+    # On success without early return, this internal time may differ from the requested point.
     last_successful_time = Ref(FMI.fmi3Float64(NaN))
     @statuscheck FMI.fmi3DoStep!(
         wrapper.instance, from, h, FMI.fmi3True, event_encountered,
@@ -1094,7 +1053,7 @@ function do_cs_step!(wrapper::FMI3InstanceWrapper, from, h)
     @assert event_encountered[] == FMI.fmi3False
     @assert terminate_simulation[] == FMI.fmi3False
     @assert early_return[] == FMI.fmi3False
-    return last_successful_time[]
+    return nothing
 end
 
 end
