@@ -349,7 +349,7 @@ function HybridOperatingPoint(op::LinearizationOpPoint, t)
     t = Float64(op.t)
     sol_sys = MTKBase.indp_to_system(sol)
     dict = Dict{SymbolicT, Any}()
-    u = sol(t)
+    u = _solution_state_after_event(sol, t)
     for (i, v) in enumerate(unknowns(sol_sys))
         dict[v] = u[i]
     end
@@ -407,11 +407,11 @@ function _expand_array_values!(dict::Dict{SymbolicT, Any}, explicit::Vector{Symb
     return dict
 end
 
-# The value of `var` in `sol` at time `t`, or `nothing` when it is not available (a discrete
+# The value of `var` in `sol` at time `t`, after an event at `t`, or `nothing` when it is not available (a discrete
 # variable before its first tick, or a variable the solution does not know).
 function _solution_value(sol, var, t)
     try
-        val = sol(t; idxs = var)
+        val = _solution_value_after_event(sol, var, t)
         return val
     catch
         return nothing

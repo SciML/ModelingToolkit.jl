@@ -530,3 +530,41 @@ end
     @test ress[1].C ≈ [8sol(0.5; idxs = x[1]);;] rtol = 1.0e-4
     @test ress[2].C ≈ [8x1;;] rtol = 1.0e-4
 end
+
+@testset "Operating point from a solution with an event at the linearization time" begin
+    import OrdinaryDiffEqTsit5
+    @variables x(t) = 1.0 u(t) [input = true] y(t) [output = true]
+    @discretes q(t)
+    event = ModelingToolkit.SymbolicDiscreteCallback(
+        [0.5], [q ~ 3.0, x ~ 5.0]; discrete_parameters = [q], iv = t
+    )
+    @named sys = System(
+        [D(x) ~ -x + u, y ~ q * x^2 + u^2], t, [x, u, y, q], [];
+        discrete_events = [event], initial_conditions = [q => 1.0]
+    )
+    ssys = mtkcompile(sys; inputs = [u], outputs = [y])
+    # The state variable `x` and the discrete parameter `q` before and after the event, in the
+    # order of integration from the start of the time span.
+    forward(τ) = τ < 0.5 ? (exp(-τ), 1.0) : (5exp(0.5 - τ), 3.0)
+    backward(τ) = τ > 0.5 ? (exp(1 - τ), 1.0) : (5exp(0.5 - τ), 3.0)
+    times = [0.25, 0.5, 0.75]
+    for (tspan, expected) in (((0.0, 1.0), forward), ((1.0, 0.0), backward))
+        prob = ODEProblem(ssys, [u => 0.0], tspan)
+        sol = solve(prob, OrdinaryDiffEqTsit5.Tsit5(); tstops = [0.5], reltol = 1.0e-10, abstol = 1.0e-10)
+        for τ in times
+            x0, q0 = expected(τ)
+            mats, _, extras = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, τ))
+            @test mats.C ≈ [2q0 * x0;;] rtol = 1.0e-6
+            @test extras.x ≈ [x0] rtol = 1.0e-6
+            # A symbolic value in `op` is also evaluated after the event.
+            mats, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, τ; op = Dict(u => x)))
+            @test mats.D ≈ [2x0;;] rtol = 1.0e-6
+        end
+        ress, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, times; op = Dict(u => x)))
+        for (res, τ) in zip(ress, times)
+            x0, q0 = expected(τ)
+            @test res.C ≈ [2q0 * x0;;] rtol = 1.0e-6
+            @test res.D ≈ [2x0;;] rtol = 1.0e-6
+        end
+    end
+end

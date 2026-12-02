@@ -3,7 +3,10 @@
 
 Wrap an `ODESolution` and one or more time points as an operating point for
 [`linearize`](@ref). The operating point contains the values of differential state variables
-and parameters in `sol` at `t`; initialization determines any algebraic variables.
+and parameters in `sol` at `t`; initialization determines any algebraic variables. A discrete
+parameter takes its value at `t`. If an event occurs at `t`, the differential state variables,
+the discrete parameters and the symbolic values in `op` take their values after the event, in
+the order of integration.
 
 When `t` is an `AbstractVector`, [`linearize`](@ref) calls [`linearization_function`](@ref)
 once and evaluates the linearization at each time point, returning vectors of matrices and
@@ -74,21 +77,46 @@ function _is_symbolic_op_value(v)
     return !SU.isconst(v) && v isa SymbolicT
 end
 
+# If an event occurs at the time of the operating point, the solution holds two values of the
+# state at that time. All values of an operating point are taken after the event, in the order
+# of integration, since this is the state from which the solution continues. The interpolation
+# of a solution returns the value before the event by default (`continuity = :left`).
+_solution_state_after_event(sol, t) = sol(t; continuity = :right)
+_solution_value_after_event(sol, v, t) = sol(t; idxs = v, continuity = :right)
+
+# The value of the parameter `p` at time `t`. A time-series (discrete) parameter takes the last
+# value saved at or before `t` in the order of integration, which is the value after an event at
+# `t`. This lookup also supports solutions integrated backward in time.
+function _solution_parameter_value(sol, p, t)
+    getter = getp(sol, p)
+    SymbolicIndexingInterface.is_timeseries_parameter(sol, p) || return getter(sol)
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sol, p)
+    times = SymbolicIndexingInterface.parameter_timeseries(sol, idx.timeseries_idx)
+    tspan = sol.prob.tspan
+    i = searchsortedlast(times, t; rev = first(tspan) > last(tspan))
+    i > 0 || throw(
+        ArgumentError(
+            "The solution holds no value of the discrete parameter $p at or before time $t in the order of integration."
+        )
+    )
+    return getter(sol, i)
+end
+
 function _build_op_from_solution(op::LinearizationOpPoint)
     sol_sys = MTKBase.indp_to_system(op.sol)
     eqs = equations(sol_sys)
     sts = unknowns(sol_sys)
-    u = op.sol(op.t)
+    u = _solution_state_after_event(op.sol, op.t)
     result = Dict{SymbolicT, SymbolicT}()
     for (i, eq) in enumerate(eqs)
         isdiffeq(eq) || continue
         result[sts[i]] = u[i]
     end
     for p in parameters(sol_sys)
-        result[p] = getp(op.sol, p)(op.sol)
+        result[p] = _solution_parameter_value(op.sol, p, op.t)
     end
     for (k, v) in op.op
-        result[unwrap(k)] = _is_symbolic_op_value(v) ? op.sol(op.t; idxs = v) : v
+        result[unwrap(k)] = _is_symbolic_op_value(v) ? _solution_value_after_event(op.sol, v, op.t) : v
     end
     return result
 end
@@ -97,13 +125,17 @@ function _build_op_from_solution(op::LinearizationOpPoint{S, <:AbstractVector}) 
     sol_sys = MTKBase.indp_to_system(op.sol)
     eqs = equations(sol_sys)
     sts = unknowns(sol_sys)
-    # Find differential equation indices and extract parameters once — both are
-    # time-independent, so we only do this work once regardless of how many time
-    # points are requested.
+    # Find differential equation indices and extract the values of the parameters that are not
+    # time series once, since they do not depend on the time point.
     diff_idxs = findall(isdiffeq, eqs)
     param_vals = Dict{SymbolicT, SymbolicT}()
+    timeseries_params = SymbolicT[]
     for p in parameters(sol_sys)
-        param_vals[p] = getp(op.sol, p)(op.sol)
+        if SymbolicIndexingInterface.is_timeseries_parameter(op.sol, p)
+            push!(timeseries_params, p)
+        else
+            param_vals[p] = getp(op.sol, p)(op.sol)
+        end
     end
     # Split the extra op into constant entries and symbolic entries; the latter are
     # evaluated from the solution, once per entry for all time points.
@@ -111,17 +143,20 @@ function _build_op_from_solution(op::LinearizationOpPoint{S, <:AbstractVector}) 
     extra_resolved = Pair{SymbolicT, Vector{eltype(eltype(op.sol.u))}}[]
     for (k, v) in op.op
         if _is_symbolic_op_value(v)
-            push!(extra_resolved, unwrap(k) => collect(op.sol(op.t; idxs = v)))
+            push!(extra_resolved, unwrap(k) => [_solution_value_after_event(op.sol, v, ti) for ti in op.t])
         else
             extra_const[unwrap(k)] = v
         end
     end
     # Interpolate once per time point to build the per-point operating-point dict.
     return map(enumerate(op.t)) do (i, ti)
-        u = op.sol(ti)
+        u = _solution_state_after_event(op.sol, ti)
         result = copy(param_vals)
         for j in diff_idxs
             result[sts[j]] = u[j]
+        end
+        for p in timeseries_params
+            result[p] = _solution_parameter_value(op.sol, p, ti)
         end
         merge!(result, extra_const)
         for (k, vals) in extra_resolved
