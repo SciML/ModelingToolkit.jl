@@ -43,14 +43,14 @@ end
     $(TYPEDSIGNATURES)
 
 Bind contiguous array derivatives to reshaped `view`s of the implicit-DAE `du`
-argument, in place, and return `(du_symbol, substituter)`.
+argument, in place, and return `(du_symbol, substituter, has_offset_derivatives)`.
 
 Unlike [`expand_array_derivatives!`](@ref), which rebuilds each array derivative as an
 `array_literal` of scalar `D(uᵢ)` terms, this keeps a contiguous block of `du` as one
 expression so residual codegen size stays independent of the block length. Observed
 expressions and assertions that mention the same derivatives are included via
-`extra_expressions` / `reserved_symbols`. Noncontiguous and offset-axis layouts fall back
-to the scalar expansion.
+`extra_expressions` / `reserved_symbols`. Contiguous views use the parent's axes.
+Noncontiguous layouts use scalar expansion.
 """
 function array_derivative_arguments!(rhss::Vector{SymbolicT}, dvs, D, ir::IRStructure{VartypeT}; extra_expressions = SymbolicT[], reserved_symbols = dvs)
     terms = Set{SymbolicT}()
@@ -61,7 +61,7 @@ function array_derivative_arguments!(rhss::Vector{SymbolicT}, dvs, D, ir::IRStru
     # No array derivatives in the residuals / extras: keep the scalar `du` binding path.
     if isempty(terms)
         expand_array_derivatives!(rhss, ir)
-        return map(D, dvs), identity
+        return map(D, dvs), identity, false
     end
 
     # A fixed sentinel keeps the generated Expr hash-stable across processes; pick the
@@ -87,10 +87,7 @@ function array_derivative_arguments!(rhss::Vector{SymbolicT}, dvs, D, ir::IRStru
     arrays = Dict{SymbolicT, SymbolicT}()
     for (parent, positions) in groups
         indices = SU.stable_eachindex(parent)
-        # Contiguous 1-based state blocks share one segment of `du`; a view+reshape keeps
-        # the parent shape without copying or emitting one scalar read per element.
-        if all(isone ∘ first, SU.shape(parent)) &&
-                length(positions) == length(indices) &&
+        if length(positions) == length(indices) &&
                 positions == collect(first(positions):last(positions)) &&
                 all(isequal(dvs[i], parent[j]) for (i, j) in zip(positions, indices))
             a, b = first(positions), last(positions)
@@ -99,21 +96,33 @@ function array_derivative_arguments!(rhss::Vector{SymbolicT}, dvs, D, ir::IRStru
                 Symbolics.SArgsT((du, a:b));
                 type = Any, shape = SU.ShapeVecT((1:(b - a + 1),))
             )
-            arrays[parent] = Symbolics.STerm(
+            dims = size(parent)
+            sh = SU.shape(parent)
+            du_array = Symbolics.STerm(
                 reshape,
-                Symbolics.SArgsT((du_view, size(parent)));
-                type = symtype(parent), shape = SU.shape(parent)
+                Symbolics.SArgsT((du_view, dims));
+                type = symtype(parent), shape = SU.ShapeVecT(map(n -> 1:n, dims))
             )
+            if any(!isone ∘ first, sh)
+                du_array = Symbolics.STerm(
+                    offset_array, Symbolics.SArgsT((Tuple(first.(sh)), du_array));
+                    type = symtype(parent), shape = sh
+                )
+            end
+            arrays[parent] = du_array
         end
     end
     parent_subs = Dict{SymbolicT, SymbolicT}()
+    has_offset_derivatives = false
     for term in terms
         op = operation(term)
         arg = only(arguments(term))
         parent, _ = split_indexed_var(arg)
         if isequal(op, D)::Bool && haskey(arrays, parent)
             empty!(parent_subs)
-            parent_subs[parent] = arrays[parent]
+            du_array = arrays[parent]
+            has_offset_derivatives |= any(!isone ∘ first, SU.shape(du_array))
+            parent_subs[parent] = du_array
             subs[term] = SU.IRSubstituter{false}(ir, parent_subs)(arg)
         else
             # Noncontiguous or interleaved layouts cannot share a single `du` view.
@@ -124,7 +133,7 @@ function array_derivative_arguments!(rhss::Vector{SymbolicT}, dvs, D, ir::IRStru
     end
     subber = SU.IRSubstituter{false}(ir, subs)
     map!(subber, rhss, rhss)
-    return du, subber
+    return du, subber, has_offset_derivatives
 end
 
 """
@@ -137,7 +146,7 @@ scalarizing it into one expression per row.
 
 Returns `rhss` unchanged when every residual is scalar.
 """
-function array_residual_maker(rhss::Vector{SymbolicT})
+function array_residual_maker(rhss::Vector{SymbolicT}; has_offset_derivatives = false)
     any(rhs -> SU.is_array_shape(SU.shape(rhs)), rhss) || return rhss
 
     regions = Vector{Vector{UnitRange{Int}}}(undef, length(rhss))
@@ -147,8 +156,13 @@ function array_residual_maker(rhss::Vector{SymbolicT})
         sh = SU.shape(rhs)::SU.ShapeVecT
         if SU.is_array_shape(sh)
             n = prod(length, sh)
-            # Elements become consecutive output rows, so a rank > 1 residual is flattened
-            # rather than given a multidimensional region. `vec` here stays symbolic.
+            # Runtime broadcasts can retain offset axes even when their symbolic shape is one-based.
+            if has_offset_derivatives || any(!isone ∘ first, sh)
+                rhs = Symbolics.STerm(
+                    no_offset_view, Symbolics.SArgsT((rhs,));
+                    type = symtype(rhs), shape = SU.ShapeVecT([1:length(ax) for ax in sh])
+                )
+            end
             values[i] = length(sh) == 1 ? rhs : vec(rhs)
         else
             n = 1
@@ -304,6 +318,7 @@ function generate_rhs(
     ddvs = nothing
     extra_assignments = Assignment[]
     assemble_residuals = false
+    has_offset_derivatives = false
     derivative_subber = identity
     assertion_expr = isempty(assertions(sys)) ? nothing : unwrap(get_assertions_expr(sys))
 
@@ -336,7 +351,7 @@ function generate_rhs(
             extra_expressions = SymbolicT[unwrap(eq.rhs) for eq in obs]
             assertion_expr === nothing || push!(extra_expressions, assertion_expr)
             reserved_symbols = Iterators.flatten((dvs, parameters(sys; initial_parameters = true), (eq.lhs for eq in obs), (t,)))
-            ddvs, derivative_subber = array_derivative_arguments!(rhss, dvs, D, get_irstructure(sys); extra_expressions, reserved_symbols)
+            ddvs, derivative_subber, has_offset_derivatives = array_derivative_arguments!(rhss, dvs, D, get_irstructure(sys); extra_expressions, reserved_symbols)
             if derivative_subber !== identity && !isempty(obs)
                 @set! sys.observed = [eq.lhs ~ derivative_subber(unwrap(eq.rhs)) for eq in obs]
             end
@@ -369,7 +384,7 @@ function generate_rhs(
     end
 
     if assemble_residuals
-        rhss = array_residual_maker(rhss)
+        rhss = array_residual_maker(rhss; has_offset_derivatives)
     end
 
     # TODO: add an optional check on the ordering of observed equations

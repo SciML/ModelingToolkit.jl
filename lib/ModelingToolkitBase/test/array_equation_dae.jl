@@ -284,6 +284,25 @@ end
         @test sol(1.0; idxs = x) ≈ fill(exp(-1), n) rtol = 1.0e-6
     end
     @test sizes[1] == sizes[2]
+
+    empty!(sizes)
+    for n in (36, 384)
+        @independent_variables t
+        @variables x(t)[0:(n - 1)]
+        D = Differential(t)
+        vars = [x[i] for i in 0:(n - 1)]
+        sys = complete(System([zeros(n) ~ D(x)], t, vars, []; name = :offset_derivative))
+        push!(sizes, syntax_nodes(DAEFunction(sys; expression = Val{true})))
+
+        f = DAEFunction(sys)
+        du = Float64.(1:n)
+        u = zeros(n)
+        out = similar(du)
+        f(out, du, u, nothing, 0.0)
+        @test out == du
+        @test f(du, u, nothing, 0.0) == du
+    end
+    @test sizes[1] == sizes[2]
 end
 
 @testset "derivatives in observed expressions" begin
@@ -394,6 +413,26 @@ end
             @test f(du, u, nothing, 0.0) == u
         end
     end
+end
+
+@testset "DAEFunction offset derivative arithmetic and observations" begin
+    @independent_variables t
+    @variables x(t)[0:3] v(t)[0:3] z(t)
+    D = Differential(t)
+    sys = complete(
+        System(
+            [D(x) ~ 3 .* x, D(z) ~ v[0]], t, [[x[i] for i in 0:3]; z], [];
+            observed = [v ~ D(x)], name = :offset_observed
+        )
+    )
+    f = DAEFunction(sys)
+    u = Float64.(1:5)
+    du = [3.0, 5.0, 7.0, 9.0, 11.0]
+    out = similar(du)
+    expected = [0.0, 1.0, 2.0, 3.0, -8.0]
+    f(out, du, u, nothing, 0.0)
+    @test out == expected
+    @test f(du, u, nothing, 0.0) == expected
 end
 
 @testset "Multidimensional derivative code size" begin
