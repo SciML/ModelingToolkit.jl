@@ -325,8 +325,7 @@ struct HybridOperatingPoint{S}
     dict::Dict{SymbolicT, Any}
     """The symbols whose values were given explicitly by the user."""
     explicit::Vector{SymbolicT}
-    """The [`SolutionPoint`](@ref) of a `LinearizationOpPoint`, or `nothing`."""
-    point::S
+    sol::S
     t::Float64
 end
 
@@ -346,25 +345,25 @@ function HybridOperatingPoint(op::LinearizationOpPoint, t)
             "`linearize_hybrid` does not support several time points in a `LinearizationOpPoint`."
         )
     )
-    # The solution is read at the time `op.t` as given; the partitions use it as `Float64`.
-    overrides = Dict{SymbolicT, Any}(unwrap(k) => v for (k, v) in op.op)
-    point = SolutionPoint(op.sol, op.t)
-    sol_sys = MTKBase.indp_to_system(op.sol)
+    sol = op.sol
+    t = Float64(op.t)
+    sol_sys = MTKBase.indp_to_system(sol)
     dict = Dict{SymbolicT, Any}()
+    u = _solution_state_after_event(sol, t)
     for (i, v) in enumerate(unknowns(sol_sys))
-        dict[v] = point.u[i]
+        dict[v] = u[i]
     end
-    merge!(dict, point.parameters)
+    # Initialization determines the parameters without a value at `t`.
+    params, _ = _solution_parameters(sol, t)
+    merge!(dict, params)
     explicit = SymbolicT[]
-    for (k, v) in overrides
-        # Symbolic values refer to the model of the solution and are evaluated from it.
-        v = _solution_op_value(point, k, v)
-        k = _normalize_op_key(k)
+    for (k, v) in op.op
+        k = _normalize_op_key(unwrap(k))
         dict[k] = v
         push!(explicit, k)
     end
     _expand_array_values!(dict, explicit)
-    return HybridOperatingPoint(dict, explicit, point, Float64(op.t))
+    return HybridOperatingPoint(dict, explicit, sol, t)
 end
 
 # A shifted variable `x(k - n)` in an operating point refers to the history variable `xₜ₋ₙ`
@@ -402,11 +401,12 @@ function _expand_array_values!(dict::Dict{SymbolicT, Any}, explicit::Vector{Symb
     return dict
 end
 
-# The value of `var` at the solution point `point`, or `nothing` when it is not available (a
-# discrete variable before its first tick, or a variable the solution does not know).
-function _solution_value(point::SolutionPoint, var)
+# The value of `var` in `sol` at time `t`, after an event at `t`, or `nothing` when it is not
+# available (a discrete variable before its first tick, or a variable the solution does not know).
+function _solution_value(sol, var, t)
     try
-        return _evaluate(point, var)
+        val = sol(t; idxs = var, continuity = :right)
+        return val
     catch
         return nothing
     end
@@ -419,8 +419,8 @@ The operating-point value of `var`, or `nothing` if none is available.
 """
 function _op_value(op::HybridOperatingPoint, var::SymbolicT)
     haskey(op.dict, var) && return op.dict[var]
-    op.point === nothing && return nothing
-    val = _solution_value(op.point, var)
+    op.sol === nothing && return nothing
+    val = _solution_value(op.sol, var, op.t)
     val === nothing && return nothing
     op.dict[var] = val
     return val
@@ -809,7 +809,7 @@ function _partition_operating_point(
     # A solution provides a value for every variable it stores. Only the unknowns and the
     # parameters of the partition are taken from it; values of observed variables would
     # repeat the constraints the unknowns already satisfy.
-    if op.point !== nothing
+    if op.sol !== nothing
         if !discrete
             for v in unknowns(ssys)
                 haskey(result, v) && continue

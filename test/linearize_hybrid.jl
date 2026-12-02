@@ -3,7 +3,6 @@ using ModelingToolkit: t_nounits as t, D_nounits as D
 using ModelingToolkit: ContinuousClock, unwrap
 using SciMLBase: PeriodicClock, SolverStepClock
 using SymbolicIndexingInterface: is_parameter
-import SymbolicIndexingInterface as SII
 import ControlSystemsBase as CS
 using OrdinaryDiffEqDefault
 
@@ -335,13 +334,13 @@ end
     end
 
     @testset "Solution with an event at the linearization time" begin
-        @variables xs(t) = 1.0 ss(t) us(t) ys(t)
+        @variables xs(t) = 1.0 us(t) ys(t)
         @discretes qs(t)
         event = ModelingToolkit.SymbolicDiscreteCallback(
             [0.5], [qs ~ 3.0, xs ~ 5.0]; discrete_parameters = [qs], iv = t
         )
         @named source = System(
-            [D(xs) ~ -xs, ss ~ 2xs], t, [xs, ss, qs], [];
+            [D(xs) ~ -xs], t, [xs, qs], [];
             discrete_events = [event], initial_conditions = [qs => 1.0]
         )
         ssource = mtkcompile(source)
@@ -353,24 +352,13 @@ end
         @named lind = System([qc(k) ~ qc(k - 1)^2 + uc(k)], t; initialization_eqs = [qc(k - 1) ~ 1.0])
         for tspan in ((0.0, 1.0), (1.0, 0.0))
             sol = solve(ODEProblem(ssource, [], tspan); tstops = [0.5])
-            # A symbolic value refers to the model of the solution and takes its value after the event.
-            p = linearize_hybrid(lin, [us], [ys]; op = LinearizationOpPoint(sol, 0.5; op = Dict(us => ss))).partitions[1]
+            # The state after the event.
+            p = linearize_hybrid(lin, [us], [ys]; op = LinearizationOpPoint(sol, 0.5; op = Dict(us => 1.0))).partitions[1]
             @test p.x0 ≈ [5.0]
-            @test p.D ≈ [20.0;;]
+            @test p.D ≈ [2.0;;]
             # The clocked partition takes the value of the discrete parameter after the event.
             p = linearize_hybrid(lind, [uc], [qc]; op = LinearizationOpPoint(sol, 0.5; op = Dict(uc => 0.0))).partitions[1]
             @test p.A ≈ [6.0;;]
-        end
-        # A symbolic value that depends on a discrete parameter the solution holds no value of.
-        clock_event = ModelingToolkit.SymbolicDiscreteCallback(
-            ModelingToolkit.Clock(1.0; phase = 0.5), [qs ~ 3.0]; discrete_parameters = [qs], iv = t
-        )
-        @named delayed = System(
-            [D(xs) ~ -xs], t, [xs, qs], []; discrete_events = [clock_event], initial_conditions = [qs => 1.0]
-        )
-        sol = solve(ODEProblem(mtkcompile(delayed), [], (0.0, 1.0)))
-        if first(SII.current_time(SII.get_parameter_timeseries_collection(sol)[1])) > 0.25
-            @test_throws ArgumentError linearize_hybrid(lin, [us], [ys]; op = LinearizationOpPoint(sol, 0.25; op = Dict(us => qs)))
         end
     end
 
