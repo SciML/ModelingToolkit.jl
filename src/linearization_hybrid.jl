@@ -348,7 +348,7 @@ function HybridOperatingPoint(op::LinearizationOpPoint, t)
     )
     # The solution is read at the time `op.t` as given; the partitions use it as `Float64`.
     overrides = Dict{SymbolicT, Any}(unwrap(k) => v for (k, v) in op.op)
-    point = SolutionPoint(op.sol, op.t, overrides)
+    point = SolutionPoint(op.sol, op.t)
     sol_sys = MTKBase.indp_to_system(op.sol)
     dict = Dict{SymbolicT, Any}()
     for (i, v) in enumerate(unknowns(sol_sys))
@@ -359,8 +359,13 @@ function HybridOperatingPoint(op::LinearizationOpPoint, t)
     for (k, v) in overrides
         # Symbolic values refer to the model of the solution and are evaluated from it.
         if _is_symbolic_op_value(v)
-            v = _evaluate(point, v)
-            v === nothing && continue
+            val = _evaluate(point, v)
+            val === nothing && throw(
+                ArgumentError(
+                    "The value $v of $k in the `op` of the `LinearizationOpPoint` depends on the discrete parameters $(point.unavailable), of which the solution holds no value at or before time $(op.t) in the order of integration."
+                )
+            )
+            v = val
         end
         k = _normalize_op_key(k)
         dict[k] = v

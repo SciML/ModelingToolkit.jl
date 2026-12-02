@@ -565,6 +565,10 @@ end
         # At the start of the time span, the discrete parameter has its initial value.
         mats, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, first(tspan); op = Dict(u => q)))
         @test mats.D ≈ [2.0;;]
+        # A symbolic value is evaluated from the solution, which a numeric value of `q` does not change.
+        mats, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, 0.5; op = Dict(q => 7.0, u => q)))
+        @test mats.C ≈ [70.0;;] rtol = 1.0e-6
+        @test mats.D ≈ [6.0;;] rtol = 1.0e-6
         ress, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, times; op = Dict(u => x)))
         for (res, τ) in zip(ress, times)
             x0, q0 = expected(τ)
@@ -630,6 +634,41 @@ end
     # A value in `op` replaces the value that the solution does not hold.
     mats, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, 0.25; op = Dict(q => 2.0)))
     @test mats.C ≈ [4exp(-0.25);;] rtol = 1.0e-6
+    # A symbolic value is also accepted.
+    mats, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, 0.25; op = Dict(q => x)))
+    @test mats.C ≈ [2exp(-0.5);;] rtol = 1.0e-6
+    ress, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, [0.25]; op = Dict(q => x)))
+    @test ress[1].C ≈ [2exp(-0.5);;] rtol = 1.0e-6
+end
+
+@testset "Symbolic operating-point value that depends on an unavailable array element" begin
+    import OrdinaryDiffEqTsit5
+    @discretes a(t)[1:2]
+    @parameters c = 1.0
+    @variables ax(t) = 1.0
+    event = ModelingToolkit.SymbolicDiscreteCallback(
+        [0.5], [a ~ -Pre(a)]; discrete_parameters = [a], iv = t, initialize_save_discretes = false
+    )
+    @named sys = System([D(ax) ~ -c * ax + a[2]], t; discrete_events = [event])
+    ssys = mtkcompile(sys)
+    prob = ODEProblem(ssys, [a => [1.0, 2.0]], (0.0, 1.0))
+    sol = solve(prob, OrdinaryDiffEqTsit5.Tsit5())
+    # The solution saves `a` first at the event, so it holds no value of `a[1]` at 0.25.
+    op = LinearizationOpPoint(sol, 0.25; op = Dict(a => [1.0, 2.0], c => a[1]))
+    @test_throws ArgumentError linearize(sys, Num[], [ax]; op)
+    mats, _, _ = linearize(sys, Num[], [ax]; op = LinearizationOpPoint(sol, 0.75; op = Dict(c => a[1])))
+    @test mats.A ≈ [1.0;;]
+end
+
+@testset "Integer operating-point value of a parameter in a vector of parameters" begin
+    @variables ax(t) = 1.0
+    @parameters rate = 1.0 delta = 0.125
+    @named plain = System([D(ax) ~ -rate * ax + delta], t)
+    sys = mtkcompile(plain; split = false)
+    prob = ODEProblem(sys, [], (0.0, 1.0))
+    sol = solve(prob, OrdinaryDiffEqTsit5.Tsit5())
+    mats, _, _ = linearize(plain, Num[], [ax]; op = LinearizationOpPoint(sol, 0.25; op = Dict(rate => 2)))
+    @test mats.A ≈ [-2.0;;]
 end
 
 @testset "Array-valued symbolic operating-point values from a solution" begin
