@@ -107,6 +107,10 @@ end
     du = zeros(nbig)
     run_expr(expr_iip, du, ubig, pbig, 0.0)
     @test du == expected
+    @test du ≈ [
+        0.7 * (ubig[mod1(i + 1, nbig)] - 2ubig[i] + ubig[mod1(i - 1, nbig)])^2 / (1 + ubig[i]^2)
+            for i in 1:nbig
+    ]
     prob = ODEProblem(bigsys, [bigsys.x => ubig, only(parameters(bigsys)) => 0.7], (0.0, 1.0))
     du_prob = zeros(nbig)
     prob.f(du_prob, ubig, prob.p, 0.0)
@@ -255,6 +259,61 @@ end
     @test oop == oop_ref
     @test run_expr(oop, u, p, 0.0) == Jref
 
+    @testset "one-sided callbacks with a forced split" begin
+        for config in ((true, false), (false, true))
+            oop, iip = jac_exprs(; chunk_size = 300, iip_config = config)
+            @test (count_helpers_nested(iip) > 1) == config[2]
+            if config[1]
+                @test run_expr(oop, u, p, 0.0) == Jref
+                @test_throws MTKB.Symbolics.FunctionUnimplementedError run_expr(iip, copy(pattern), u, p, 0.0)
+            else
+                @test_throws MTKB.Symbolics.FunctionUnimplementedError run_expr(oop, u, p, 0.0)
+                @test run_expr(iip, copy(pattern), u, p, 0.0) == Jref
+            end
+        end
+    end
+
+    @testset "concurrent first calls to the overlapping-buffer fallback" begin
+        calls = Ref(0)
+        ready = Base.Event()
+        eval_module = Module(:LazyJacobianEvalProbe, true, false)
+        function evaluate(expr)
+            calls[] += 1
+            wait(ready)
+            return Core.eval(@__MODULE__, expr)
+        end
+        Core.eval(eval_module, :(const eval = $evaluate))
+        _, expr = jac_exprs(; chunk_size = 300, eval_expression = true, eval_module)
+        writer = eval(expr)
+        function write_overlapping()
+            J = copy(pattern)
+            state = view(nonzeros(J), 1:n)
+            state .= u
+            return Base.invokelatest(writer, J, state, p, 0.0)
+        end
+
+        first_call = @async write_overlapping()
+        yield()
+        @test calls[] == 1
+        second_call = @async write_overlapping()
+        yield()
+        notify(ready)
+        @test fetch(first_call) == Jref
+        @test fetch(second_call) == Jref
+        @test write_overlapping() == Jref
+        @test calls[] == 1
+    end
+
+    @testset "shifted Vector alias" begin
+        J = copy(pattern)
+        values = nonzeros(J)
+        GC.@preserve values begin
+            state = unsafe_wrap(Vector{Float64}, pointer(values, 2), n)
+            state .= u
+            @test run_expr(iip, J, state, p, 0.0) == Jref
+        end
+    end
+
     # A Jacobian of this size is not split automatically.
     @test jac_exprs()[2] == iip_ref
 
@@ -297,4 +356,19 @@ end
     # A dense Jacobian is generated as before.
     dense(; kwargs...) = MTKB.generate_jacobian(sys; expression = Val{true}, kwargs...)
     @test dense(; chunk_size = 300) == dense(; chunk_size = 0)
+end
+
+@testset "lazy generated function compilation context" begin
+    expr = :(x -> x + 1)
+    default = MTKB.LazyGeneratedFunction(expr, MTKB.GeneratedFunctionOptions())
+    equivalent = MTKB.LazyGeneratedFunction(copy(expr), MTKB.GeneratedFunctionOptions())
+    @test default == equivalent
+    @test hash(default) == hash(equivalent)
+    for opts in (
+            MTKB.GeneratedFunctionOptions(; eval_expression = true),
+            MTKB.GeneratedFunctionOptions(; eval_module = @__MODULE__),
+            MTKB.GeneratedFunctionOptions(; compiler_options = MTKB.CompilerOptions(; optlevel = 1)),
+        )
+        @test default != MTKB.LazyGeneratedFunction(expr, opts)
+    end
 end

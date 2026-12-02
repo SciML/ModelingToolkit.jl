@@ -26,6 +26,18 @@ jac(; kwargs...) = MTKB.generate_jacobian(sys; expression = Val{true}, chunk_siz
 uses_arraymaker(ex) = occursin("batched_setindex!", string(ex))
 
 if hasfield(MTKB.Symbolics.CodegenFunctionOptions, :eager_scalar_writes)
+    rows = collect(1:n)
+    prev = mod1.(rows .- 1, n)
+    next = mod1.(rows .+ 1, n)
+    delta = u[prev] .- 2 .* u .+ u[next]
+    denom = 1 .+ u .^ 2
+    neighbor = 2 * 0.7 .* delta ./ denom
+    diagonal = -2 .* neighbor .- 2 * 0.7 .* u .* delta .^ 2 ./ denom .^ 2
+    analytical = sparse(
+        [rows; rows; rows; rows], [prev; rows; next; mod1.(rows .+ 3, n)],
+        [neighbor; diagonal; neighbor; fill(2.5, n)]
+    )
+
     @testset "sparse" begin
         oop, iip = jac(; sparse = true)
         @test uses_arraymaker(iip)
@@ -35,11 +47,13 @@ if hasfield(MTKB.Symbolics.CodegenFunctionOptions, :eager_scalar_writes)
         fill!(nonzeros(J), NaN)
         @test run_expr(iip, J, u, p, 0.0) === J
         @test J == Jref
+        @test J ≈ analytical
 
         overlapping = view(nonzeros(J), 1:n)
         overlapping .= u
         @test run_expr(iip, J, overlapping, p, 0.0) === J
         @test J == Jref
+        @test J ≈ analytical
 
         # The pattern of the output is checked before anything is written.
         checked = jac(; sparse = true, checkbounds = true)[2]
@@ -61,7 +75,9 @@ if hasfield(MTKB.Symbolics.CodegenFunctionOptions, :eager_scalar_writes)
         # A Jacobian with too few entries that are not zero.
         m = cld(MTKB.JACOBIAN_ARRAYMAKER_MIN, 8)
         small = ring_system(m; name = :small)
-        @test !uses_arraymaker(MTKB.generate_jacobian(small; expression = Val{true})[2])
+        for sparse in (false, true)
+            @test !uses_arraymaker(MTKB.generate_jacobian(small; expression = Val{true}, sparse)[2])
+        end
 
         oop, iip = jac()
         @test uses_arraymaker(iip)
@@ -69,6 +85,7 @@ if hasfield(MTKB.Symbolics.CodegenFunctionOptions, :eager_scalar_writes)
         J = fill(NaN, n, n)
         @test run_expr(iip, J, u, p, 0.0) === J
         @test J == Jref
+        @test J ≈ analytical
         # Any other output is written by the function generated from the matrix of
         # expressions: this one does not accept the zeros written first on its diagonal,
         # and a view may share memory between its entries.
@@ -102,6 +119,7 @@ if hasfield(MTKB.Symbolics.CodegenFunctionOptions, :eager_scalar_writes)
             J = sparse ? copy(prob.f.jac_prototype) : zeros(n, n)
             prob.f.jac(J, prob.u0, prob.p, 0.0)
             @test J == Jref
+            @test J ≈ analytical
         end
     end
 else

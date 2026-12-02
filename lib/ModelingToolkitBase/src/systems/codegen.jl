@@ -649,9 +649,7 @@ const JACOBIAN_ARRAYMAKER_MIN = 1000
 A function that is kept as the expression it was generated as, and only compiled when it
 is called. For a function that generated code refers to but normally does not call.
 
-Two of them are equal, and have the same hash, if their expressions are: the expression
-that one is embedded in must not depend on which object it is, since
-`RuntimeGeneratedFunctions` caches by the hash of the expression.
+Equality and hashing depend on the expression and its compilation context.
 """
 mutable struct LazyGeneratedFunction
     const expr::Expr
@@ -659,32 +657,57 @@ mutable struct LazyGeneratedFunction
     const eval_module::Module
     const compiler_options::CompilerOptions
     @atomic f::Any
+    const lock::ReentrantLock
 end
 
 function LazyGeneratedFunction(expr::Expr, opts::GeneratedFunctionOptions)
     return LazyGeneratedFunction(
-        expr, opts.eval_expression, opts.eval_module, opts.compiler_options, nothing
+        expr, opts.eval_expression, opts.eval_module, opts.compiler_options, nothing, ReentrantLock()
     )
 end
 
-Base.hash(lf::LazyGeneratedFunction, h::UInt) = hash(lf.expr, hash(LazyGeneratedFunction, h))
-Base.:(==)(a::LazyGeneratedFunction, b::LazyGeneratedFunction) = a.expr == b.expr
+function Base.hash(lf::LazyGeneratedFunction, h::UInt)
+    return hash((lf.expr, lf.eval_expression, lf.eval_module, lf.compiler_options), hash(LazyGeneratedFunction, h))
+end
+
+function Base.:(==)(a::LazyGeneratedFunction, b::LazyGeneratedFunction)
+    return a.expr == b.expr && a.eval_expression == b.eval_expression &&
+        a.eval_module === b.eval_module && a.compiler_options == b.compiler_options
+end
 
 function (lf::LazyGeneratedFunction)(args...)
     f = @atomic lf.f
     if f === nothing
-        (; eval_expression, eval_module, compiler_options) = lf
-        f = eval_or_rgf(lf.expr; eval_expression, eval_module, compiler_options)
-        @atomic lf.f = f
+        @lock lf.lock begin
+            f = @atomic lf.f
+            if f === nothing
+                (; eval_expression, eval_module, compiler_options) = lf
+                f = eval_or_rgf(lf.expr; eval_expression, eval_module, compiler_options)
+                @atomic lf.f = f
+            end
+        end
     end
     return Base.invokelatest(f, args...)
 end
 
+# The whole-matrix writer handles state containers whose storage cannot be checked directly.
+sparse_jacobian_state_disjoint(nzval, u) = false
+
+function sparse_jacobian_state_disjoint(nzval::Vector{T}, u::Vector{S}) where {T, S}
+    isconcretetype(T) && isconcretetype(S) || return false
+    return GC.@preserve nzval u begin
+        out_start = UInt(pointer(nzval))
+        state_start = UInt(pointer(u))
+        out_start <= state_start ? state_start - out_start >= sizeof(nzval) :
+            out_start - state_start >= sizeof(u)
+    end
+end
+
 function sparse_jacobian_alias_guard(signature, nzval, fast, matrix_iip, opts)
-    aliases_state = Expr(:call, Base.mightalias, nzval, signature.args[2])
+    disjoint = Expr(:call, sparse_jacobian_state_disjoint, nzval, signature.args[2])
     slow = Expr(:call, LazyGeneratedFunction(matrix_iip, opts))
     append!(slow.args, signature.args)
-    return Expr(:if, aliases_state, slow, fast)
+    return Expr(:if, disjoint, fast, slow)
 end
 
 # Whether the writes of a dense Jacobian generated as an `ArrayMaker` are right for the
@@ -747,6 +770,7 @@ function arraymaker_jacobian_iip(
     signature = matrix_iip.args[1]
     all(arg -> arg isa Symbol, signature.args) || return nothing
     out = signature.args[1]::Symbol
+    jac isa SparseMatrixCSC && SparseArrays.nnz(jac) < JACOBIAN_ARRAYMAKER_MIN && return nothing
 
     regions = Vector{UnitRange{Int}}[]
     values = SymbolicT[]
@@ -758,7 +782,6 @@ function arraymaker_jacobian_iip(
             push!(regions, [k:k])
             push!(values, SU.Const{VartypeT}(SymbolicT[unwrap(val)]))
         end
-        length(values) >= JACOBIAN_ARRAYMAKER_MIN || return nothing
         target = Expr(:., out, QuoteNode(:nzval))
         if codegen.checkbounds
             # checking the indices of a sparse `J` at runtime is expensive for large systems
@@ -822,6 +845,7 @@ function chunked_sparse_jacobian(
         opts::GeneratedFunctionOptions, chunk_size::Integer
     )
     chunk_size == 0 && return nothing
+    opts.codegen.iip_config[2] || return nothing
     # Optimization rules given by the caller are written for the sparse matrix.
     opts.codegen.optimize === nothing || return nothing
     vals = SymbolicT[unwrap(val) for val in nonzeros(jac)]
@@ -835,8 +859,7 @@ function chunked_sparse_jacobian(
     chunked === nothing && return nothing
     oop, matrix_iip = build_function_wrapper(
         sys, jac, copy(args), BuildFunctionWrapperOptions(;
-            u_arg = 1,
-            codegen_function_options = setproperties(opts.codegen, (; iip_config = (true, true)))
+            u_arg = 1, codegen_function_options = opts.codegen
         )
     )
     iip = sparse_jacobian_iip(sys, chunked[2], matrix_iip, opts)
