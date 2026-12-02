@@ -39,17 +39,33 @@ function expand_array_derivatives!(rhss::Union{Vector{SymbolicT}, Vector{Equatio
     return rhss
 end
 
-# Bind derivative blocks as views, including their uses in observed expressions and assertions.
+"""
+    $(TYPEDSIGNATURES)
+
+Bind contiguous array derivatives to reshaped `view`s of the implicit-DAE `du`
+argument, in place, and return `(du_symbol, substituter)`.
+
+Unlike [`expand_array_derivatives!`](@ref), which rebuilds each array derivative as an
+`array_literal` of scalar `D(uᵢ)` terms, this keeps a contiguous block of `du` as one
+expression so residual codegen size stays independent of the block length. Observed
+expressions and assertions that mention the same derivatives are included via
+`extra_expressions` / `reserved_symbols`. Noncontiguous and offset-axis layouts fall back
+to the scalar expansion.
+"""
 function array_derivative_arguments!(rhss::Vector{SymbolicT}, dvs, D, ir::IRStructure{VartypeT}; extra_expressions = SymbolicT[], reserved_symbols = dvs)
     terms = Set{SymbolicT}()
+    buffer = SU.IRStructureSearchBuffer(ir, terms)
     for expressions in (rhss, extra_expressions), rhs in expressions
-        Symbolics.get_variables!(terms, rhs; is_atomic = array_derivative_is_atomic)
+        Symbolics.get_variables!(buffer, rhs; is_atomic = array_derivative_is_atomic)
     end
-    if isempty(terms) || any(v -> SU.is_array_shape(SU.shape(v)), dvs)
+    # No array derivatives in the residuals / extras: keep the scalar `du` binding path.
+    if isempty(terms)
         expand_array_derivatives!(rhss, ir)
         return map(D, dvs), identity
     end
 
+    # A fixed sentinel keeps the generated Expr hash-stable across processes; pick the
+    # first unused suffix so a user symbol cannot shadow the `du` argument binding.
     reserved_names = Set{Symbol}()
     for v in reserved_symbols
         parent, _ = split_indexed_var(v)
@@ -66,31 +82,47 @@ function array_derivative_arguments!(rhss::Vector{SymbolicT}, dvs, D, ir::IRStru
     groups = Dict{SymbolicT, Vector{Int}}()
     for (i, v) in enumerate(dvs)
         parent, indexed = split_indexed_var(v)
-        indexed && push!(get!(groups, parent, Int[]), i)
+        indexed && push!(get!(Vector{Int}, groups, parent), i)
     end
     arrays = Dict{SymbolicT, SymbolicT}()
     for (parent, positions) in groups
         indices = SU.stable_eachindex(parent)
+        # Contiguous 1-based state blocks share one segment of `du`; a view+reshape keeps
+        # the parent shape without copying or emitting one scalar read per element.
         if all(isone ∘ first, SU.shape(parent)) &&
                 length(positions) == length(indices) &&
                 positions == collect(first(positions):last(positions)) &&
                 all(isequal(dvs[i], parent[j]) for (i, j) in zip(positions, indices))
-            arrays[parent] = Symbolics.term(reshape, du[first(positions):last(positions)], size(parent); type = symtype(parent), shape = SU.shape(parent))
+            a, b = first(positions), last(positions)
+            du_view = Symbolics.STerm(
+                view,
+                Symbolics.SArgsT((du, a:b));
+                type = Any, shape = SU.ShapeVecT((1:(b - a + 1),))
+            )
+            arrays[parent] = Symbolics.STerm(
+                reshape,
+                Symbolics.SArgsT((du_view, size(parent)));
+                type = symtype(parent), shape = SU.shape(parent)
+            )
         end
     end
+    parent_subs = Dict{SymbolicT, SymbolicT}()
     for term in terms
         op = operation(term)
         arg = only(arguments(term))
         parent, _ = split_indexed_var(arg)
-        if isequal(op, D) && haskey(arrays, parent)
-            subs[term] = unwrap(Symbolics.substitute(wrap(arg), Dict(wrap(parent) => wrap(arrays[parent]))))
+        if isequal(op, D)::Bool && haskey(arrays, parent)
+            empty!(parent_subs)
+            parent_subs[parent] = arrays[parent]
+            subs[term] = SU.IRSubstituter{false}(ir, parent_subs)(arg)
         else
+            # Noncontiguous or interleaved layouts cannot share a single `du` view.
             expanded = SymbolicT[term]
             expand_array_derivatives!(expanded, ir)
-            subs[term] = unwrap(Symbolics.substitute(wrap(only(expanded)), subs))
+            subs[term] = SU.IRSubstituter{false}(ir, subs)(only(expanded))
         end
     end
-    subber = ex -> unwrap(Symbolics.substitute(wrap(ex), subs))
+    subber = SU.IRSubstituter{false}(ir, subs)
     map!(subber, rhss, rhss)
     return du, subber
 end
@@ -1992,6 +2024,11 @@ function (pred::CheckInvalidAndTrackNamespaced)(x::SymbolicT)
     arrx in pred.simplevars && return true
     # `simplevars` keys struct variables on the whole record, so also try the record.
     split_field_access(arrx)[1] in pred.simplevars && return true
+    # A record is present when all of its leaves are, as an array is when its elements
+    # are. Codegen rebuilds it from them.
+    if Symbolics.issymstruct(arrx) && all(in(pred.simplevars), record_leaves(arrx))
+        return true
+    end
     if x in pred.dervars
         push!(pred.present_dervars, x)
         return true

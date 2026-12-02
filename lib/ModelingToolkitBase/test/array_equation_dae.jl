@@ -161,6 +161,109 @@ end
     @test maximum(abs, sol.u[end] .- [exp(-pi^2 * 0.1) * sinpi(x) for x in xs]) < 1.0e-2
 end
 
+@testset "has_array_equations detects every array-equation form" begin
+    n = 5
+    @independent_variables t
+    @variables u(t)[1:n]
+    D = Differential(t)
+    lap = u[1:(n - 2)] .- 2 .* u[2:(n - 1)] .+ u[3:n]
+    @test has_array_equations([zeros(n - 2) ~ broadcast(-, lap)])
+    @test has_array_equations([broadcast(-, lap) ~ zeros(n - 2)])
+    @test has_array_equations([D(u[2:(n - 1)]) ~ lap])
+    @test !has_array_equations([u[1] ~ 0.0, u[n] ~ 0.0])
+    @test !has_array_equations(Equation[])
+end
+
+@testset "accepting array equations is a per-constructor capability" begin
+    @test accepts_array_equations(DAEFunction)
+    @test accepts_array_equations(NonlinearFunction)
+    @test accepts_array_equations(ODEFunction)
+    @test !accepts_array_equations(SDEFunction)
+    @test !accepts_array_equations(ImplicitDiscreteFunction)
+    # Optimization vectorizes `costs` and `constraints`, not `equations`:
+    # `check_no_equations` rejects them before this gate is reached.
+    @test !accepts_array_equations(OptimizationFunction)
+    @test !accepts_array_equations(MultiObjectiveOptimizationFunction)
+end
+
+@testset "symbolic jacobian from array residuals" begin
+    n = 11
+    sys, u, t, D = heat_array_system(n)
+    xs = range(0.0, 1.0, length = n)
+    op = vcat(
+        [u[i] => sinpi(xs[i]) for i in 1:n],
+        [D(u[i]) => 0.0 for i in 1:n]
+    )
+    # the jacobian is built from the scalarized `full_equations`, one row per residual;
+    # `sparse = true` is not tested because `W_sparsity` requires a semi-explicit mass
+    # matrix, which no residual-form DAE has
+    prob = DAEProblem(sys, op, (0.0, 0.1); build_initializeprob = false, jac = true)
+    J = zeros(n, n)
+    γ = 2.0
+    prob.f.jac(J, prob.du0, prob.u0, prob.p, γ, 0.0)
+    dx = 1 / (n - 1)
+    # residual row 1 is `lap[1] - D(u[2])`
+    @test J[1, 1:3] ≈ [1, -2 - γ * dx^2, 1] ./ dx^2
+    # residual row `n - 1` is `0 - u[1]`
+    @test J[n - 1, 1] ≈ -1
+    @test count(!iszero, J) == 3 * (n - 2) + 2
+    sol = solve(
+        prob, DFBDF(); initializealg = BrownFullBasicInit(), reltol = 1.0e-8,
+        abstol = 1.0e-8, saveat = [0.1]
+    )
+    @test SciMLBase.successful_retcode(sol)
+    @test maximum(abs, sol.u[end] .- [exp(-pi^2 * 0.1) * sinpi(x) for x in xs]) < 1.0e-2
+end
+
+@testset "structural keywords passed to DAEProblem are dropped with a warning" begin
+    sys, u, t, D = heat_array_system(5)
+    op = vcat([u[i] => 0.0 for i in 1:5], [D(u[i]) => 0.0 for i in 1:5])
+    prob = DAEProblem(sys, op, (0.0, 0.1); build_initializeprob = false)
+    prob2 = @test_logs (:warn, r"differential_vars") DAEProblem(
+        sys, op, (0.0, 0.1); build_initializeprob = false,
+        differential_vars = fill(true, 5)
+    )
+    @test prob2.differential_vars == prob.differential_vars
+end
+
+@testset "structural keyword warns exactly once with default initialization" begin
+    sys, u, t, D = heat_array_system(5)
+    op = vcat([u[i] => 0.0 for i in 1:5], [D(u[i]) => 0.0 for i in 1:5])
+    @test_logs (:warn, r"overdetermined_initialization") (:warn, r"differential_vars") begin
+        DAEProblem(sys, op, (0.0, 0.1); differential_vars = fill(true, 5))
+    end
+end
+
+@testset "recommended remedies for dropped structural keywords take effect" begin
+    sys, u, t, D = heat_array_system(5)
+    op = vcat([u[i] => 0.0 for i in 1:5], [D(u[i]) => 0.0 for i in 1:5])
+    prob = DAEProblem(sys, op, (0.0, 0.1); build_initializeprob = false)
+    mask = fill(true, 5)
+    @test prob.differential_vars != mask
+    @test_logs (:warn, r"\Qremake(prob; differential_vars = mask)\E") begin
+        DAEProblem(sys, op, (0.0, 0.1); build_initializeprob = false, differential_vars = mask)
+    end
+    @test remake(prob; differential_vars = mask).differential_vars == mask
+
+    @variables x(t)
+    @named odesys = System([D(x) ~ -x], t)
+    odesys = complete(odesys)
+    M = reshape([2.0], 1, 1)
+    odeprob = ODEProblem(odesys, [x => 1.0], (0.0, 1.0))
+    @test_logs (:warn, r"\Qremake(prob; f = remake(prob.f; mass_matrix = M))\E") begin
+        ODEProblem(odesys, [x => 1.0], (0.0, 1.0); mass_matrix = M)
+    end
+    @test odeprob.f.mass_matrix != M
+    @test remake(odeprob; f = remake(odeprob.f; mass_matrix = M)).f.mass_matrix == M
+
+    @test_logs (:warn, "Ignoring unsupported keyword argument `mass_matrix` for this problem constructor.") begin
+        DAEProblem(sys, op, (0.0, 0.1); build_initializeprob = false, mass_matrix = M)
+    end
+    @test_logs (:warn, "Ignoring unsupported keyword argument `differential_vars` for this problem constructor.") begin
+        ODEProblem(odesys, [x => 1.0], (0.0, 1.0); differential_vars = [false])
+    end
+end
+
 @testset "array derivative code size" begin
     syntax_nodes(x) = x isa Expr ? 1 + sum(syntax_nodes, x.args; init = 0) : 1
     sizes = Int[]
@@ -181,32 +284,6 @@ end
         @test sol(1.0; idxs = x) ≈ fill(exp(-1), n) rtol = 1.0e-6
     end
     @test sizes[1] == sizes[2]
-end
-
-@testset "DAEFunction derivative slices with offset axes" begin
-    for origin in (0, 2)
-        @testset "origin = $origin" begin
-            @independent_variables t
-            @variables x(t)[origin:(origin + 3)]
-            D = Differential(t)
-            interior = origin:(origin + 2)
-            boundary = origin + 3
-            vars = [x[i] for i in origin:boundary]
-            sys = complete(
-                System(
-                    [D(x[interior]) ~ -x[interior], D(x[boundary]) ~ -x[boundary]],
-                    t, vars, []; name = :offset_decay
-                )
-            )
-            f = DAEFunction(sys)
-            u = collect(1.0:4.0)
-            du = -2u
-            out = zeros(4)
-            f(out, du, u, nothing, 0.0)
-            @test out == u
-            @test f(du, u, nothing, 0.0) == u
-        end
-    end
 end
 
 @testset "derivatives in observed expressions" begin
@@ -293,180 +370,30 @@ end
     end
 end
 
-@testset "Multidimensional derivative code size" begin
-    syntax_nodes(x) = x isa Expr ? 1 + sum(syntax_nodes, x.args; init = 0) : 1
-    for layouts in (((4, 6), (8, 12)), ((2, 3, 4), (4, 6, 4)))
-        sizes = Int[]
-        for dims in layouts
-            ranges = map(n -> 1:n, dims)
+@testset "DAEFunction derivative slices with offset axes" begin
+    for origin in (0, 2)
+        @testset "origin = $origin" begin
             @independent_variables t
-            @variables x(t)[ranges...]
+            @variables x(t)[origin:(origin + 3)]
             D = Differential(t)
-            vars = vec(collect(Symbolics.scalarize(x)))
-            sys = complete(System([D(x) ~ -x], t, vars, []; name = :multidimensional_decay))
-            push!(sizes, syntax_nodes(DAEFunction(sys; expression = Val{true})))
-            initial = reshape(collect(1.0:prod(dims)), dims) / prod(dims)
-            prob = DAEProblem(sys, [x => initial, D(x) => -initial], (0.0, 1.0); build_initializeprob = false)
-            sol = solve(prob, DFBDF(); reltol = 1.0e-8, abstol = 1.0e-10)
-            @test SciMLBase.successful_retcode(sol)
-            @test sol(1.0; idxs = x) ≈ exp(-1) .* initial rtol = 1.0e-6
+            interior = origin:(origin + 2)
+            boundary = origin + 3
+            vars = [x[i] for i in origin:boundary]
+            sys = complete(
+                System(
+                    [D(x[interior]) ~ -x[interior], D(x[boundary]) ~ -x[boundary]],
+                    t, vars, []; name = :offset_decay
+                )
+            )
+            f = DAEFunction(sys)
+            u = collect(1.0:4.0)
+            du = -2u
+            out = zeros(4)
+            f(out, du, u, nothing, 0.0)
+            @test out == u
+            @test f(du, u, nothing, 0.0) == u
         end
-        @test sizes[1] == sizes[2]
     end
-end
-
-@testset "has_array_equations detects every array-equation form" begin
-    n = 5
-    @independent_variables t
-    @variables u(t)[1:n]
-    D = Differential(t)
-    lap = u[1:(n - 2)] .- 2 .* u[2:(n - 1)] .+ u[3:n]
-    @test has_array_equations([zeros(n - 2) ~ broadcast(-, lap)])
-    @test has_array_equations([broadcast(-, lap) ~ zeros(n - 2)])
-    @test has_array_equations([D(u[2:(n - 1)]) ~ lap])
-    @test !has_array_equations([u[1] ~ 0.0, u[n] ~ 0.0])
-    @test !has_array_equations(Equation[])
-end
-
-@testset "accepting array equations is a per-constructor capability" begin
-    @test accepts_array_equations(DAEFunction)
-    @test accepts_array_equations(NonlinearFunction)
-    @test accepts_array_equations(ODEFunction)
-    @test !accepts_array_equations(SDEFunction)
-    @test !accepts_array_equations(ImplicitDiscreteFunction)
-    # Optimization vectorizes `costs` and `constraints`, not `equations`:
-    # `check_no_equations` rejects them before this gate is reached.
-    @test !accepts_array_equations(OptimizationFunction)
-    @test !accepts_array_equations(MultiObjectiveOptimizationFunction)
-end
-
-@testset "symbolic jacobian from array residuals" begin
-    n = 11
-    sys, u, t, D = heat_array_system(n)
-    xs = range(0.0, 1.0, length = n)
-    op = vcat(
-        [u[i] => sinpi(xs[i]) for i in 1:n],
-        [D(u[i]) => 0.0 for i in 1:n]
-    )
-    # the jacobian is built from the scalarized `full_equations`, one row per residual;
-    # `sparse = true` is not tested because `W_sparsity` requires a semi-explicit mass
-    # matrix, which no residual-form DAE has
-    prob = DAEProblem(sys, op, (0.0, 0.1); build_initializeprob = false, jac = true)
-    J = zeros(n, n)
-    γ = 2.0
-    prob.f.jac(J, prob.du0, prob.u0, prob.p, γ, 0.0)
-    dx = 1 / (n - 1)
-    # residual row 1 is `lap[1] - D(u[2])`
-    @test J[1, 1:3] ≈ [1, -2 - γ * dx^2, 1] ./ dx^2
-    # residual row `n - 1` is `0 - u[1]`
-    @test J[n - 1, 1] ≈ -1
-    @test count(!iszero, J) == 3 * (n - 2) + 2
-    sol = solve(
-        prob, DFBDF(); initializealg = BrownFullBasicInit(), reltol = 1.0e-8,
-        abstol = 1.0e-8, saveat = [0.1]
-    )
-    @test SciMLBase.successful_retcode(sol)
-    @test maximum(abs, sol.u[end] .- [exp(-pi^2 * 0.1) * sinpi(x) for x in xs]) < 1.0e-2
-end
-
-@testset "array derivative code size" begin
-    syntax_nodes(x) = x isa Expr ? 1 + sum(syntax_nodes, x.args; init = 0) : 1
-    sizes = Int[]
-    for n in (24, 96)
-        @independent_variables t
-        @variables x(t)[1:n]
-        D = Differential(t)
-        sys = complete(System([D(x) ~ -x], t, collect(x), []; name = :array_decay))
-        generated = DAEFunction(sys; expression = Val{true})
-        @test isequal(generated, DAEFunction(sys; expression = Val{true}))
-        push!(sizes, syntax_nodes(generated))
-        prob = DAEProblem(
-            sys, [x => ones(n), D(x) => -ones(n)], (0.0, 1.0);
-            build_initializeprob = false
-        )
-        sol = solve(prob, DFBDF(); reltol = 1.0e-8, abstol = 1.0e-10)
-        @test SciMLBase.successful_retcode(sol)
-        @test sol(1.0; idxs = x) ≈ fill(exp(-1), n) rtol = 1.0e-6
-    end
-    @test sizes[1] == sizes[2]
-end
-
-@testset "derivatives in observed expressions" begin
-    @independent_variables t
-    @variables u(t)[1:6] z(t) v(t)
-    D = Differential(t)
-    sys = complete(
-        System(
-            [D(u) ~ -u .+ v, D(z) ~ -z], t, [collect(u); z], [];
-            observed = [v ~ D(z)], name = :mixed
-        )
-    )
-    prob = DAEProblem(
-        sys, [u => ones(6), z => 1.0, D(u) => -ones(6), D(z) => -1.0],
-        (0.0, 1.0); build_initializeprob = false
-    )
-    out = zeros(7)
-    prob.f(out, prob.du0, prob.u0, prob.p, 0.0)
-    @test out ≈ [-ones(6);0.0]
-end
-
-@testset "interleaved derivative arguments" begin
-    @independent_variables t
-    @variables x(t)[1:6] z(t)
-    D = Differential(t)
-    vars = [x[1]; z; collect(x)[2:end]]
-    sys = complete(System([D(x) ~ -x, D(z) ~ -z], t, vars, []; name = :interleaved))
-    prob = DAEProblem(
-        sys, [x => ones(6), z => 2.0, D(x) => -ones(6), D(z) => -2.0],
-        (0.0, 1.0); build_initializeprob = false
-    )
-    sol = solve(prob, DFBDF(); reltol = 1.0e-8, abstol = 1.0e-10)
-    @test SciMLBase.successful_retcode(sol)
-    @test sol(1.0; idxs = x) ≈ fill(exp(-1), 6) rtol = 1.0e-6
-    @test sol(1.0; idxs = z) ≈ 2exp(-1) rtol = 1.0e-6
-end
-
-@testset "array derivatives in observed expressions" begin
-    @independent_variables t
-    @variables u(t)[1:6] v(t)[1:6] z(t)[1:6]
-    D = Differential(t)
-    sys = complete(
-        System(
-            [D(u) ~ -u .+ v, D(z) ~ -z], t,
-            [collect(u); collect(z)], []; observed = [v ~ D(z)], name = :array_observed
-        )
-    )
-    prob = DAEProblem(
-        sys, [
-            u => ones(6), z => fill(2.0, 6),
-            D(u) => fill(-3.0, 6), D(z) => fill(-2.0, 6),
-        ], (0.0, 1.0);
-        build_initializeprob = false
-    )
-    out = zeros(12)
-    prob.f(out, prob.du0, prob.u0, prob.p, 0.0)
-    @test out ≈ zeros(12)
-end
-
-@testset "array derivative sentinel collision" begin
-    @independent_variables t
-    @variables x(t)[1:6]
-    @parameters __mtk_dae_du[1:6]
-    D = Differential(t)
-    sys = complete(
-        System(
-            [D(x) ~ -x .+ __mtk_dae_du], t, collect(x),
-            [__mtk_dae_du]; name = :collision
-        )
-    )
-    prob = DAEProblem(
-        sys,
-        [x => ones(6), D(x) => -ones(6), __mtk_dae_du => zeros(6)],
-        (0.0, 1.0); build_initializeprob = false
-    )
-    out = zeros(6)
-    prob.f(out, prob.du0, prob.u0, prob.p, 0.0)
-    @test out == zeros(6)
 end
 
 @testset "Multidimensional derivative code size" begin
