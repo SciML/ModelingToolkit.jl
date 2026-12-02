@@ -1354,7 +1354,6 @@ function linearize(
     end
     prob = LinearizationProblem(lin_fun, t)
     op = as_atomic_dict_with_defaults(Dict{SymbolicT, SymbolicT}(op), COMMON_NOTHING)
-    expand_record_keys!(op)
     evaluate_varmap!(op, keys(op))
     _check_held_signals(lin_fun.loop_opening_params, op)
     for (k, v) in op

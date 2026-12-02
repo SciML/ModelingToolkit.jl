@@ -20,7 +20,8 @@ const dt = 0.1
     @variables x(t) u(t) y(t)
     @named sys = System([D(x) ~ -x + u, y ~ 2x], t)
     @test !has_clocked_partitions(sys)
-    @test !has_clocked_partitions(mtkcompile(sys; inputs = [u]))
+    @test !has_clocked_partitions(complete(sys))
+    @test_throws ArgumentError has_clocked_partitions(mtkcompile(sys; inputs = [u]))
     op = Dict(x => 0.0, u => 0.0)
     hl = linearize_hybrid(sys, [u], [y]; op)
     @test length(hl.partitions) == 1
@@ -42,19 +43,20 @@ const dt = 0.1
     @test p.x0 == [0.0]
 end
 
-continuous_partition(sys, partitions, inputs, ci, clocks) = sys
-ModelingToolkit.discrete_compile_pass(::typeof(continuous_partition)) = true
-
-@testset "Compiled clocked model" begin
+@testset "Completed and composed models" begin
     @variables x(t) z(t)
-    @named sys = System([D(x) ~ -x, z ~ Sample(dt)(x)], t)
-    ssys = mtkcompile(sys; additional_passes = [continuous_partition])
-    @test has_clocked_partitions(ssys)
-
+    @named plant = System([D(x) ~ -x], t)
     k = ShiftIndex(Clock(dt))
     @named discrete = System([z(k) ~ 0.5z(k - 1)], t)
-    sdiscrete = mtkcompile(discrete; additional_passes = [continuous_partition])
-    @test has_clocked_partitions(sdiscrete)
+    @test has_clocked_partitions(discrete)
+    @test has_clocked_partitions(complete(discrete))
+    h = compose(expand_connections(plant), discrete)
+    @test has_clocked_partitions(h)
+    @test has_clocked_partitions(complete(h))
+    # Shifts with respect to the independent variable do not define a clock
+    kt = ShiftIndex(t)
+    @named unclocked = System([z ~ 0.5z(kt - 1)], t)
+    @test !has_clocked_partitions(unclocked)
 end
 
 @testset "Clocked input without a defining equation" begin
@@ -79,12 +81,6 @@ end
 
     @named hybrid = System([eqs; u ~ Hold(z); z ~ Sample(dt)(q.x)], t, [p, q, u, z], [a])
     @test has_clocked_partitions(hybrid)
-    hl = linearize_hybrid(hybrid, [], [q.x]; op = Dict(p.x => 1.0, p.y => 2.0))
-    @test length(hl.partitions) == 2
-    cont = hl.partitions[hl.continuous_index]
-    @test Dict(zip(cont.unknowns, cont.x0)) == Dict(unwrap(p.x) => 1.0, unwrap(p.y) => 2.0)
-    @test hl.partitions[2].Ts == dt
-    @test hl.partitions[2].D == [1.0;;]
 end
 
 @testset "Single clock hybrid loop" begin

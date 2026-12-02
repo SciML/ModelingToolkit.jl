@@ -1201,26 +1201,23 @@ function _warn_zero_signals(
 end
 
 """
-    has_clocked_partitions(sys::AbstractSystem) -> Bool
+    has_clocked_partitions(sys::System) -> Bool
 
-Return `true` if clock inference finds a clock other than the continuous clock.
-A clocked input suffices even when all equations are continuous. Use this predicate
-on the unsimplified model to select between [`linearize_hybrid`](@ref) and [`linearize`](@ref).
+Return `true` if clock inference on the unsimplified model `sys` finds a clock other than the
+continuous clock, that is, if the model has clocked partitions, for example equations written
+with `ShiftIndex(Clock(dt))`, `Sample` and `Hold`. A clocked input suffices even when all
+equations are continuous. Such a model is linearized with [`linearize_hybrid`](@ref); a model
+without clocked partitions is linearized with [`linearize`](@ref).
 
-For a completed or scheduled system, clock inference follows the chain of stored parents
-to the unsimplified model. [`mtkcompile`](@ref) preserves this model when it uses a
-discrete compilation pass. If the chain ends at a scheduled system, the original clock
-partitions cannot be recovered and the predicate throws an `ArgumentError`.
+A discrete-time model whose shifts refer to the independent variable, `ShiftIndex(t)`, has no
+clock and is neither linearized by `linearize` nor by `linearize_hybrid`; the predicate returns
+`false` for it.
+
+The model is required to be unsimplified; it may be completed. A simplified system throws an
+`ArgumentError`, since its clock partitions have been removed by the simplification.
 """
-function has_clocked_partitions(sys::AbstractSystem)
-    if isscheduled(sys) || iscomplete(sys)
-        while has_parent(sys)
-            parent = get_parent(sys)
-            parent === nothing && break
-            sys = parent
-        end
-        isscheduled(sys) && throw(ArgumentError("Clock inference requires the unsimplified parent of a scheduled system."))
-    end
+function has_clocked_partitions(sys::System)
+    isscheduled(sys) && throw(ArgumentError("`has_clocked_partitions` requires the unsimplified model; the system $(nameof(sys)) is simplified."))
     is_time_dependent(sys) || return false
     sys, source_info, _ = _prepare_system_for_tearing(sys)
     state = TearingState(sys, source_info; defer_scalarization = true)
