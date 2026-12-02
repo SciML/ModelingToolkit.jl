@@ -341,6 +341,10 @@ end
         # A symbolic value refers to the model of the solution and is evaluated from it.
         hl = linearize_hybrid(lin, [us], [ys]; op = LinearizationOpPoint(sol, 0.7; op = Dict(us => ss)))
         @test hl.partitions[1].D ≈ [2 * sol(0.7; idxs = ss);;]
+        @variables (ua(t))[1:2] ya(t)
+        @named lina = System([D(xs) ~ -xs + ua[1], ya ~ ua[1]^2 + ua[2]^2 + xs], t)
+        hl = linearize_hybrid(lina, [ua], [ya]; op = LinearizationOpPoint(sol, 0.7; op = Dict(ua => [ss, 1.0])))
+        @test hl.partitions[1].D ≈ [2 * sol(0.7; idxs = ss) 2.0]
 
         # The solution is read at the time as given, which is after the event, and not at
         # the time rounded to `Float64`, which is before the event.

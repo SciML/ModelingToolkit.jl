@@ -366,12 +366,19 @@ function HybridOperatingPoint(op::LinearizationOpPoint, t)
     explicit = SymbolicT[]
     for (k, v) in op.op
         k = _normalize_op_key(unwrap(k))
-        # Symbolic values refer to the model of the solution and are evaluated from it.
-        dict[k] = _is_symbolic_op_value(v) ? sol(t; idxs = v) : v
+        dict[k] = _solution_op_value(sol, t, v)
         push!(explicit, k)
     end
     _expand_array_values!(dict, explicit)
     return HybridOperatingPoint(dict, explicit, sol, t)
+end
+
+# Symbolic values of a `LinearizationOpPoint` refer to the model of the solution and are
+# evaluated from it, element by element for arrays of values.
+function _solution_op_value(sol, t, v)
+    v = unwrap(v)
+    v isa AbstractArray && return map(vi -> _solution_op_value(sol, t, vi), v)
+    return _is_symbolic_op_value(v) ? sol(t; idxs = v) : v
 end
 
 # A shifted variable `x(k - n)` in an operating point refers to the history variable `xₜ₋ₙ`
