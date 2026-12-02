@@ -333,6 +333,26 @@ end
         @test p.A ≈ [-3 * sol(0.7; idxs = xs)^2;;]
     end
 
+    @testset "Solution with symbolic values and events" begin
+        @variables xs(t) ss(t) us(t) ys(t)
+        @named sim = System([D(xs) ~ -xs, ss ~ 2xs], t; discrete_events = [[0.5] => [xs ~ 5.0]])
+        sol = solve(ODEProblem(mtkcompile(sim), [xs => 1.0], (0.0, 1.0)))
+        @named lin = System([D(xs) ~ -xs + us, ys ~ us^2 + xs], t)
+        # A symbolic value refers to the model of the solution and is evaluated from it.
+        hl = linearize_hybrid(lin, [us], [ys]; op = LinearizationOpPoint(sol, 0.7; op = Dict(us => ss)))
+        @test hl.partitions[1].D ≈ [2 * sol(0.7; idxs = ss);;]
+
+        # The solution is read at the time as given, which is after the event, and not at
+        # the time rounded to `Float64`, which is before the event.
+        probb = ODEProblem(mtkcompile(sim), [xs => big(1.0)], (big(0.0), big(1.0)))
+        solb = solve(probb)
+        tb = nextfloat(big"0.5")
+        @test Float64(tb) == 0.5
+        hl = linearize_hybrid(lin, [us], [ys]; op = LinearizationOpPoint(solb, tb; op = Dict(us => 0.0)))
+        @test hl.partitions[1].x0 ≈ [solb(tb; idxs = xs)]
+        @test hl.partitions[1].x0[1] > 4
+    end
+
     @testset "Array values" begin
         @variables x(t) (u(t))[1:2] y(t)
         @named sys = System([D(x) ~ -x + u[1]^2 + u[2]^2, y ~ x], t)
