@@ -135,13 +135,11 @@ end
 
     for passes in ((compiler, count_stochastic_pass), [compiler, count_stochastic_pass])
         @testset "$(passes isa Tuple ? "Tuple" : "Vector")" begin
-            original = passes
             for attempt in 1:2
                 @testset "compilation $attempt" begin
                     empty!(calls)
                     @test mtkcompile(sys; additional_passes = passes) isa System
                     @test calls == [:compiler, :postpass]
-                    @test passes === original
                     @test length(passes) == 2
                     @test Tuple(passes) === (compiler, count_stochastic_pass)
                 end
@@ -299,6 +297,32 @@ end
                 @test only(part.original_eqs) == (x(k) ~ x(k - 1) + 0.125)
             end
             structural_simplify(sys; additional_passes = [compiler])
+            @test calls[] == 1
+        end
+    end
+end
+
+@testset "SampleTime only in initialization values" begin
+    @variables x(t) y(t)
+    fast, slow = ShiftIndex(0.125), ShiftIndex(0.25)
+    for field in (:initial_conditions, :guesses)
+        @testset "$field" begin
+            values = [x(fast) => SampleTime(), y(slow) => 1 + 2SampleTime()]
+            @named sys = System(
+                [x(fast) ~ x(fast - 1) + 1, y(slow) ~ y(slow - 1) + 1], t;
+                NamedTuple{(field,)}((values,))...
+            )
+            calls = Ref(0)
+            compiler = CaptureDiscreteCompiler() do partitions, inputs, ci, clocks
+                calls[] += 1
+                @test length(partitions) == 2
+                for part in partitions
+                    resolved = field === :initial_conditions ? initial_conditions(part.sys) : guesses(part.sys)
+                    @test isequal(SymbolicUtils.unwrap_const(resolved[Symbolics.unwrap(x(fast))]), 0.125)
+                    @test isequal(SymbolicUtils.unwrap_const(resolved[Symbolics.unwrap(y(slow))]), 1.5)
+                end
+            end
+            mtkcompile(sys; additional_passes = [compiler])
             @test calls[] == 1
         end
     end

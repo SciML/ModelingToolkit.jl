@@ -34,17 +34,37 @@ end
 
 substitute_sample_time(eq::Equation, clock::TimeDomain, resolved) = eq
 
-function substitute_sample_time(eq::Equation, clock::SciMLBase.PeriodicClock, resolved)
-    dt = clock.dt
-    dt === nothing && return eq
+function sample_time_rules!(resolved, expr, dt)
     rules = Dict{SymbolicT, SymbolicT}()
-    for term in SU.search_variables(eq)
+    for term in SU.search_variables(expr)
         if is_uninitialized_sample_time(term)
             rules[term] = Symbolics.SConst(dt)
         end
     end
     union!(resolved, keys(rules))
-    return substitute(eq, rules)
+    return rules
+end
+
+function substitute_sample_time(eq::Equation, clock::SciMLBase.PeriodicClock, resolved)
+    dt = clock.dt
+    dt === nothing && return eq
+    return substitute(eq, sample_time_rules!(resolved, eq, dt))
+end
+
+# Resolve `SampleTime()` in guess and initial values using the clock of the variable they set.
+function substitute_target_sample_time(ci, values, resolved)
+    result = values
+    for (key, old) in values
+        i = findfirst(isequal(key), ci.ts.fullvars)
+        i === nothing && continue
+        domain = ci.var_domain[i]
+        domain isa SciMLBase.PeriodicClock && domain.dt !== nothing || continue
+        rules = sample_time_rules!(resolved, old, domain.dt)
+        isempty(rules) && continue
+        result === values && (result = copy(values))
+        result[key] = substitute(old, rules)
+    end
+    return result
 end
 
 function refresh_sample_time_incidence!(ts, eqs, rewritten)
@@ -222,10 +242,16 @@ function substitute_sample_time!(ci::MTKTearing.ClockInference{TearingState})
     ts.original_eqs .= substitute_sample_time.(ts.original_eqs, eq_domain, Ref(resolved))
     sys = ts.sys
     init_eqs = substitute_sample_time.(initialization_equations(sys), init_eq_domain, Ref(resolved))
+    initial_values = substitute_target_sample_time(ci, get_initial_conditions(sys), resolved)
+    guess_values = substitute_target_sample_time(ci, get_guesses(sys), resolved)
     isempty(resolved) && return ci
     refresh_sample_time_incidence!(ts, eqs, rewritten)
 
-    @set! sys.initialization_eqs = init_eqs
+    sys = ConstructionBase.setproperties(
+        sys, (;
+            initialization_eqs = init_eqs, initial_conditions = initial_values, guesses = guess_values,
+        )
+    )
     sys = substitute_sample_time_content(sys, ci, resolved)
 
     # Operators such as Hold and compiled affects may still need the discrete source.
