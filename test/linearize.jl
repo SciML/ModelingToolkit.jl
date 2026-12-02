@@ -559,7 +559,12 @@ end
             # A symbolic value in `op` is also evaluated after the event.
             mats, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, τ; op = Dict(u => x)))
             @test mats.D ≈ [2x0;;] rtol = 1.0e-6
+            mats, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, τ; op = Dict(u => x + q)))
+            @test mats.D ≈ [2(x0 + q0);;] rtol = 1.0e-6
         end
+        # At the start of the time span, the discrete parameter has its initial value.
+        mats, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, first(tspan); op = Dict(u => q)))
+        @test mats.D ≈ [2.0;;]
         ress, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, times; op = Dict(u => x)))
         for (res, τ) in zip(ress, times)
             x0, q0 = expected(τ)
@@ -567,4 +572,82 @@ end
             @test res.D ≈ [2x0;;] rtol = 1.0e-6
         end
     end
+end
+
+@testset "Operating point from a solution with coincident events" begin
+    import Sundials
+    import SciMLBase, OrdinaryDiffEqTsit5
+    @variables x(t) = 1.0 y(t) [output = true]
+    @named sys = System([D(x) ~ -x, y ~ x^2], t)
+    ssys = mtkcompile(sys; outputs = [y])
+    prob = ODEProblem(ssys, [], (0.0, 1.0))
+    reset1 = SciMLBase.DiscreteCallback((u, t, integ) -> t == 0.5, integ -> (integ.u[1] = 5.0))
+    reset2 = SciMLBase.DiscreteCallback((u, t, integ) -> t == 0.5, integ -> (integ.u[1] = 9.0))
+    for alg in (OrdinaryDiffEqTsit5.Tsit5(), Sundials.CVODE_BDF())
+        sol = solve(prob, alg; tstops = [0.5], callback = SciMLBase.CallbackSet(reset1, reset2), dense = false)
+        # The value after the last of the events at the linearization time.
+        mats, _, extras = linearize(sys, Num[], [y]; op = LinearizationOpPoint(sol, 0.5))
+        @test mats.C ≈ [18.0;;]
+        @test extras.x ≈ [9.0]
+    end
+end
+
+@testset "Operating point from a solution without parameter history" begin
+    import Sundials
+    @variables x(t) = 1.0 u(t) [input = true] y(t) [output = true]
+    @discretes q(t)
+    event = ModelingToolkit.SymbolicDiscreteCallback(
+        [0.5], [q ~ 3.0]; discrete_parameters = [q], iv = t
+    )
+    @named sys = System(
+        [D(x) ~ -x + u, y ~ q * x^2], t, [x, u, y, q], [];
+        discrete_events = [event], initial_conditions = [q => 1.0]
+    )
+    ssys = mtkcompile(sys; inputs = [u], outputs = [y])
+    prob = DAEProblem(ssys, [u => 0.0, D(x) => -1.0], (0.0, 0.25))
+    sol = solve(prob, Sundials.IDA())
+    @test SymbolicIndexingInterface.is_parameter_timeseries(sol) isa SymbolicIndexingInterface.NotTimeseries
+    mats, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, 0.25))
+    @test mats.C ≈ [2sol(0.25; idxs = x);;] rtol = 1.0e-4
+end
+
+@testset "Operating point before the first tick of a clocked discrete parameter" begin
+    @variables x(t) = 1.0 u(t) [input = true] y(t) [output = true]
+    @discretes q(t)
+    event = ModelingToolkit.SymbolicDiscreteCallback(
+        ModelingToolkit.Clock(1.0; phase = 0.5), [q ~ 3.0, x ~ 5.0]; discrete_parameters = [q], iv = t
+    )
+    @named sys = System(
+        [D(x) ~ -x + u, y ~ q * x^2], t, [x, u, y, q], [];
+        discrete_events = [event], initial_conditions = [q => 1.0]
+    )
+    ssys = mtkcompile(sys; inputs = [u], outputs = [y])
+    prob = ODEProblem(ssys, [u => 0.0], (0.0, 1.0))
+    sol = solve(prob, OrdinaryDiffEqTsit5.Tsit5(); reltol = 1.0e-10, abstol = 1.0e-10)
+    if first(SymbolicIndexingInterface.current_time(SymbolicIndexingInterface.get_parameter_timeseries_collection(sol)[1])) > 0.25
+        @test_throws ArgumentError linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, 0.25))
+    end
+    # A value in `op` replaces the value that the solution does not hold.
+    mats, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, 0.25; op = Dict(q => 2.0)))
+    @test mats.C ≈ [4exp(-0.25);;] rtol = 1.0e-6
+end
+
+@testset "Array-valued symbolic operating-point values from a solution" begin
+    import OrdinaryDiffEqTsit5
+    @discretes a(t)[1:2]
+    @parameters b[1:2]
+    @variables xa(t) = 1.0
+    event = ModelingToolkit.SymbolicDiscreteCallback(
+        [0.5], [a ~ -Pre(a)]; discrete_parameters = [a], iv = t
+    )
+    @named sys = System([D(xa) ~ xa * (a[1] + b[2])], t; discrete_events = [event])
+    ssys = mtkcompile(sys)
+    prob = ODEProblem(ssys, [a => [1.0, 2.0], b => [0.0, 0.0]], (0.0, 1.0))
+    sol = solve(prob, OrdinaryDiffEqTsit5.Tsit5())
+    # After the event, a = [-1, -2] and b = a.
+    mats, _, _ = linearize(sys, Num[], [xa]; op = LinearizationOpPoint(sol, 0.5; op = Dict(b => a)))
+    @test mats.A ≈ [-3.0;;]
+    ress, _, _ = linearize(sys, Num[], [xa]; op = LinearizationOpPoint(sol, [0.25, 0.5]; op = Dict(b => a)))
+    @test ress[1].A ≈ [3.0;;]
+    @test ress[2].A ≈ [-3.0;;]
 end

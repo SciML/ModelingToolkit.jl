@@ -325,7 +325,8 @@ struct HybridOperatingPoint{S}
     dict::Dict{SymbolicT, Any}
     """The symbols whose values were given explicitly by the user."""
     explicit::Vector{SymbolicT}
-    sol::S
+    """The [`SolutionPoint`](@ref) of a `LinearizationOpPoint`, or `nothing`."""
+    point::S
     t::Float64
 end
 
@@ -345,31 +346,28 @@ function HybridOperatingPoint(op::LinearizationOpPoint, t)
             "`linearize_hybrid` does not support several time points in a `LinearizationOpPoint`."
         )
     )
-    sol = op.sol
-    t = Float64(op.t)
-    sol_sys = MTKBase.indp_to_system(sol)
+    # The solution is read at the time `op.t` as given; the partitions use it as `Float64`.
+    overrides = Dict{SymbolicT, Any}(unwrap(k) => v for (k, v) in op.op)
+    point = SolutionPoint(op.sol, op.t, overrides)
+    sol_sys = MTKBase.indp_to_system(op.sol)
     dict = Dict{SymbolicT, Any}()
-    u = _solution_state_after_event(sol, t)
     for (i, v) in enumerate(unknowns(sol_sys))
-        dict[v] = u[i]
+        dict[v] = point.u[i]
     end
-    for p in parameters(sol_sys)
-        if SymbolicIndexingInterface.is_timeseries_parameter(sol, p)
-            val = _solution_value(sol, p, t)
-            val === nothing && continue
-            dict[p] = val
-        else
-            dict[p] = getp(sol, p)(sol)
-        end
-    end
+    merge!(dict, point.parameters)
     explicit = SymbolicT[]
-    for (k, v) in op.op
-        k = _normalize_op_key(unwrap(k))
+    for (k, v) in overrides
+        # Symbolic values refer to the model of the solution and are evaluated from it.
+        if _is_symbolic_op_value(v)
+            v = _evaluate(point, v)
+            v === nothing && continue
+        end
+        k = _normalize_op_key(k)
         dict[k] = v
         push!(explicit, k)
     end
     _expand_array_values!(dict, explicit)
-    return HybridOperatingPoint(dict, explicit, sol, t)
+    return HybridOperatingPoint(dict, explicit, point, Float64(op.t))
 end
 
 # A shifted variable `x(k - n)` in an operating point refers to the history variable `xₜ₋ₙ`
@@ -407,12 +405,11 @@ function _expand_array_values!(dict::Dict{SymbolicT, Any}, explicit::Vector{Symb
     return dict
 end
 
-# The value of `var` in `sol` at time `t`, after an event at `t`, or `nothing` when it is not available (a discrete
-# variable before its first tick, or a variable the solution does not know).
-function _solution_value(sol, var, t)
+# The value of `var` at the solution point `point`, or `nothing` when it is not available (a
+# discrete variable before its first tick, or a variable the solution does not know).
+function _solution_value(point::SolutionPoint, var)
     try
-        val = _solution_value_after_event(sol, var, t)
-        return val
+        return _evaluate(point, var)
     catch
         return nothing
     end
@@ -425,8 +422,8 @@ The operating-point value of `var`, or `nothing` if none is available.
 """
 function _op_value(op::HybridOperatingPoint, var::SymbolicT)
     haskey(op.dict, var) && return op.dict[var]
-    op.sol === nothing && return nothing
-    val = _solution_value(op.sol, var, op.t)
+    op.point === nothing && return nothing
+    val = _solution_value(op.point, var)
     val === nothing && return nothing
     op.dict[var] = val
     return val
@@ -815,7 +812,7 @@ function _partition_operating_point(
     # A solution provides a value for every variable it stores. Only the unknowns and the
     # parameters of the partition are taken from it; values of observed variables would
     # repeat the constraints the unknowns already satisfy.
-    if op.sol !== nothing
+    if op.point !== nothing
         if !discrete
             for v in unknowns(ssys)
                 haskey(result, v) && continue
