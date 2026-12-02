@@ -580,10 +580,26 @@ function SymbolicIndexingInterface.set_parameter!(
     return nothing
 end
 
-function restore_static_buffers(oldbufs::Tuple, newbufs::Tuple)
-    return ntuple(Val(length(newbufs))) do i
-        similar_type.(oldbufs[i], eltype(newbufs[i]))(newbufs[i])
-    end
+restore_static_buffer(old, new) = new
+
+function restore_static_buffer(old::StaticArray, new)
+    return similar_type(old, eltype(new))(new)
+end
+
+function restore_static_buffer(old::BlockedArray, new::BlockedArray)
+    data = restore_static_buffer(parent(old), parent(new))
+    return data === parent(new) ? new : BlockedArray(data, axes(old))
+end
+
+function restore_static_buffers(old::MTKParameters, new::MTKParameters)
+    return MTKParameters(
+        restore_static_buffer(old.tunable, new.tunable),
+        restore_static_buffer(old.initials, new.initials),
+        map(restore_static_buffer, old.discrete, new.discrete),
+        map(restore_static_buffer, old.constant, new.constant),
+        map(restore_static_buffer, old.nonnumeric, new.nonnumeric),
+        new.caches,
+    )
 end
 
 function narrow_buffer_type_and_fallback_undefs(
@@ -810,14 +826,7 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
     @set! newbuf.nonnumeric = Tuple(
         typeof(oldv)(newv) for (oldv, newv) in zip(oldbuf.nonnumeric, newbuf.nonnumeric)
     )
-    if !ArrayInterface.ismutable(oldbuf)
-        @set! newbuf.tunable = similar_type(oldbuf.tunable, eltype(newbuf.tunable))(newbuf.tunable)
-        @set! newbuf.initials = similar_type(oldbuf.initials, eltype(newbuf.initials))(newbuf.initials)
-        @set! newbuf.discrete = restore_static_buffers(oldbuf.discrete, newbuf.discrete)
-        @set! newbuf.constant = restore_static_buffers(oldbuf.constant, newbuf.constant)
-        @set! newbuf.nonnumeric = restore_static_buffers(oldbuf.nonnumeric, newbuf.nonnumeric)
-    end
-    return newbuf
+    return restore_static_buffers(oldbuf, newbuf)
 end
 
 # For type-inference when using `SII.setp_oop`
@@ -965,61 +974,7 @@ end
             push!(expr.args, :($setindex!(newbuf, vals[$i], idxs[$i])))
         end
     end
-    if !ArrayInterface.ismutable(oldbuf)
-        push!(expr.args, :(tunables = $similar_type($T, $tunablesT)(tunables)))
-        push!(expr.args, :(initials = $similar_type($I, $initialsT)(initials)))
-        push!(
-            expr.args,
-            :(
-                discretes = $(
-                    Expr(
-                        :tuple,
-                        (
-                            :($similar_type($(fieldtype(D, i)), $(discretesT[i]))(discretes[$i]))
-                                for i in 1:length(discretesT)
-                        )...
-                    )
-                )
-            )
-        )
-        push!(
-            expr.args,
-            :(
-                constants = $(
-                    Expr(
-                        :tuple,
-                        (
-                            :($similar_type($(fieldtype(C, i)), $(constantsT[i]))(constants[$i]))
-                                for i in 1:length(constantsT)
-                        )...
-                    )
-                )
-            )
-        )
-        push!(
-            expr.args,
-            :(
-                nonnumerics = $(
-                    Expr(
-                        :tuple,
-                        (
-                            :($similar_type($(fieldtype(N, i)), $(nonnumericT[i]))(nonnumerics[$i]))
-                                for i in 1:length(nonnumericT)
-                        )...
-                    )
-                )
-            )
-        )
-        push!(
-            expr.args,
-            :(
-                newbuf = MTKParameters(
-                    tunables, initials, discretes, constants, nonnumerics, caches
-                )
-            )
-        )
-    end
-    push!(expr.args, :(return newbuf))
+    push!(expr.args, :(return $restore_static_buffers(oldbuf, newbuf)))
 
     return expr
 end

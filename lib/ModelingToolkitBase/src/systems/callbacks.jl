@@ -871,13 +871,12 @@ end
 True when the integrator's state/parameter containers can be updated in-place.
 
 Preference order:
-1. Prefer the integrator's state buffer via `state_values`:
+1. An immutable integrator wrapper (e.g. SciMLSensitivity's `FakeIntegrator`)
+   must mutate its wrapped buffers in place.
+2. Use the integrator's state buffer via `state_values`:
    - `u === nothing` → out-of-place
    - immutable `u` (e.g. `SVector`) → out-of-place
    - mutable `u` → continue
-2. An immutable integrator wrapper (e.g. SciMLSensitivity's `FakeIntegrator`)
-   cannot take `integ.u = …` / `setfield!`, so stay in-place and mutate the
-   wrapped buffers via `set_state!` / `set_parameter!`.
 3. Otherwise, when `get_sol(integ).prob` is available, use `isinplace(prob)` so
    torn `ODEProblem{false}` systems (empty mutable `Float64[]` state with
    immutable `SVector` discrete buffers) still take the OOP path.
@@ -886,6 +885,7 @@ Preference order:
    otherwise in-place.
 """
 function _affect_inplace(integ)
+    !ismutable(integ) && return true
     if !applicable(state_values, integ)
         if hasmethod(SciMLBase.get_sol, Tuple{typeof(integ)})
             try
@@ -898,8 +898,6 @@ function _affect_inplace(integ)
     u = state_values(integ)
     u === nothing && return false
     ArrayInterface.ismutable(u) || return false
-    # Immutable wrappers (FakeIntegrator) must mutate buffers in place.
-    !ismutable(integ) && return true
     if hasmethod(SciMLBase.get_sol, Tuple{typeof(integ)})
         try
             return SciMLBase.isinplace(SciMLBase.get_sol(integ).prob)
@@ -938,7 +936,15 @@ function (ea::ExplicitAffect)(integ)
         isempty(ea.ps_to_update) || ea.p_up!(integ)
     else
         if !isempty(ea.dvs_to_update)
-            new_u, _ = ea.u_setter_oop(integ, ea.u_up(integ))
+            u = state_values(integ)
+            values = ea.u_up(integ)
+            if u !== nothing
+                T = eltype(u)
+                values = map(values) do value
+                    value isa AbstractArray ? convert.(T, value) : convert(T, value)
+                end
+            end
+            new_u, _ = ea.u_setter_oop(integ, values)
             integ.u = _typed_affect_u(integ, new_u)
         end
         if !isempty(ea.ps_to_update)

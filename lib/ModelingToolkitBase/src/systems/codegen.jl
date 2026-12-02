@@ -226,7 +226,7 @@ function generate_rhs(
             !scalar && !implicit_dae && cachesyms === nothing
         if !is_time_dependent(sys)
             return generate_empty_nonlinear_function(sys, opts, (0,))
-        else
+        elseif !is_dde(sys)
             return generate_empty_ode_function(sys, opts, (0,))
         end
     end

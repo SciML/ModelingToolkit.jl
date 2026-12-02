@@ -2107,6 +2107,7 @@ end
     prob2 = ODEProblem{false}(sys2, SA[x2 => 0.0, v2 => 1.0], (0.0, 1.0))
     sol2 = solve(prob2, Tsit5())
     @test SciMLBase.successful_retcode(sol2)
+    @test sol2(0.7; idxs = x2) ≈ 1.255 rtol = 1.0e-8
     @test sol2(0.7; idxs = v2) ≈ -0.7 rtol = 1.0e-8
 
     # Mixed state + discrete parameter update.
@@ -2182,6 +2183,50 @@ end
     end
 end
 
+@testset "Integer resets on floating-point out-of-place states" begin
+    using StaticArrays: SA
+    @variables x(t) y(t)
+    ev = SymbolicDiscreteCallback([0.5], [x ~ 1])
+    @mtkcompile sys = System([D(x) ~ y, D(y) ~ -y], t; discrete_events = [ev])
+    for u0 in ([x => 0.25, y => 0.25], SA[x => 0.25, y => 0.25])
+        @testset "$(typeof(u0))" begin
+            prob = ODEProblem{false}(sys, u0, (0.0, 1.0))
+            sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol(1.0; idxs = x) ≈ 1 + 0.25 * (exp(-0.5) - exp(-1))
+            @test sol(1.0; idxs = y) ≈ 0.25 * exp(-1)
+        end
+    end
+end
+
+@testset "Out-of-place parameter affects preserve FullSpecialize storage" begin
+    using StaticArrays: SA
+    @variables x(t)
+    @discretes k(t) = 1.0
+    for (equation, affect_type) in (
+            (k ~ 2.0, ModelingToolkitBase.ExplicitAffect),
+            (k^3 + k ~ 10, ModelingToolkitBase.ImplicitAffect),
+        )
+        @testset "$affect_type" begin
+            ev = SymbolicDiscreteCallback([0.5], [equation]; discrete_parameters = [k])
+            @mtkcompile sys = System([D(x) ~ k * x], t, [x], [k]; discrete_events = [ev])
+            aff = ModelingToolkitBase.compile_equational_affect(
+                affects(only(discrete_events(sys))), sys
+            )
+            @test aff isa affect_type
+            prob = ODEProblem{false, SciMLBase.FullSpecialize}(sys, SA[x => 1.0], (0.0, 1.0))
+            integ = init(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+            @test typeof(integ.p) === typeof(prob.p)
+            sol = solve!(integ)
+            @test SciMLBase.successful_retcode(sol)
+            @test typeof(integ.p) === typeof(prob.p)
+            @test getp(sys, k)(integ) ≈ 2.0
+            @test sol.ps[k] ≈ [1.0, 2.0]
+            @test sol(1.0; idxs = x) ≈ exp(1.5)
+        end
+    end
+end
+
 @testset "ExplicitAffect on NamedTuple without state_values" begin
     # Catalyst (and similar) call compiled affects on `(; u, p, t)` NamedTuples
     # that are not SymbolicIndexingInterface value providers.
@@ -2203,7 +2248,8 @@ end
     @test getp(prob, on)(nt.p) ≈ 0.0
 end
 
-@testset "Immutable integrator with mutable Vector prefers in-place writeback" begin
+@testset "Immutable integrator mutates wrapped buffers in place" begin
+    using StaticArrays: SA
     # Mirrors SciMLSensitivity's FakeIntegrator: immutable wrapper, get_sol
     # returns an OOP stub, but u is a mutable Vector updated via set_state! /
     # set_parameter! (integ.u = would setfield! and crash).
@@ -2244,20 +2290,29 @@ end
 
     @variables q(t) = 1.0
     @discretes a(t) = 1.0
-    ev_i = SymbolicDiscreteCallback(
-        [0.5], [a^3 + a ~ 10]; discrete_parameters = [a]
-    )
-    @mtkcompile sys_i = System([D(q) ~ -q], t, [q], [a]; discrete_events = [ev_i])
-    aff_i = ModelingToolkitBase.compile_equational_affect(
-        affects(only(discrete_events(sys_i))), sys_i
-    )
-    @test aff_i isa ModelingToolkitBase.ImplicitAffect
-    prob_i = ODEProblem(sys_i, [q => 1.0], (0.0, 1.0))
-    integ_i = FakeOOPIntegrator([1.0], deepcopy(prob_i.p), 0.5, (;))
-    @test ModelingToolkitBase._affect_inplace(integ_i)
-    aff_i(integ_i)
-    a_end = getp(prob_i, a)(integ_i.p)
-    @test a_end^3 + a_end ≈ 10.0 rtol = 1.0e-8
+    for (equation, affect_type) in (
+            (a ~ 2.0, ModelingToolkitBase.ExplicitAffect),
+            (a^3 + a ~ 10, ModelingToolkitBase.ImplicitAffect),
+        )
+        @testset "$affect_type parameter-only update" begin
+            ev_i = SymbolicDiscreteCallback([0.5], [equation]; discrete_parameters = [a])
+            @mtkcompile sys_i = System([D(q) ~ -q], t, [q], [a]; discrete_events = [ev_i])
+            aff_i = ModelingToolkitBase.compile_equational_affect(
+                affects(only(discrete_events(sys_i))), sys_i
+            )
+            @test aff_i isa affect_type
+            prob_i = ODEProblem(sys_i, [q => 1.0], (0.0, 1.0))
+            for u in ([1.0], SA[1.0])
+                @testset "$(typeof(u))" begin
+                    integ_i = FakeOOPIntegrator(u, deepcopy(prob_i.p), 0.5, (;))
+                    @test ModelingToolkitBase._affect_inplace(integ_i)
+                    aff_i(integ_i)
+                    a_end = getp(prob_i, a)(integ_i.p)
+                    @test a_end^3 + a_end ≈ 10.0 rtol = 1.0e-8
+                end
+            end
+        end
+    end
 end
 
 @testset "Symbolic array index in affect (issue #5078)" begin
