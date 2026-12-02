@@ -96,12 +96,11 @@ function SciMLBase.get_updated_symbolic_problem(
     step = try_exact_discrete_time_conversion(widened_type, dt)
     (start === nothing || stop === nothing || step === nothing) && return updated
     if widened_type <: AbstractFloat
-        t0, tf = start < stop ? (start, stop) : (-start, -stop)
-        last_before_stop = prevfloat(tf)
-        for t in (t0, min(nextfloat(t0), last_before_stop), max(t0, prevfloat(last_before_stop)), last_before_stop)
-            clipped = widened_type(min(abs(step), widen(tf) - widen(t)))
-            t + clipped > t || throw(ArgumentError("dt = $dt cannot advance across tspan = $original_span in $widened_type"))
-        end
+        # Fixed-step solvers jump to the endpoint when the remaining distance is within
+        # 100 ulps of the step, which would skip every tick of a step this small.
+        resolution = 100 * eps(max(abs(start), abs(stop)))
+        min(abs(step), abs(stop - start)) > resolution ||
+            throw(ArgumentError("dt = $dt cannot advance across tspan = $original_span in $widened_type"))
     end
     return remake(updated; tspan = (start, stop), u0, p)
 end

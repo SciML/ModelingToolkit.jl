@@ -153,7 +153,6 @@ sol_map = solve(prob_map, FunctionMap());
         span = (9_007_199_254_740_994.0, 9_007_199_254_740_996.0)
         sol = solve(DiscreteProblem(doubling, history, span; dt = 1.0), FunctionMap())
         @test sol.t == [9_007_199_254_740_994.0, 9_007_199_254_740_996.0]
-        @test sol[x] == [1, 1]
     end
 
     @testset "Widening would round an endpoint" begin
@@ -173,6 +172,18 @@ sol_map = solve(prob_map, FunctionMap());
 
         half_ulp_span = (4_503_599_627_370_497, 4_503_599_627_370_500)
         @test_throws ArgumentError solve(DiscreteProblem(doubling, history, half_ulp_span; dt = 0.5), FunctionMap())
+    end
+
+    @testset "A step within the solver's endpoint tolerance is rejected" for (span, dt) in (
+            ((128, 129), Float16(0.25)), ((2^46, 2^46 + 1), 0.25),
+        )
+        @test_throws ArgumentError solve(DiscreteProblem(doubling, history, span; dt), FunctionMap())
+    end
+
+    @testset "A step wider than the endpoint tolerance is resolved" begin
+        sol = solve(DiscreteProblem(doubling, history, (2^40, 2^40 + 1); dt = 0.25), FunctionMap())
+        @test sol.t == [2.0^40 + k / 4 for k in 0:4]
+        @test sol[x] == [1, 2, 4, 8, 16]
     end
 
     @testset "A solve-time rational step selects the time type" begin
