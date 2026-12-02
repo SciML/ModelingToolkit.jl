@@ -206,6 +206,424 @@ if @isdefined(ModelingToolkit)
         @test matrices.D[] == 0
     end
 
+    @testset "LinearizationOpPoint" begin
+        # sys here is the two-analysis-point system (plant_input + plant_output)
+        # Simulate to obtain a solution, then verify that linearizing at t=0 via
+        # LinearizationOpPoint gives the same result as the default operating point.
+        ssys_solve = mtkcompile(sys)
+        prob = ODEProblem(ssys_solve, [P.x => 0.0], (0.0, 1.0))
+        sol = solve(prob, Rodas5())
+        matrices_ref, _ = linearize(sys, sys.plant_input, sys.plant_output)
+        matrices_op, _ = linearize(
+            sys, sys.plant_input, sys.plant_output;
+            op = ModelingToolkit.LinearizationOpPoint(sol, 0.0)
+        )
+        @test matrices_op.A ≈ matrices_ref.A
+        @test matrices_op.B ≈ matrices_ref.B
+        @test matrices_op.C ≈ matrices_ref.C
+        @test matrices_op.D ≈ matrices_ref.D
+
+        # Vector of time points: linearization_function is built once and reused.
+        ts = [0.0, 0.5, 1.0]
+        mats_vec, _, extras_vec = linearize(
+            sys, sys.plant_input, sys.plant_output;
+            op = ModelingToolkit.LinearizationOpPoint(sol, ts)
+        )
+        @test length(mats_vec) == 3
+        @test length(extras_vec) == 3
+        # The system is linear so all operating points yield the same A,B,C,D.
+        for mats_t in mats_vec
+            @test mats_t.A ≈ matrices_ref.A
+            @test mats_t.B ≈ matrices_ref.B
+            @test mats_t.C ≈ matrices_ref.C
+            @test mats_t.D ≈ matrices_ref.D
+        end
+        # Two-arg form: linearize(ssys, lin_fun; op=LinearizationOpPoint(sol, ts))
+        lin_fun, ssys_lin = linearization_function(sys, sys.plant_input, sys.plant_output)
+        mats_vec2, extras_vec2 = linearize(
+            ssys_lin, lin_fun;
+            op = ModelingToolkit.LinearizationOpPoint(sol, ts)
+        )
+        @test length(mats_vec2) == 3
+        for (m1, m2) in zip(mats_vec, mats_vec2)
+            @test m1.A ≈ m2.A
+            @test m1.B ≈ m2.B
+            @test m1.C ≈ m2.C
+            @test m1.D ≈ m2.D
+        end
+        # The vector-of-time-points path (which builds the problem and setters once and
+        # updates the operating point in place) must agree with calling the scalar
+        # LinearizationOpPoint form at each time point individually.
+        for (i, ti) in enumerate(ts)
+            mats_i, _ = linearize(
+                sys, sys.plant_input, sys.plant_output;
+                op = ModelingToolkit.LinearizationOpPoint(sol, ti)
+            )
+            @test mats_vec[i].A ≈ mats_i.A
+            @test mats_vec[i].B ≈ mats_i.B
+            @test mats_vec[i].C ≈ mats_i.C
+            @test mats_vec[i].D ≈ mats_i.D
+        end
+    end
+
+    @testset "Signals disconnected by loop openings keep their values along a solution" begin
+        # Opening a loop turns the opened signal into a parameter. Without an entry in the
+        # operating point, it is held at the value of the signal that drove it, which along
+        # a solution is the value the signal has in the loop-closed solution.
+        # Linearize plant_input -> P.output.u while opening the `plant_output` analysis
+        # point (so the opened AP is neither the input nor the output).
+
+        ModelingToolkitBase.get_state_priorities(sys)[C.u] = 10
+        ssys_solve = mtkcompile(sys)
+        prob = ODEProblem(ssys_solve, [P.x => 0.0], (0.0, 1.0))
+        sol = solve(prob, Rodas5())
+        ts = [0.0, 0.5, 1.0]
+
+        lf_lo, ssys_lo = linearization_function(
+            sys, sys.plant_input, P.output.u; loop_openings = [sys.plant_output]
+        )
+        lops = lf_lo.loop_opening_params
+        @test !isempty(lops)
+
+        # Both the vector and the scalar path hold the opened signal at its value in the
+        # solution, which equals the explicit symbolic mapping to the driving signal.
+        mats_vec, _, _ = linearize(
+            sys, sys.plant_input, P.output.u;
+            op = ModelingToolkit.LinearizationOpPoint(sol, ts),
+            loop_openings = [sys.plant_output]
+        )
+        mats_sym, _, _ = linearize(
+            sys, sys.plant_input, P.output.u;
+            op = ModelingToolkit.LinearizationOpPoint(sol, ts; op = Dict(p => P.output.u for p in lops)),
+            loop_openings = [sys.plant_output]
+        )
+        @test length(mats_vec) == length(ts)
+        for (m, msym) in zip(mats_vec, mats_sym)
+            @test m.A ≈ msym.A
+            @test m.B ≈ msym.B
+        end
+        mats_scalar, _, _ = linearize(
+            sys, sys.plant_input, P.output.u;
+            op = ModelingToolkit.LinearizationOpPoint(sol, 0.5),
+            loop_openings = [sys.plant_output]
+        )
+        @test mats_scalar.A ≈ mats_vec[2].A
+
+        # An entry in the `op` of the `LinearizationOpPoint` takes precedence.
+        op_lo = Dict(p => 0.0 for p in lops)
+        mats_lo, _, _ = linearize(
+            sys, sys.plant_input, P.output.u;
+            op = ModelingToolkit.LinearizationOpPoint(sol, ts; op = op_lo),
+            loop_openings = [sys.plant_output]
+        )
+        @test length(mats_lo) == length(ts)
+
+        # The initialization equation of a held signal is fixed when the linearization
+        # function is built, so a value for it at `linearize` time is rejected.
+        @test_throws ErrorException linearize(ssys_lo, lf_lo; op = op_lo)
+    end
+
+    @testset "Operating point of signals disconnected by loop openings" begin
+        # The controller state equation is nonlinear in the controller input, so the
+        # entry A = -(1 + u^2) of the controller state reveals the value of the opened input.
+        @component function ICPlant(; name)
+            @variables begin
+                u(t), [input = true]
+                x(t) = 1.0
+                y(t), [output = true]
+            end
+            System([D(x) ~ -x^3 + u, y ~ x], t; name)
+        end
+        @component function ICCtrl(; name, k = -2.0, with_ic = true)
+            u = with_ic ? only(@variables u(t) = 0.5 [input = true]) :
+                only(@variables u(t) [input = true])
+            @variables begin
+                x(t) = 0.0
+                y(t), [output = true]
+            end
+            @parameters k = k
+            System([D(x) ~ -(1 + u^2) * x + k * u, y ~ x], t; name)
+        end
+        function ic_loop(; with_ic)
+            @named icP = ICPlant()
+            @named icC = ICCtrl(; with_ic)
+            eqs = [connect(icP.y, :plant_output, icC.u), connect(icC.y, :ctrl_output, icP.u)]
+            return System(eqs, t; systems = [icP, icC], name = :icsys)
+        end
+        icx(ssys) = findfirst(v -> occursin("icC₊x", string(v)), unknowns(ssys))
+
+        # The initial condition of the opened variable provides its operating-point value
+        icsys = ic_loop(; with_ic = true)
+        mats, ssys, _ = linearize(
+            icsys, :ctrl_output, :plant_output; loop_openings = [:plant_output]
+        )
+        @test mats.A[icx(ssys), icx(ssys)] ≈ -(1 + 0.5^2)
+
+        # An entry in the operating point takes precedence over the initial condition
+        csys = complete(icsys)
+        mats, ssys, _ = linearize(
+            icsys, :ctrl_output, :plant_output; loop_openings = [:plant_output],
+            op = Dict(csys.icC.u => 1.0)
+        )
+        @test mats.A[icx(ssys), icx(ssys)] ≈ -2.0
+
+        # `missing` makes the initialization solve for the opened variable, here from the
+        # steady-state condition of the controller state, k * u = 0 at x = 0
+        mats, ssys, _ = linearize(
+            icsys, :ctrl_output, :plant_output; loop_openings = [:plant_output],
+            op = Dict(csys.icC.u => missing, D(csys.icC.x) => 0.0)
+        )
+        @test mats.A[icx(ssys), icx(ssys)] ≈ -1.0 atol = 1.0e-8
+
+        # Without an entry in the operating point or an initial condition, the opened
+        # variable is held at the value of the plant output at the operating point of the
+        # loop-closed system, x = 1 from the initial condition of the plant state
+        nosys = ic_loop(; with_ic = false)
+        mats, ssys, _ = linearize(
+            nosys, :ctrl_output, :plant_output; loop_openings = [:plant_output]
+        )
+        @test mats.A[icx(ssys), icx(ssys)] ≈ -(1 + 1.0^2)
+        ncsys = complete(nosys)
+        mats, ssys, _ = linearize(
+            nosys, :ctrl_output, :plant_output; loop_openings = [:plant_output],
+            op = Dict(ncsys.icP.x => 0.3)
+        )
+        @test mats.A[icx(ssys), icx(ssys)] ≈ -(1 + 0.3^2)
+
+        # The same holds for the input that replaces the broken connection in
+        # `get_looptransfer`, and for an input analysis point that is also a loop opening
+        mats, ssys = get_looptransfer(
+            nosys, :plant_output; op = Dict(ncsys.icP.x => 0.3)
+        )
+        @test mats.A[icx(ssys), icx(ssys)] ≈ -(1 + 0.3^2)
+        mats, ssys, _ = linearize(
+            nosys, :plant_output, :ctrl_output; loop_openings = [:plant_output],
+            op = Dict(ncsys.icP.x => 0.3)
+        )
+        @test mats.A[icx(ssys), icx(ssys)] ≈ -(1 + 0.3^2)
+
+        @testset "Input Jacobian of an input analysis point that is also a loop opening" begin
+            op1 = Dict(ncsys.icP.x => 0.3, ncsys.icC.x => 0.2)
+            mats, ssys, _ = linearize(
+                nosys, :plant_output, :ctrl_output;
+                loop_openings = [:plant_output], op = op1
+            )
+            @test mats.A[icx(ssys), icx(ssys)] ≈ -(1 + 0.3^2)
+            @test mats.B[icx(ssys), 1] ≈ -2 * 0.3 * 0.2 - 2
+
+            lin_fun, ssys = linearization_function(
+                nosys, :plant_output, :ctrl_output;
+                loop_openings = [:plant_output], op = op1
+            )
+            for plant_x in (0.6, 0.3)
+                mats, _ = linearize(
+                    ssys, lin_fun;
+                    op = Dict(ncsys.icP.x => plant_x, ncsys.icC.x => 0.2)
+                )
+                @test mats.A[icx(ssys), icx(ssys)] ≈ -(1 + plant_x^2)
+                @test mats.B[icx(ssys), 1] ≈ -2 * plant_x * 0.2 - 2
+            end
+        end
+
+        # The driver may depend on a state variable without a value, which the
+        # initialization determines together with the opened variable
+        @component function ICIntegratingPlant(; name)
+            @variables begin
+                u(t), [input = true]
+                phi(t)
+                w(t) = 0.0
+                y(t), [output = true]
+            end
+            System([D(phi) ~ w, D(w) ~ -w + u, y ~ phi], t; name)
+        end
+        @named icP = ICIntegratingPlant()
+        @named icC = ICCtrl(; with_ic = false)
+        intsys = System(
+            [connect(icP.y, :plant_output, icC.u), connect(icC.y, :ctrl_output, icP.u)], t;
+            systems = [icP, icC], name = :icsys
+        )
+        mats, ssys, extras = linearize(
+            intsys, :ctrl_output, :plant_output; loop_openings = [:plant_output]
+        )
+        iphi = findfirst(v -> occursin("icP₊phi", string(v)), unknowns(ssys))
+        @test mats.A[icx(ssys), icx(ssys)] ≈ -(1 + extras.x[iphi]^2)
+        mats, ssys, _ = linearize(
+            intsys, :ctrl_output, :plant_output; loop_openings = [:plant_output],
+            op = Dict(complete(intsys).icP.phi => 0.5)
+        )
+        @test mats.A[icx(ssys), icx(ssys)] ≈ -(1 + 0.5^2)
+
+        @testset "Inputs of get_looptransfer that are elements of an array variable" begin
+            # The plant is nonlinear in its input, so the entries of `B` reveal the
+            # values of the inputs that replace the broken connections
+            @component function ArrayInputPlant(; name)
+                @variables begin
+                    x(t)[1:2] = [1.0, 2.0]
+                    u(t)[1:2], [input = true]
+                    y(t)[1:2], [output = true]
+                end
+                System([[D(x[i]) ~ -x[i] + u[i]^2 for i in 1:2]; [y[i] ~ x[i] for i in 1:2]], t; name)
+            end
+            @component function ScalarGain(; name)
+                @parameters k = 2.0
+                @variables e(t) [input = true] u(t) [output = true]
+                System([u ~ -k * e], t; name)
+            end
+            @named plant = ArrayInputPlant()
+            @named c1 = ScalarGain()
+            @named c2 = ScalarGain()
+            arrsys = System(
+                [
+                    connect(c1.u, :u1, plant.u[1]), connect(c2.u, :u2, plant.u[2]),
+                    connect(plant.y[1], c1.e), connect(plant.y[2], c2.e),
+                ], t; systems = [plant, c1, c2], name = :arrsys
+            )
+            mats, ssys = get_looptransfer(arrsys, [:u1, :u2])
+            # `C * B` does not depend on the choice of state variables. With u = -k * x,
+            # the plant contributes 2u and the gains -k.
+            k = 2.0
+            x0 = [1.0, 2.0]
+            @test mats.C * mats.B ≈ diagm(-k .* 2 .* (-k .* x0))
+            # An element of an array variable cannot be turned into a parameter on its own
+            @test_throws r"element .* of an array variable" get_sensitivity(
+                arrsys, arrsys.u2; loop_openings = [arrsys.u1]
+            )
+        end
+
+        @testset "Loop openings at analysis points on array-valued connections" begin
+            # The unknowns of the connected systems store the elements of the array
+            # variables individually, while the analysis point refers to the whole array.
+            # The plant is nonlinear in its input, so the entries of `B` reveal the values
+            # at which all elements of the opened signal are held.
+            @component function ArrayPlant(; name)
+                @variables begin
+                    x(t)[1:2] = [0.0, 0.0]
+                    u(t)[1:2], [input = true]
+                    y(t)[1:2], [output = true]
+                end
+                eqs = [
+                    D(x[1]) ~ -x[1] + u[1]^2, D(x[2]) ~ -2x[2] + 3u[2]^2,
+                    y[1] ~ x[1], y[2] ~ x[2],
+                ]
+                System(eqs, t; name)
+            end
+            @component function ArrayGain(; name)
+                @parameters k[1:2] = [1.0, 5.0]
+                @variables u(t)[1:2] [input = true] y(t)[1:2] [output = true]
+                System([y[1] ~ -k[1] * u[1], y[2] ~ -k[2] * u[2]], t; name)
+            end
+            @named plant = ArrayPlant()
+            @named ctrl = ArrayGain()
+            arrsys = System(
+                [connect(plant.y, :y, ctrl.u), connect(ctrl.y, :u, plant.u)], t;
+                systems = [plant, ctrl], name = :arrsys
+            )
+            k = [1.0, 5.0]
+            x0 = [1.0, 2.0]
+            u0 = -k .* x0
+            mats, ssys = linearize(
+                arrsys, arrsys.u, arrsys.y; loop_openings = [arrsys.y],
+                op = Dict(plant.x => x0)
+            )
+            @test mats.C * mats.B ≈ diagm([2, 6] .* u0)
+            @test mats.C * mats.A / mats.C ≈ diagm([-1.0, -2.0])
+            mats, _ = get_sensitivity(arrsys, arrsys.u; loop_openings = [arrsys.y])
+            @test mats.D ≈ I(2)
+            @test norm(mats.C * mats.B) < 1.0e-12
+
+            # Connections between connector systems with array-valued `u`
+            @named P = Blocks.StateSpace([-1.0 0; 0 -2], [1.0 0; 0 3], I(2), zeros(2, 2))
+            @named K = Blocks.MatrixGain(; K = -[1.0 0; 0 1])
+            sssys = System(
+                [connect(P.output, :y, K.input), connect(K.output, :u, P.input)], t;
+                systems = [P, K], name = :sssys
+            )
+            mats, _ = linearize(sssys, sssys.u, sssys.y; loop_openings = [sssys.y])
+            G = CS.ss(mats...)
+            @test tf(G) ≈ tf(CS.ss([-1.0 0; 0 -2], [1.0 0; 0 3], I(2), 0))
+        end
+    end
+
+    @testset "Symbolic loop-opening op values resolve from the solution" begin
+        # A symbolic operating-point value (`opened_signal => driving_signal`) is
+        # evaluated from the solution at each time point, so the opened signal is
+        # linearized around the value it has in the loop-closed solution. The controller
+        # state equation is nonlinear in its input, so the linearization genuinely
+        # depends on the value used for the opened signal.
+        @component function NonlinPlant(; name)
+            @variables begin
+                u(t), [input = true]
+                x(t) = 1.0
+                y(t), [output = true]
+            end
+            System([D(x) ~ -x^3 + u, y ~ x], t; name)
+        end
+        @component function NonlinCtrl(; name, k = -2.0)
+            @variables begin
+                u(t), [input = true]
+                x(t) = 0.0
+                y(t), [output = true]
+            end
+            @parameters k = k
+            System([D(x) ~ -(1 + u^2) * x + k * u, y ~ x], t; name)
+        end
+        @named nlP = NonlinPlant()
+        @named nlC = NonlinCtrl()
+        nleqs = [connect(nlP.y, :plant_output, nlC.u), connect(nlC.y, :ctrl_output, nlP.u)]
+        @named nlsys = System(nleqs, t; systems = [nlP, nlC])
+        ncsys = complete(nlsys)
+        nlprob = ODEProblem(mtkcompile(nlsys), [], (0.0, 5.0))
+        nlsol = solve(nlprob, Rodas5())
+        nlts = collect(0.0:0.5:5.0)
+        sym_op = Dict(ncsys.nlC.u => ncsys.nlP.y)
+
+        # Trajectory path: per-point values match the loop-closed solution.
+        mats_sym, lsys_sym, _ = linearize(
+            nlsys, :ctrl_output, :plant_output; loop_openings = [:plant_output],
+            op = ModelingToolkit.LinearizationOpPoint(nlsol, nlts; op = sym_op)
+        )
+        iC = findfirst(v -> occursin("nlC₊x", string(v)), unknowns(lsys_sym))
+        got = [m.A[iC, iC] for m in mats_sym]
+        truth = [-(1 + nlsol(ti, idxs = ncsys.nlP.y)^2) for ti in nlts]
+        @test got ≈ truth rtol = 1.0e-6
+        @test !allequal(round.(got; digits = 6))
+
+        # Scalar path agrees.
+        mats_1, _, _ = linearize(
+            nlsys, :ctrl_output, :plant_output; loop_openings = [:plant_output],
+            op = ModelingToolkit.LinearizationOpPoint(nlsol, 2.5; op = sym_op)
+        )
+        @test mats_1.A[iC, iC] ≈ -(1 + nlsol(2.5, idxs = ncsys.nlP.y)^2) rtol = 1.0e-6
+
+        # Without an entry in the operating point, the opened signal is held at the value
+        # it has in the solution, the same as with the explicit symbolic mapping.
+        mats_def, _, _ = linearize(
+            nlsys, :ctrl_output, :plant_output; loop_openings = [:plant_output],
+            op = ModelingToolkit.LinearizationOpPoint(nlsol, nlts)
+        )
+        @test [m.A[iC, iC] for m in mats_def] ≈ truth rtol = 1.0e-6
+
+        # `missing` passes through the trajectory path without error.
+        mats_miss, _, _ = linearize(
+            nlsys, :ctrl_output, :plant_output; loop_openings = [:plant_output],
+            op = ModelingToolkit.LinearizationOpPoint(nlsol, nlts; op = Dict(ncsys.nlC.u => missing))
+        )
+        @test length(mats_miss) == length(nlts)
+
+        # A `LinearizationOpPoint` may also be passed to the functions that build on
+        # `linearization_function`. The sensitivity function at the plant output has the
+        # dynamics of the loop-closed system, linearized at the state of the solution.
+        sens, _ = get_sensitivity(
+            nlsys, :plant_output; op = ModelingToolkit.LinearizationOpPoint(nlsol, 2.5)
+        )
+        xP, xC = nlsol(2.5, idxs = [ncsys.nlP.x, ncsys.nlC.x])
+        k = -2.0
+        A_closed = [-3xP^2 1; (-2xP * xC + k) -(1 + xP^2)]
+        by_reim = z -> (real(z), imag(z))
+        @test sort(eigvals(sens.A); by = by_reim) ≈ sort(eigvals(A_closed); by = by_reim) rtol = 1.0e-6
+        @test sens.D ≈ [1.0;;]
+    end
+
     @testset "Complicated model" begin
         # Parameters
         m1 = 1
@@ -428,7 +846,7 @@ if @isdefined(ModelingToolkit)
         @test P_not_broken.A[] == -2
         P_broken, ssys = linearize(sys_inner, :u, :y, loop_openings = [:u])
         @test P_broken.A[] == -1
-        P_broken, ssys = linearize(sys_inner, :u, :y, loop_openings = [:y])
+        P_broken, ssys = linearize(sys_inner, :u, :y, loop_openings = [:y], op = [feedback.input2.u => 0.0])
         @test P_broken.A[] == -1
 
         Sinner = sminreal(ss(get_sensitivity(sys_inner, :u)[1]...))
@@ -840,6 +1258,29 @@ if @isdefined(ModelingToolkit)
             @test isequal(only(output_vars), P2.output.u)
         end
 
+        @testset "boundary connection duplicated as plain connection is still cut" begin
+            @named P1 = FirstOrder(k = 1, T = 1)
+            @named P2 = FirstOrder(k = 1, T = 1)
+            @named C = Blocks.Gain(k = -1)
+
+            eqs = [
+                connect(C.output, :u, P1.input)
+                connect(P1.output, P2.input)
+                # The output boundary connection is duplicated as a plain connection.
+                connect(P2.output, :y, C.input)
+                connect(P2.output, C.input)
+            ]
+            sys = System(eqs, t, systems = [P1, P2, C], name = :cl)
+
+            isolated, input_vars, output_vars = isolate_subsystem(sys, :u, :y)
+
+            # `C` must remain excluded even though the plain connection re-adds its edge.
+            @test Set(nameof.(ModelingToolkit.get_systems(isolated))) == Set([:P1, :P2])
+            @test length(ModelingToolkit.get_eqs(isolated)) == 1
+            @test isequal(only(input_vars), P1.input.u)
+            @test isequal(only(output_vars), P2.output.u)
+        end
+
         @testset "reachability finds intermediate inside components" begin
             @named P1 = FirstOrder(k = 1, T = 1)
             @named P_mid = FirstOrder(k = 1, T = 1)
@@ -1084,6 +1525,70 @@ if @isdefined(ModelingToolkit)
             @test isempty(ModelingToolkit.get_unknowns(isolated))
             @test isempty(ModelingToolkit.get_ps(isolated))
         end
+
+        import ModelingToolkitTearing as MTKTearing
+        @testset "Clock information inferred from removed sections is retained" begin
+            # The model is such that the clocks of variables in `Middle` and `End` are
+            # only inferable from the `Sample`s in `Provider`. Since `Provider` and `End`
+            # are removed by `isolate_subsystem`, ordinarily this would infer `Provider`'s
+            # variables as continuous. This is incorrect, and clock information from
+            # the full system should be used to ensure correct clock propagation in the
+            # isolated one.
+            @component function Provider(; name)
+                @variables x(t) xd(t) [output = true]
+                clk = Clock(0.1)
+                k = ShiftIndex(clk)
+                return System([D(x) ~ x, xd ~ Sample(clk)(x)], t, [x, xd], []; name)
+            end
+
+            @component function Middle(; name)
+                @variables xd(t) [input = true] yd(t) [output = true]
+                k = ShiftIndex()
+                return System([yd ~ 2xd], t, [xd, yd], []; name)
+            end
+            @component function End(; name)
+                @variables xd(t) [input = true]
+                k = ShiftIndex()
+                return System(Equation[], t, [xd], []; name)
+            end
+
+            @component function Model(; name)
+                @named begin
+                    provider = Provider()
+                    middle = Middle()
+                    final = End()
+                end
+                eqs = [
+                    connect(provider.xd, :A, middle.xd)
+                    connect(middle.yd, :B, final.xd)
+                ]
+                return System(eqs, t; name, systems = [provider, middle, final])
+            end
+
+            @named model = Model()
+            snippy, ips, ops = isolate_subsystem(model, model.A, model.B)
+            ts = TearingState(snippy)
+            ci = MTKTearing.ClockInference(ts)
+            MTKTearing.infer_clocks!(ci)
+            @test ci.var_domain == [Clock(0.1), Clock(0.1)]
+        end
+    end
+
+    @testset "Issue#4838: `get_sensitivity` correctly accepts and forwards `t`" begin
+        @variables x(t) = 0.0 e(t) uc(t) [output = true] up(t) [input = true]
+        @parameters k = 2.0 r = 1.0
+        @named sys = System(
+            [
+                D(x) ~ -(2 + sin(t)) * x + up,
+                e ~ r - x,
+                uc ~ k * e,
+                connect(uc, :ap, up),
+            ], t
+        )
+        mats0, _, _ = ModelingToolkit.get_sensitivity(sys, :ap; op = Dict(x => 0.0), t = 0.0)
+        mats3, _, _ = ModelingToolkit.get_sensitivity(sys, :ap; op = Dict(x => 0.0), t = 3.0)
+        @test mats0.A[1] ≈ -4.0
+        @test mats3.A[1] ≈ -4.0 - sin(3.0)
     end
 end
 

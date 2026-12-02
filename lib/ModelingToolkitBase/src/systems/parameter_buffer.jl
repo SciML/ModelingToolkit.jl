@@ -40,6 +40,8 @@ struct MTKParameters{T, I, D, C, N, H}
     end
 end
 
+_unwrap_mtk_parameters(params) = SciMLBase.unwrap_parameters(params)
+
 """
     function MTKParameters(sys::AbstractSystem, p, u0 = Dict(); t0 = nothing)
 
@@ -108,7 +110,7 @@ function MTKParameters(
     # specified array values are never substituted into expressions (issue #4607).
     wrapped_op = AADSubWrapper(op)
     ir = get_irstructure(sys)
-    evaluate_varmap!(ir, wrapped_op, all_ps; limit = substitution_limit)
+    evaluate_varmap!(ir, wrapped_op, all_ps; limit = substitution_limit, allow_symbolic = true)
 
     tunable_buffer = Vector{ic.tunable_buffer_size.type}(
         undef, ic.tunable_buffer_size.length
@@ -118,11 +120,11 @@ function MTKParameters(
     )
     disc_buffer = Tuple(
         BlockedArray(
-                Vector{subbuffer_sizes[1].type}(
-                    undef, sum(x -> x.length, subbuffer_sizes)
-                ),
-                map(x -> x.length, subbuffer_sizes)
-            )
+            Vector{subbuffer_sizes[1].type}(
+                undef, sum(x -> x.length, subbuffer_sizes)
+            ),
+            map(x -> x.length, subbuffer_sizes)
+        )
             for subbuffer_sizes in ic.discrete_buffer_sizes
     )
     const_buffer = Tuple(
@@ -132,6 +134,10 @@ function MTKParameters(
     nonnumeric_buffer = Tuple(
         Vector{temp.type}(undef, temp.length)
             for temp in ic.nonnumeric_buffer_sizes
+    )
+    caches_buffer = Tuple(
+        Vector{temp.type}(undef, temp.length)
+            for temp in ic.caches_buffer_sizes
     )
     function set_value(sym, val)
         done = true
@@ -162,16 +168,20 @@ function MTKParameters(
     diffcache_sizes = zeros(Int, length(diffcache_params))
     if !isempty(diffcache_params)
         representative = first(keys(diffcache_params))
-        diffcaches_buffer_idx, _ = ic.nonnumeric_idx[representative]
+        diffcaches_buffer_idx, _ = ic.caches_idx[representative]
         for (param, len) in diffcache_params
-            _, j = ic.nonnumeric_idx[param]
+            _, j = ic.caches_idx[param]
             diffcache_sizes[j] = len
         end
     end
 
     for sym in all_ps
         haskey(diffcache_params, sym) && continue
-        val = fixpoint_sub(sym, wrapped_op; maxiters = max(div(substitution_limit, 2), 2), fold = Val(true))
+        _sym = Moshi.Match.@match sym begin
+            BSImpl.Term(; f, args) && if f isa Pre end => args[1]
+            _ => sym
+        end
+        val = @something get(wrapped_op, sym, nothing) get(wrapped_op, _sym, sym)
         ctype = symtype(sym)
         if !SU.isconst(val) && isinitial(sym)
             # The value of an `Initial` parameter that cannot be fully evaluated
@@ -190,6 +200,14 @@ function MTKParameters(
             end
         end
         if !SU.isconst(val)
+            unspecified, unevaluated = unresolved_array_elements(op, sym)
+            if !isempty(unspecified)
+                msg = "Could not evaluate value of parameter $sym. Missing values for elements $(join(unspecified, ", "))."
+                if !isempty(unevaluated)
+                    msg *= " Missing values for variables in the values of elements $(join(unevaluated, ", "))."
+                end
+                error(msg)
+            end
             error(lazy"Could not evaluate value of parameter $sym. Missing values for variables in expression $val.")
         end
         if ctype <: FnType
@@ -222,9 +240,9 @@ function MTKParameters(
     if !iszero(diffcaches_buffer_idx)
         cache_elT = eltype(initials_buffer)
         diffcaches_elT = DiffCacheAllocatorAPIWrapper{cache_elT}
-        @set! nonnumeric_buffer[diffcaches_buffer_idx] = Vector{diffcaches_elT}(nonnumeric_buffer[diffcaches_buffer_idx])
+        @set! caches_buffer[diffcaches_buffer_idx] = Vector{diffcaches_elT}(caches_buffer[diffcaches_buffer_idx])
         for (i, len) in enumerate(diffcache_sizes)
-            nonnumeric_buffer[diffcaches_buffer_idx][i] = DiffCacheAllocatorAPIWrapper(DiffCache(zeros(cache_elT, len)))
+            caches_buffer[diffcaches_buffer_idx][i] = DiffCacheAllocatorAPIWrapper(DiffCache(zeros(cache_elT, len)))
         end
     end
     # Don't narrow nonnumeric types
@@ -234,19 +252,50 @@ function MTKParameters(
 
     mtkps = MTKParameters{
         typeof(tunable_buffer), typeof(initials_buffer), typeof(disc_buffer),
-        typeof(const_buffer), typeof(nonnumeric_buffer), typeof(()),
+        typeof(const_buffer), typeof(nonnumeric_buffer), typeof(caches_buffer),
     }(
         tunable_buffer,
-        initials_buffer, disc_buffer, const_buffer, nonnumeric_buffer, ()
+        initials_buffer, disc_buffer, const_buffer, nonnumeric_buffer, caches_buffer
     )
     return mtkps
 end
 
+"""
+    $(TYPEDSIGNATURES)
+
+Append freshly allocated cache buffers described by `cache_templates` to the `caches`
+portion of `p`. The leading `length(ic.caches_buffer_sizes)` buffers are the persistent
+`DiffCache` buffers registered in the index cache and are kept; anything appended by an
+earlier call is dropped.
+"""
+function rebuild_with_caches(ic::IndexCache, p::MTKParameters, cache_templates::BufferTemplate...)
+    return _rebuild_with_caches(p, length(ic.caches_buffer_sizes), cache_templates)
+end
+
+# Compatibility method for callers that predate the `IndexCache` argument. The
+# persistent `DiffCache` buffers are recognised by their element type.
 function rebuild_with_caches(p::MTKParameters, cache_templates::BufferTemplate...)
-    buffers = map(cache_templates) do template
-        Vector{template.type}(undef, template.length)
+    npersistent = 0
+    for buf in p.caches
+        eltype(buf) <: DiffCacheAllocatorAPIWrapper || break
+        npersistent += 1
     end
-    return @set p.caches = buffers
+    return _rebuild_with_caches(p, npersistent, cache_templates)
+end
+
+# Zeroed because `remake` reads these before any `CacheWriter` runs, and leftover NaNs
+# leak into reverse-mode gradients. Singletons (e.g. a cached `π`) have no `zero`.
+_new_cache_buffer(::Type{T}, n::Int) where {T <: Number} =
+    Base.issingletontype(T) ? Vector{T}(undef, n) : zeros(T, n)
+# Non-numeric buffers stay `undef`, so an early read throws.
+_new_cache_buffer(::Type{T}, n::Int) where {T} = Vector{T}(undef, n)
+
+function _rebuild_with_caches(p::MTKParameters, npersistent::Int, cache_templates)
+    buffers = map(cache_templates) do template
+        _new_cache_buffer(template.type, template.length)
+    end
+    persistent = ntuple(Base.Fix1(getindex, p.caches), npersistent)
+    return @set p.caches = (persistent..., buffers...)
 end
 
 function narrow_buffer_type(buffer::AbstractArray; p_constructor = identity)
@@ -262,6 +311,10 @@ function narrow_buffer_type(
     )
     type = Union{}
     for arr in buffer
+        if !isempty(arr) && isconcretetype(eltype(arr))
+            type = promote_type(type, eltype(arr))
+            continue
+        end
         for x in arr
             type = promote_type(type, typeof(x))
         end
@@ -273,16 +326,18 @@ function narrow_buffer_type(
 end
 
 function narrow_buffer_type(buffer::BlockedArray; p_constructor = identity)
-    if eltype(buffer) <: AbstractArray
-        buffer = narrow_buffer_type.(buffer; p_constructor)
+    narrowed = if eltype(buffer) <: AbstractArray
+        narrow_buffer_type.(buffer; p_constructor)
+    else
+        buffer
     end
     type = Union{}
-    for x in buffer
+    for x in narrowed
         type = promote_type(type, typeof(x))
     end
-    tmp = p_constructor(type.(buffer))
-    blocks = ntuple(Val(ndims(buffer))) do i
-        bsizes = blocksizes(buffer, i)
+    tmp = p_constructor(type.(narrowed))
+    blocks = ntuple(Val(ndims(narrowed))) do i
+        bsizes = blocksizes(narrowed, i)
         p_constructor(Int.(bsizes))
     end
     return BlockedArray(tmp, blocks...)
@@ -301,12 +356,14 @@ function _split_helper(buf_v::T, recurse, raw, idx) where {T}
 end
 
 function _split_helper(::Type{<:AbstractArray}, buf_v, ::Val{N}, raw, idx) where {N}
+    iszero(N) && return _split_helper((), buf_v, (), raw, idx)
     return map(b -> _split_helper(eltype(b), b, Val(N - 1), raw, idx), buf_v)
 end
 
 function _split_helper(
         ::Type{<:AbstractArray}, buf_v::BlockedArray, ::Val{N}, raw, idx
     ) where {N}
+    iszero(N) && return _split_helper((), buf_v, (), raw, idx)
     return BlockedArray(
         map(b -> _split_helper(eltype(b), b, Val(N - 1), raw, idx), buf_v),
         blocksizes(buf_v, 1)
@@ -314,20 +371,19 @@ function _split_helper(
 end
 
 function _split_helper(::Type{<:AbstractArray}, buf_v::Tuple, ::Val{N}, raw, idx) where {N}
+    iszero(N) && return _split_helper((), buf_v, (), raw, idx)
     return ntuple(
         i -> _split_helper(eltype(buf_v[i]), buf_v[i], Val(N - 1), raw, idx),
         Val(length(buf_v))
     )
 end
 
-function _split_helper(::Type{<:AbstractArray}, buf_v, ::Val{0}, raw, idx)
-    return _split_helper((), buf_v, (), raw, idx)
-end
-
 function _split_helper(_, buf_v, _, raw, idx)
     res = reshape(raw[idx[]:(idx[] + length(buf_v) - 1)], size(buf_v))
     idx[] += length(buf_v)
-    return res
+    # The canonical vector of a nonnumeric or cache portion is untyped, so the slice takes the
+    # buffer's type, which its values have to match.
+    return isconcretetype(eltype(raw)) ? res : copyto!(similar(buf_v), res)
 end
 
 function _split_helper(_, buf_v::BlockedArray, _, raw, idx)
@@ -376,8 +432,24 @@ function SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::MTKParameter
     return arr, repack, true
 end
 
+"""
+    $(TYPEDSIGNATURES)
+
+Return `buffer` in a form that can be stored in the `tunable` or `initials` portion of
+`MTKParameters`. A `Base.ReinterpretArray`, which is what `PreallocationTools.get_tmp`
+returns for dual numbers, is copied into an `Array`: code that rebuilds the parameter
+object (such as the initialization parameter map) returns `Array`s, and the result has to
+be assignable to an integrator typed on the original parameter object.
+
+Because of this copy, the parameter object returned by `SciMLStructures.replace` does not
+always alias the buffer passed to it. Update values through the returned parameter object
+(for example with a `setp` setter), not by writing to the buffer afterwards.
+"""
+storable_numeric_buffer(buffer) = buffer
+storable_numeric_buffer(buffer::Base.ReinterpretArray) = collect(buffer)
+
 function SciMLStructures.replace(::SciMLStructures.Tunable, p::MTKParameters, newvals)
-    @set! p.tunable = newvals
+    @set! p.tunable = storable_numeric_buffer(newvals)
     return p
 end
 
@@ -397,7 +469,7 @@ function SciMLStructures.canonicalize(::SciMLStructures.Initials, p::MTKParamete
 end
 
 function SciMLStructures.replace(::SciMLStructures.Initials, p::MTKParameters, newvals)
-    @set! p.initials = newvals
+    @set! p.initials = storable_numeric_buffer(newvals)
     return p
 end
 
@@ -466,6 +538,40 @@ end
 function SymbolicIndexingInterface.parameter_values(p::MTKParameters, pind::ParameterIndex)
     return _ducktyped_parameter_values(p, pind)
 end
+
+# Indexing a buffer tuple with a runtime `i` is type-unstable once it holds four or more types,
+# which is a dynamic dispatch that `juliac --trim` rejects. Walking the tuple narrows each access.
+@inline function _buffer_getindex(bufs::Tuple{}, i::Int, j, k)
+    throw(BoundsError(bufs, i))
+end
+@inline function _buffer_getindex(bufs::Tuple, i::Int, j, k)
+    if i === 1
+        buf = first(bufs)
+        return isempty(k) ? buf[j] : buf[j][k...]
+    end
+    return _buffer_getindex(Base.tail(bufs), i - 1, j, k)
+end
+@inline _buffer_getindex(bufs, i::Int, j, k) = isempty(k) ? bufs[i][j] : bufs[i][j][k...]
+
+@inline function _buffer_setindex!(bufs::Tuple{}, val, i::Int, j, k, validate_size::Bool)
+    throw(BoundsError(bufs, i))
+end
+@inline function _buffer_setindex!(bufs::Tuple, val, i::Int, j, k, validate_size::Bool)
+    if i === 1
+        buf = first(bufs)
+        if isempty(k)
+            if validate_size && size(val) !== size(buf[j])
+                throw(InvalidParameterSizeException(size(buf[j]), size(val)))
+            end
+            buf[j] = val
+        else
+            buf[j][k...] = val
+        end
+        return nothing
+    end
+    return _buffer_setindex!(Base.tail(bufs), val, i - 1, j, k, validate_size)
+end
+
 function _ducktyped_parameter_values(p, pind::ParameterIndex)
     @unpack portion, idx = pind
     if portion isa SciMLStructures.Tunable
@@ -476,11 +582,13 @@ function _ducktyped_parameter_values(p, pind::ParameterIndex)
     end
     i, j, k... = idx
     if portion isa SciMLStructures.Discrete
-        return isempty(k) ? p.discrete[i][j] : p.discrete[i][j][k...]
+        return _buffer_getindex(p.discrete, i, j, k)
     elseif portion isa SciMLStructures.Constants
-        return isempty(k) ? p.constant[i][j] : p.constant[i][j][k...]
+        return _buffer_getindex(p.constant, i, j, k)
     elseif portion === NONNUMERIC_PORTION
-        return isempty(k) ? p.nonnumeric[i][j] : p.nonnumeric[i][j][k...]
+        return _buffer_getindex(p.nonnumeric, i, j, k)
+    elseif portion isa SciMLStructures.Caches
+        return _buffer_getindex(p.caches, i, j, k)
     else
         error("Unhandled portion $portion")
     end
@@ -503,38 +611,25 @@ function SymbolicIndexingInterface.set_parameter!(
     else
         i, j, k... = idx
         if portion isa SciMLStructures.Discrete
-            if isempty(k)
-                if validate_size && size(val) !== size(p.discrete[i][j])
-                    throw(
-                        InvalidParameterSizeException(
-                            size(p.discrete[i][j]), size(val)
-                        )
-                    )
-                end
-                p.discrete[i][j] = val
-            else
-                p.discrete[i][j][k...] = val
-            end
+            _buffer_setindex!(p.discrete, val, i, j, k, validate_size)
         elseif portion isa SciMLStructures.Constants
-            if isempty(k)
-                if validate_size && size(val) !== size(p.constant[i][j])
-                    throw(InvalidParameterSizeException(size(p.constant[i][j]), size(val)))
-                end
-                p.constant[i][j] = val
-            else
-                p.constant[i][j][k...] = val
-            end
+            _buffer_setindex!(p.constant, val, i, j, k, validate_size)
         elseif portion === NONNUMERIC_PORTION
-            if isempty(k)
-                p.nonnumeric[i][j] = val
-            else
-                p.nonnumeric[i][j][k...] = val
-            end
+            # Nonnumeric elements and caches have no `size`.
+            _buffer_setindex!(p.nonnumeric, val, i, j, k, false)
+        elseif portion isa SciMLStructures.Caches
+            _buffer_setindex!(p.caches, val, i, j, k, false)
         else
             error("Unhandled portion $portion")
         end
     end
     return nothing
+end
+
+function restore_static_buffers(oldbufs::Tuple, newbufs::Tuple)
+    return ntuple(Val(length(newbufs))) do i
+        similar_type.(oldbufs[i], eltype(newbufs[i]))(newbufs[i])
+    end
 end
 
 function narrow_buffer_type_and_fallback_undefs(
@@ -594,8 +689,8 @@ function validate_parameter_type(ic::IndexCache, stype, sz, sym, index, val)
     if stype <: FnType
         stype = fntype_to_function_type(stype)
     end
-    # Nonnumeric parameters have to match the type
-    if portion === NONNUMERIC_PORTION
+    # Nonnumeric and cache parameters have to match the type
+    if portion === NONNUMERIC_PORTION || portion isa SciMLStructures.Caches
         val isa stype && return nothing
         throw(
             ParameterTypeException(
@@ -684,7 +779,8 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
     # If the parameter buffer is an `MTKParameters` object, `indp` must eventually drill
     # down to an `AbstractSystem` using `symbolic_container`. We leverage this to get
     # the index cache.
-    ic = get_index_cache(indp_to_system(indp))
+    sys = indp_to_system(indp)
+    ic = get_index_cache(sys)
     for (idx, val) in zip(idxs, vals)
         sym = nothing
         if val === missing
@@ -694,7 +790,10 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
             sym = idx
             idx = parameter_index(ic, sym)
             if idx === nothing
-                @warn "Symbolic variable $sym is not a (non-dependent) parameter in the system"
+                @SciMLMessage(
+                    "Symbolic variable $sym is not a (non-dependent) parameter in the system",
+                    _system_verbosity(sys), :parameter_not_in_system
+                )
                 continue
             end
             idx in handled_idxs && continue
@@ -711,7 +810,10 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
                 for (i, vali) in zip(eachindex(sym), eachindex(val))
                     idx = parameter_index(ic, sym[i])
                     if idx === nothing
-                        @warn "Symbolic variable $sym is not a (non-dependent) parameter in the system"
+                        @SciMLMessage(
+                            "Symbolic variable $sym is not a (non-dependent) parameter in the system",
+                            _system_verbosity(sys), :parameter_not_in_system
+                        )
                         continue
                     end
                     # Intentionally don't check handled_idxs here because array variables always take priority
@@ -764,15 +866,9 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
     if !ArrayInterface.ismutable(oldbuf)
         @set! newbuf.tunable = similar_type(oldbuf.tunable, eltype(newbuf.tunable))(newbuf.tunable)
         @set! newbuf.initials = similar_type(oldbuf.initials, eltype(newbuf.initials))(newbuf.initials)
-        @set! newbuf.discrete = ntuple(Val(length(newbuf.discrete))) do i
-            similar_type.(oldbuf.discrete[i], eltype(newbuf.discrete[i]))(newbuf.discrete[i])
-        end
-        @set! newbuf.constant = ntuple(Val(length(newbuf.constant))) do i
-            similar_type.(oldbuf.constant[i], eltype(newbuf.constant[i]))(newbuf.constant[i])
-        end
-        @set! newbuf.nonnumeric = ntuple(Val(length(newbuf.nonnumeric))) do i
-            similar_type.(oldbuf.nonnumeric[i], eltype(newbuf.nonnumeric[i]))(newbuf.nonnumeric[i])
-        end
+        @set! newbuf.discrete = restore_static_buffers(oldbuf.discrete, newbuf.discrete)
+        @set! newbuf.constant = restore_static_buffers(oldbuf.constant, newbuf.constant)
+        @set! newbuf.nonnumeric = restore_static_buffers(oldbuf.nonnumeric, newbuf.nonnumeric)
     end
     return newbuf
 end
@@ -780,9 +876,9 @@ end
 # For type-inference when using `SII.setp_oop`
 @generated function _remake_buffer(
         indp, oldbuf::MTKParameters{T, I, D, C, N, H},
-        idxs::Union{Tuple{Vararg{ParameterIndex}}, AbstractArray{<:ParameterIndex{P}}},
+        idxs::Union{Tuple{Vararg{ParameterIndex}}, AbstractArray{<:ParameterIndex}},
         vals::Union{AbstractArray, Tuple}; validate = true
-    ) where {T, I, D, C, N, H, P}
+    ) where {T, I, D, C, N, H}
 
     # fallback to non-generated method if values aren't type-stable
     if vals <: AbstractArray && !isconcretetype(eltype(vals))
@@ -960,7 +1056,7 @@ end
                     Expr(
                         :tuple,
                         (
-                            :($similar_type($(fieldtype(C, i)), $(nonnumericT[i]))(nonnumerics[$i]))
+                            :($similar_type($(fieldtype(N, i)), $(nonnumericT[i]))(nonnumerics[$i]))
                                 for i in 1:length(nonnumericT)
                         )...
                     )
@@ -1008,10 +1104,9 @@ end
 Base.size(::NestedGetIndex) = ()
 
 function SymbolicIndexingInterface.with_updated_parameter_timeseries_values(
-        ::AbstractSystem, ps::MTKParameters, args::Pair{A, B}...
-    ) where {
-        A, B <: NestedGetIndex,
-    }
+        ::AbstractSystem, ps::MTKParameters,
+        args::Pair{<:Any, <:NestedGetIndex}...
+    )
     for (i, ngi) in args
         for (j, val) in enumerate(ngi.x)
             copyto!(view(ps.discrete[j], Block(i)), val)
@@ -1037,6 +1132,16 @@ function SciMLBase.create_parameter_timeseries_collection(
     return ParameterTimeseriesCollection(Tuple(buffers), copy(ps))
 end
 
+function SciMLBase.create_parameter_timeseries_collection(
+        sys::AbstractSystem, ps::SciMLBase.DespecializedParameters, tspan
+    )
+    collection = SciMLBase.create_parameter_timeseries_collection(
+        sys, SciMLBase.unwrap_parameters(ps), tspan
+    )
+    collection === nothing && return nothing
+    return ParameterTimeseriesCollection(parent(collection), copy(ps))
+end
+
 @inline __get_blocks(tsidx::Int) = ()
 @inline function __get_blocks(tsidx::Int, buffer::BlockedArray, buffers...)
     return (buffer[Block(tsidx)], __get_blocks(tsidx, buffers...)...)
@@ -1051,6 +1156,15 @@ function SciMLBase.get_saveable_values(
     return NestedGetIndex(__get_blocks(timeseries_idx, ps.discrete...))
 end
 
+
+function SciMLBase.get_saveable_values(
+        sys::AbstractSystem, ps::SciMLBase.DespecializedParameters, timeseries_idx
+    )
+    return SciMLBase.get_saveable_values(
+        sys, SciMLBase.unwrap_parameters(ps), timeseries_idx
+    )
+end
+
 function save_callback_discretes!(integ::SciMLBase.DEIntegrator, callback)
     ic = get_index_cache(indp_to_system(integ))
     ic === nothing && return
@@ -1063,16 +1177,16 @@ function save_callback_discretes!(integ::SciMLBase.DEIntegrator, callback)
     return
 end
 
-function DiffEqBase.anyeltypedual(
+function SciMLBase.anyeltypedual(
         p::MTKParameters, ::Type{Val{counter}} = Val{0}
     ) where {counter}
-    return DiffEqBase.anyeltypedual(p.tunable)
+    return SciMLBase.anyeltypedual(p.tunable)
 end
-function DiffEqBase.anyeltypedual(
+function SciMLBase.anyeltypedual(
         p::Type{<:MTKParameters{T}},
         ::Type{Val{counter}} = Val{0}
     ) where {counter} where {T}
-    return DiffEqBase.anyeltypedual(T)
+    return SciMLBase.anyeltypedual(T)
 end
 
 # for compiling callbacks
@@ -1156,6 +1270,31 @@ const MISSING_PARAMETERS_MESSAGE = """
 Some parameters are missing from the variable map.
 Please provide a value or default for the following variables:
 """
+
+"""
+    $(TYPEDSIGNATURES)
+
+Classify the elements of the array parameter `sym` that the operating point `op` leaves
+unresolved, for an array with values for only some elements. Return `(unspecified,
+unevaluated)`: the elements with no value, and the elements whose value still contains
+variables. Both are empty when `sym` is a scalar or `op` has no entry for it.
+"""
+function unresolved_array_elements(op, sym::SymbolicT)
+    unspecified = SymbolicT[]
+    unevaluated = SymbolicT[]
+    SU.is_array_shape(SU.shape(sym)) || return unspecified, unevaluated
+    val = get(op, sym, nothing)
+    val isa SymbolicT && SU.is_array_shape(SU.shape(val)) || return unspecified, unevaluated
+    for i in SU.stable_eachindex(val)
+        el = val[i]
+        if el === COMMON_NOTHING
+            push!(unspecified, sym[i])
+        elseif !SU.isconst(el)
+            push!(unevaluated, sym[i])
+        end
+    end
+    return unspecified, unevaluated
+end
 
 struct MissingParametersError <: Exception
     vars::Any

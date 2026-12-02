@@ -1,7 +1,6 @@
 using Test
 using ModelingToolkit
 using ModelingToolkit: Equation, observed
-using ModelingToolkit.StructuralTransformations: SystemStructure
 using NonlinearSolve
 using LinearAlgebra
 using UnPack
@@ -10,6 +9,7 @@ using ModelingToolkit: t_nounits as t, D_nounits as D
 import StateSelection
 import SymbolicUtils as SU
 using ForwardDiff
+import ModelingToolkitTearing as MTKTearing
 
 ###
 ### Nonlinear system
@@ -239,11 +239,12 @@ sol = solve(prob_complex, Tsit5())
 @test all(sol[mass.v] .== 1)
 
 @testset "Inline linear SCCs" begin
+    reassemble_alg0 = StructuralTransformations.DefaultReassembleAlgorithm(; inline_linear_sccs = false)
     reassemble_alg1 = StructuralTransformations.DefaultReassembleAlgorithm(; inline_linear_sccs = true, analytical_linear_scc_limit = 1)
     reassemble_alg2 = StructuralTransformations.DefaultReassembleAlgorithm(; inline_linear_sccs = true, analytical_linear_scc_limit = 5)
     @variables x(t)[1:3] y(t)[1:3]
     @parameters p[1:3, 1:3]
-    @mtkcompile sys1 = System([D(x) ~ x, p * y ~ x], t)
+    @mtkcompile sys1 = System([D(x) ~ x, p * y ~ x], t) reassemble_alg = reassemble_alg0
     @mtkcompile sys2 = System([D(x) ~ x, p * y ~ x], t) reassemble_alg = reassemble_alg1
     @mtkcompile sys3 = System([D(x) ~ x, p * y ~ x], t) reassemble_alg = reassemble_alg2
 
@@ -253,13 +254,13 @@ sol = solve(prob_complex, Tsit5())
 
     idx = findfirst(observed(sys2)) do eq
         arr, isarr = ModelingToolkit.MTKBase.split_indexed_var(eq.rhs)
-        isarr && iscall(arr) && operation(arr) === (\)
+        isarr && iscall(arr) && operation(arr) === MTKTearing.INLINE_LINEAR_SCC_OP
     end
     @test idx !== nothing
     # This one is analytically solved
     idx = findfirst(observed(sys3)) do eq
         arr, isarr = ModelingToolkit.MTKBase.split_indexed_var(eq.rhs)
-        isarr && iscall(arr) && operation(arr) === (\)
+        isarr && iscall(arr) && operation(arr) === MTKTearing.INLINE_LINEAR_SCC_OP
     end
     @test idx === nothing
 
@@ -294,7 +295,7 @@ end
     @parameters p[1:3, 1:3]
     @mtkcompile sys = System([D(x) ~ x, p * y ~ x], t) reassemble_alg = reassemble_alg
     prob = ODEProblem(sys, [x => [1.0, 2.3, 5.7], p => rand(3, 3)], (0.0, 10.0))
-    @assert prob.p.nonnumeric[1] isa
+    @assert prob.p.caches[1] isa
         Vector{ModelingToolkitBase.DiffCacheAllocatorAPIWrapper{Float64}}
     @assert SciMLBase.has_initializeprob(prob.f)
 

@@ -1,13 +1,10 @@
-import Pkg
-
-Pkg.develop(; path = joinpath(@__DIR__, "..", "lib", "ModelingToolkitBase"))
-
 using ModelingToolkit, BenchmarkTools
 using ModelingToolkitStandardLibrary
 using ModelingToolkitStandardLibrary.Electrical
 using ModelingToolkitStandardLibrary.Mechanical.Rotational
 using ModelingToolkitStandardLibrary.Blocks
 using OrdinaryDiffEqDefault
+using CommonSolve: init
 using ModelingToolkit: t_nounits as t, D_nounits as D
 
 const SUITE = BenchmarkGroup()
