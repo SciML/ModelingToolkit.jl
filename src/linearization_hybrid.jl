@@ -358,15 +358,7 @@ function HybridOperatingPoint(op::LinearizationOpPoint, t)
     explicit = SymbolicT[]
     for (k, v) in overrides
         # Symbolic values refer to the model of the solution and are evaluated from it.
-        if _is_symbolic_op_value(v)
-            val = _evaluate(point, v)
-            val === nothing && throw(
-                ArgumentError(
-                    "The value $v of $k in the `op` of the `LinearizationOpPoint` depends on the discrete parameters $(point.unavailable), of which the solution holds no value at or before time $(op.t) in the order of integration."
-                )
-            )
-            v = val
-        end
+        v = _solution_op_value(point, k, v)
         k = _normalize_op_key(k)
         dict[k] = v
         push!(explicit, k)

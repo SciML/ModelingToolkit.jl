@@ -690,3 +690,94 @@ end
     @test ress[1].A ≈ [3.0;;]
     @test ress[2].A ≈ [-3.0;;]
 end
+
+@testset "Values of a solution that do not determine the operating point" begin
+    import OrdinaryDiffEqTsit5, OrdinaryDiffEqRosenbrock, OrdinaryDiffEqNonlinearSolve
+    affect(f, modified) = ModelingToolkit.ImperativeAffect((m, o, c, i) -> f(); modified)
+
+    # A parameter omitted from `save_idxs` has no history in the solution.
+    @variables x(t) = 1.0 z(t) [irreducible = true] u(t) [input = true] y(t) [output = true]
+    @discretes q(t) r(t)
+    event = ModelingToolkit.SymbolicDiscreteCallback([0.5], affect(() -> (; q = 3.0, r = 4.0), (; q, r)))
+    @named source = System(
+        [D(x) ~ -x, 0 ~ z^3 + z - x], t, [x, z, q, r], [];
+        discrete_events = [event], initial_conditions = [q => 1.0, r => 2.0], guesses = [z => 1.0]
+    )
+    sol = solve(ODEProblem(mtkcompile(source), [], (0.0, 1.0)), OrdinaryDiffEqRosenbrock.Rodas5P(); save_idxs = [x, q])
+    @named target = System(
+        [D(x) ~ -x + u, y ~ q * x^2 + u^2 + r], t, [x, u, y, q, r], [];
+        discrete_events = [event], initial_conditions = [q => 1.0, r => 2.0]
+    )
+    @test_throws ArgumentError linearize(target, [u], [y]; op = LinearizationOpPoint(sol, 0.25; op = Dict(r => 2.0, u => x + r)))
+    mats, _, _ = linearize(target, [u], [y]; op = LinearizationOpPoint(sol, 0.25; op = Dict(r => 2.0, u => x)))
+    @test mats.D ≈ [2exp(-0.25);;] rtol = 1.0e-4
+
+    # A bound parameter and an array index that depend on a parameter without a value at 0.25.
+    @variables x(t) = 1.0 u(t) [input = true] y(t) [output = true] s(t)
+    @discretes q(t) = 1.0 i(t)::Int = 1
+    @parameters p = 2q table[1:2] = [10.0, 25.0]
+    event = ModelingToolkit.SymbolicDiscreteCallback(
+        [0.5], affect(() -> (; q = 3.0, i = 2), (; q, i)); iv = t, initialize_save_discretes = false
+    )
+    @named source = System([D(x) ~ -x, s ~ x + table[i]], t, [x, s], [p, q, i, table]; discrete_events = [event])
+    sol = solve(ODEProblem(mtkcompile(source), [], (0.0, 1.0)), OrdinaryDiffEqTsit5.Tsit5())
+    @named target = System([D(x) ~ -x + u, y ~ u^2 + x], t)
+    for v in (p, s, table[i])
+        @test_throws ArgumentError linearize(target, [u], [y]; op = LinearizationOpPoint(sol, 0.25; op = Dict(u => v)))
+    end
+    # After the event, `i = 2` and `s = x + table[2]`. `linearize_hybrid` disregards the
+    # parameters of the solution that the target model does not contain.
+    part = linearize_hybrid(target, [u], [y]; op = LinearizationOpPoint(sol, 0.75; op = Dict(u => s))).partitions[1]
+    @test part.D ≈ [2(exp(-0.75) + 25.0);;] rtol = 1.0e-4
+
+    # A solution that saves no value of a discrete parameter supplies the value it holds.
+    @variables x(t) = 1.0 y(t) [output = true]
+    @discretes q(t)
+    event = ModelingToolkit.SymbolicDiscreteCallback([0.5], [q ~ 10.0]; discrete_parameters = [q], iv = t)
+    @named sys = System([D(x) ~ -q * x, y ~ x], t, [x, y, q], []; discrete_events = [event], initial_conditions = [q => 1.0])
+    prob = ODEProblem(mtkcompile(sys; outputs = [y]), [], (0.0, 1.0); save_discretes = false)
+    sol = solve(prob, OrdinaryDiffEqTsit5.Tsit5())
+    mats, _, _ = linearize(sys, Num[], [y]; op = LinearizationOpPoint(sol, 1.0))
+    @test mats.A ≈ [-10.0;;]
+end
+
+@testset "Array literals and array elements in the operating point of a solution" begin
+    import OrdinaryDiffEqTsit5
+    @discretes a(t)[1:2]
+    @parameters b[1:2]
+    @variables xa(t) = 1.0
+    event = ModelingToolkit.SymbolicDiscreteCallback(
+        [0.5], [a ~ [3.0, 4.0]]; discrete_parameters = [a], iv = t, initialize_save_discretes = false
+    )
+    @named sys = System([D(xa) ~ xa * (a[1] + b[2])], t; discrete_events = [event])
+    prob = ODEProblem(mtkcompile(sys), [a => [1.0, 2.0], b => [0.0, 0.0]], (0.0, 1.0))
+    sol = solve(prob, OrdinaryDiffEqTsit5.Tsit5())
+    # The elements of an array literal are evaluated from the solution, not from the values in `op`.
+    for value in (a, [a[1], a[2]])
+        mats, _, _ = linearize(sys, Num[], [xa]; op = LinearizationOpPoint(sol, 0.5; op = Dict(a => [7.0, 7.0], b => value)))
+        @test mats.A ≈ [11.0;;]
+    end
+    # The elements of an array without a value at 0.25 can be given individually.
+    mats, _, _ = linearize(sys, Num[], [xa]; op = LinearizationOpPoint(sol, 0.25; op = Dict(a[1] => 1.0, a[2] => 2.0, b => [0.0, 0.0])))
+    @test mats.A ≈ [1.0;;]
+end
+
+@testset "Signed zero as the time of an event" begin
+    import OrdinaryDiffEqTsit5
+    @variables x(t) = 1.0 u(t) [input = true] y(t) [output = true]
+    @discretes q(t)
+    event = ModelingToolkit.SymbolicDiscreteCallback(
+        [0.0], [q ~ 3.0, x ~ 5.0]; discrete_parameters = [q], iv = t
+    )
+    @named sys = System(
+        [D(x) ~ -x + u, y ~ q * x^2 + u^2], t, [x, u, y, q], [];
+        discrete_events = [event], initial_conditions = [q => 1.0]
+    )
+    ssys = mtkcompile(sys; inputs = [u], outputs = [y])
+    sol = solve(ODEProblem(ssys, [u => 0.0], (-1.0, 1.0)), OrdinaryDiffEqTsit5.Tsit5(); tstops = [0.0])
+    for τ in (0.0, -0.0)
+        mats, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, τ; op = Dict(u => q)))
+        @test mats.C ≈ [30.0;;] rtol = 1.0e-6
+        @test mats.D ≈ [6.0;;] rtol = 1.0e-6
+    end
+end
