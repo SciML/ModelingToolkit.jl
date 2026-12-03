@@ -1,4 +1,6 @@
 using Test
+using LinearAlgebra
+using NonlinearSolve
 using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 using Symbolics
@@ -737,48 +739,57 @@ end
         System([port.m ~ -q, port.h ~ x, D(x) ~ -x, D(q) ~ -q], t; name, systems = [port])
     end
 
-    function Recv5217(; name)
+    function Recv5217(; name, flow = nothing)
         @named port = SPort5217()
         @variables z(t) = 3.0
-        System(
-            [port.m ~ 0.3 * z, port.h ~ z, D(z) ~ instream(port.h) - z], t;
-            name, systems = [port]
-        )
+        eqs = [port.h ~ z, D(z) ~ instream(port.h) - z]
+        push!(eqs, isnothing(flow) ? port.p ~ 1.0 : port.m ~ flow)
+        System(eqs, t; name, systems = [port])
     end
 
-    function RecvP5217(; name)
-        @named port = SPort5217()
-        @variables z(t) = 3.0
-        System(
-            [port.p ~ 1.0, port.h ~ z, D(z) ~ instream(port.h) - z], t;
-            name, systems = [port]
-        )
-    end
-
-    function Group5217(; name)
+    function Group5217(; name, inner_flow, receiver_flow, two_inlets)
         @named gp = SPort5217()
-        @named s1 = Src5217(q0 = 1.0, x0 = 2.0)
-        @named r = Recv5217()
-        System([connect(gp, s1.port, r.port)], t; name, systems = [gp, s1, r])
+        @named gp2 = SPort5217()
+        @named s1 = Src5217(q0 = inner_flow, x0 = 2.0)
+        @named r = Recv5217(flow = receiver_flow)
+        ports = two_inlets ? [gp, gp2, s1.port, r.port] : [gp, s1.port, r.port]
+        systems = two_inlets ? [gp, gp2, s1, r] : [gp, s1, r]
+        System([connect(ports...)], t; name, systems)
     end
 
-    @named g5217 = Group5217()
-    @named b5217 = Src5217(q0 = 1.5, x0 = 4.0)
-    @named c5217 = RecvP5217()
-    sys5217 = mtkcompile(
-        System(
-            [connect(g5217.gp, b5217.port, c5217.port)], t;
-            name = :hier, systems = [g5217, b5217, c5217]
+    for (inner_flow, receiver_flow, outer_flows, outer_values, expected) in (
+            (-1.0, 0.9, (1.5, 0.4), (4.0, 3.0), 15 / 19),
+            (0.5, 1.0, (0.375, 0.125), (1.0, 5.0), -1.0),
         )
-    )
-    prob5217 = ODEProblem(sys5217, [], (0.0, 1.0); jac = false)
-    # The inner source withdraws (inner outflow) while fluid enters through
-    # the outer port, so the inflow mix must be the outer stream value.
-    u5217 = copy(prob5217.u0)
-    u5217[findfirst(isequal(sys5217.g5217.s1.q), unknowns(sys5217))] = -1.0
-    u5217[findfirst(isequal(sys5217.b5217.q), unknowns(sys5217))] = 1.5
-    f5217 = prob5217.f(u5217, prob5217.p, 0.0)
-    idx5217 = findfirst(isequal(sys5217.g5217.r.z), unknowns(sys5217))
-    @test !isnan(f5217[idx5217])
-    @test f5217[idx5217] ≈ -0.5
+        two_inlets = inner_flow > 0
+        @named g5217 = Group5217(; inner_flow, receiver_flow = two_inlets ? nothing : receiver_flow, two_inlets)
+        @named b5217 = Src5217(q0 = outer_flows[1], x0 = outer_values[1])
+        c5217 = if two_inlets
+            Src5217(name = :c5217, q0 = outer_flows[2], x0 = outer_values[2])
+        else
+            Recv5217(name = :c5217)
+        end
+        eqs = two_inlets ? [
+                connect(g5217.gp, b5217.port),
+                connect(g5217.gp2, c5217.port),
+            ] : [
+                connect(g5217.gp, b5217.port, c5217.port),
+            ]
+        sys5217 = mtkcompile(System(eqs, t; name = :hier, systems = [g5217, b5217, c5217]))
+        prob5217 = ODEProblem(sys5217, [], (0.0, 1.0); jac = false)
+        u5217 = copy(prob5217.u0)
+        algebraic = findall(iszero, diag(prob5217.f.mass_matrix))
+        residual(x, _) = begin
+            u = u5217 .+ zero(eltype(x))
+            u[algebraic] .= x
+            prob5217.f(u, prob5217.p, 0.0)[algebraic]
+        end
+        nlsol = solve(NonlinearProblem(residual, u5217[algebraic]), NewtonRaphson(); abstol = 1.0e-14)
+        @test SciMLBase.successful_retcode(nlsol)
+        u5217[algebraic] .= nlsol.u
+        f5217 = prob5217.f(u5217, prob5217.p, 0.0)
+        idx5217 = findfirst(isequal(sys5217.g5217.r.z), unknowns(sys5217))
+        @test maximum(abs, f5217[algebraic]; init = 0.0) <= 1.0e-12
+        @test f5217[idx5217] ≈ expected atol = 1.0e-12
+    end
 end

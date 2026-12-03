@@ -1403,7 +1403,9 @@ function expand_instream(
                         push!(args, inner_streamvars[i][svar_idx])
                     end
                     append!(args, outer_flowvars)
-                    append!(args, outer_streamvars)
+                    for outer_svar in outer_streamvars
+                        push!(args, instream(outer_svar)[svar_idx])
+                    end
                     expr = BSImpl.Term{VartypeT}(
                         instream_rt, args;
                         type = Real, shape = SU.ShapeVecT()
