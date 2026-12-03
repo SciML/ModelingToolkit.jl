@@ -860,7 +860,7 @@ optionally resets aggregated jumps. Created by [`compile_explicit_affect`](@ref)
 - `p_up!`: compiled in-place function that writes updated parameters into the integrator
 - `p_up`: compiled out-of-place function that returns a `Tuple` of updated parameter values
 - `u_setter_oop`: `setsym_oop` setter applying OOP state values (or `nothing`)
-- `p_setter_oop`: `setp_oop` setter applying OOP parameter values (or `nothing`)
+- `p_setter_oop`: setter returning updated parameter storage (or `nothing`)
 """
 struct ExplicitAffect{DVS, PS, UF, UOOP, PF, POOP, US, PSOP}
     dvs_to_update::DVS
@@ -942,6 +942,19 @@ function _convert_affect_values(buffer, values)
     return map(v -> v isa AbstractArray ? convert.(T, v) : convert(T, v), values)
 end
 
+function _remake_explicit_affect_parameters(write_parameters!, remake_parameters, integ, values)
+    p = parameter_values(integ)
+    buffer = SciMLBase.unwrap_parameters(p)
+    buffer isa AbstractArray || return remake_parameters(integ, values)
+
+    mutable_buffer = ArrayInterface.ismutable(buffer)
+    new_buffer = mutable_buffer ? copy(buffer) : Array(buffer)
+    write_parameters!(new_buffer, values)
+    mutable_buffer || (new_buffer = ArrayInterface.restructure(buffer, new_buffer))
+    return p isa SciMLBase.DespecializedParameters ?
+        SciMLBase.DespecializedParameters(new_buffer) : new_buffer
+end
+
 function (ea::ExplicitAffect)(integ)
     if _affect_inplace(integ)
         isempty(ea.dvs_to_update) || ea.u_up!(integ)
@@ -957,8 +970,6 @@ function (ea::ExplicitAffect)(integ)
             integ.u = _typed_affect_u(integ, new_u)
         end
         if ea.p_setter_oop !== nothing
-            p = SciMLBase.unwrap_parameters(parameter_values(integ))
-            p isa AbstractArray && (p_values = _convert_affect_values(p, p_values))
             integ.p = ea.p_setter_oop(integ, p_values)
             finalize_parameters_hook!(integ, nothing)
         end
@@ -1755,8 +1766,7 @@ Base.@nospecializeinfer function compile_explicit_affect(
             )
         )
     )
-    # Out-of-place updaters return a tuple of new values, so each keeps its own type; callers
-    # apply them via setsym_oop / setp_oop so immutable `SVector` states/parameters work.
+    # Out-of-place updaters return a tuple so each value keeps its own type.
     u_up,
         _ = build_function_wrapper(
         sys, (@view rhss[is_u]), [Any[dvs]; _ps; Any[t]],
@@ -1793,7 +1803,17 @@ Base.@nospecializeinfer function compile_explicit_affect(
     u_syms = collect(@view lhss[is_u])
     p_syms = collect(@view lhss[is_p])
     u_setter_oop = isempty(u_syms) ? nothing : setsym_oop(sys, u_syms)
-    p_setter_oop = isempty(p_syms) ? nothing : setp_oop(sys, p_syms)
+    p_setter_oop = if isempty(p_syms)
+        nothing
+    elseif wrap_mtkparameters
+        setp_oop(sys, p_syms)
+    else
+        write_parameters! = setp(sys, p_syms; run_hook = false)
+        remake_parameters = setp_oop(sys, p_syms)
+        (integ, values) -> _remake_explicit_affect_parameters(
+            write_parameters!, remake_parameters, integ, values
+        )
+    end
 
     return ExplicitAffect(
         dvs_to_update, ps_to_update, reset_jumps, u_up!, u_up, p_up!, p_up,
