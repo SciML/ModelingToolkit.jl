@@ -2255,9 +2255,9 @@ weakdeps = ["BandedMatrices"]
 
 [[deps.MatrixPencils]]
 deps = ["LinearAlgebra", "MatrixEquations", "Polynomials", "Random"]
-git-tree-sha1 = "683b53bc95d2b43cf9992809cfe01c4a546a9185"
+git-tree-sha1 = "8caa891f9ef9067cf3134b5d7fea40ccd2f868be"
 uuid = "48965c70-4690-11ea-1f13-43a2532b2fa8"
-version = "2.0.1"
+version = "2.0.2"
 
 [[deps.MaybeInplace]]
 deps = ["ArrayInterface", "LinearAlgebra", "MacroTools", "PrecompileTools"]
