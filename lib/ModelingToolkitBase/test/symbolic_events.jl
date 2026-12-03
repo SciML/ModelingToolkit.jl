@@ -2520,6 +2520,87 @@ end
     @test_throws ArgumentError reader[](sol, pre)
 end
 
+@testset "deferred first save of $kind writer replays both phases" for (kind, compiled_type) in (
+        ("an imperative", ModelingToolkitBase.FunctionalAffect),
+        ("an explicit equation", ModelingToolkitBase.ExplicitAffect),
+        ("an implicit equation", ModelingToolkitBase.ImplicitAffect),
+    )
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    options = (; reinitializealg = SciMLBase.NoInit(), initialize_save_discretes = false)
+    writer = if compiled_type === ModelingToolkitBase.FunctionalAffect
+        SymbolicDiscreteCallback(
+            [0.25], ModelingToolkitBase.ImperativeAffect(
+                (m, o, ctx, integ) -> (; x = 2.0, p = 2.0); modified = (; x, p)
+            ); options...
+        )
+    elseif compiled_type === ModelingToolkitBase.ExplicitAffect
+        SymbolicDiscreteCallback([0.25], [x ~ 2.0, p ~ 2.0]; discrete_parameters = [p], options...)
+    else
+        SymbolicDiscreteCallback(
+            [0.25], [x ~ 2.0, 0 ~ p^3 + p - 10.0]; discrete_parameters = [p], options...
+        )
+    end
+    reader = Ref{Any}()
+    read_event = SymbolicDiscreteCallback(
+        [0.4], ModelingToolkitBase.ImperativeAffect(
+            (m, o, ctx, integ, observed_at) -> (reader[] = observed_at; nothing);
+            observed = (; x, p)
+        ); reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [writer, read_event])
+    compiled = Any[]
+    record(aff, ev, sys; role) = (push!(compiled, aff); aff)
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = record)
+    @test first(compiled) isa compiled_type
+
+    sol = solve(prob, Tsit5())
+    replayed = [reader[](sol, i) for i in findall(==(0.25), sol.t)]
+    @test [point.x for point in replayed] == [1.0, 2.0]
+    @test [point.p for point in replayed] ≈ [1.0, 2.0]
+    # no discrete value was saved by the initial time
+    @test_throws ArgumentError reader[](sol, firstindex(sol.t))
+
+    unsaved = solve(prob, Tsit5(); save_discretes = false)
+    @test_throws ArgumentError reader[](unsaved, findfirst(==(0.25), unsaved.t))
+    @test isempty(ModelingToolkitBase.discrete_save_storage(unsaved).pre_affect_values)
+end
+
+@testset "saved-index replay requires the observed unknowns to be saved (hooks: $hooked)" for hooked in (true, false)
+    @variables x(t) = 10.0 y(t) = 20.0 u(t)[1:2] = [1.0, 2.0] z(t)
+    readers = Dict{Symbol, Any}()
+    function capture(name, time, observed)
+        affect = ModelingToolkitBase.ImperativeAffect(
+            (m, o, ctx, integ, observed_at) -> (readers[name] = observed_at; nothing); observed
+        )
+        return SymbolicDiscreteCallback([time], affect; reinitializealg = SciMLBase.NoInit())
+    end
+    @mtkcompile sys = System(
+        [D(x) ~ 2.0, D(y) ~ 4.0, D(u) ~ -u], t, [x, y, u], []; observed = [z ~ 3y],
+        discrete_events = [
+            capture(:xy, 0.6, (; x, y)), capture(:x, 0.7, (; x)),
+            capture(:z, 0.8, (; z)), capture(:u, 0.9, (; u = collect(u))),
+        ]
+    )
+    strip_hooks(aff, ev, sys; role) = aff isa ModelingToolkitBase.FunctionalAffect ?
+        ModelingToolkitBase.without_parameter_hooks(aff) : aff
+    prob = ODEProblem(sys, [], (0.0, 1.0); affect_transform = hooked ? nothing : strip_hooks)
+    function replay(name; kwargs...)
+        sol = solve(prob, Tsit5(); tstops = [0.5], kwargs...)
+        return readers[name](sol, findfirst(==(0.5), sol.t))
+    end
+
+    point = replay(:xy)
+    @test point.x ≈ 11.0
+    @test point.y ≈ 22.0
+    @test_throws ArgumentError replay(:xy; save_idxs = [x])
+    @test replay(:x; save_idxs = [x]).x ≈ 11.0
+    @test_throws ArgumentError replay(:z; save_idxs = [x])
+    @test replay(:z; save_idxs = [y]).z ≈ 66.0
+    @test_throws ArgumentError replay(:u; save_idxs = [x, u[1]])
+    @test replay(:u; save_idxs = [u]).u == replay(:u).u
+end
+
 @testset "disabling discrete saves omits pre-affect snapshots" begin
     @variables x(t) = 0.0
     @discretes p(t) = 1.0

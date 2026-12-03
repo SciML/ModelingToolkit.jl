@@ -1,3 +1,6 @@
+# Not part of any test group. Run it in an environment with ModelingToolkitBase, OpenCL,
+# SciMLBase, SymbolicIndexingInterface, Test and an OpenCL driver such as pocl_jll (CPU):
+#     julia +1.11 --project=<env> -e 'using pocl_jll; include("test/functional_affect_device.jl")'
 using ModelingToolkitBase, OpenCL, Test
 using ModelingToolkitBase: ImperativeAffect, SymbolicDiscreteCallback, without_parameter_hooks,
     t_nounits as t, D_nounits as D
@@ -14,7 +17,8 @@ SymbolicIndexingInterface.state_values(provider::DeviceAffectProvider) = provide
 SymbolicIndexingInterface.parameter_values(provider::DeviceAffectProvider) = provider.parameters
 SymbolicIndexingInterface.current_time(provider::DeviceAffectProvider) = provider.time
 
-function run_affect_kernel(affect, state, parameters)
+# The affect is a type parameter so that the compiler removes the disabled jump reset
+function run_affect_kernel(::Val{affect}, state, parameters) where {affect}
     affect(DeviceAffectProvider(state, parameters, 0.5f0))
     return
 end
@@ -45,7 +49,7 @@ end
             parameters = CLArray(expected_parameters)
             affect = captured[]
             @test isbits(affect)
-            @opencl global_size = 1 run_affect_kernel(affect, state, parameters)
+            @opencl global_size = 1 run_affect_kernel(Val(affect), state, parameters)
             @test Array(state) == [expected]
             expected_parameters[parameter_index(sys, k)] = 4.0f0
             @test Array(parameters) == expected_parameters

@@ -14,8 +14,9 @@ evaluate its observations at another state, parameter set, and time with
 `observed_at(u, p, t)`. For a timeseries solution, `observed_at(sol, i)` evaluates
 them at the saved index `i`, replaying their saved discrete parameter dependencies.
 Replay that needs discrete parameters requires the original, unsliced solution with
-discrete saving enabled and save-position metadata. Missing or incompatible metadata
-raises an `ArgumentError`.
+discrete saving enabled and save-position metadata. Every unknown the observations
+read, directly or through observed variables, must be saved: with `save_idxs`, include
+all of them. Missing data or incompatible metadata raises an `ArgumentError`.
 If both signatures apply, the four-argument call takes precedence.
 Each  declaration`NamedTuple` should map an expression to a symbol; for example if we pass `observed=(; x = a + b)` this will alias the result of executing `a+b` in the system as `x`
 so the value of `a + b` will be accessible as `observed.x` in `f`. `modified` currently restricts symbolic expressions to only bare variables, so only tuples of the form
@@ -267,9 +268,9 @@ function solution_index_parameter_values(sol, i, partitions = nothing)
                 first(times) == time == first(tspan)
             storage.initial_values[ts_idx]
         elseif isempty(times)
-            error("Cannot access discrete parameters at time $time before any save")
+            throw(ArgumentError("Cannot access discrete parameters at time $time before any save"))
         else
-            error("Cannot access discrete parameters at time $time before their initial save $(first(times))")
+            throw(ArgumentError("Cannot access discrete parameters at time $time before their initial save $(first(times))"))
         end
         ps = SymbolicIndexingInterface.with_updated_parameter_timeseries_values(
             sol, ps, ts_idx => val
@@ -304,8 +305,9 @@ On a delay system the generated readers also take the history function,
 - `hook_free_upd_funs`: setters without parameter hooks, or `nothing` when `upd_funs` is hook-free
 - `obs_partitions`: discrete timeseries indexes needed by the observed expressions
 - `mod_partitions`: discrete timeseries indexes written by the affect
+- `obs_states`: ranges of the unknown indexes read by the observed expressions
 """
-struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF, OP, MP}
+struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF, OP, MP, OS}
     user_affect::UF
     ctx::CTX
     reset_jumps::Bool
@@ -317,6 +319,7 @@ struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF, OP, MP}
     hook_free_upd_funs::HF
     obs_partitions::OP
     mod_partitions::MP
+    obs_states::OS
 end
 
 function FunctionalAffect(
@@ -325,14 +328,15 @@ function FunctionalAffect(
     )
     return FunctionalAffect(
         user_affect, ctx, reset_jumps, mod_og_val_fun, obs_fun, mod_names, obs_sym_tuple,
-        upd_funs, hook_free_upd_funs, (), ()
+        upd_funs, hook_free_upd_funs, (), (), ()
     )
 end
 
-struct AffectObservations{F, Names, Partitions} <: Function
+struct AffectObservations{F, Names, Partitions, States} <: Function
     f::F
     names::Names
     partitions::Partitions
+    states::States
 end
 
 @inline function (observed_at::AffectObservations)(u, p, t)
@@ -340,14 +344,13 @@ end
 end
 
 function (observed_at::AffectObservations)(sol::SciMLBase.AbstractTimeseriesSolution, i::Integer)
+    check_saved_states(sol, observed_at.states)
     p = solution_index_parameter_values(sol, i, observed_at.partitions)
     return observed_at(state_values(sol, i), p, current_time(sol)[i])
 end
 
 @inline function (fa::FunctionalAffect)(integ)
-    if integ isa SciMLBase.DEIntegrator
-        capture_pre_affect_discrete_values!(integ, fa.mod_partitions)
-    end
+    capture_pre_affect_discrete_values!(integ, fa.mod_partitions)
     # Read through the SII getters, so any value provider works, not just an integrator
     u = state_values(integ)
     p = parameter_values(integ)
@@ -356,7 +359,9 @@ end
     modvals = fa.mod_og_val_fun(u, p, t)
     upd_component_array = NamedTuple{unval(fa.mod_names)}(modvals)
     # Read the observed expressions
-    observed_at = AffectObservations(fa.obs_fun, fa.obs_sym_tuple, fa.obs_partitions)
+    observed_at = AffectObservations(
+        fa.obs_fun, fa.obs_sym_tuple, fa.obs_partitions, fa.obs_states
+    )
     obs_component_array = observed_at(u, p, t)
     # Call the user-supplied affect function
     args = (upd_component_array, obs_component_array, fa.ctx, integ)
@@ -397,7 +402,7 @@ function without_parameter_hooks(fa::FunctionalAffect)
     return FunctionalAffect(
         fa.user_affect, fa.ctx, fa.reset_jumps, fa.mod_og_val_fun, fa.obs_fun,
         fa.mod_names, fa.obs_sym_tuple, hook_free_setters(fa), nothing,
-        fa.obs_partitions, fa.mod_partitions
+        fa.obs_partitions, fa.mod_partitions, fa.obs_states
     )
 end
 
@@ -432,6 +437,66 @@ end
 function discrete_timeseries_indexes(sys, exprs)
     indices = SymbolicIndexingInterface.get_all_timeseries_indexes(sys, exprs)
     return Tuple(idx for idx in indices if idx isa Int)
+end
+
+function add_state_dependencies!(idxs::BitSet, sys, obs_subber, expr::AbstractArray)
+    for ex in expr
+        add_state_dependencies!(idxs, sys, obs_subber, unwrap(ex))
+    end
+    return idxs
+end
+
+function add_state_dependencies!(idxs::BitSet, sys, obs_subber, expr)
+    for var in SU.search_variables(obs_subber(expr))
+        idx = variable_index(sys, var)
+        if idx !== nothing
+            union!(idxs, idx)
+        elseif SU.is_array_shape(SU.shape(var)) && symbolic_has_known_size(var)
+            # an array that is only partly made of unknowns
+            for i in SU.stable_eachindex(var)
+                add_state_dependencies!(idxs, sys, obs_subber, var[i])
+            end
+        elseif iscall(var) && operation(var) isa SymbolicT
+            # arguments of a callable parameter
+            add_state_dependencies!(idxs, sys, obs_subber, arguments(var))
+        end
+    end
+    return idxs
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+The indexes of the unknowns of `sys` read when evaluating `exprs`, including those read
+through observed variables, as a tuple of contiguous ranges. A tuple of ranges is `isbits`
+and stays short for array unknowns.
+"""
+function state_dependency_ranges(sys, exprs)
+    allsyms = all_symbols(sys)
+    exprs = map(ex -> symbol_to_symbolic(sys, unwrap(ex); allsyms), exprs)
+    idxs = add_state_dependencies!(BitSet(), sys, get_ir_info(sys).obs_subber, exprs)
+    ranges = UnitRange{Int}[]
+    for i in idxs
+        if !isempty(ranges) && last(ranges[end]) + 1 == i
+            ranges[end] = first(ranges[end]):i
+        else
+            push!(ranges, i:i)
+        end
+    end
+    return Tuple(ranges)
+end
+
+# `state_values(sol, i)` fills unsaved unknowns with their initial values
+function check_saved_states(sol, state_ranges)
+    saved_subsystem = SciMLBase.get_saved_subsystem(sol)
+    (saved_subsystem === nothing || isempty(state_ranges)) && return
+    saved = BitSet(SciMLBase.get_saved_state_idxs(saved_subsystem))
+    all(r -> all(in(saved), r), state_ranges) && return
+    throw(
+        ArgumentError(
+            "Observation replay requires every unknown the observations read to be saved; include them all in `save_idxs`"
+        )
+    )
 end
 
 function compile_hook_free_setter(sys, sym)
@@ -582,7 +647,8 @@ function compile_functional_affect(
     return FunctionalAffect(
         func(affect), context(affect), reset_jumps,
         mod_og_val_fun, obs_fun, Val(mod_names), Val(obs_sym_tuple), upd_funs, hook_free_upd_funs,
-        obs_partitions, discrete_timeseries_indexes(sys, mod_exprs)
+        obs_partitions, discrete_timeseries_indexes(sys, mod_exprs),
+        state_dependency_ranges(sys, obs_exprs)
     )
 end
 

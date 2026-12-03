@@ -1137,6 +1137,9 @@ function track_discrete_save_times!(storage, times)
     return storage.save_times === times
 end
 
+# Value providers other than integrators have no discrete saves to precede
+capture_pre_affect_discrete_values!(provider, partitions) = nothing
+
 function capture_pre_affect_discrete_values!(integ::SciMLBase.DEIntegrator, partitions)
     isempty(partitions) && return
     if hasproperty(integ, :opts)

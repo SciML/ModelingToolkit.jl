@@ -550,6 +550,11 @@ another state, parameter buffer, and time via `observed_at(u, p, t)`. Use
 `observed_at(sol, i)` to evaluate at a saved index. If the observations depend on
 discrete parameters, pass the original, unsliced solution with discrete saving and
 save-position metadata. This lets replay distinguish saves at the same time.
+Every unknown the observations read, directly or through observed variables, must
+be saved. If the solution was computed with `save_idxs`, include all of them, or
+replay throws an `ArgumentError`. A `save_idxs` selection that omits unknowns or
+discrete parameters also lacks the save-position metadata, so such a solution only
+replays observations without discrete dependencies.
 When both function signatures apply, the four-argument call takes precedence.
 
 The function `f` will be called with `observed` and `modified` `NamedTuple`s that are derived from their respective `NamedTuple` definitions.
