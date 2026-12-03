@@ -1005,6 +1005,28 @@ end
 
 const AnyInterval{T} = DomainSets.Interval{A, B, T} where {A, B}
 
+function collect_integral_bounds!(unknowns, parameters, integral::Integral, iv, op; depth)
+    domain = integral.domain.domain
+    if domain isa AnyInterval{Num}
+        lo, hi = unwrap.(IntervalSets.endpoints(domain))
+    elseif domain isa AnyInterval{SymbolicT}
+        lo, hi = IntervalSets.endpoints(domain)
+    elseif domain isa AnyInterval
+        lo = hi = COMMON_NOTHING
+    else
+        throw(
+            ArgumentError(
+                """
+                ModelingToolkit does not support nonstandard intervals. Only \
+                `DomainSets.Interval` is supported.
+                """
+            )
+        )
+    end
+    collect_vars!(unknowns, parameters, lo, iv, op; depth)
+    return collect_vars!(unknowns, parameters, hi, iv, op; depth)
+end
+
 """
     $(TYPEDSIGNATURES)
 
@@ -1023,29 +1045,8 @@ function collect_vars!(unknowns::OrderedSet{SymbolicT}, parameters::OrderedSet{S
     Moshi.Match.@match expr begin
         BSImpl.Const() => return
         BSImpl.Sym() => return collect_var!(unknowns, parameters, expr, iv; depth)
-        BSImpl.Term(; f) && if f isa Integral end => begin
-            # Handle Integral operators at expression level - discover parameters in domain bounds
-            # This must be done here since search_variables! returns leaf variables, not the Integral term
-            domain = f.domain.domain
-            if domain isa AnyInterval{Num}
-                lo, hi = unwrap.(IntervalSets.endpoints(domain))
-            elseif domain isa AnyInterval{SymbolicT}
-                lo, hi = IntervalSets.endpoints(domain)
-            elseif domain isa AnyInterval
-                lo = hi = COMMON_NOTHING
-            else
-                throw(
-                    ArgumentError(
-                        """
-                        ModelingToolkit does not support nonstandard intervals. Only \
-                        `DomainSets.Interval` is supported.
-                        """
-                    )
-                )
-            end
-            collect_vars!(unknowns, parameters, lo, iv, op; depth)
-            collect_vars!(unknowns, parameters, hi, iv, op; depth)
-        end
+        BSImpl.Term(; f) && if f isa Integral end =>
+            collect_integral_bounds!(unknowns, parameters, f, iv, op; depth)
         _ => nothing
     end
     vars = OrderedSet{SymbolicT}()
@@ -1091,18 +1092,72 @@ function collect_vars!(unknowns::OrderedSet{SymbolicT}, parameters::OrderedSet{S
     return nothing
 end
 
+function collect_nested_integral_bounds!(unknowns, parameters, expr, iv; depth)
+    for integral in collect_applied_operators(expr, Integral)
+        collect_integral_bounds!(unknowns, parameters, operation(integral), iv, SU.Operator; depth)
+        collect_nested_integral_bounds!(unknowns, parameters, only(arguments(integral)), iv; depth)
+    end
+    return nothing
+end
+
 """
     $(TYPEDSIGNATURES)
 
-Search through arbitrary symbolic expression `expr` for symbolic variables, then populate
-`unknowns` with non-parameters and `parameters` with parameters. `iv` should be the
-independent variable of the system, or `nothing` for time-independent systems.
+Collect variables from a symbolic expression into `unknowns` and `parameters`, which
+are ordered sets of `SymbolicUtils.BasicSymbolic{SymbolicUtils.SymReal}`. Use `nothing`
+for `iv` in a time-independent expression, or pass `Symbolics.unwrap(t)` for an
+independent variable declared with `@independent_variables t`.
 
-This is intended for downstream packages that need MTKBase's variable classification for
-plain symbolic expressions that are not full equations or systems.
+Collection includes symbolic interval endpoints of integrals, including integrals nested
+within an expression. It visits both components of a `Complex{Num}` and each element of a
+concrete array. The `depth` keyword controls how variable scopes are resolved. Returns
+`nothing` after populating the sets.
+
+```julia
+using ModelingToolkitBase: @independent_variables, @parameters, collect_expression_vars!
+using OrderedCollections: OrderedSet
+using SymbolicUtils: BasicSymbolic, SymReal
+import Symbolics
+using Symbolics: @variables
+
+@variables a
+@parameters p
+unknowns = OrderedSet{BasicSymbolic{SymReal}}()
+parameters = OrderedSet{BasicSymbolic{SymReal}}()
+collect_expression_vars!(unknowns, parameters, a + p, nothing)
+@assert isequal(only(unknowns), Symbolics.unwrap(a))
+@assert isequal(only(parameters), Symbolics.unwrap(p))
+
+@independent_variables t
+@variables x(t)
+empty!(unknowns)
+empty!(parameters)
+collect_expression_vars!(unknowns, parameters, x + p * t, Symbolics.unwrap(t))
+@assert isequal(only(unknowns), Symbolics.unwrap(x))
+@assert isequal(only(parameters), Symbolics.unwrap(p))
+```
 """
-function collect_expression_vars!(unknowns::OrderedSet{SymbolicT}, parameters::OrderedSet{SymbolicT}, expr, iv::Union{SymbolicT, Nothing}; depth = 0)
-    return collect_vars!(unknowns, parameters, expr, iv; depth)
+function collect_expression_vars!(
+        unknowns::OrderedSet{BasicSymbolic{SymReal}}, parameters::OrderedSet{BasicSymbolic{SymReal}},
+        expr, iv::Union{BasicSymbolic{SymReal}, Nothing}; depth = 0
+    )
+    if expr isa Complex{Num}
+        collect_expression_vars!(unknowns, parameters, real(expr), iv; depth)
+        collect_expression_vars!(unknowns, parameters, imag(expr), iv; depth)
+    elseif expr isa AbstractArray && !(expr isa Arr)
+        for element in expr
+            collect_expression_vars!(unknowns, parameters, element, iv; depth)
+        end
+    else
+        collect_vars!(unknowns, parameters, expr, iv; depth)
+        ex = unwrap(expr)
+        if ex isa BasicSymbolic{SymReal}
+            # collect_vars! processes the bounds when the expression itself is an integral.
+            nested_in = OnlyOperatorIsAtomic{Integral}()(ex) ? only(arguments(ex)) : ex
+            collect_nested_integral_bounds!(unknowns, parameters, nested_in, iv; depth)
+        end
+    end
+    return nothing
 end
 
 function collect_vars!(unknowns::OrderedSet{SymbolicT}, parameters::OrderedSet{SymbolicT}, expr::AbstractArray, iv::Union{SymbolicT, Nothing}, ::Type{op} = SU.Operator; depth = 0) where {op}

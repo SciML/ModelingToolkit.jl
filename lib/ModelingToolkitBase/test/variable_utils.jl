@@ -1,7 +1,7 @@
 using ModelingToolkitBase, Test
 using ModelingToolkitBase: value, parse_variable, unwrap
 using OrderedCollections: OrderedSet
-using SymbolicUtils: <ₑ
+using SymbolicUtils: <ₑ, BasicSymbolic, SymReal
 import SymbolicUtils as SU
 using Symbolics: VartypeT
 using Symbolics
@@ -23,18 +23,28 @@ sol = sort(Num.(ModelingToolkitBase.get_variables(expr)), lt = <ₑ)
 
 @testset "collect_expression_vars!" begin
     @independent_variables τ
-    @variables X(τ) Y(τ) Z(τ) = α x(τ) z(..)
-    @parameters k_obs k_ratio eps_val p lag
+    @variables X(τ) Y(τ) Z(τ) = α x(τ) z(..) a
+    @parameters k_obs k_ratio eps_val p lag tf k
+    iv = unwrap(τ)
+    integral = Symbolics.Integral(τ in (0, tf))(x)
+    outer = Symbolics.Integral(τ in (0, k))
+    complex_expr = a + im * p
 
-    for (expr, unknowns, parameters) in (
-            (k_obs + k_ratio * (X + eps_val) + τ, (X,), (k_obs, k_ratio, eps_val)),
-            (Y + Z, (Y, Z), (α,)),
-            (Differential(τ)(x) + p, (x,), (p,)),
-            (z(τ - lag), (z(τ),), (lag,)),
+    for (expr, expr_iv, unknowns, parameters) in (
+            (k_obs + k_ratio * (X + eps_val) + τ, iv, (X,), (k_obs, k_ratio, eps_val)),
+            (Y + Z, iv, (Y, Z), (α,)),
+            (Differential(τ)(x) + p, iv, (x,), (p,)),
+            (z(τ - lag), iv, (z(τ),), (lag,)),
+            (integral, iv, (x,), (tf,)),
+            (-integral, iv, (x,), (tf,)),
+            (k * integral, iv, (x,), (tf, k)),
+            (-outer(integral), iv, (x,), (tf, k)),
+            (complex_expr, nothing, (a,), (p,)),
+            ([complex_expr], nothing, (a,), (p,)),
         )
-        us = OrderedSet{Symbolics.SymbolicT}()
-        ps = OrderedSet{Symbolics.SymbolicT}()
-        ModelingToolkitBase.collect_expression_vars!(us, ps, expr, unwrap(τ))
+        us = OrderedSet{BasicSymbolic{SymReal}}()
+        ps = OrderedSet{BasicSymbolic{SymReal}}()
+        ModelingToolkitBase.collect_expression_vars!(us, ps, expr, expr_iv)
         @test issetequal(us, unwrap.(unknowns))
         @test issetequal(ps, unwrap.(parameters))
     end
