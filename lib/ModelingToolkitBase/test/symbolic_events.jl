@@ -2663,7 +2663,7 @@ end
 @testset "replaying discretes needs split parameters (split: $split)" for split in (true, false)
     @variables x(t) = 1.0 [irreducible = true]
     @variables u(t)[1:2] = [5.0, 20.0] total(t)
-    @discretes p(t) = 1.0
+    @discretes p(t) = 1.0 unwritten(t) = 1.0
     write_event = SymbolicDiscreteCallback(
         [0.25], [x ~ 2.0, p ~ 2.0]; discrete_parameters = [p],
         reinitializealg = SciMLBase.NoInit()
@@ -2677,9 +2677,10 @@ end
     end
     sys = mtkcompile(
         System(
-            [D(x) ~ 0.0, D(u) ~ [1.0, 4.0]], t, [x, u], [p]; observed = [total ~ sum(u)],
+            [D(x) ~ 0.0, D(u) ~ [1.0, 4.0]], t, [x, u], [p, unwritten]; observed = [total ~ sum(u)],
             discrete_events = [
                 write_event, capture(:xp, (; x, p)), capture(:x, (; x)), capture(:total, (; total)),
+                capture(:unwritten, (; unwritten)),
             ], name = :sys
         ); split
     )
@@ -2695,9 +2696,52 @@ end
         end
     end
     @test readers[:xp](sol.u[first(saves)], prob.p, 0.25) == (; x = 1.0, p = 1.0)
+    @test readers[:unwritten](sol, first(saves)).unwritten == 1.0
 
     partial = solve(prob, Tsit5(); save_idxs = [u[1]])
     @test_throws ArgumentError readers[:total](partial, 1)
+end
+
+@testset "replay of a discrete written only at $slot" for slot in (:initialize, :finalize)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0 q(t) = 1.0
+    lifecycle = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; x = 2.0, p = 2.0); modified = (; x, p)
+    )
+    lifecycle_event = SymbolicDiscreteCallback(
+        [0.25]; reinitializealg = SciMLBase.NoInit(), (slot => lifecycle,)...
+    )
+    tick = SymbolicDiscreteCallback(
+        [0.125], [q ~ 3.0]; discrete_parameters = [q], reinitializealg = SciMLBase.NoInit()
+    )
+    readers = Dict{Symbol, Any}()
+    function capture(name, observed)
+        affect = ModelingToolkitBase.ImperativeAffect(
+            (m, o, ctx, integ, observed_at) -> (readers[name] = observed_at; nothing); observed
+        )
+        return SymbolicDiscreteCallback([0.375], affect; reinitializealg = SciMLBase.NoInit())
+    end
+    @mtkcompile sys = System(
+        [D(x) ~ 0.0], t, [x], [p, q];
+        discrete_events = [
+            lifecycle_event, tick, capture(:x, (; x)), capture(:p, (; p)),
+            capture(:q, (; q)), capture(:pq, (; p, q)),
+        ]
+    )
+    function hook_free_readers(affect, cb, sys; role)
+        return affect isa ModelingToolkitBase.FunctionalAffect ?
+            ModelingToolkitBase.without_parameter_hooks(affect) : affect
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = hook_free_readers)
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    first_save = firstindex(sol.t)
+    @test readers[:x](sol, first_save).x == 1.0
+    @test readers[:x](sol, findfirst(==(0.375), sol.t)).x == (slot === :initialize ? 2.0 : 1.0)
+    @test readers[:q](sol, first_save).q == 1.0
+    @test readers[:q](sol, lastindex(sol.t)).q == 3.0
+    @test_throws ArgumentError readers[:p](sol, first_save)
+    @test_throws ArgumentError readers[:pq](sol, first_save)
 end
 
 @testset "disabling discrete saves omits pre-affect snapshots" begin

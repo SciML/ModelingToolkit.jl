@@ -12,10 +12,11 @@ The function `f` will be called with `observed` and `modified` `NamedTuple`s tha
 An affect can instead define `f(modified, observed, ctx, integ, observed_at)` to
 evaluate its observations at another state, parameter set, and time with
 `observed_at(u, p, t)`. For a timeseries solution, `observed_at(sol, i)` evaluates
-them at the saved index `i`, replaying their saved discrete parameter dependencies.
-Replay that needs discrete parameters requires a system compiled with split parameters
-(`split = true`, the default) and the original, unsliced solution with discrete saving
-enabled and save-position metadata. Every unknown the observations
+them at the saved index `i`. Replay requires saved history for each observed discrete
+parameter that a callback can update, including in its `initialize` or `finalize`
+affect. This requires split parameters (`split = true`, the default) and the original,
+unsliced solution with discrete saving enabled and save-position metadata. Unwritten
+discrete parameters can be replayed with either parameter layout. Every unknown the observations
 read, directly or through observed variables, must be saved: with `save_idxs`, include
 all of them. Missing data or incompatible metadata raises an `ArgumentError`.
 If both signatures apply, the four-argument call takes precedence.
@@ -307,8 +308,8 @@ On a delay system the generated readers also take the history function,
 - `obs_partitions`: discrete timeseries indexes needed by the observed expressions
 - `mod_partitions`: discrete timeseries indexes written by the affect
 - `obs_states`: ranges of the unknown indexes read by the observed expressions
-- `obs_needs_discretes`: whether replaying the observed expressions needs saved discrete
-  parameters. On a system without split parameters this can hold with no `obs_partitions`.
+- `obs_missing_discrete_history`: whether any observed discrete parameter that a callback
+  can write lacks a timeseries partition
 """
 struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF, OP, MP, OS}
     user_affect::UF
@@ -323,7 +324,7 @@ struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF, OP, MP, OS}
     obs_partitions::OP
     mod_partitions::MP
     obs_states::OS
-    obs_needs_discretes::Bool
+    obs_missing_discrete_history::Bool
 end
 
 function FunctionalAffect(
@@ -341,7 +342,7 @@ struct AffectObservations{F, Names, Partitions, States} <: Function
     names::Names
     partitions::Partitions
     states::States
-    needs_discretes::Bool
+    missing_discrete_history::Bool
 end
 
 @inline function (observed_at::AffectObservations)(u, p, t)
@@ -350,8 +351,8 @@ end
 
 function (observed_at::AffectObservations)(sol::SciMLBase.AbstractTimeseriesSolution, i::Integer)
     check_saved_states(sol, observed_at.states)
-    if observed_at.needs_discretes && isempty(observed_at.partitions)
-        throw(ArgumentError("Replaying discrete parameters requires a system with split parameters"))
+    if observed_at.missing_discrete_history
+        throw(ArgumentError("Observation replay requires a save partition for each observed discrete parameter that callbacks can update"))
     end
     p = solution_index_parameter_values(sol, i, observed_at.partitions)
     return observed_at(state_values(sol, i), p, current_time(sol)[i])
@@ -369,7 +370,7 @@ end
     # Read the observed expressions
     observed_at = AffectObservations(
         fa.obs_fun, fa.obs_sym_tuple, fa.obs_partitions, fa.obs_states,
-        fa.obs_needs_discretes
+        fa.obs_missing_discrete_history
     )
     obs_component_array = observed_at(u, p, t)
     # Call the user-supplied affect function
@@ -411,7 +412,7 @@ function without_parameter_hooks(fa::FunctionalAffect)
     return FunctionalAffect(
         fa.user_affect, fa.ctx, fa.reset_jumps, fa.mod_og_val_fun, fa.obs_fun,
         fa.mod_names, fa.obs_sym_tuple, hook_free_setters(fa), nothing,
-        fa.obs_partitions, fa.mod_partitions, fa.obs_states, fa.obs_needs_discretes
+        fa.obs_partitions, fa.mod_partitions, fa.obs_states, fa.obs_missing_discrete_history
     )
 end
 
@@ -511,27 +512,39 @@ function state_dependency_ranges(sys, deps)
     return Tuple(ranges)
 end
 
-function discrete_dependency_partitions(sys, deps)
-    partitions = BitSet()
-    for var in deps, sym in (var, split_field_access(var)[1])
-        has_symbolic_subscript(sym) && continue
-        idx = timeseries_parameter_index(sys, sym)
-        idx === nothing || push!(partitions, idx.timeseries_idx)
-    end
-    return Tuple(partitions)
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-Whether `deps` contains discrete parameters. Systems without split parameters do not save
-them, so they have no partitions to look up.
-"""
-function has_discrete_dependencies(sys, deps)
+function discrete_replay_requirements(sys, deps)
+    is_time_dependent(sys) || return (), false
     iv = get_iv(sys)::SymbolicT
-    discs = Set{SymbolicT}(split_field_access(p)[1] for p in parameters(sys))
-    filter!(p -> is_discrete_like_symbolic(p, iv), discs)
-    return any(var -> split_field_access(var)[1] in discs, deps)
+    partitions = BitSet()
+    unpartitioned = Set{SymbolicT}()
+    for var in deps
+        root, projected = split_field_access(var)
+        dynamic_index = has_symbolic_subscript(var)
+        idx = dynamic_index ? nothing : timeseries_parameter_index(sys, var)
+        root_idx = projected ? timeseries_parameter_index(sys, root) : nothing
+        for index in (idx, root_idx)
+            index === nothing || push!(partitions, index.timeseries_idx)
+        end
+        if idx === nothing && root_idx === nothing && is_discrete_like_symbolic(root, iv) &&
+                (is_parameter(sys, root) || (projected && !dynamic_index && is_parameter(sys, var)))
+            push!(unpartitioned, default_toterm(root))
+        end
+    end
+
+    isempty(unpartitioned) && return Tuple(partitions), false
+
+    writes = Set{SymbolicT}()
+    for events in (continuous_events(sys), discrete_events(sys)), event in events
+        empty!(writes)
+        add_callback_parameter_writes!(
+            writes, sys, (main_callback_affects(event)..., event.initialize, event.finalize)
+        )
+        for sym in writes
+            root, _ = split_field_access(sym)
+            default_toterm(root) in unpartitioned && return Tuple(partitions), true
+        end
+    end
+    return Tuple(partitions), false
 end
 
 # `state_values(sol, i)` fills unsaved unknowns with their initial values
@@ -679,9 +692,7 @@ function compile_functional_affect(
     obs_exprs = Symbolics.scalarize.(obs_exprs)
     obs_fun = build_explicit_observed_function(sys, obs_exprs, opts; output_type = Tuple)
     obs_deps = observation_dependencies(sys, obs_exprs)
-    obs_partitions = discrete_dependency_partitions(sys, obs_deps)
-    obs_needs_discretes = is_split(sys) ? !isempty(obs_partitions) :
-        has_discrete_dependencies(sys, obs_deps)
+    obs_partitions, obs_missing_discrete_history = discrete_replay_requirements(sys, obs_deps)
     obs_sym_tuple = (obs_syms...,)
 
     # okay so now to generate the stuff to assign it back into the system
@@ -699,7 +710,7 @@ function compile_functional_affect(
         func(affect), context(affect), reset_jumps,
         mod_og_val_fun, obs_fun, Val(mod_names), Val(obs_sym_tuple), upd_funs, hook_free_upd_funs,
         obs_partitions, discrete_timeseries_indexes(sys, mod_exprs),
-        state_dependency_ranges(sys, obs_deps), obs_needs_discretes
+        state_dependency_ranges(sys, obs_deps), obs_missing_discrete_history
     )
 end
 

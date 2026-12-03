@@ -547,16 +547,18 @@ f(modified::NamedTuple, observed::NamedTuple, ctx, integrator)::NamedTuple
 
 The optional fifth argument, `observed_at`, evaluates the declared observations at
 another state, parameter buffer, and time via `observed_at(u, p, t)`. Use
-`observed_at(sol, i)` to evaluate at a saved index. If the observations depend on
-discrete parameters, pass the original, unsliced solution with discrete saving and
-save-position metadata. This lets replay distinguish saves at the same time.
-Systems compiled with `split = false` do not save discrete parameters, so there
-`observed_at(sol, i)` throws an `ArgumentError` if the observations read any.
+`observed_at(sol, i)` to evaluate at a saved index. Replay requires saved history
+for each observed discrete parameter that a callback can update, including in its
+`initialize` or `finalize` affect. Use a system with split parameters
+(`split = true`, the default) and the original, unsliced solution with discrete
+saving and save-position metadata to distinguish saves at the same time.
+If any required discrete history is unavailable, replay throws an `ArgumentError`.
+Unwritten discrete parameters can be replayed with either parameter layout.
 Every unknown the observations read, directly or through observed variables, must
 be saved. If the solution was computed with `save_idxs`, include all of them, or
 replay throws an `ArgumentError`. A `save_idxs` selection that omits unknowns or
 discrete parameters also lacks the save-position metadata, so such a solution only
-replays observations without discrete dependencies.
+replays observations that need no discrete history.
 When both function signatures apply, the four-argument call takes precedence.
 
 The function `f` will be called with `observed` and `modified` `NamedTuple`s that are derived from their respective `NamedTuple` definitions.
