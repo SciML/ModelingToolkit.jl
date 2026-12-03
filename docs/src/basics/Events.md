@@ -550,6 +550,8 @@ another state, parameter buffer, and time via `observed_at(u, p, t)`. Use
 `observed_at(sol, i)` to evaluate at a saved index. If the observations depend on
 discrete parameters, pass the original, unsliced solution with discrete saving and
 save-position metadata. This lets replay distinguish saves at the same time.
+Systems compiled with `split = false` do not save discrete parameters, so there
+`observed_at(sol, i)` throws an `ArgumentError` if the observations read any.
 Every unknown the observations read, directly or through observed variables, must
 be saved. If the solution was computed with `save_idxs`, include all of them, or
 replay throws an `ArgumentError`. A `save_idxs` selection that omits unknowns or

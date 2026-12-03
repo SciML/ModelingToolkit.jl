@@ -13,8 +13,9 @@ An affect can instead define `f(modified, observed, ctx, integ, observed_at)` to
 evaluate its observations at another state, parameter set, and time with
 `observed_at(u, p, t)`. For a timeseries solution, `observed_at(sol, i)` evaluates
 them at the saved index `i`, replaying their saved discrete parameter dependencies.
-Replay that needs discrete parameters requires the original, unsliced solution with
-discrete saving enabled and save-position metadata. Every unknown the observations
+Replay that needs discrete parameters requires a system compiled with split parameters
+(`split = true`, the default) and the original, unsliced solution with discrete saving
+enabled and save-position metadata. Every unknown the observations
 read, directly or through observed variables, must be saved: with `save_idxs`, include
 all of them. Missing data or incompatible metadata raises an `ArgumentError`.
 If both signatures apply, the four-argument call takes precedence.
@@ -306,6 +307,8 @@ On a delay system the generated readers also take the history function,
 - `obs_partitions`: discrete timeseries indexes needed by the observed expressions
 - `mod_partitions`: discrete timeseries indexes written by the affect
 - `obs_states`: ranges of the unknown indexes read by the observed expressions
+- `obs_needs_discretes`: whether replaying the observed expressions needs saved discrete
+  parameters. On a system without split parameters this can hold with no `obs_partitions`.
 """
 struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF, OP, MP, OS}
     user_affect::UF
@@ -320,6 +323,7 @@ struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF, OP, MP, OS}
     obs_partitions::OP
     mod_partitions::MP
     obs_states::OS
+    obs_needs_discretes::Bool
 end
 
 function FunctionalAffect(
@@ -328,7 +332,7 @@ function FunctionalAffect(
     )
     return FunctionalAffect(
         user_affect, ctx, reset_jumps, mod_og_val_fun, obs_fun, mod_names, obs_sym_tuple,
-        upd_funs, hook_free_upd_funs, (), (), ()
+        upd_funs, hook_free_upd_funs, (), (), (), false
     )
 end
 
@@ -337,6 +341,7 @@ struct AffectObservations{F, Names, Partitions, States} <: Function
     names::Names
     partitions::Partitions
     states::States
+    needs_discretes::Bool
 end
 
 @inline function (observed_at::AffectObservations)(u, p, t)
@@ -345,6 +350,9 @@ end
 
 function (observed_at::AffectObservations)(sol::SciMLBase.AbstractTimeseriesSolution, i::Integer)
     check_saved_states(sol, observed_at.states)
+    if observed_at.needs_discretes && isempty(observed_at.partitions)
+        throw(ArgumentError("Replaying discrete parameters requires a system with split parameters"))
+    end
     p = solution_index_parameter_values(sol, i, observed_at.partitions)
     return observed_at(state_values(sol, i), p, current_time(sol)[i])
 end
@@ -360,7 +368,8 @@ end
     upd_component_array = NamedTuple{unval(fa.mod_names)}(modvals)
     # Read the observed expressions
     observed_at = AffectObservations(
-        fa.obs_fun, fa.obs_sym_tuple, fa.obs_partitions, fa.obs_states
+        fa.obs_fun, fa.obs_sym_tuple, fa.obs_partitions, fa.obs_states,
+        fa.obs_needs_discretes
     )
     obs_component_array = observed_at(u, p, t)
     # Call the user-supplied affect function
@@ -402,7 +411,7 @@ function without_parameter_hooks(fa::FunctionalAffect)
     return FunctionalAffect(
         fa.user_affect, fa.ctx, fa.reset_jumps, fa.mod_og_val_fun, fa.obs_fun,
         fa.mod_names, fa.obs_sym_tuple, hook_free_setters(fa), nothing,
-        fa.obs_partitions, fa.mod_partitions, fa.obs_states
+        fa.obs_partitions, fa.mod_partitions, fa.obs_states, fa.obs_needs_discretes
     )
 end
 
@@ -439,44 +448,60 @@ function discrete_timeseries_indexes(sys, exprs)
     return Tuple(idx for idx in indices if idx isa Int)
 end
 
-function add_state_dependencies!(idxs::BitSet, sys, obs_subber, expr::AbstractArray)
-    for ex in expr
-        add_state_dependencies!(idxs, sys, obs_subber, unwrap(ex))
-    end
-    return idxs
+function has_symbolic_subscript(var::SymbolicT)
+    return iscall(var) && operation(var) === getindex && !all(SU.isconst, arguments(var)[2:end])
 end
 
-function add_state_dependencies!(idxs::BitSet, sys, obs_subber, expr)
+function add_observation_dependencies!(
+        deps::Set{SymbolicT}, sys, obs_subber, exprs::Union{AbstractArray, Tuple}
+    )
+    for expr in exprs
+        add_observation_dependencies!(deps, sys, obs_subber, unwrap(expr))
+    end
+    return deps
+end
+
+function add_observation_dependencies!(deps::Set{SymbolicT}, sys, obs_subber, expr)
     for var in SU.search_variables(obs_subber(expr))
-        idx = variable_index(sys, var)
-        if idx !== nothing
-            union!(idxs, idx)
-        elseif SU.is_array_shape(SU.shape(var)) && symbolic_has_known_size(var)
-            # an array that is only partly made of unknowns
-            for i in SU.stable_eachindex(var)
-                add_state_dependencies!(idxs, sys, obs_subber, var[i])
-            end
+        var in deps && continue
+        push!(deps, var)
+        if has_symbolic_subscript(var)
+            add_observation_dependencies!(deps, sys, obs_subber, arguments(var))
+        elseif Symbolics.issymstruct(var) || SU.is_array_shape(SU.shape(var))
+            (is_parameter(sys, var) || !symbolic_has_known_size(var)) && continue
+            add_observation_dependencies!(deps, sys, obs_subber, scalarized_vars((var,)))
         elseif iscall(var) && operation(var) isa SymbolicT
             # arguments of a callable parameter
-            add_state_dependencies!(idxs, sys, obs_subber, arguments(var))
+            add_observation_dependencies!(deps, sys, obs_subber, arguments(var))
         end
     end
-    return idxs
+    return deps
 end
 
 """
     $(TYPEDSIGNATURES)
 
-The indexes of the unknowns of `sys` read when evaluating `exprs`, including those read
-through observed variables, as a tuple of contiguous ranges. A tuple of ranges is `isbits`
-and stays short for array unknowns.
+The variables of `sys` read when evaluating `exprs`, including those read through observed
+variables. Arrays and records of unknowns are listed along with their scalar entries.
 """
-function state_dependency_ranges(sys, exprs)
+function observation_dependencies(sys, exprs)
     allsyms = all_symbols(sys)
     exprs = map(ex -> symbol_to_symbolic(sys, unwrap(ex); allsyms), exprs)
-    idxs = add_state_dependencies!(BitSet(), sys, get_ir_info(sys).obs_subber, exprs)
+    return add_observation_dependencies!(
+        Set{SymbolicT}(), sys, get_ir_info(sys).obs_subber, exprs
+    )
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+The indexes of the unknowns of `sys` in `deps`, as a tuple of contiguous ranges. A tuple of
+ranges is `isbits` and stays short for array unknowns.
+"""
+function state_dependency_ranges(sys, deps)
     ranges = UnitRange{Int}[]
-    for i in idxs
+    for (i, dv) in enumerate(flat_unknowns(sys))
+        dv in deps || continue
         if !isempty(ranges) && last(ranges[end]) + 1 == i
             ranges[end] = first(ranges[end]):i
         else
@@ -484,6 +509,29 @@ function state_dependency_ranges(sys, exprs)
         end
     end
     return Tuple(ranges)
+end
+
+function discrete_dependency_partitions(sys, deps)
+    partitions = BitSet()
+    for var in deps, sym in (var, split_field_access(var)[1])
+        has_symbolic_subscript(sym) && continue
+        idx = timeseries_parameter_index(sys, sym)
+        idx === nothing || push!(partitions, idx.timeseries_idx)
+    end
+    return Tuple(partitions)
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Whether `deps` contains discrete parameters. Systems without split parameters do not save
+them, so they have no partitions to look up.
+"""
+function has_discrete_dependencies(sys, deps)
+    iv = get_iv(sys)::SymbolicT
+    discs = Set{SymbolicT}(split_field_access(p)[1] for p in parameters(sys))
+    filter!(p -> is_discrete_like_symbolic(p, iv), discs)
+    return any(var -> split_field_access(var)[1] in discs, deps)
 end
 
 # `state_values(sol, i)` fills unsaved unknowns with their initial values
@@ -630,7 +678,10 @@ function compile_functional_affect(
     )
     obs_exprs = Symbolics.scalarize.(obs_exprs)
     obs_fun = build_explicit_observed_function(sys, obs_exprs, opts; output_type = Tuple)
-    obs_partitions = discrete_timeseries_indexes(sys, obs_exprs)
+    obs_deps = observation_dependencies(sys, obs_exprs)
+    obs_partitions = discrete_dependency_partitions(sys, obs_deps)
+    obs_needs_discretes = is_split(sys) ? !isempty(obs_partitions) :
+        has_discrete_dependencies(sys, obs_deps)
     obs_sym_tuple = (obs_syms...,)
 
     # okay so now to generate the stuff to assign it back into the system
@@ -648,7 +699,7 @@ function compile_functional_affect(
         func(affect), context(affect), reset_jumps,
         mod_og_val_fun, obs_fun, Val(mod_names), Val(obs_sym_tuple), upd_funs, hook_free_upd_funs,
         obs_partitions, discrete_timeseries_indexes(sys, mod_exprs),
-        state_dependency_ranges(sys, obs_exprs)
+        state_dependency_ranges(sys, obs_deps), obs_needs_discretes
     )
 end
 

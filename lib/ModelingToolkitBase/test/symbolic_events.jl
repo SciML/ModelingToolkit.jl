@@ -2580,6 +2580,7 @@ end
         discrete_events = [
             capture(:xy, 0.6, (; x, y)), capture(:x, 0.7, (; x)),
             capture(:z, 0.8, (; z)), capture(:u, 0.9, (; u = collect(u))),
+            capture(:pair, 0.95, (; pair = (x, y))),
         ]
     )
     strip_hooks(aff, ev, sys; role) = aff isa ModelingToolkitBase.FunctionalAffect ?
@@ -2597,8 +2598,106 @@ end
     @test replay(:x; save_idxs = [x]).x ≈ 11.0
     @test_throws ArgumentError replay(:z; save_idxs = [x])
     @test replay(:z; save_idxs = [y]).z ≈ 66.0
+    @test_throws ArgumentError replay(:pair; save_idxs = [x])
+    @test all(replay(:pair; save_idxs = [x, y]).pair .≈ (11.0, 22.0))
     @test_throws ArgumentError replay(:u; save_idxs = [x, u[1]])
     @test replay(:u; save_idxs = [u]).u == replay(:u).u
+end
+
+@testset "observed alias with a symbolic subscript" begin
+    @variables x(t) = 0.0 u(t)[1:2] = [5.0, 20.0] z(t)
+    @parameters k::Int = 2
+    point = Ref{Any}()
+    reader = Ref{Any}()
+    read_point = SymbolicDiscreteCallback(
+        [0.75], ModelingToolkitBase.ImperativeAffect(
+            (m, o, ctx, integ) -> (point[] = o; nothing); observed = (; z)
+        ); reinitializealg = SciMLBase.NoInit()
+    )
+    capture_reader = SymbolicDiscreteCallback(
+        [0.8], ModelingToolkitBase.ImperativeAffect(
+            (m, o, ctx, integ, observed_at) -> (reader[] = observed_at; nothing);
+            observed = (; z)
+        ); reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System(
+        [D(x) ~ 1.0, D(u) ~ [1.0, 4.0]], t, [x, u], [k]; observed = [z ~ u[k]],
+        discrete_events = [read_point, capture_reader]
+    )
+    prob = ODEProblem(sys, [], (0.0, 1.0))
+    function replay(; kwargs...)
+        sol = solve(prob, Tsit5(); tstops = [0.5], kwargs...)
+        return reader[](sol, findfirst(==(0.5), sol.t)).z
+    end
+    @test replay() ≈ 22.0
+    @test point[].z ≈ 23.0
+    @test replay(; save_idxs = [u]) ≈ 22.0
+    @test_throws ArgumentError replay(; save_idxs = [u[1]])
+end
+
+@testset "replayed symbolic subscripts use the saved discrete" begin
+    @variables u(t)[1:2] = [5.0, 20.0] z(t)
+    @discretes k(t)::Int = 2
+    reader = Ref{Any}()
+    events = [
+        SymbolicDiscreteCallback(
+            [0.6], ModelingToolkitBase.ImperativeAffect(
+                (m, o, ctx, integ) -> (; k = 1); modified = (; k)
+            ); reinitializealg = SciMLBase.NoInit()
+        ),
+        SymbolicDiscreteCallback(
+            [0.8], ModelingToolkitBase.ImperativeAffect(
+                (m, o, ctx, integ, observed_at) -> (reader[] = observed_at; nothing);
+                observed = (; z)
+            ); reinitializealg = SciMLBase.NoInit()
+        ),
+    ]
+    @mtkcompile sys = System(
+        [D(u) ~ [1.0, 4.0]], t, [u], [k]; observed = [z ~ u[k]], discrete_events = events
+    )
+    sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5(); tstops = [0.5])
+    @test reader[](sol, findfirst(==(0.5), sol.t)).z ≈ 22.0
+    @test reader[](sol, lastindex(sol.t)).z ≈ 6.0
+end
+
+@testset "replaying discretes needs split parameters (split: $split)" for split in (true, false)
+    @variables x(t) = 1.0 [irreducible = true]
+    @variables u(t)[1:2] = [5.0, 20.0] total(t)
+    @discretes p(t) = 1.0
+    write_event = SymbolicDiscreteCallback(
+        [0.25], [x ~ 2.0, p ~ 2.0]; discrete_parameters = [p],
+        reinitializealg = SciMLBase.NoInit()
+    )
+    readers = Dict{Symbol, Any}()
+    function capture(name, observed)
+        affect = ModelingToolkitBase.ImperativeAffect(
+            (m, o, ctx, integ, observed_at) -> (readers[name] = observed_at; nothing); observed
+        )
+        return SymbolicDiscreteCallback([0.4], affect; reinitializealg = SciMLBase.NoInit())
+    end
+    sys = mtkcompile(
+        System(
+            [D(x) ~ 0.0, D(u) ~ [1.0, 4.0]], t, [x, u], [p]; observed = [total ~ sum(u)],
+            discrete_events = [
+                write_event, capture(:xp, (; x, p)), capture(:x, (; x)), capture(:total, (; total)),
+            ], name = :sys
+        ); split
+    )
+    prob = ODEProblem(sys, [], (0.0, 0.5))
+    sol = solve(prob, Tsit5())
+    saves = findall(==(0.25), sol.t)
+    @test [readers[:x](sol, i).x for i in saves] == [1.0, 2.0]
+    if split
+        @test [readers[:xp](sol, i) for i in saves] == [(; x = 1.0, p = 1.0), (; x = 2.0, p = 2.0)]
+    else
+        for i in saves
+            @test_throws ArgumentError readers[:xp](sol, i)
+        end
+    end
+    @test readers[:xp](sol.u[first(saves)], prob.p, 0.25) == (; x = 1.0, p = 1.0)
+
+    partial = solve(prob, Tsit5(); save_idxs = [u[1]])
+    @test_throws ArgumentError readers[:total](partial, 1)
 end
 
 @testset "disabling discrete saves omits pre-affect snapshots" begin
