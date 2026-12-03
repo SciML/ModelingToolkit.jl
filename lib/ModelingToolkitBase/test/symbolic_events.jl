@@ -2466,6 +2466,91 @@ end
     end
 end
 
+@testset "saved-index replay uses original positions and private parameters" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    write_event = SymbolicDiscreteCallback(
+        [0.02], ModelingToolkitBase.ImperativeAffect(
+            (m, o, ctx, integ) -> (; x = 2.0, p = 2.0); modified = (; x, p)
+        ); reinitializealg = SciMLBase.NoInit()
+    )
+    reader = Ref{Any}()
+    read_event = SymbolicDiscreteCallback(
+        [0.03], ModelingToolkitBase.ImperativeAffect(
+            (m, o, ctx, integ, observed_at) -> (reader[] = observed_at; nothing);
+            observed = (; x, p)
+        ); reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System(
+        [D(x) ~ 0.0], t, [x], [p]; discrete_events = [write_event, read_event]
+    )
+    prob = ODEProblem(sys, [], (0.0, 0.04))
+    sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+    pre, post = findall(==(0.02), sol.t)
+    collection = get_parameter_timeseries_collection(sol)
+    p_getter = getp(sys, p)
+    cache = parameter_values(collection)
+    original = p_getter(cache)
+    @test original == 1.0
+
+    @test reader[](sol, pre) == (; x = 1.0, p = 1.0)
+    @test reader[](sol, post) == (; x = 2.0, p = 2.0)
+    @test_throws ArgumentError reader[](sol[[post]], 1)
+
+    pre_ready = Channel{Nothing}(1)
+    post_ready = Channel{Nothing}(1)
+    pre_task = @async begin
+        buffer = ModelingToolkitBase.solution_index_parameter_values(sol, pre)
+        put!(pre_ready, nothing)
+        take!(post_ready)
+        p_getter(buffer)
+    end
+    post_task = @async begin
+        take!(pre_ready)
+        buffer = ModelingToolkitBase.solution_index_parameter_values(sol, post)
+        put!(post_ready, nothing)
+        p_getter(buffer)
+    end
+    bind(pre_ready, pre_task)
+    bind(post_ready, post_task)
+    @test (fetch(pre_task), fetch(post_task)) == (1.0, 2.0)
+    @test p_getter(cache) == original
+
+    foreach(empty!, ModelingToolkitBase.discrete_save_storage(sol).positions)
+    @test_throws ArgumentError reader[](sol, pre)
+end
+
+@testset "disabling discrete saves omits pre-affect snapshots" begin
+    @variables x(t) = 0.0
+    @discretes p(t) = 1.0
+    tick = SymbolicDiscreteCallback(
+        [0.25, 0.5, 0.75], ModelingToolkitBase.ImperativeAffect(
+            (m, o, ctx, integ) -> (; p = m.p + 1); modified = (; p)
+        ); reinitializealg = SciMLBase.NoInit(), initialize_save_discretes = false
+    )
+    @mtkcompile sys = System([D(x) ~ p], t, [x], [p]; discrete_events = [tick])
+    for (problem_kw, solve_kw) in (
+            ((; save_discretes = false), (;)),
+            ((; save_discretes = true), (; save_discretes = false)),
+        )
+        prob = ODEProblem(sys, [], (0.0, 1.0); problem_kw...)
+        sol = solve(prob, Tsit5(); dt = 0.25, adaptive = false, solve_kw...)
+        @test sol[x][end] ≈ 2.5
+        @test isempty(sol.ps[p])
+        @test isempty(ModelingToolkitBase.discrete_save_storage(sol).pre_affect_values)
+    end
+end
+
+@testset "discrete-save dispatch is unambiguous for stochastic solutions" begin
+    @test !any(
+        m -> Base.isambiguous(m...),
+        Iterators.product(
+            methods(SciMLBase.save_discretes!, (SciMLBase.AbstractODESolution, Any, ModelingToolkitBase.NestedGetIndex, Any)),
+            methods(SciMLBase.save_discretes!, (SciMLBase.AbstractRODESolution, Any, Any, Any)),
+        )
+    )
+end
+
 @testset "saved-index observations only replay their discrete dependencies ($use_observed)" for use_observed in (false, true)
     @variables x(t) = 1.0 [irreducible = true]
     @variables alias_p1(t)

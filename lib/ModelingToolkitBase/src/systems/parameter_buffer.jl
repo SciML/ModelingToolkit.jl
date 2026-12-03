@@ -1103,8 +1103,9 @@ end
 # Required for DiffEqArray constructor to work during interpolation
 Base.size(::NestedGetIndex) = ()
 
-struct TrackedDiscreteStorage{T, S, V}
+mutable struct TrackedDiscreteStorage{T, S, V}
     buffers::T
+    save_times::Union{Nothing, Vector}
     positions::Vector{Vector{Int}}
     pre_affect_values::Dict{Tuple{Int, Int}, V}
     initial_values::S
@@ -1130,16 +1131,26 @@ function discrete_save_storage(sol)
     return discrete_save_storage(SymbolicIndexingInterface.get_parameter_timeseries_collection(sol))
 end
 
+function track_discrete_save_times!(storage, times)
+    times isa Vector || return false
+    storage.save_times === nothing && (storage.save_times = times)
+    return storage.save_times === times
+end
+
 function capture_pre_affect_discrete_values!(integ::SciMLBase.DEIntegrator, partitions)
     isempty(partitions) && return
+    if hasproperty(integ, :opts)
+        opts = integ.opts
+        hasproperty(opts, :save_discretes) && !opts.save_discretes && return
+    end
     sol = SciMLBase.get_sol(integ)
     storage = discrete_save_storage(sol)
     storage === nothing && return
-    times = sol.t
-    times isa Vector || return
+    times = current_time(sol)
     isempty(times) && return
     time = current_time(integ)
     last(times) == time || return
+    track_discrete_save_times!(storage, times) || return
     ps = parameter_values(integ)
     for ts_idx in partitions
         isempty(current_time(storage[ts_idx])) || continue
@@ -1167,15 +1178,26 @@ function SciMLBase.save_discretes!(
         SciMLBase.save_discretes!, Tuple{SciMLBase.AbstractODESolution, Any, Any, Any},
         sol, time, vals, timeseries_idx; skip_duplicates
     )
-    if storage !== nothing && sol.t isa Vector
+    times = current_time(sol)
+    if storage !== nothing && track_discrete_save_times!(storage, times)
         positions = storage.positions[timeseries_idx]
         if length(positions) < length(state_values(storage[timeseries_idx]))
             # Each discrete save becomes visible at the state save after its affect.
-            i = lastindex(sol.t)
-            push!(positions, i + (isempty(sol.t) || sol.t[i] != time))
+            i = lastindex(times)
+            push!(positions, i + (isempty(times) || times[i] != time))
         end
     end
     return result
+end
+
+function SciMLBase.save_discretes!(
+        sol::SciMLBase.AbstractRODESolution, time, vals::NestedGetIndex, timeseries_idx;
+        skip_duplicates = false
+    )
+    return invoke(
+        SciMLBase.save_discretes!, Tuple{SciMLBase.AbstractODESolution, Any, NestedGetIndex, Any},
+        sol, time, vals, timeseries_idx; skip_duplicates
+    )
 end
 
 function SymbolicIndexingInterface.with_updated_parameter_timeseries_values(
@@ -1208,7 +1230,7 @@ function SciMLBase.create_parameter_timeseries_collection(
         SciMLBase.get_saveable_values(sys, ps, i) for i in 1:num_discretes
     )
     storage = TrackedDiscreteStorage(
-        Tuple(buffers), [Int[] for _ in 1:num_discretes],
+        Tuple(buffers), nothing, [Int[] for _ in 1:num_discretes],
         Dict{Tuple{Int, Int}, partition_type}(), initial_values
     )
     return ParameterTimeseriesCollection(storage, copy(ps))

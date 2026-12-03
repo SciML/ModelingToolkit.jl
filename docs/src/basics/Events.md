@@ -517,8 +517,8 @@ You can also write
     temp ~ furnace_off_threshold,
 ] => ModelingToolkit.ImperativeAffect(
     modified = (; furnace_on)
-) do x, o, i, c
-    @set! x.furnace_on = false
+) do modified, observed, ctx, integrator, observed_at
+    @set! modified.furnace_on = false
 end
 ```
 
@@ -539,11 +539,18 @@ In our example, each event merely changes whether the furnace is on or off. Acco
 evaluate this before calling our function to fill out all of the numerical values, then apply them back to the system
 once our affect function returns. Furthermore, it will check that it is possible to do this assignment.
 
-The function given to `ImperativeAffect` needs to have the signature:
+An `ImperativeAffect` accepts a function with four arguments.
 
 ```julia
 f(modified::NamedTuple, observed::NamedTuple, ctx, integrator)::NamedTuple
 ```
+
+The optional fifth argument, `observed_at`, evaluates the declared observations at
+another state, parameter buffer, and time via `observed_at(u, p, t)`. Use
+`observed_at(sol, i)` to evaluate at a saved index. If the observations depend on
+discrete parameters, pass the original, unsliced solution with discrete saving and
+save-position metadata. This lets replay distinguish saves at the same time.
+When both function signatures apply, the four-argument call takes precedence.
 
 The function `f` will be called with `observed` and `modified` `NamedTuple`s that are derived from their respective `NamedTuple` definitions.
 In our example, if `furnace_on` is `false`, then the value of the `x` that's passed in as `modified` will be `(furnace_on = false)`.

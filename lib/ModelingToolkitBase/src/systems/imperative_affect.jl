@@ -13,6 +13,9 @@ An affect can instead define `f(modified, observed, ctx, integ, observed_at)` to
 evaluate its observations at another state, parameter set, and time with
 `observed_at(u, p, t)`. For a timeseries solution, `observed_at(sol, i)` evaluates
 them at the saved index `i`, replaying their saved discrete parameter dependencies.
+Replay that needs discrete parameters requires the original, unsliced solution with
+discrete saving enabled and save-position metadata. Missing or incompatible metadata
+raises an `ArgumentError`.
 If both signatures apply, the four-argument call takes precedence.
 Each  declaration`NamedTuple` should map an expression to a symbol; for example if we pass `observed=(; x = a + b)` this will alias the result of executing `a+b` in the system as `x`
 so the value of `a + b` will be accessible as `observed.x` in `f`. `modified` currently restricts symbolic expressions to only bare variables, so only tuples of the form
@@ -225,6 +228,9 @@ end
 
 function solution_index_parameter_values(sol, i, partitions = nothing)
     if SymbolicIndexingInterface.is_parameter_timeseries(sol) != SymbolicIndexingInterface.Timeseries()
+        if partitions !== nothing && !isempty(partitions)
+            throw(ArgumentError("Discrete observation replay requires saved discrete parameters"))
+        end
         return parameter_values(sol)
     end
     discs = SymbolicIndexingInterface.get_parameter_timeseries_collection(sol)
@@ -232,29 +238,32 @@ function solution_index_parameter_values(sol, i, partitions = nothing)
     partition_indices = isnothing(partitions) ? eachindex(discs) : partitions
     isempty(partition_indices) && return ps
     storage = discrete_save_storage(discs)
-    time = sol.t[i]
+    save_times = current_time(sol)
+    # A solution slice can share the discrete collection and have its own time vector.
+    if storage === nothing || storage.save_times !== save_times
+        throw(ArgumentError("Discrete observation replay requires the original solution with save-position metadata"))
+    end
+    ps = copy(ps)
+    time = save_times[i]
     tspan = sol.prob.tspan
     reverse_time = last(tspan) < first(tspan)
     for ts_idx in partition_indices
         partition = discs[ts_idx]
         times = current_time(partition)
+        positions = storage.positions[ts_idx]
+        if length(positions) != length(times)
+            throw(ArgumentError("Discrete observation replay requires save positions for partition $ts_idx"))
+        end
         j = searchsortedlast(times, time; rev = reverse_time)
-        if j >= firstindex(times) && times[j] == time
-            positions = storage === nothing ? nothing : storage.positions[ts_idx]
-            if positions !== nothing && length(positions) == length(times)
-                while j >= firstindex(times) && times[j] == time && positions[j] > i
-                    j -= 1
-                end
-            elseif i < lastindex(sol.t) && sol.t[i + 1] == time
-                j = searchsortedfirst(times, time; rev = reverse_time)
-            end
+        while j >= firstindex(times) && times[j] == time && positions[j] > i
+            j -= 1
         end
 
         val = if j >= firstindex(times)
             state_values(partition, j)
-        elseif storage !== nothing && (pre_val = get(storage.pre_affect_values, (i, ts_idx), nothing)) !== nothing
+        elseif (pre_val = get(storage.pre_affect_values, (i, ts_idx), nothing)) !== nothing
             pre_val
-        elseif storage !== nothing && i == firstindex(sol.t) && !isempty(times) &&
+        elseif i == firstindex(save_times) && !isempty(times) &&
                 first(times) == time == first(tspan)
             storage.initial_values[ts_idx]
         elseif isempty(times)
@@ -320,15 +329,19 @@ function FunctionalAffect(
     )
 end
 
-@inline function affect_observations(fa::FunctionalAffect)
-    function observed_at(u, p, t)
-        return NamedTuple{unval(fa.obs_sym_tuple)}(fa.obs_fun(u, p, t))
-    end
-    function observed_at(sol::SciMLBase.AbstractTimeseriesSolution, i::Integer)
-        p = solution_index_parameter_values(sol, i, fa.obs_partitions)
-        return observed_at(state_values(sol, i), p, sol.t[i])
-    end
-    return observed_at
+struct AffectObservations{F, Names, Partitions} <: Function
+    f::F
+    names::Names
+    partitions::Partitions
+end
+
+@inline function (observed_at::AffectObservations)(u, p, t)
+    return NamedTuple{unval(observed_at.names)}(observed_at.f(u, p, t))
+end
+
+function (observed_at::AffectObservations)(sol::SciMLBase.AbstractTimeseriesSolution, i::Integer)
+    p = solution_index_parameter_values(sol, i, observed_at.partitions)
+    return observed_at(state_values(sol, i), p, current_time(sol)[i])
 end
 
 @inline function (fa::FunctionalAffect)(integ)
@@ -343,7 +356,7 @@ end
     modvals = fa.mod_og_val_fun(u, p, t)
     upd_component_array = NamedTuple{unval(fa.mod_names)}(modvals)
     # Read the observed expressions
-    observed_at = affect_observations(fa)
+    observed_at = AffectObservations(fa.obs_fun, fa.obs_sym_tuple, fa.obs_partitions)
     obs_component_array = observed_at(u, p, t)
     # Call the user-supplied affect function
     args = (upd_component_array, obs_component_array, fa.ctx, integ)
