@@ -942,6 +942,8 @@ function (ea::ExplicitAffect)(integ)
         isempty(ea.dvs_to_update) || ea.u_up!(integ)
         isempty(ea.ps_to_update) || ea.p_up!(integ)
     else
+        # `Pre` values come from `integ`, so evaluate before assigning `integ.u`.
+        p_values = isempty(ea.ps_to_update) ? nothing : ea.p_up(integ)
         if !isempty(ea.dvs_to_update)
             u = state_values(integ)
             values = ea.u_up(integ)
@@ -955,7 +957,7 @@ function (ea::ExplicitAffect)(integ)
             integ.u = _typed_affect_u(integ, new_u)
         end
         if !isempty(ea.ps_to_update)
-            integ.p = ea.p_setter_oop(integ, ea.p_up(integ))
+            integ.p = ea.p_setter_oop(integ, p_values)
             finalize_parameters_hook!(integ, nothing)
         end
     end

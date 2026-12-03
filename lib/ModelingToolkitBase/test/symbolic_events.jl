@@ -2231,6 +2231,24 @@ end
     end
 end
 
+@testset "Out-of-place mixed resets read `Pre` values before writing" begin
+    using StaticArrays: SA
+    @variables x(t)
+    @discretes k(t) = 1.0
+    ev = SymbolicDiscreteCallback(
+        [0.5], [x ~ Pre(x) + 1, k ~ Pre(x)]; discrete_parameters = [k]
+    )
+    @mtkcompile sys = System([D(x) ~ k], t, [x], [k]; discrete_events = [ev])
+    for u0 in ([x => 0.0], SA[x => 0.0])
+        @testset "$(typeof(u0))" begin
+            sol = solve(ODEProblem{false}(sys, u0, (0.0, 1.0)), Tsit5())
+            @test SciMLBase.successful_retcode(sol)
+            @test sol.ps[k] ≈ [1.0, 0.5]
+            @test sol(1.0; idxs = x) ≈ 1.75
+        end
+    end
+end
+
 @testset "ExplicitAffect on NamedTuple without state_values" begin
     # Catalyst (and similar) call compiled affects on `(; u, p, t)` NamedTuples
     # that are not SymbolicIndexingInterface value providers.
