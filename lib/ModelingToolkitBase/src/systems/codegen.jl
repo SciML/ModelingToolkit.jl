@@ -501,7 +501,7 @@ function calculate_tgrad(sys::System; simplify = false, throw_no_derivative = fa
 end
 
 hold_tgrad_state(x) = x
-@register_derivative hold_tgrad_state(x) 1 SConst(0)
+Symbolics.@register_derivative hold_tgrad_state(x) 1 SConst(0)
 
 function add_held_tgrad_state_rules!(restoration, tgrad)
     held_states = Dict(

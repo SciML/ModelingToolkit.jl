@@ -1850,6 +1850,7 @@ tgrad_opaque(x) = x^2
     call = only(Symbolics.arguments(unwrap(partial)))
     @test SymbolicUtils.query(isequal(unwrap(u)), call)
     a, b = Symbolics.wrap.(Symbolics.arguments(call))
+    @test Symbolics.build_function(b, u; expression = Val(false))(5) == 5
     linear_partial = Symbolics.substitute_in_deriv(partial, Dict(call => unwrap(2a + 3b)))
     @test isequal(expand_derivatives(linear_partial), 2)
 end
