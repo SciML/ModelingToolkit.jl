@@ -259,7 +259,8 @@ inputs, parameters, and independent variable.
 # Keywords
 
 - `known_disturbance_inputs = nothing`: Disturbance inputs supplied as a final generated
-  argument `w`; they are removed from the parameter arguments.
+  argument `w`; they are removed from the parameter arguments. Known and unknown
+  disturbance inputs must be disjoint, including individual elements of arrays.
 - `implicit_dae::Bool = false`: Generate residual dynamics for an implicit DAE.
 - `simplify::Bool = false`: Forwarded to `mtkcompile` when `sys` is unscheduled.
 - `split::Bool = true`: Forwarded to `mtkcompile` to select split-system generation.
@@ -330,6 +331,10 @@ function generate_control_function(
         SymbolicT[] : vec(unwrap_vars(disturbance_inputs))
     known_disturbances = known_disturbance_inputs === nothing ?
         SymbolicT[] : vec(unwrap_vars(known_disturbance_inputs))
+    if !isempty(known_disturbances) && !isempty(unknown_disturbances)
+        overlap = intersect(scalarized_vars(known_disturbances), scalarized_vars(unknown_disturbances))
+        isempty(overlap) || throw(ArgumentError("Disturbance input $(first(overlap)) cannot be both known and unknown."))
+    end
     all_disturbances = vcat(unknown_disturbances, known_disturbances)
 
     if !isscheduled(sys)

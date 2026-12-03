@@ -941,7 +941,10 @@ the points is the old style and will be deprecated.
 
 `known_disturbance_inputs` accepts symbolic variables and analysis points. The loops
 at those analysis points are opened, and their inputs and the symbolic variables are
-supplied through the generated function's final argument.
+supplied through the generated function's final argument. An array-valued analysis
+point contributes one entry per element, such as `[4.0, 5.0]` for a two-element input.
+A directly supplied symbolic array `[w]` contributes one array entry, such as
+`[[4.0, 5.0]]`.
 """
 function generate_control_function(
         sys::ModelingToolkitBase.AbstractSystem, input_ap_name::Union{
@@ -969,19 +972,18 @@ function generate_control_function(
         for disturbance in known_inputs
             if disturbance isa Union{Symbol, AnalysisPoint}
                 sys, (du, _) = open_loop(sys, disturbance)
-                append!(kd, du)
+                append!(kd, scalarized_vars(du))
             else
                 push!(kd, unwrap(disturbance))
             end
         end
-        kd = scalarized_vars(kd)
     end
 
     if dist_ap_name === nothing
         sys = system_modifier(sys)
         d = disturbances(sys)
         if kd !== nothing && !isempty(kd)
-            d = setdiff(scalarized_vars(d), kd)
+            d = setdiff(scalarized_vars(d), Set(scalarized_vars(kd)))
         end
         return ModelingToolkitBase.generate_control_function(
             sys, u, d; known_disturbance_inputs = kd, kwargs...

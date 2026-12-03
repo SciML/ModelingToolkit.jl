@@ -77,6 +77,48 @@ end
     end
 end
 
+@testset "Symbolic array disturbance keeps the nested layout (split = $split)" for split in (true, false)
+    @variables x(t) c(t) [input = true] control_source(t) [output = true]
+    @variables (w(t))[1:2] [input = true, disturbance = true]
+    @named sys = System(
+        [control_source ~ 0, connect(control_source, :u, c), D(x) ~ -2x + 5c + 3w[1] - 7w[2]], t
+    )
+    (; f, io_sys) = ModelingToolkit.generate_control_function(
+        sys, sys.u; known_disturbance_inputs = [w], split, checkbounds = true
+    )
+    p = ModelingToolkit.get_p(io_sys, ModelingToolkit.inputs(io_sys) .=> 0.0)
+    @test f[1]([2.0], [3.0], p, 0.0, [[4.0, 5.0]]) == [-12.0]
+    @test begin
+        dx = [NaN]
+        f[2](dx, [2.0], [3.0], p, 0.0, [[4.0, 5.0]])
+        dx == [-12.0]
+    end
+end
+
+@testset "Explicit disturbance roles are disjoint (split = $split)" for split in (true, false)
+    @variables x(t) c(t) [input = true] s(t) [input = true] (w(t))[1:2] [input = true]
+    @named sys = System([D(x) ~ -2x + 5c + 3w[1] - 7w[2] + 11s], t)
+
+    conflict = ArgumentError("Disturbance input $(w[1]) cannot be both known and unknown.")
+    @test_throws conflict ModelingToolkit.generate_control_function(
+        sys, [c], [w]; known_disturbance_inputs = [w[1], s], split
+    )
+    @test_throws conflict ModelingToolkit.generate_control_function(
+        sys, [c], [w[1]]; known_disturbance_inputs = [w, s], split
+    )
+
+    for (unknown, known, loads, expected) in (
+            ([w], [s], ([3.0], [3.0]), [44.0, 44.0]),
+            ([w[2]], [w[1], s], ([4.0, 3.0], [6.0, 3.0]), [56.0, 62.0]),
+        )
+        (; f, io_sys) = ModelingToolkit.generate_control_function(
+            sys, [c], unknown; known_disturbance_inputs = known, split
+        )
+        p = ModelingToolkit.get_p(io_sys, ModelingToolkit.inputs(io_sys) .=> 0.0)
+        @test [only(f[1]([2.0], [3.0], p, 0.0, load)) for load in loads] == expected
+    end
+end
+
 energy(v) = sum(abs2, v)
 @register_symbolic energy(v::AbstractVector)
 
@@ -427,6 +469,8 @@ f, x_sym,
     integrator_state = io_sys.disturbance_model.x[1]
     expected_d1 = [isequal(x, inertia1_velocity) || isequal(x, integrator_state) for x in dvs]
     expected_d2 = [isequal(x, inertia2_velocity) for x in dvs]
+    @test count(expected_d1) == 2
+    @test count(expected_d2) == 1
     @test f[1](x0, u, p, 0.0, [1.0, 0.0]) == expected_d1
     @test f[1](x0, u, p, 0.0, [0.0, 2.0]) == 2 .* expected_d2
     @test f[1](x0, u, p, 0.0, [1.0, 2.0]) == expected_d1 + 2 .* expected_d2
