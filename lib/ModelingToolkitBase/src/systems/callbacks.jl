@@ -856,9 +856,9 @@ optionally resets aggregated jumps. Created by [`compile_explicit_affect`](@ref)
 - `ps_to_update`: symbolic discrete parameters modified by this affect
 - `reset_jumps`: if `true`, call `reset_aggregated_jumps!` after the update
 - `u_up!`: compiled in-place function that writes updated state into the integrator
-- `u_up`: compiled out-of-place function that returns updated state component values
+- `u_up`: compiled out-of-place function that returns a `Tuple` of updated state values
 - `p_up!`: compiled in-place function that writes updated parameters into the integrator
-- `p_up`: compiled out-of-place function that returns updated parameter values
+- `p_up`: compiled out-of-place function that returns a `Tuple` of updated parameter values
 - `u_setter_oop`: `setsym_oop` setter applying OOP state values (or `nothing`)
 - `p_setter_oop`: `setp_oop` setter applying OOP parameter values (or `nothing`)
 """
@@ -937,26 +937,28 @@ function _typed_affect_u(integ, new_u)
     return new_u
 end
 
+function _convert_affect_values(buffer, values)
+    T = eltype(buffer)
+    return map(v -> v isa AbstractArray ? convert.(T, v) : convert(T, v), values)
+end
+
 function (ea::ExplicitAffect)(integ)
     if _affect_inplace(integ)
         isempty(ea.dvs_to_update) || ea.u_up!(integ)
         isempty(ea.ps_to_update) || ea.p_up!(integ)
     else
         # `Pre` values come from `integ`, so evaluate before assigning `integ.u`.
-        p_values = isempty(ea.ps_to_update) ? nothing : ea.p_up(integ)
-        if !isempty(ea.dvs_to_update)
+        p_values = ea.p_setter_oop === nothing ? nothing : ea.p_up(integ)
+        if ea.u_setter_oop !== nothing
             u = state_values(integ)
             values = ea.u_up(integ)
-            if u !== nothing
-                T = eltype(u)
-                values = map(values) do value
-                    value isa AbstractArray ? convert.(T, value) : convert(T, value)
-                end
-            end
+            u === nothing || (values = _convert_affect_values(u, values))
             new_u, _ = ea.u_setter_oop(integ, values)
             integ.u = _typed_affect_u(integ, new_u)
         end
-        if !isempty(ea.ps_to_update)
+        if ea.p_setter_oop !== nothing
+            p = SciMLBase.unwrap_parameters(parameter_values(integ))
+            p isa AbstractArray && (p_values = _convert_affect_values(p, p_values))
             integ.p = ea.p_setter_oop(integ, p_values)
             finalize_parameters_hook!(integ, nothing)
         end
@@ -1753,13 +1755,13 @@ Base.@nospecializeinfer function compile_explicit_affect(
             )
         )
     )
-    # Out-of-place updaters return the new component values (no outputidxs); callers apply
-    # them via setsym_oop / setp_oop so immutable `SVector` states/parameters work.
+    # Out-of-place updaters return a tuple of new values, so each keeps its own type; callers
+    # apply them via setsym_oop / setp_oop so immutable `SVector` states/parameters work.
     u_up,
         _ = build_function_wrapper(
         sys, (@view rhss[is_u]), [Any[dvs]; _ps; Any[t]],
         BuildFunctionWrapperOptions(;
-            u_arg = 1, wrap_mtkparameters,
+            u_arg = 1, wrap_mtkparameters, output_type = Tuple,
             codegen_function_options = setproperties(
                 opts.codegen, (;
                     wrap_code = add_integrator_header(sys, integ, :u),
@@ -1772,7 +1774,7 @@ Base.@nospecializeinfer function compile_explicit_affect(
         _ = build_function_wrapper(
         sys, (@view rhss[is_p]), [Any[dvs]; _ps; Any[t]],
         BuildFunctionWrapperOptions(;
-            u_arg = 1, wrap_mtkparameters,
+            u_arg = 1, wrap_mtkparameters, output_type = Tuple,
             codegen_function_options = setproperties(
                 opts.codegen, (;
                     wrap_code = add_integrator_header(sys, integ, :p),
@@ -1787,7 +1789,7 @@ Base.@nospecializeinfer function compile_explicit_affect(
     p_up = eval_or_rgf(p_up; eval_expression, eval_module)
     p_up! = eval_or_rgf(p_up!; eval_expression, eval_module)
 
-    # OOP setters must use the same symbol order as the generated `*_up` RHS vectors.
+    # OOP setters must use the same symbol order as the generated `*_up` RHS values.
     u_syms = collect(@view lhss[is_u])
     p_syms = collect(@view lhss[is_p])
     u_setter_oop = isempty(u_syms) ? nothing : setsym_oop(sys, u_syms)

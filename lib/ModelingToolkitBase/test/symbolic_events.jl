@@ -2249,6 +2249,61 @@ end
     end
 end
 
+@testset "Out-of-place resets keep the type of each value" begin
+    using StaticArrays: SA
+    @variables x(t) y(t)
+    @discretes n(t)::Int = 2^24 k(t)::Float32 = 1.0f0
+
+    @testset "Int and Float32 parameters" begin
+        ev = SymbolicDiscreteCallback(
+            [0.5f0], [x ~ Pre(x) + 1.0f0, n ~ Pre(n) + 1, k ~ Pre(k) / 2.0f0];
+            discrete_parameters = [n, k]
+        )
+        @mtkcompile sys = System(
+            [D(x) ~ ifelse(n > 2^24, k + 1.0f0, k)], t, [x], [n, k]; discrete_events = [ev]
+        )
+        for u0 in ([x => 0.0f0], SA[x => 0.0f0])
+            sol = solve(ODEProblem{false}(sys, u0, (0.0f0, 1.0f0)), Tsit5())
+            @test SciMLBase.successful_retcode(sol)
+            @test eltype(sol.ps[n]) === Int
+            @test sol.ps[n] == [2^24, 2^24 + 1]
+            @test eltype(sol.ps[k]) === Float32
+            @test sol.ps[k] == [1.0f0, 0.5f0]
+            @test sol(1.0f0; idxs = x) ≈ 2.25f0
+        end
+    end
+
+    @testset "Int and Float32 values for states, discretes not assigned" begin
+        ev = SymbolicDiscreteCallback(
+            [0.5], [x ~ Pre(n) + 1, y ~ Pre(k)]; discrete_parameters = [n, k]
+        )
+        @mtkcompile sys = System(
+            [D(x) ~ 0.0, D(y) ~ 1.0], t, [x, y], [n, k]; discrete_events = [ev]
+        )
+        for u0 in ([x => 0.0, y => 0.0], SA[x => 0.0, y => 0.0])
+            sol = solve(ODEProblem{false}(sys, u0, (0.0, 1.0)), Tsit5())
+            @test SciMLBase.successful_retcode(sol)
+            @test sol(1.0; idxs = x) == 2^24 + 1
+            @test sol(1.0; idxs = y) ≈ 1.5
+        end
+    end
+
+    @testset "split = false, $(typeof(value)) value" for value in (2, 2.0f0)
+        @discretes q(t) = 1.0
+        @parameters g = 0.1
+        ev = SymbolicDiscreteCallback([0.5], [q ~ value]; discrete_parameters = [q])
+        @named model = System([D(x) ~ g * q], t, [x], [q, g]; discrete_events = [ev])
+        sys = mtkcompile(model; split = false)
+        for u0 in ([x => 0.0], SA[x => 0.0])
+            integ = init(ODEProblem{false}(sys, u0, (0.0, 1.0)), Tsit5())
+            sol = solve!(integ)
+            @test SciMLBase.successful_retcode(sol)
+            @test getp(sys, [q, g])(integ) == [2.0, 0.1]
+            @test sol(1.0; idxs = x) ≈ 0.15
+        end
+    end
+end
+
 @testset "ExplicitAffect on NamedTuple without state_values" begin
     # Catalyst (and similar) call compiled affects on `(; u, p, t)` NamedTuples
     # that are not SymbolicIndexingInterface value providers.
