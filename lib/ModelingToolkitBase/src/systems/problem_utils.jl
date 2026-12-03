@@ -2474,8 +2474,10 @@ function maybe_build_initialization_problem(
     end
 
     orig_op = copy(op)
+    # The outer problem constructor already warns about these keywords.
+    init_kwargs = (; (k => v for (k, v) in kwargs if !haskey(STRUCTURAL_KWARGS, k))...)
     initializeprob = ModelingToolkitBase.InitializationProblem{iip, specialize}(
-        sys, t, op, opts; guesses, fast_path = true, kwargs...
+        sys, t, op, opts; guesses, fast_path = true, init_kwargs...
     )
     initsys = initializeprob.f.sys::System
     needs_remake = false
@@ -2717,7 +2719,16 @@ $PROBLEM_INTERNAL_KWARGS
 All other keyword arguments are passed as-is to `constructor`.
 """
 Base.@nospecializeinfer function process_SciMLProblem(
-        @nospecialize(constructor), sys::AbstractSystem, @nospecialize(op);
+        @nospecialize(constructor), sys::AbstractSystem, @nospecialize(op); kwargs...
+    )
+    opts, kwargs = _scimlproblem_options(sys; kwargs...)
+    process_SciMLProblem(constructor, sys, op, opts; kwargs...)
+end
+
+# Kept apart from `process_SciMLProblem` because Julia drops `@nospecialize` on arguments
+# past the 32nd, and the keyword body method puts these keywords before `constructor` and `op`.
+function _scimlproblem_options(
+        sys::AbstractSystem;
         u0_eltype = nothing, u0_constructor = identity, p_constructor = identity,
         symbolic_u0 = false,
         build_initializeprob = supports_initialization(sys),
@@ -2748,7 +2759,7 @@ Base.@nospecializeinfer function process_SciMLProblem(
         is_initializeprob, is_steadystateprob, return_operating_point, init_compiler_options,
     )
 
-    process_SciMLProblem(constructor, sys, op, opts; kwargs...)
+    return opts, kwargs
 end
 
 """
@@ -3018,15 +3029,16 @@ const EVENT_CODEGEN_OPTIONS = Tuple(
 event_codegen_kwargs(kwargs) = filter(kv -> first(kv) in EVENT_CODEGEN_OPTIONS, kwargs)
 
 function process_kwargs(
-        sys::System; expression = Val{false}, callback = nothing,
+        sys::System, problem_type = nothing; expression = Val{false}, callback = nothing,
         eval_expression = false, eval_module = @__MODULE__,
-        _skip_events = false, _skip_tstops = false, tspan = nothing, kwargs...
+        _skip_events = false, _skip_tstops = false, tspan = nothing,
+        affect_transform = nothing, kwargs...
     )
     # Read before `filter_kwargs`, which removes an `MTKVerbosity` value.
     mtk_verbosity = _problem_verbosity(kwargs)
     # Read before `filter_kwargs`, which keeps only solver keywords.
     codegen_kwargs = event_codegen_kwargs(kwargs)
-    kwargs = filter_kwargs(kwargs)
+    kwargs = filter_kwargs(kwargs, problem_type)
     kwargs1 = (;)
 
     if is_time_dependent(sys)
@@ -3034,6 +3046,7 @@ function process_kwargs(
             cbs = if _has_symbolic_events(sys)
                 @invokelatest process_events(
                     sys; callback, eval_expression, eval_module, tspan, mtk_verbosity,
+                    affect_transform,
                     kwargs..., codegen_kwargs...
                 )
             else
@@ -3057,8 +3070,27 @@ function process_kwargs(
     return merge(kwargs1, kwargs)
 end
 
-function filter_kwargs(kwargs)
+# Keywords that SciMLBase problems carry but that MTK derives from the system's structure,
+# with how to apply a different value to the returned problem.
+const STRUCTURAL_KWARGS = (
+    differential_vars = (DAEProblem, "`remake(prob; differential_vars = mask)`"),
+    mass_matrix = (ODEProblem, "`remake(prob; f = remake(prob.f; mass_matrix = M))`"),
+)
+
+function filter_kwargs(kwargs, problem_type = nothing)
     kwargs = Dict(kwargs)
+    for (key, (supported_problem, remedy)) in pairs(STRUCTURAL_KWARGS)
+        haskey(kwargs, key) || continue
+        if problem_type === supported_problem
+            @warn LazyString(
+                "Ignoring keyword argument `", key, "`: the system derives it from its structure. ",
+                "Apply a different value to the returned problem with ", remedy, "."
+            )
+        else
+            @warn LazyString("Ignoring unsupported keyword argument `", key, "` for this problem constructor.")
+        end
+        delete!(kwargs, key)
+    end
     for key in keys(kwargs)
         key in SciMLBase.allowedkeywords || delete!(kwargs, key)
     end
