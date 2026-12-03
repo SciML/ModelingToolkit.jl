@@ -435,6 +435,77 @@ end
     @test f(du, u, nothing, 0.0) == expected
 end
 
+@testset "One-based forcing for whole offset derivatives" begin
+    for ranges in ((0:3,), (0:1, 2:4))
+        @independent_variables t
+        @variables x(t)[ranges...]
+        D = Differential(t)
+        vars = vec([x[Tuple(i)...] for i in CartesianIndices(ranges)])
+        du = Float64.(1:length(vars))
+        forcing = reshape(2du .+ 1, length.(ranges))
+        sys = complete(System([D(x) ~ forcing], t, vars, []; name = :offset_forcing))
+        f = DAEFunction(sys)
+        u = zeros(length(du))
+        out = similar(du)
+        expected = vec(forcing) - du
+        @test f(du, u, nothing, 0.0) == expected
+        @test begin
+            f(out, du, u, nothing, 0.0)
+            out == expected
+        end
+    end
+end
+
+@testset "Offset axes through observed array dependencies" begin
+    @independent_variables t
+    @variables x(t)[0:3] v(t)[1:4] w(t)[1:4]
+    D = Differential(t)
+    du = Float64.(1:4)
+    forcing = [3.0, 5.0, 7.0, 9.0]
+    for (eq, expected) in ((zeros(4) ~ w, 2du), (w ~ forcing, forcing - 2du))
+        sys = complete(
+            System(
+                [eq], t, [x[i] for i in 0:3], [];
+                observed = [v ~ D(x), w ~ 2 .* v], name = :offset_dependencies
+            )
+        )
+        u = zeros(4)
+        out = similar(du)
+        f = DAEFunction(sys)
+        f(out, du, u, nothing, 0.0)
+        @test out == expected
+        @test f(du, u, nothing, 0.0) == expected
+    end
+end
+
+@testset "Fused residual beside an offset derivative" begin
+    function residual_allocations(origin, n)
+        @independent_variables t
+        axis = origin:(origin + 3)
+        @variables a(t)[axis] v(t)[1:n]
+        D = Differential(t)
+        sys = complete(
+            System(
+                [zeros(4) ~ D(a), D(v) ~ -3 .* v], t,
+                [[a[i] for i in axis]; collect(v)], []; name = :mixed_axes
+            )
+        )
+        f = DAEFunction(sys; fuse_broadcasts = true)
+        u = Float64.(1:(n + 4))
+        du = reverse(u)
+        expected = [du[1:4]; -3 .* u[5:end] - du[5:end]]
+        out = similar(du)
+        f(out, du, u, nothing, 0.0)
+        @test out == expected
+        @test f(du, u, nothing, 0.0) == expected
+        return @allocated f(out, du, u, nothing, 0.0)
+    end
+
+    for n in (384, 4096)
+        @test residual_allocations(0, n) <= residual_allocations(1, n) + 1024
+    end
+end
+
 @testset "Multidimensional derivative code size" begin
     syntax_nodes(x) = x isa Expr ? 1 + sum(syntax_nodes, x.args; init = 0) : 1
     for layouts in (((4, 6), (8, 12)), ((2, 3, 4), (4, 6, 4)))
