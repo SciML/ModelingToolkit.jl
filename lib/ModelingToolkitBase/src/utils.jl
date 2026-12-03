@@ -1101,7 +1101,9 @@ function _collect_vars!(unknowns::OrderedSet{SymbolicT}, parameters::OrderedSet{
 end
 
 function collect_nested_integral_bounds!(unknowns, parameters, expr, iv, seen_integrals; depth)
-    for integral in collect_applied_operators(expr, Integral)
+    integrals = Base.IdSet{SymbolicT}()
+    SU.search_variables!(integrals, expr; is_atomic = OnlyOperatorIsAtomic{Integral}())
+    for integral in integrals
         integral in seen_integrals && continue
         push!(seen_integrals, integral)
         for endpoint in integral_endpoints(operation(integral))

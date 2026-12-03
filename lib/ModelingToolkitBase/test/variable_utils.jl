@@ -66,6 +66,23 @@ sol = sort(Num.(ModelingToolkitBase.get_variables(expr)), lt = <ₑ)
         end
         @test allocations[2] < 10 * allocations[1]
     end
+
+    @testset "Scoped integral endpoints" begin
+        @independent_variables t
+        @parameters p
+        @variables x(t)
+        a = Symbolics.Integral(t in (0, LocalScope(p)))(x)
+        b = Symbolics.Integral(t in (0, GlobalScope(p)))(x)
+
+        @testset "$order, depth $depth" for (order, expr) in (
+                    ("Local scope first", atan(a, b)), ("Global scope first", atan(b, a)),
+                ), depth in (0, -1)
+            us = OrderedSet{BasicSymbolic{SymReal}}()
+            ps = OrderedSet{BasicSymbolic{SymReal}}()
+            ModelingToolkitBase.collect_expression_vars!(us, ps, expr, unwrap(t); depth)
+            @test issetequal(ps, [unwrap(p)])
+        end
+    end
 end
 
 @parameters γ
