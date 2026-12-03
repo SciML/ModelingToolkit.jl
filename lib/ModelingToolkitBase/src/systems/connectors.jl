@@ -851,14 +851,15 @@ function _generate_connection_set!(
         end
     end
 
-    # all connectors are eventually inside connectors, and all flow variables
+    # all connectors are eventually inside connectors, and flow and stream variables
     # need at least a singleton connectionset (hyperedge) with the inside variant
     for s in subsys
         isconnector(s) || continue
         is_domain_connector(s) && continue
         push!(namespace, nameof(s))
         for v in unknowns(s)
-            Flow === get_connection_type(v) || continue
+            connection_type = get_connection_type(v)
+            (connection_type === Flow || connection_type === Stream) || continue
             add_connection_edge!(connection_state, (ConnectionVertex(namespace, v, false),))
         end
         pop!(namespace)
@@ -1492,7 +1493,7 @@ function instream_rt(
     # outer: ck.m_flow
     inner_f, inner_s, outer_f, outer_s = _instream_split(ins, outs, vars)
 
-    T = float(first(inner_f))
+    T = float(first(isempty(inner_f) ? outer_f : inner_f))
     si = zero(T)
     num = den = zero(T)
     for f in inner_f
