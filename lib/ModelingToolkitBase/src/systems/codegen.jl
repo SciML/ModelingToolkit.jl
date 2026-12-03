@@ -213,19 +213,31 @@ Residual allocator returning `zeros(T, sz)`.
 struct PromotedZeros{T} end
 (::PromotedZeros{T})(sz) where {T} = zeros(T, sz)
 
-numeric_eltype(::Type{T}) where {T <: Number} = T
-numeric_eltype(::Type{<:AbstractArray{T}}) where {T} = T <: Number ? T : Union{}
-numeric_eltype(::Type{<:MTKParameters{T}}) where {T} = numeric_eltype(T)
-numeric_eltype(::Type) = Union{}
+numeric_eltype(x::Number) = typeof(x)
+function numeric_eltype(x::AbstractArray{T}) where {T}
+    isconcretetype(T) && !(T <: AbstractArray) && return T <: Number ? T : Union{}
+    return mapreduce(numeric_eltype, promote_type, x; init = Union{})
+end
+numeric_eltype(x::Tuple) = promote_numeric_eltypes(x...)
+function numeric_eltype(p::MTKParameters)
+    return promote_numeric_eltypes(p.tunable, p.initials, p.discrete, p.constant)
+end
+numeric_eltype(x) = Union{}
+
+@inline promote_numeric_eltypes() = Union{}
+@inline function promote_numeric_eltypes(x, xs...)
+    return promote_type(numeric_eltype(x), promote_numeric_eltypes(xs...))
+end
 
 """
     promoted_residual_eltype(args...)
 
-Promote `Float64` with the numeric element types of `args`, ignoring non-numeric arguments
-such as callable parameters. The result depends only on the argument types.
+Promote `Float64` with the numeric element types of `args`, including parameter buffers and
+ignoring non-numeric values such as callable parameters. For concretely typed buffers the
+result depends only on the argument types. Other buffers are resolved from their entries.
 """
 @inline function promoted_residual_eltype(args...)
-    return promote_type(Float64, map(numeric_eltype ∘ typeof, args)...)
+    return promote_type(Float64, promote_numeric_eltypes(args...))
 end
 
 """
@@ -240,8 +252,8 @@ Return a `PromotedZeros` allocator for `promoted_residual_eltype(args...)`.
 
 Combine two generated out-of-place functions with identical signatures into one that runs
 `default` when `promoted_residual_eltype` of its arguments is `Float64` and
-`promoted` otherwise. The condition depends only on argument types, so the compiler
-removes the untaken branch.
+`promoted` otherwise. For concretely typed arguments the compiler removes the untaken
+branch.
 """
 function branch_on_residual_eltype(default::Expr, promoted::Expr)
     Meta.isexpr(default, :function) && Meta.isexpr(default.args[1], :tuple) ||
@@ -253,6 +265,12 @@ function branch_on_residual_eltype(default::Expr, promoted::Expr)
         :function, default.args[1],
         Expr(:block, Expr(:if, cond, default.args[2], promoted.args[2]))
     )
+end
+
+# Whether the object `val` appears anywhere in the lowered expression `ex`.
+function expr_references(ex, val)
+    ex === val && return true
+    return ex isa Expr && any(arg -> expr_references(arg, val), ex.args)
 end
 
 function residual_allocator_term(args, allocator = similar_for_residual)
@@ -332,8 +350,9 @@ $GENERATE_X_KWARGS
 All other keyword arguments are forwarded to [`build_function_wrapper`](@ref).
 
 An array equation is kept as one equation whose value fills a contiguous block of the
-output. Out of place, such a residual is allocated with the element type promoted from
-the function arguments, so that `Dual` inputs propagate.
+output. Out of place, a residual buffer takes the element type promoted from the function
+arguments, so that `Dual` inputs propagate. An implicit-DAE residual that is built directly
+from its element values takes their element type.
 """
 function generate_rhs(
         sys::System, opts::GeneratedFunctionOptions;
@@ -475,10 +494,17 @@ function generate_rhs(
         codegen_opts = setproperties(codegen_opts, (; scalarize_single_element_regions = false))
     end
     res = build_function_wrapper(sys, rhss, collect(Any, args), wrapper_opts(codegen_opts))
-    if alloc_residual && implicit_dae && codegen_opts.iip_config[1]
-        promoted_opts = wrapper_opts(with_residual_allocator(codegen_opts, promoted_zeros))
+    # A lowering without `zeros` infers its element type from the values.
+    if alloc_residual && implicit_dae && codegen_opts.iip_config[1] &&
+            expr_references(res[1], zeros)
+        oop_opts = setproperties(codegen_opts, (; iip_config = (true, false)))
+        promoted_opts = wrapper_opts(with_residual_allocator(oop_opts, promoted_zeros))
         promoted = build_function_wrapper(sys, rhss, collect(Any, args), promoted_opts)
-        res = (branch_on_residual_eltype(res[1], promoted[1]), res[2])
+        # A `wrap_code` which supplies the whole function leaves nowhere to install the
+        # allocator.
+        if expr_references(promoted[1], promoted_zeros)
+            res = (branch_on_residual_eltype(res[1], promoted[1]), res[2])
+        end
     end
     nargs = length(args) - length(p) + 1
     if is_dde(sys)

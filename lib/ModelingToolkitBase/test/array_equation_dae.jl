@@ -1,5 +1,5 @@
 using ModelingToolkitBase, Test
-using ModelingToolkitBase: unwrap, complete, unknowns
+using ModelingToolkitBase: unwrap, complete, unknowns, parameters
 using ModelingToolkitBase: has_array_equations, accepts_array_equations
 using Symbolics
 using SciMLBase
@@ -7,8 +7,10 @@ using SymbolicIndexingInterface: getp
 using OrdinaryDiffEqBDF: DFBDF
 using DiffEqBase: BrownFullBasicInit
 using ModelingToolkitBase: generate_rhs, eval_or_rgf
-using SciMLStructures: replace, Tunable
+using SciMLStructures: canonicalize, replace, Constants, Tunable
 using ForwardDiff
+using StaticArrays: StaticArray
+using SymbolicUtils.Code: LiteralExpr
 
 # A system whose interior is written as one array equation over slices, as produced by a
 # finite-difference PDE discretization that does not scalarize.
@@ -514,8 +516,12 @@ end
 
         # `Float64` arguments run exactly the default lowering
         default_expr = default_branch(oop_expr)
-        @test default_expr !== nothing
-        default_expr === nothing && continue
+        if default_expr === nothing
+            # only a residual built from its element values has a single lowering
+            @test resid isa StaticArray
+            @test !occursin("promoted_zeros", string(oop_expr))
+            continue
+        end
         @test !occursin("promoted_zeros", string(default_expr))
         @test occursin("promoted_zeros", string(oop_expr))
         f_default = eval_or_rgf(default_expr)
@@ -543,6 +549,89 @@ end
     resid = @inferred f_oop(zeros(n), ones(n), [sin], 0.3)
     @test resid isa Vector{Float64}
     @test resid ≈ fill(sin(0.3), n)
+end
+
+function scaled_array_dae(n; split = true, tunable = true)
+    @independent_variables t
+    @variables u(t)[1:n]
+    @parameters k [tunable = tunable]
+    D = Differential(t)
+    sys = complete(System([D(u) ~ k .* u], t, [u], [k]; name = :sys); split)
+    op = [u => ones(n), D(u) => zeros(n), k => 2.0]
+    return sys, DAEProblem{false}(sys, op, (0.0, 1.0); build_initializeprob = false)
+end
+
+@testset "OOP DAE residual keeps value-derived element types" begin
+    for n in (4, 20)
+        sys, prob = scaled_array_dae(n)
+        u = Union{Float32, Float64}[isodd(i) ? 1.0f0 : 2.0 for i in 1:n]
+        resid = DAEFunction{false}(sys)(fill(0.5, n), u, prob.p, 0.0)
+        @test eltype(resid) === Float64
+        @test resid == [isodd(i) ? 1.5 : 3.5 for i in 1:n]
+    end
+
+    sys, prob = scaled_array_dae(4)
+    p = replace(Tunable(), prob.p, [big(2) // 1])
+    resid = DAEFunction{false}(sys)(fill(big(1) // 7, 4), fill(big(1) // 3, 4), p, 0.0)
+    @test eltype(resid) === Rational{BigInt}
+    @test resid == fill(big(11) // 21, 4)
+end
+
+@testset "OOP DAE residual promotes every parameter layout" begin
+    n = 20
+    du, u = fill(0.5, n), ones(n)
+
+    sys, prob = scaled_array_dae(n)
+    single(θ) = θ
+    tuple_buffers(θ) = Tuple(replace(Tunable(), prob.p, θ))
+    for withk in (single, tuple_buffers)
+        J = ForwardDiff.jacobian(θ -> prob.f(du, u, withk(θ), 0.3), [2.0])
+        @test J == ones(n, 1)
+    end
+
+    sys, prob = scaled_array_dae(n; tunable = false)
+    _, repack, _ = canonicalize(Constants(), prob.p)
+    J = ForwardDiff.jacobian(θ -> prob.f(du, u, repack(θ), 0.3), [2.0])
+    @test J == ones(n, 1)
+
+    @independent_variables t
+    @variables v(t)[1:n]
+    @parameters (gain::Function)(..) k
+    D = Differential(t)
+    sys = complete(
+        System([D(v) ~ gain(t) * k .* v], t, [v], [gain, k]; name = :sys); split = false
+    )
+    f = DAEFunction{false}(sys)
+    ps = parameters(sys; initial_parameters = true)
+    withk(θ) = Any[isequal(x, gain) ? sin : isequal(x, k) ? θ : 0.0 for x in ps]
+    @test f(du, u, withk(2.0), 0.3) ≈ fill(2sin(0.3) - 0.5, n)
+    J = ForwardDiff.derivative(θ -> f(du, u, withk(θ), 0.3), 2.0)
+    @test J ≈ fill(sin(0.3), n)
+end
+
+@testset "OOP DAE residual keeps a whole-function wrapper" begin
+    for n in (4, 20)
+        sys, _ = scaled_array_dae(n)
+        wrap = _ -> LiteralExpr(:((du, u, p, t) -> p[1] .* u .- du))
+        f = DAEFunction{false}(sys; wrap_code = (wrap, identity), checkbounds = true)
+        @test f(fill(0.5, n), ones(n), [2.0], 0.0) == fill(1.5, n)
+    end
+end
+
+@testset "array DAE promotion lowers the in-place residual once" begin
+    sys, prob = scaled_array_dae(20)
+    iip_lowerings = Ref(0)
+    count_iip = ex -> (iip_lowerings[] += 1; ex)
+    oop, iip = generate_rhs(
+        sys; implicit_dae = true, expression = Val{false},
+        wrap_code = (identity, count_iip)
+    )
+    @test iip_lowerings[] == 1
+    du, u = fill(0.5, 20), ones(20)
+    @test oop(du, u, prob.p, 0.0) == fill(1.5, 20)
+    out = zeros(20)
+    iip(out, du, u, prob.p, 0.0)
+    @test out == fill(1.5, 20)
 end
 
 @testset "IIP-only array DAE residual" begin
