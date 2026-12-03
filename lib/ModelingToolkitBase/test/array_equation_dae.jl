@@ -9,8 +9,8 @@ using DiffEqBase: BrownFullBasicInit
 using ModelingToolkitBase: generate_rhs, eval_or_rgf
 using SciMLStructures: canonicalize, replace, Constants, Tunable
 using ForwardDiff
-using StaticArrays: StaticArray
-using SymbolicUtils.Code: LiteralExpr
+using StaticArrays: StaticArray, SVector
+using SymbolicUtils.Code: Assignment, Func, LiteralExpr
 
 # A system whose interior is written as one array equation over slices, as produced by a
 # finite-difference PDE discretization that does not scalarize.
@@ -615,6 +615,63 @@ end
         wrap = _ -> LiteralExpr(:((du, u, p, t) -> p[1] .* u .- du))
         f = DAEFunction{false}(sys; wrap_code = (wrap, identity), checkbounds = true)
         @test f(fill(0.5, n), ones(n), [2.0], 0.0) == fill(1.5, n)
+    end
+end
+
+@testset "OOP DAE residual stays real with complex parameters" begin
+    n = 20
+    @independent_variables t
+    @variables u(t)[1:n]
+    @parameters k
+    D = Differential(t)
+    sys = complete(System([D(u) ~ abs(k) .* u], t, [u], [k]; name = :sys); split = false)
+    f = DAEFunction{false}(sys)
+    du = fill(0.5, n)
+    for p in (Any[3.0 + 4im], [3.0 + 4im])
+        resid = f(du, ones(n), p, 0.0)
+        @test resid isa Vector{Float64}
+        @test resid == fill(4.5, n)
+        J = ForwardDiff.jacobian(x -> f(du, x, p, 0.0), ones(n))
+        @test J isa Matrix{Float64}
+        @test J == [5.0 * (i == j) for i in 1:n, j in 1:n]
+    end
+end
+
+@testset "OOP DAE residual ignores `zeros` in a wrapper preamble" begin
+    sys, _ = scaled_array_dae(4; split = false)
+    wrap = ex -> Func(ex.args, ex.kwargs, ex.body, [ex.pre; :(scratch = $zeros(2))])
+    f = DAEFunction{false}(sys; wrap_code = (wrap, identity))
+    resid = f(fill(big(1) // 7, 4), fill(big(1) // 3, 4), [big(2) // 1], 0.0)
+    @test resid isa SVector{4, Rational{BigInt}}
+    @test resid == fill(big(11) // 21, 4)
+    u = fill(ForwardDiff.Dual(1.0, 1.0), 4)
+    resid = f(fill(0.5, 4), u, [2.0], 0.0)
+    @test resid isa SVector{4, eltype(u)}
+    @test ForwardDiff.partials.(resid, 1) == fill(2.0, 4)
+end
+
+@testset "OOP DAE residual accepts extra wrapper arguments" begin
+    n = 20
+    sys, _ = scaled_array_dae(n; split = false)
+    du, u = fill(0.5, n), ones(n)
+    option = Assignment(:residual_option, 0)
+    for (args, kwargs, extra, keywords) in (
+            ([], [option], (), (; residual_option = 1)),
+            ([option], [], (1,), (;)),
+            ([:(rest...)], [], (1, 2), (;)),
+        )
+        wrap = ex -> Func([ex.args; args], [ex.kwargs; kwargs], ex.body, ex.pre)
+        oop_expr, _ = generate_rhs(
+            sys; implicit_dae = true, expression = Val{true}, wrap_code = (wrap, identity)
+        )
+        # `RuntimeGeneratedFunction`s do not support these signatures.
+        f = eval(oop_expr)
+        @test Base.invokelatest(f, du, u, [2.0], 0.0) == fill(1.5, n)
+        @test Base.invokelatest(f, du, u, [2.0], 0.0, extra...; keywords...) == fill(1.5, n)
+        J = ForwardDiff.derivative(1.0) do x
+            Base.invokelatest(f, du, fill(x, n), [2.0], 0.0, extra...; keywords...)
+        end
+        @test J == fill(2.0, n)
     end
 end
 

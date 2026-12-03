@@ -194,8 +194,14 @@ function similar_for_residual(prototype, extras...)
     end
 end
 
+# Name bound by a function argument, which may have a default, an annotation or a splat.
+bound_name(arg) = arg
+bound_name(arg::Expr) = bound_name(first(arg.args))
+bound_name(arg::Assignment) = bound_name(arg.lhs)
+bound_name(arg::DestructuredArgs) = arg.name
+
 function residual_allocator_arg(arg)
-    name = arg isa DestructuredArgs ? arg.name : arg
+    name = bound_name(arg)
     name isa SymbolicT && return name
     name isa Symbol || throw(
         ArgumentError(
@@ -233,11 +239,14 @@ end
     promoted_residual_eltype(args...)
 
 Promote `Float64` with the numeric element types of `args`, including parameter buffers and
-ignoring non-numeric values such as callable parameters. For concretely typed buffers the
-result depends only on the argument types. Other buffers are resolved from their entries.
+ignoring non-numeric values such as callable parameters. The result is the element type of a
+real residual, so complex inputs contribute their real component type. For concretely typed
+buffers the result depends only on the argument types. Other buffers are resolved from their
+entries.
 """
 @inline function promoted_residual_eltype(args...)
-    return promote_type(Float64, promote_numeric_eltypes(args...))
+    T = promote_type(Float64, promote_numeric_eltypes(args...))
+    return T <: Complex ? real(T) : T
 end
 
 """
@@ -259,7 +268,9 @@ function branch_on_residual_eltype(default::Expr, promoted::Expr)
     Meta.isexpr(default, :function) && Meta.isexpr(default.args[1], :tuple) ||
         throw(ArgumentError("Expected a generated `function` expression."))
     eltype_call = Expr(:call, promoted_residual_eltype)
-    append!(eltype_call.args, default.args[1].args)
+    for arg in default.args[1].args
+        Meta.isexpr(arg, :parameters) || push!(eltype_call.args, bound_name(arg))
+    end
     cond = Expr(:call, ===, eltype_call, Float64)
     return Expr(
         :function, default.args[1],
@@ -271,6 +282,37 @@ end
 function expr_references(ex, val)
     ex === val && return true
     return ex isa Expr && any(arg -> expr_references(arg, val), ex.args)
+end
+
+"""
+    returned_value(ex, bindings = Dict{Symbol, Any}())
+
+Return the value of the lowered expression `ex`, following variables to their initializers.
+A call is represented by its resolved callee `f` alone, as `Expr(:call, f)`.
+"""
+function returned_value(ex, bindings = Dict{Symbol, Any}())
+    ex isa Symbol && return get(bindings, ex, ex)
+    ex isa Expr || return ex
+    if ex.head === :block
+        value = nothing
+        for arg in ex.args
+            arg isa LineNumberNode || (value = returned_value(arg, bindings))
+        end
+        return value
+    elseif ex.head === :let
+        scope = copy(bindings)
+        returned_value(ex.args[1], scope)
+        return returned_value(ex.args[2], scope)
+    elseif ex.head === :(=)
+        value = returned_value(ex.args[2], bindings)
+        ex.args[1] isa Symbol && (bindings[ex.args[1]] = value)
+        return value
+    elseif ex.head === :call
+        return Expr(:call, returned_value(ex.args[1], bindings))
+    elseif ex.head in (:function, :->, :macrocall, :local, :return)
+        return returned_value(last(ex.args), bindings)
+    end
+    return ex
 end
 
 function residual_allocator_term(args, allocator = similar_for_residual)
@@ -351,8 +393,9 @@ All other keyword arguments are forwarded to [`build_function_wrapper`](@ref).
 
 An array equation is kept as one equation whose value fills a contiguous block of the
 output. Out of place, a residual buffer takes the element type promoted from the function
-arguments, so that `Dual` inputs propagate. An implicit-DAE residual that is built directly
-from its element values takes their element type.
+arguments, so that `Dual` inputs propagate. An implicit-DAE residual buffer is real: complex
+arguments contribute their real component type. An implicit-DAE residual that is built
+directly from its element values takes their element type.
 """
 function generate_rhs(
         sys::System, opts::GeneratedFunctionOptions;
@@ -494,9 +537,9 @@ function generate_rhs(
         codegen_opts = setproperties(codegen_opts, (; scalarize_single_element_regions = false))
     end
     res = build_function_wrapper(sys, rhss, collect(Any, args), wrapper_opts(codegen_opts))
-    # A lowering without `zeros` infers its element type from the values.
+    # A residual which is not a `zeros` buffer infers its element type from the values.
     if alloc_residual && implicit_dae && codegen_opts.iip_config[1] &&
-            expr_references(res[1], zeros)
+            returned_value(res[1]) == Expr(:call, zeros)
         oop_opts = setproperties(codegen_opts, (; iip_config = (true, false)))
         promoted_opts = wrapper_opts(with_residual_allocator(oop_opts, promoted_zeros))
         promoted = build_function_wrapper(sys, rhss, collect(Any, args), promoted_opts)
