@@ -1005,14 +1005,14 @@ end
 
 const AnyInterval{T} = DomainSets.Interval{A, B, T} where {A, B}
 
-function collect_integral_bounds!(unknowns, parameters, integral::Integral, iv, op; depth)
+function integral_endpoints(integral::Integral)
     domain = integral.domain.domain
     if domain isa AnyInterval{Num}
-        lo, hi = unwrap.(IntervalSets.endpoints(domain))
+        return unwrap.(IntervalSets.endpoints(domain))
     elseif domain isa AnyInterval{SymbolicT}
-        lo, hi = IntervalSets.endpoints(domain)
+        return IntervalSets.endpoints(domain)
     elseif domain isa AnyInterval
-        lo = hi = COMMON_NOTHING
+        return (COMMON_NOTHING, COMMON_NOTHING)
     else
         throw(
             ArgumentError(
@@ -1023,6 +1023,10 @@ function collect_integral_bounds!(unknowns, parameters, integral::Integral, iv, 
             )
         )
     end
+end
+
+function collect_integral_bounds!(unknowns, parameters, integral::Integral, iv, op; depth)
+    lo, hi = integral_endpoints(integral)
     collect_vars!(unknowns, parameters, lo, iv, op; depth)
     return collect_vars!(unknowns, parameters, hi, iv, op; depth)
 end
@@ -1094,7 +1098,9 @@ end
 
 function collect_nested_integral_bounds!(unknowns, parameters, expr, iv; depth)
     for integral in collect_applied_operators(expr, Integral)
-        collect_integral_bounds!(unknowns, parameters, operation(integral), iv, SU.Operator; depth)
+        for endpoint in integral_endpoints(operation(integral))
+            collect_expression_vars!(unknowns, parameters, endpoint, iv; depth)
+        end
         collect_nested_integral_bounds!(unknowns, parameters, only(arguments(integral)), iv; depth)
     end
     return nothing
@@ -1152,9 +1158,7 @@ function collect_expression_vars!(
         collect_vars!(unknowns, parameters, expr, iv; depth)
         ex = unwrap(expr)
         if ex isa BasicSymbolic{SymReal}
-            # collect_vars! processes the bounds when the expression itself is an integral.
-            nested_in = OnlyOperatorIsAtomic{Integral}()(ex) ? only(arguments(ex)) : ex
-            collect_nested_integral_bounds!(unknowns, parameters, nested_in, iv; depth)
+            collect_nested_integral_bounds!(unknowns, parameters, ex, iv; depth)
         end
     end
     return nothing

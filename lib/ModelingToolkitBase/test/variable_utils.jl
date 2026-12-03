@@ -28,6 +28,7 @@ sol = sort(Num.(ModelingToolkitBase.get_variables(expr)), lt = <ₑ)
     iv = unwrap(τ)
     integral = Symbolics.Integral(τ in (0, tf))(x)
     outer = Symbolics.Integral(τ in (0, k))
+    compound_endpoint = Symbolics.Integral(τ in (0, k - integral))(x)
     complex_expr = a + im * p
 
     for (expr, expr_iv, unknowns, parameters) in (
@@ -39,6 +40,8 @@ sol = sort(Num.(ModelingToolkitBase.get_variables(expr)), lt = <ₑ)
             (-integral, iv, (x,), (tf,)),
             (k * integral, iv, (x,), (tf, k)),
             (-outer(integral), iv, (x,), (tf, k)),
+            (compound_endpoint, iv, (x,), (k, tf)),
+            (sin(compound_endpoint), iv, (x,), (k, tf)),
             (complex_expr, nothing, (a,), (p,)),
             ([complex_expr], nothing, (a,), (p,)),
         )
