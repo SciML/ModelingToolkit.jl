@@ -51,6 +51,21 @@ sol = sort(Num.(ModelingToolkitBase.get_variables(expr)), lt = <ₑ)
         @test issetequal(us, unwrap.(unknowns))
         @test issetequal(ps, unwrap.(parameters))
     end
+
+    @testset "Shared integral endpoints" begin
+        allocations = map((6, 12)) do levels
+            chain = foldl(1:levels; init = integral) do inner, _
+                Symbolics.Integral(τ in (-inner, inner))(x)
+            end
+            us = OrderedSet{BasicSymbolic{SymReal}}()
+            ps = OrderedSet{BasicSymbolic{SymReal}}()
+            ModelingToolkitBase.collect_expression_vars!(us, ps, chain, iv)
+            @test issetequal(us, [unwrap(x)])
+            @test issetequal(ps, [unwrap(tf)])
+            @allocated ModelingToolkitBase.collect_expression_vars!(us, ps, chain, iv)
+        end
+        @test allocations[2] < 10 * allocations[1]
+    end
 end
 
 @parameters γ

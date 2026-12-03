@@ -1046,10 +1046,14 @@ can be checked using `check_scope_depth`.
 This function should return `nothing`.
 """
 function collect_vars!(unknowns::OrderedSet{SymbolicT}, parameters::OrderedSet{SymbolicT}, expr::SymbolicT, iv::Union{SymbolicT, Nothing}, ::Type{op} = SU.Operator; depth = 0) where {op}
+    return _collect_vars!(unknowns, parameters, expr, iv, op; depth, integral_bounds = true)
+end
+
+function _collect_vars!(unknowns::OrderedSet{SymbolicT}, parameters::OrderedSet{SymbolicT}, expr::SymbolicT, iv::Union{SymbolicT, Nothing}, ::Type{op}; depth, integral_bounds::Bool) where {op}
     Moshi.Match.@match expr begin
         BSImpl.Const() => return
         BSImpl.Sym() => return collect_var!(unknowns, parameters, expr, iv; depth)
-        BSImpl.Term(; f) && if f isa Integral end =>
+        BSImpl.Term(; f) && if integral_bounds && f isa Integral end =>
             collect_integral_bounds!(unknowns, parameters, f, iv, op; depth)
         _ => nothing
     end
@@ -1088,7 +1092,7 @@ function collect_vars!(unknowns::OrderedSet{SymbolicT}, parameters::OrderedSet{S
                     _ => collect_var!(unknowns, parameters, f(iv), iv; depth)
                 end
                 # Also discover parameters used in the time argument
-                collect_vars!(unknowns, parameters, args[1], iv, op; depth)
+                _collect_vars!(unknowns, parameters, args[1], iv, op; depth, integral_bounds)
             end
             _ => collect_var!(unknowns, parameters, var, iv; depth)
         end
@@ -1096,12 +1100,16 @@ function collect_vars!(unknowns::OrderedSet{SymbolicT}, parameters::OrderedSet{S
     return nothing
 end
 
-function collect_nested_integral_bounds!(unknowns, parameters, expr, iv; depth)
+function collect_nested_integral_bounds!(unknowns, parameters, expr, iv, seen_integrals; depth)
     for integral in collect_applied_operators(expr, Integral)
+        integral in seen_integrals && continue
+        push!(seen_integrals, integral)
         for endpoint in integral_endpoints(operation(integral))
-            collect_expression_vars!(unknowns, parameters, endpoint, iv; depth)
+            _collect_expression_vars!(unknowns, parameters, endpoint, iv, seen_integrals; depth)
         end
-        collect_nested_integral_bounds!(unknowns, parameters, only(arguments(integral)), iv; depth)
+        collect_nested_integral_bounds!(
+            unknowns, parameters, only(arguments(integral)), iv, seen_integrals; depth
+        )
     end
     return nothing
 end
@@ -1147,18 +1155,30 @@ function collect_expression_vars!(
         unknowns::OrderedSet{BasicSymbolic{SymReal}}, parameters::OrderedSet{BasicSymbolic{SymReal}},
         expr, iv::Union{BasicSymbolic{SymReal}, Nothing}; depth = 0
     )
+    return _collect_expression_vars!(
+        unknowns, parameters, expr, iv, Base.IdSet{SymbolicT}(); depth
+    )
+end
+
+function _collect_expression_vars!(unknowns, parameters, expr, iv, seen_integrals; depth)
     if expr isa Complex{Num}
-        collect_expression_vars!(unknowns, parameters, real(expr), iv; depth)
-        collect_expression_vars!(unknowns, parameters, imag(expr), iv; depth)
+        _collect_expression_vars!(unknowns, parameters, real(expr), iv, seen_integrals; depth)
+        _collect_expression_vars!(unknowns, parameters, imag(expr), iv, seen_integrals; depth)
     elseif expr isa AbstractArray && !(expr isa Arr)
         for element in expr
-            collect_expression_vars!(unknowns, parameters, element, iv; depth)
+            _collect_expression_vars!(unknowns, parameters, element, iv, seen_integrals; depth)
         end
     else
-        collect_vars!(unknowns, parameters, expr, iv; depth)
         ex = unwrap(expr)
-        if ex isa BasicSymbolic{SymReal}
-            collect_nested_integral_bounds!(unknowns, parameters, ex, iv; depth)
+        if ex isa SymbolicT
+            _collect_vars!(
+                unknowns, parameters, ex, iv, SU.Operator; depth, integral_bounds = false
+            )
+            collect_nested_integral_bounds!(
+                unknowns, parameters, ex, iv, seen_integrals; depth
+            )
+        else
+            collect_vars!(unknowns, parameters, expr, iv; depth)
         end
     end
     return nothing
