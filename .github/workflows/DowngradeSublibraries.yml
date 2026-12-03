@@ -21,7 +21,7 @@ concurrency:
 # per test_groups.toml section for MTKBase, plus a separate SciCompDSL job.
 jobs:
   downgrade-scicompdsl:
-    uses: "SciML/.github/.github/workflows/sublibrary-downgrade.yml@44d076f055eb87b1d224e9f79dc292ad6f1bb85e"
+    uses: "SciML/.github/.github/workflows/sublibrary-downgrade.yml@v1"
     secrets: "inherit"
     with:
       julia-version: "lts"
@@ -41,7 +41,7 @@ jobs:
           - Extensions
           - Optimization
           - QA
-    uses: "SciML/.github/.github/workflows/sublibrary-downgrade.yml@44d076f055eb87b1d224e9f79dc292ad6f1bb85e"
+    uses: "SciML/.github/.github/workflows/sublibrary-downgrade.yml@v1"
     secrets: "inherit"
     with:
       julia-version: "lts"

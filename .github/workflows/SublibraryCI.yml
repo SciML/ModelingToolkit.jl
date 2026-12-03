@@ -21,9 +21,8 @@ concurrency:
 
 jobs:
   sublibrary-ci:
-    uses: "SciML/.github/.github/workflows/sublibrary-project-tests.yml@44d076f055eb87b1d224e9f79dc292ad6f1bb85e"
+    uses: "SciML/.github/.github/workflows/sublibrary-project-tests.yml@v1"
     with:
       check-bounds: auto
-      dotgithub-ref: "44d076f055eb87b1d224e9f79dc292ad6f1bb85e"
       test-all: ${{ github.event_name == 'workflow_dispatch' }}
     secrets: "inherit"
