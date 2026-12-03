@@ -362,6 +362,25 @@ end
         end
     end
 
+    @testset "Solution with coincident events at the linearization time" begin
+        import Sundials
+        import SciMLBase as SB
+        @variables xs(t) = 1.0 zs(t) ys(t)
+        @named source = System([D(xs) ~ -xs, zs ~ 2xs], t)
+        ssource = mtkcompile(source)
+        reset1 = SB.DiscreteCallback((u, t, integ) -> t == 0.5, integ -> (integ.u[1] = 5.0))
+        reset2 = SB.DiscreteCallback((u, t, integ) -> t == 0.5, integ -> (integ.u[1] = 9.0))
+        sol = solve(
+            ODEProblem(ssource, [], (0.0, 1.0)), Sundials.CVODE_BDF();
+            tstops = [0.5], callback = SB.CallbackSet(reset1, reset2), dense = false
+        )
+        @named lin = System([D(xs) ~ -xs, ys ~ zs^2 + xs], t)
+        # The state and the observed input are both taken after the last event.
+        p = linearize_hybrid(lin, [zs], [ys]; op = LinearizationOpPoint(sol, 0.5)).partitions[1]
+        @test p.x0 ≈ [9.0]
+        @test p.D ≈ [36.0;;]
+    end
+
     @testset "Array values" begin
         @variables x(t) (u(t))[1:2] y(t)
         @named sys = System([D(x) ~ -x + u[1]^2 + u[2]^2, y ~ x], t)

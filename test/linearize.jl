@@ -622,7 +622,7 @@ end
         ModelingToolkit.Clock(1.0; phase = 0.5), [q ~ 3.0, x ~ 5.0]; discrete_parameters = [q], iv = t
     )
     @named sys = System(
-        [D(x) ~ -x + u, y ~ q * x^2], t, [x, u, y, q], [];
+        [D(x) ~ -x + u, y ~ q * x^2 + u^2], t, [x, u, y, q], [];
         discrete_events = [event], initial_conditions = [q => 1.0]
     )
     ssys = mtkcompile(sys; inputs = [u], outputs = [y])
@@ -634,8 +634,19 @@ end
     # A value in `op` replaces the value that the solution does not hold.
     mats, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, 0.25; op = Dict(q => 2.0)))
     @test mats.C ≈ [4exp(-0.25);;] rtol = 1.0e-6
-    # The value must be numeric.
-    @test_throws ArgumentError linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, 0.25; op = Dict(q => x)))
+    # A symbolic value is evaluated from the solution.
+    mats, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, 0.25; op = Dict(q => x)))
+    @test mats.C ≈ [2exp(-0.5);;] rtol = 1.0e-6
+    mats, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, 0.25; op = Dict(q => 2.0, u => x)))
+    @test mats.D ≈ [2exp(-0.25);;] rtol = 1.0e-6
+    ress, _, _ = linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, [0.25, 0.75]; op = Dict(q => x)))
+    @test ress[1].C ≈ [2exp(-0.5);;] rtol = 1.0e-6
+    # A symbolic value must not depend on a value that the solution does not hold, also when
+    # `op` gives that value.
+    for o in (Dict(q => q), Dict(q => 2.0, u => q), Dict(q => 2.0, u => 2q + x))
+        @test_throws ArgumentError linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, 0.25; op = o))
+        @test_throws ArgumentError linearize(sys, [u], [y]; op = LinearizationOpPoint(sol, [0.25, 0.75]; op = o))
+    end
 end
 
 @testset "Integer operating-point value of a parameter in a vector of parameters" begin

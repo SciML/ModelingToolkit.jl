@@ -6,8 +6,8 @@ Wrap an `ODESolution` and one or more time points as an operating point for
 and parameters in `sol` at `t`; initialization determines any algebraic variables. A discrete
 parameter takes the last value saved at or before `t` in the order of integration; if the
 solution saves no value of it, the value held by the solution is used. If no value is saved at
-or before `t`, e.g., before the first tick of a clock with a phase, `op` must give a numeric
-value. If an event occurs at `t`, the values after the event in the order of integration are
+or before `t`, e.g., before the first tick of a clock with a phase, `op` must give its value,
+and symbolic values in `op` must not depend on it. If an event occurs at `t`, the values after the event in the order of integration are
 used, which requires that the solution saves them, as callbacks do by default
 (`save_positions`).
 
@@ -127,38 +127,59 @@ function _solution_parameters(sol, t)
     return params, unavailable
 end
 
+_nan_like(x::AbstractArray) = fill(NaN, size(x))
+_nan_like(x) = NaN
+
+_has_nan(x::Number) = isnan(x)
+_has_nan(x::AbstractArray) = any(_has_nan, x)
+_has_nan(x) = false
+
+# The state of `sol` at `t`, after an event at `t`, with the parameter values at `t`, for
+# evaluating symbolic expressions from the solution. The time-series parameters without a saved
+# value at or before `t` are `NaN`, so that values that depend on them are recognized. Also
+# returns the parameter values and these parameters, as `_solution_parameters`.
+function _solution_snapshot(sol, t)
+    sol_sys = MTKBase.indp_to_system(sol)
+    params, unavailable = _solution_parameters(sol, t)
+    u = _solution_state_after_event(sol, t)
+    pbuf = parameter_values(sol)
+    ts = filter(p -> SymbolicIndexingInterface.is_timeseries_parameter(sol_sys, p), parameters(sol_sys))
+    if !isempty(ts)
+        nan_params = Set{SymbolicT}(unavailable)
+        vals = [p in nan_params ? _nan_like(getp(sol_sys, p)(pbuf)) : params[p] for p in ts]
+        pbuf = SymbolicIndexingInterface.remake_buffer(sol_sys, pbuf, ts, vals)
+    end
+    return SymbolicIndexingInterface.ProblemState(; u, p = pbuf, t), params, unavailable
+end
+
 function _op_from_solution(sol, t, op::AbstractDict, getters::AbstractDict = Dict{Any, Any}())
     sol_sys = MTKBase.indp_to_system(sol)
     overrides = Dict{SymbolicT, Any}(unwrap(k) => v for (k, v) in op)
-    params, unavailable = _solution_parameters(sol, t)
-    # A parameter without a value in the solution takes its numeric value from `op`.
-    missing_values = filter(p -> !haskey(overrides, p) || _is_symbolic_op_value(overrides[p]), unavailable)
+    state, params, unavailable = _solution_snapshot(sol, t)
+    # Symbolic values refer to the model of `sol` and are evaluated from its values at `t`. The
+    # other entries of `op` do not change these values.
+    for (k, v) in overrides
+        _is_symbolic_op_value(v) || continue
+        val = get!(() -> SymbolicIndexingInterface.getsym(sol_sys, v), getters, v)(state)
+        isempty(unavailable) || !_has_nan(val) || throw(
+            ArgumentError(
+                "The value $v of $k in the `op` of the `LinearizationOpPoint` depends on a discrete parameter of which the solution holds no value at or before time $t, in the order of integration. The discrete parameters without a value are $(unavailable)."
+            )
+        )
+        overrides[k] = val
+    end
+    missing_values = filter(p -> !haskey(overrides, p), unavailable)
     isempty(missing_values) || throw(
         ArgumentError(
-            "The solution holds no value at or before time $t, in the order of integration, of the discrete parameters $(missing_values). Supply numeric values for them in the `op` of the `LinearizationOpPoint`."
+            "The solution holds no value at or before time $t, in the order of integration, of the discrete parameters $(missing_values). Supply values for them in the `op` of the `LinearizationOpPoint`."
         )
     )
-    for p in unavailable
-        params[p] = overrides[p]
-    end
-    u = _solution_state_after_event(sol, t)
     result = Dict{SymbolicT, SymbolicT}()
-    for (i, (eq, x)) in enumerate(zip(equations(sol_sys), unknowns(sol_sys)))
-        isdiffeq(eq) && (result[x] = u[i])
+    for (eq, x, ux) in zip(equations(sol_sys), unknowns(sol_sys), state.u)
+        isdiffeq(eq) && (result[x] = ux)
     end
     merge!(result, params)
-    any(_is_symbolic_op_value, values(overrides)) || return merge!(result, overrides)
-    # Symbolic values refer to the model of `sol` and are evaluated from its state and its
-    # time-series parameters at `t`. The other entries of `op` do not change these values.
-    ts = filter(p -> SymbolicIndexingInterface.is_timeseries_parameter(sol_sys, p), collect(keys(params)))
-    pbuf = parameter_values(sol)
-    isempty(ts) || (pbuf = SymbolicIndexingInterface.remake_buffer(sol_sys, pbuf, ts, [params[p] for p in ts]))
-    state = SymbolicIndexingInterface.ProblemState(; u, p = pbuf, t)
-    for (k, v) in overrides
-        _is_symbolic_op_value(v) || (result[k] = v; continue)
-        result[k] = get!(() -> SymbolicIndexingInterface.getsym(sol_sys, v), getters, v)(state)
-    end
-    return result
+    return merge!(result, overrides)
 end
 
 _build_op_from_solution(op::LinearizationOpPoint) = _op_from_solution(op.sol, op.t, op.op)
