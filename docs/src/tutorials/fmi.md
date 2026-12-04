@@ -111,6 +111,23 @@ constant until the next time the callback triggers. The periodic interval must b
 `communication_step_size` keyword argument. A smaller step size typically leads to less error but is
 more computationally expensive.
 
+The communication period uses `Float64` precision. The host schedules communication
+through the solve endpoint or an earlier explicit `stop_time`. An explicit `stop_time`
+is passed to the FMU as a hard experiment limit. The FMU's native experiment stop time
+is undefined when `stop_time` is omitted or `NaN`.
+
+Variable-step FMUs can take a shorter final step to the communication endpoint. If
+rounding would carry the native request past the endpoint, the native step is rounded
+down and the host publishes the sample at the scheduled time. Fixed-step FMUs take
+full steps on the communication grid as long as the native request stays within any
+explicit experiment limit. The host continues to its solve endpoint, holding the last
+FMU sample through any remaining interval. The FMU schedules host stops only while
+communication steps are due.
+
+A successful FMI 3 step without early return completes the requested communication
+point even if `lastSuccessfulTime` reports a different internal time. Early return is
+unsupported.
+
 This model alone does not have any differential variables, and calling `mtkcompile` will lead
 to an `System` with no unknowns.
 
