@@ -33,12 +33,15 @@ function feedthrough_step_hook(step; stop_time = nothing, status = FMI.fmi3Statu
     )
 end
 
-function feedthrough_init_hook(fmu, limit, calls = nothing)
+rejects_limit(t0, stop_defined, stop) = !iszero(stop_defined) && !(isfinite(stop) && stop > t0)
+
+function feedthrough_init_hook(fmu, limit, calls = nothing; validate = false)
     original_enter = fmu.cEnterInitializationMode
     function enter_init(instance, tolerance_defined, tolerance, t0, stop_defined, stop)
         limit[] = iszero(stop_defined) ? Inf : stop
         calls === nothing || push!(calls, (t0, !iszero(stop_defined), stop))
         limit[] < t0 && return Cuint(FMI.fmi3StatusError)
+        validate && rejects_limit(t0, stop_defined, stop) && return Cuint(FMI.fmi3StatusError)
         return ccall(
             original_enter, Cuint, (Ptr{Cvoid}, UInt8, Cdouble, Cdouble, UInt8, Cdouble),
             instance, tolerance_defined, tolerance, t0, stop_defined, stop
@@ -66,7 +69,7 @@ function feedthrough_problem(fmu, tspan; communication_step_size = 0.01, stop_ti
 end
 
 @testset "Co-Simulation scheduling and limits" begin
-    function instrumented_adder(; fixed = true, strict = false, calls = nothing)
+    function instrumented_adder(; fixed = true, strict = false, calls = nothing, validate = false)
         fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :CS)
         fmu.modelDescription.coSimulation.canHandleVariableCommunicationStepSize = !fixed
         requests = Tuple{Float64, Float64}[]
@@ -77,6 +80,7 @@ end
             limit[] = iszero(stop_defined) ? Inf : stop
             calls === nothing || push!(calls, (t0, !iszero(stop_defined), stop))
             limit[] < t0 && return Cuint(FMI.fmi2StatusError)
+            validate && rejects_limit(t0, stop_defined, stop) && return Cuint(FMI.fmi2StatusError)
             return ccall(
                 original_setup, Cuint, (Ptr{Cvoid}, Cint, Cdouble, Cdouble, Cint, Cdouble),
                 instance, tolerance_defined, tolerance, t0, stop_defined, stop
@@ -97,13 +101,18 @@ end
     @testset "Native experiment stop time" begin
         @testset "FMI $version, stop_time = $stop_time" for version in (2, 3), stop_time in (nothing, NaN, 0.05, Inf)
             calls = Tuple{Float64, Bool, Float64}[]
+            validate = stop_time !== Inf
             if version == 2
-                fmu, _, _, hooks = instrumented_adder(; fixed = false, calls)
+                fmu, requests, _, hooks = instrumented_adder(; fixed = false, calls, validate)
             else
                 fmu = load_feedthrough()
                 fmu.modelDescription.coSimulation.canHandleVariableCommunicationStepSize = true
-                init_hook = feedthrough_init_hook(fmu, Ref(NaN), calls)
-                step_hook = feedthrough_step_hook(+)
+                requests = Tuple{Float64, Float64}[]
+                init_hook = feedthrough_init_hook(fmu, Ref(NaN), calls; validate)
+                step_hook = feedthrough_step_hook() do point, h
+                    push!(requests, (point, h))
+                    return point + h
+                end
                 fmu.cEnterInitializationMode = Base.unsafe_convert(Ptr{Cvoid}, init_hook)
                 fmu.cDoStep = Base.unsafe_convert(Ptr{Cvoid}, step_hook)
                 hooks = (init_hook, step_hook)
@@ -116,14 +125,24 @@ end
                 else
                     feedthrough_problem(fmu, tspan; stop_time)
                 end
-                for (start, finish) in (tspan, (0.0, 0.015), (0.04, 0.075))
+                event = SciMLBase.DiscreteCallback((u, t, integrator) -> t == 0.025, SciMLBase.terminate!)
+                for (start, finish) in (tspan, (0.0, 0.015), (0.04, 0.075), (0.04, 0.04), (0.0, Inf))
                     @testset "$start to $finish" begin
+                        empty!(requests)
                         current_prob = (start, finish) == tspan ? prob : remake(prob; tspan = (start, finish))
-                        sol = solve(current_prob, Tsit5())
-                        @test sol.retcode == SciMLBase.ReturnCode.Success
-                        @test sol.t[end] == finish
+                        if isinf(finish)
+                            sol = solve(current_prob, Tsit5(); callback = event, tstops = [0.025])
+                            @test sol.retcode == SciMLBase.ReturnCode.Terminated
+                            @test sol.t[end] == 0.025
+                            @test length(requests) == 2
+                        else
+                            sol = solve(current_prob, Tsit5())
+                            @test sol.retcode == SciMLBase.ReturnCode.Success
+                            @test sol.t[end] == finish
+                            @test isempty(requests) == (start == finish)
+                        end
                         configured = stop_time === nothing || isnan(stop_time) ? (start, false, start) : (start, true, stop_time)
-                        resolved = stop_time === nothing ? (start, true, finish) : configured
+                        resolved = stop_time === nothing && start < finish < Inf ? (start, true, finish) : configured
                         @test !isempty(calls)
                         @test last(calls) == resolved
                         @test all(==(configured), calls[1:(end - 1)])

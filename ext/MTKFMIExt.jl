@@ -135,8 +135,9 @@ unsupported.
   limit applies both when evaluating symbolic initialization equations and when starting
   communication. When omitted, the provisional initialization instance has an undefined
   limit. The communication instance uses the current solve endpoint for variable-step FMUs
-  and an undefined limit for fixed-step FMUs. `NaN` leaves the limit undefined on both
-  instances. Communication ends at the solve endpoint or an earlier explicit limit.
+  when that endpoint is finite and after the start time. Otherwise, and for fixed-step FMUs,
+  its limit is undefined. `NaN` leaves the limit undefined on both instances.
+  Communication ends at the solve endpoint or an earlier explicit limit.
   The host solve continues to its endpoint using the last FMU sample.
 - `type`: Either `:ME` or `:CS` depending on whether `fmu` is a Model Exchange or
   CoSimulation FMU respectively.
@@ -928,19 +929,18 @@ function initialize_cs_times!(ctx, o, integrator)
     start, finish = integrator.sol.prob.tspan
     finish >= start ||
         throw(ArgumentError("The solve endpoint must be at or after the start time for a Co-Simulation FMU."))
-    native_stop = if ctx.stop_time === nothing && variable_communication_step(o.wrapper)
-        Float64(finish)
-    else
-        configured_cs_stop(ctx.stop_time)
-    end
+    native_start, host_end = Float64(o.t), Float64(finish)
+    infer_stop = ctx.stop_time === nothing && variable_communication_step(o.wrapper) &&
+        isfinite(host_end) && host_end > native_start
+    native_stop = infer_stop ? host_end : configured_cs_stop(ctx.stop_time)
     ctx.native_stop[] = native_stop
     if native_stop !== nothing && native_stop < start
         throw(ArgumentError("The FMU experiment stop_time must be at or after the solve start time."))
     end
     ctx.grid_start[] = start
     ctx.step_index[] = 0
-    ctx.communication_end[] = min(Float64(finish), something(native_stop, Inf))
-    ctx.t_last[] = o.t
+    ctx.communication_end[] = min(host_end, something(native_stop, Inf))
+    ctx.t_last[] = native_start
     return schedule_cs_step!(ctx, o.wrapper, integrator)
 end
 
