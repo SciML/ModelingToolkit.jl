@@ -37,7 +37,8 @@ function feedthrough_init_hook(fmu, limit, calls = nothing)
     original_enter = fmu.cEnterInitializationMode
     function enter_init(instance, tolerance_defined, tolerance, t0, stop_defined, stop)
         limit[] = iszero(stop_defined) ? Inf : stop
-        calls === nothing || push!(calls, (!iszero(stop_defined), stop))
+        calls === nothing || push!(calls, (t0, !iszero(stop_defined), stop))
+        limit[] < t0 && return Cuint(FMI.fmi3StatusError)
         return ccall(
             original_enter, Cuint, (Ptr{Cvoid}, UInt8, Cdouble, Cdouble, UInt8, Cdouble),
             instance, tolerance_defined, tolerance, t0, stop_defined, stop
@@ -74,7 +75,8 @@ end
         original_step = fmu.cDoStep
         function setup(instance, tolerance_defined, tolerance, t0, stop_defined, stop)
             limit[] = iszero(stop_defined) ? Inf : stop
-            calls === nothing || push!(calls, (!iszero(stop_defined), stop))
+            calls === nothing || push!(calls, (t0, !iszero(stop_defined), stop))
+            limit[] < t0 && return Cuint(FMI.fmi2StatusError)
             return ccall(
                 original_setup, Cuint, (Ptr{Cvoid}, Cint, Cdouble, Cdouble, Cint, Cdouble),
                 instance, tolerance_defined, tolerance, t0, stop_defined, stop
@@ -82,7 +84,7 @@ end
         end
         function do_step(instance, point, h, no_reset)
             push!(requests, (point, h))
-            strict && h != 0.01 && return Cuint(FMI.fmi2StatusError)
+            strict && (h != 0.01 || point + h > limit[]) && return Cuint(FMI.fmi2StatusError)
             return ccall(original_step, Cuint, (Ptr{Cvoid}, Cdouble, Cdouble, Cint), instance, point, h, no_reset)
         end
         setup_hook = @cfunction($setup, Cuint, (Ptr{Cvoid}, Cint, Cdouble, Cdouble, Cint, Cdouble))
@@ -93,28 +95,40 @@ end
     end
 
     @testset "Native experiment stop time" begin
-        @testset "FMI $version, stop_time = $stop_time" for version in (2, 3), stop_time in (nothing, 0.05, Inf)
-            calls = Tuple{Bool, Float64}[]
+        @testset "FMI $version, stop_time = $stop_time" for version in (2, 3), stop_time in (nothing, NaN, 0.05, Inf)
+            calls = Tuple{Float64, Bool, Float64}[]
             if version == 2
-                fmu, _, _, hooks = instrumented_adder(; calls)
-                GC.@preserve hooks begin
-                    sys = adder_system(fmu; stop_time)
-                    prob = ODEProblem(sys, [sys.adder.c => 0.0], (0.0, 0.02))
-                    solve(prob, Tsit5())
-                    @test last(calls) == (true, something(stop_time, 0.02))
-                    solve(remake(prob; tspan = (0.0, 0.03)), Tsit5())
-                    @test last(calls) == (true, something(stop_time, 0.03))
-                end
+                fmu, _, _, hooks = instrumented_adder(; fixed = false, calls)
             else
                 fmu = load_feedthrough()
-                hook = feedthrough_init_hook(fmu, Ref(NaN), calls)
-                fmu.cEnterInitializationMode = Base.unsafe_convert(Ptr{Cvoid}, hook)
-                GC.@preserve hook begin
-                    prob = feedthrough_problem(fmu, (0.0, 0.02); stop_time)
-                    solve(prob, Tsit5())
-                    @test last(calls) == (true, something(stop_time, 0.02))
-                    solve(remake(prob; tspan = (0.0, 0.03)), Tsit5())
-                    @test last(calls) == (true, something(stop_time, 0.03))
+                fmu.modelDescription.coSimulation.canHandleVariableCommunicationStepSize = true
+                init_hook = feedthrough_init_hook(fmu, Ref(NaN), calls)
+                step_hook = feedthrough_step_hook(+)
+                fmu.cEnterInitializationMode = Base.unsafe_convert(Ptr{Cvoid}, init_hook)
+                fmu.cDoStep = Base.unsafe_convert(Ptr{Cvoid}, step_hook)
+                hooks = (init_hook, step_hook)
+            end
+            GC.@preserve hooks begin
+                tspan = (0.0, 0.025)
+                prob = if version == 2
+                    sys = adder_system(fmu; stop_time)
+                    ODEProblem(sys, [sys.adder.c => 0.0], tspan)
+                else
+                    feedthrough_problem(fmu, tspan; stop_time)
+                end
+                for (start, finish) in (tspan, (0.0, 0.015), (0.04, 0.075))
+                    @testset "$start to $finish" begin
+                        current_prob = (start, finish) == tspan ? prob : remake(prob; tspan = (start, finish))
+                        sol = solve(current_prob, Tsit5())
+                        @test sol.retcode == SciMLBase.ReturnCode.Success
+                        @test sol.t[end] == finish
+                        configured = stop_time === nothing || isnan(stop_time) ? (start, false, start) : (start, true, stop_time)
+                        resolved = stop_time === nothing ? (start, true, finish) : configured
+                        @test !isempty(calls)
+                        @test last(calls) == resolved
+                        @test all(==(configured), calls[1:(end - 1)])
+                        empty!(calls)
+                    end
                 end
             end
         end
@@ -193,7 +207,7 @@ end
             sol = solve(prob, Tsit5(); alias = SciMLBase.ODEAliasSpecifier(; alias_p = false))
             @test SciMLBase.successful_retcode(sol)
             @test sol.t[end] == 0.035
-            @test limit[] == something(stop_time, 0.035)
+            @test limit[] == something(stop_time, Inf)
             last_width = fixed ? 0.01 : last_sample - 0.02
             @test requests == [(0.0, 0.01), (0.01, 0.01), (0.02, last_width)]
             @test sol(last_sample; idxs = sys.adder.c, continuity = :right) ≈ 4 * last_sample
@@ -272,6 +286,19 @@ end
     end
 
     @testset "Fixed-step Co-Simulation endpoint grid" begin
+        @testset "On-grid endpoint with stop_time = $stop_time" for stop_time in (nothing, 0.06)
+            fmu, requests, limit, hooks = instrumented_adder(; strict = true)
+            GC.@preserve hooks begin
+                sys = adder_system(fmu; stop_time)
+                sol = solve(ODEProblem(sys, [sys.adder.c => 0.0], (0.0, 0.06)), Tsit5())
+                @test sol.retcode == SciMLBase.ReturnCode.Success
+                @test sol.t[end] == 0.06
+                @test limit[] == something(stop_time, Inf)
+                steps, final_sample = stop_time === nothing ? (6, 0.24) : (5, 0.2)
+                @test requests == [(i * 0.01, 0.01) for i in 0:(steps - 1)]
+                @test sol[sys.adder.c][end] ≈ final_sample
+            end
+        end
         @testset "Float32 period on a Float64 host grid" begin
             period = 0.01f0
             h = Float64(period)
@@ -280,7 +307,7 @@ end
                 sys = adder_system(fmu; communication_step_size = period)
                 sol = solve(ODEProblem(sys, [sys.adder.c => 0.0], (0.0, 0.056)), Tsit5())
                 @test SciMLBase.successful_retcode(sol)
-                @test limit[] == 0.056
+                @test limit[] == Inf
                 @test requests == [(i * h, h) for i in 0:4]
                 @test sol[sys.adder.c][end] ≈ 4 * 5 * h
             end
@@ -368,8 +395,9 @@ end
                     coarse_sol = solve(coarse_prob, Tsit5())
                     @test SciMLBase.successful_retcode(coarse_sol)
                     @test coarse_sol.t[end] == coarse_finish
-                    @test coarse_limit[] == coarse_finish
-                    expected = [(start, coarse_h)]
+                    @test coarse_limit[] == something(stop_time, Inf)
+                    steps = stop_time === nothing ? 2 : 1
+                    expected = [(start + i * coarse_h, coarse_h) for i in 0:(steps - 1)]
                     @test coarse_requests == expected
                 end
             end

@@ -131,10 +131,13 @@ unsupported.
   FMU. For CoSimulation FMUs whose states/outputs are used in algebraic equations of the
   system, this needs to be an algorithm that will solve for the new algebraic variables.
   For example, `OrdinaryDiffEqCore.BrownFullBasicInit()`.
-- `stop_time`: An optional hard limit passed to the Co-Simulation FMU at initialization.
-  It defaults to the solve endpoint; `NaN` leaves the native stop time undefined.
-  Communication ends at the solve endpoint or an earlier explicit limit. The host solve
-  continues to its endpoint using the last FMU sample.
+- `stop_time`: An optional hard experiment limit for the Co-Simulation FMU. An explicit
+  limit applies both when evaluating symbolic initialization equations and when starting
+  communication. When omitted, the provisional initialization instance has an undefined
+  limit. The communication instance uses the current solve endpoint for variable-step FMUs
+  and an undefined limit for fixed-step FMUs. `NaN` leaves the limit undefined on both
+  instances. Communication ends at the solve endpoint or an earlier explicit limit.
+  The host solve continues to its endpoint using the last FMU sample.
 - `type`: Either `:ME` or `:CS` depending on whether `fmu` is a Model Exchange or
   CoSimulation FMU respectively.
 - `name`: The name of the system.
@@ -925,8 +928,11 @@ function initialize_cs_times!(ctx, o, integrator)
     start, finish = integrator.sol.prob.tspan
     finish >= start ||
         throw(ArgumentError("The solve endpoint must be at or after the start time for a Co-Simulation FMU."))
-    stop_time = something(ctx.stop_time, Float64(finish))
-    native_stop = isnan(stop_time) ? nothing : stop_time
+    native_stop = if ctx.stop_time === nothing && variable_communication_step(o.wrapper)
+        Float64(finish)
+    else
+        configured_cs_stop(ctx.stop_time)
+    end
     ctx.native_stop[] = native_stop
     if native_stop !== nothing && native_stop < start
         throw(ArgumentError("The FMU experiment stop_time must be at or after the solve start time."))
@@ -957,10 +963,12 @@ struct CSFunctor
 end
 
 CSFunctor(output_count, stop_time, dt) =
-    CSFunctor(output_count, Ref(NaN), Ref(NaN), stop_time, Ref{Union{Nothing, Float64}}(stop_time === nothing || isnan(stop_time) ? nothing : stop_time), Ref(NaN), Ref(0), Ref(NaN), dt)
+    CSFunctor(output_count, Ref(NaN), Ref(NaN), stop_time, Ref{Union{Nothing, Float64}}(nothing), Ref(NaN), Ref(0), Ref(NaN), dt)
+
+configured_cs_stop(stop_time) = stop_time === nothing || isnan(stop_time) ? nothing : stop_time
 
 function (fn::CSFunctor)(wrapper, states, inputs, params, t)
-    get_instance_CS!(wrapper, as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params), t, fn.native_stop[])
+    get_instance_CS!(wrapper, as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params), t, configured_cs_stop(fn.stop_time))
     out = zeros(eltype(states), fn.output_count)
     isempty(out) || get_cs_outputs!(wrapper, out)
     return out

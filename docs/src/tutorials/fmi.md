@@ -113,8 +113,11 @@ more computationally expensive.
 
 The communication period uses `Float64` precision. The host schedules communication
 through the solve endpoint or an earlier explicit `stop_time`. An explicit `stop_time`
-is passed to the FMU as a hard experiment limit. When omitted, `stop_time` defaults to
-the solve endpoint. Setting it to `NaN` leaves the native experiment stop time undefined.
+is passed to the FMU as a hard experiment limit. When omitted, variable-step FMUs
+receive the solve endpoint as their native experiment limit when communication starts.
+For fixed-step FMUs, the native limit is undefined and the solve endpoint determines
+which full steps fit on the host grid. Setting `stop_time` to `NaN` leaves the native
+experiment limit undefined for either kind of FMU.
 
 Variable-step FMUs can take a shorter final step to the communication endpoint. If
 rounding would carry the native request past the endpoint, the native step is rounded
