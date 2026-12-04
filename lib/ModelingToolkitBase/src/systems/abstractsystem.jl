@@ -293,6 +293,19 @@ function _all_ts_idxs!(ts_idxs, ::NotSymbolic, sys, sym)
         push!(ts_idxs, timeseries_parameter_index(sys, sym).timeseries_idx)
     end
 end
+"""
+    $(TYPEDSIGNATURES)
+
+The symbols to test for timeseries membership on behalf of `v`. A record whose leaves are
+all unknowns is in the index cache, so it resolves on its own. Only a partially present
+one has to fall back to its leaves.
+"""
+function timeseries_candidates(sys::AbstractSystem, v::SymbolicT)
+    Symbolics.issymstruct(v) || return (v,)
+    is_variable(sys, v) && return (v,)
+    return Iterators.flatten(((v,), record_leaves(v)))
+end
+
 # Need this to avoid ambiguity with the array case
 for traitT in [
         ScalarSymbolic,
@@ -301,8 +314,7 @@ for traitT in [
     @eval function _all_ts_idxs!(ts_idxs, ::$traitT, sys, sym)
         allsyms = Set{SymbolicT}()
         SU.search_variables!(allsyms, sym; is_atomic = OperatorIsAtomic{SU.Operator}())
-        for s in allsyms
-            s = unwrap(s)
+        for v in allsyms, s in timeseries_candidates(sys, v)
             if is_variable(sys, s) || is_independent_variable(sys, s)
                 push!(ts_idxs, ContinuousTimeseries())
             elseif is_timeseries_parameter(sys, s)
@@ -589,7 +601,7 @@ function add_initialization_parameters(sys::AbstractSystem; split = true, _unhac
         end
     end
 
-    initials = collect(all_initialvars)
+    initials = split ? collect(all_initialvars) : scalarized_vars(all_initialvars)
     for (i, v) in enumerate(initials)
         initials[i] = Initial()(v)
     end
@@ -662,6 +674,9 @@ function complete(
         newsys = expand_connections(sys)
         newsys = ModelingToolkitBase.flatten(newsys)
         newsys = discrete_unknowns_to_parameters(newsys)
+        if split
+            @set! newsys.ps = gather_array_param_elements(get_ps(newsys))
+        end
         @set! newsys.parameter_bindings_graph = ParameterBindingsGraph(newsys)
         newsys = remove_bound_parameters_from_ps(newsys)
         check_no_bound_initial_conditions(newsys)
@@ -731,10 +746,13 @@ function complete(
                 append!(ordered_ps, ps_split[i]::Vector{SymbolicT})
             end
             if isscheduled(sys)
-                # ensure inputs are sorted
+                # ensure inputs are sorted. Only tunable inputs have a defined order;
+                # non-floating point inputs are stored in buffers grouped by type.
                 last_idx = 0
+                tunable_idx = get_index_cache(sys).tunable_idx
                 for p in input_vars
                     p, _ = split_indexed_var(p)
+                    haskey(tunable_idx, p) || continue
                     idx = findfirst(isequal(p), ordered_ps)::Int
                     @assert last_idx <= idx
                     last_idx = idx
@@ -854,6 +872,23 @@ end
 """
     $(TYPEDSIGNATURES)
 
+Replace each element of a sized array parameter in `ps` with the array itself, placed at
+its first element. With `split = true` the parameter buffers, initialization and code
+generation address a sized array parameter through its parent, so the system holds the
+whole array even when only some elements are listed or used.
+"""
+function gather_array_param_elements(ps::Vector{SymbolicT})
+    gathered = OrderedSet{SymbolicT}()
+    for p in ps
+        arr, isarr = split_indexed_var(p)
+        push!(gathered, isarr && symbolic_has_known_size(arr) ? arr : p)
+    end
+    return collect(gathered)
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
 Given a flattened array of parameters `params` and a collection of all (unscalarized)
 parameters in the system `all_ps`, unscalarize the elements in `params` and append
 to `buffer` in the same order as they are present in `params`. Effectively, if
@@ -911,6 +946,8 @@ const SYS_PROPS = [
     :domain
     :ivs
     :dvs
+    :analytic
+    :analytic_func
     :connector_type
     :preface
     :initializesystem
@@ -995,7 +1032,7 @@ function maybe_invalidate_cache(cache::Dict{DataType, Any}, patch::Nothing)
 end
 
 # `::MetadataT` but that is defined later
-function refreshed_metadata(meta::Base.ImmutableDict, patch = nothing)
+function refreshed_metadata(meta::Base.ImmutableDict, patch = nothing; preserve_cache::Bool = true)
     newmeta = MetadataT()
     hascache = false
     for (k, v) in meta
@@ -1006,9 +1043,9 @@ function refreshed_metadata(meta::Base.ImmutableDict, patch = nothing)
         haskey(newmeta, k) && continue
         if k === MutableCacheKey
             hascache = true
-            new_cache = maybe_invalidate_cache((v::MutableCacheTLVT)[]::MutableCacheT, patch)::MutableCacheT
+            old_tlv = v::MutableCacheTLVT
             v = __new_mutable_cache_tlv()
-            v[] = new_cache
+            preserve_cache && (v[] = maybe_invalidate_cache(old_tlv[]::MutableCacheT, patch)::MutableCacheT)
         end
         newmeta = Base.ImmutableDict(newmeta, k => v)
     end
@@ -1359,10 +1396,10 @@ function renamespace(sys, x::SymbolicT)
             error()
         end
         BSImpl.Term(; f, args, shape, type, metadata) => begin
-            if f === getindex
+            if f === getindex || f isa Symbolics.SymbolicGetproperty
                 newargs = copy(parent(args))
                 newargs[1] = renamespace(sys, args[1])
-                return BSImpl.Term{VartypeT}(getindex, newargs; type, shape, metadata)
+                return BSImpl.Term{VartypeT}(f, newargs; type, shape, metadata)
             elseif f isa SymbolicT
                 let scope = getmetadata(x, SymScope, LocalScope())::Union{LocalScope, ParentScope, GlobalScope}
                     if scope isa LocalScope
@@ -1412,9 +1449,10 @@ function namespace_equations(sys::AbstractSystem, visitor = NoVisitor())
 end
 
 function namespace_initialization_equations(
-        sys::AbstractSystem, ivs = independent_variables(sys)
+        sys::AbstractSystem, ivs = independent_variables(sys),
+        visitor = NoVisitor()
     )
-    eqs = initialization_equations(sys)
+    eqs = initialization_equations(sys, visitor)
     isempty(eqs) && return Equation[]
     cache = Base.IdDict{SymbolicT, SymbolicT}()
     return map(eq -> namespace_equation(eq, sys; cache, ivs), eqs)
@@ -2373,26 +2411,32 @@ end
 """
 $(TYPEDSIGNATURES)
 
-Get the initialization equations of the system `sys` and its subsystems.
+Get the initialization equations of the system `sys` and its subsystems. `visitor` is
+notified as the hierarchy is traversed (see `ModelingToolkitBase.SourceInformationVisitor`).
 
 See also [`guesses`](@ref), [`initial_conditions`](@ref) and [`ModelingToolkitBase.get_initialization_eqs`](@ref).
 """
-function initialization_equations(sys::AbstractSystem)
+function initialization_equations(
+        sys::AbstractSystem, visitor::AbstractRecursivePropertyVisitor = NoVisitor()
+    )
     eqs = get_initialization_eqs(sys)
     systems = get_systems(sys)
+    descend_visitor!(visitor, sys, get_initialization_eqs)
     if isempty(systems)
-        return eqs
-    else
-        eqs = Equation[
-            eqs;
-            reduce(
-                vcat,
-                namespace_initialization_equations.(get_systems(sys));
-                init = Equation[]
-            )
-        ]
+        ascend_visitor!(visitor, sys, get_initialization_eqs)
         return eqs
     end
+    # Always a fresh vector, so the system's own `initialization_eqs` is never mutated
+    eqs = Vector{Equation}(eqs)
+    for subsys in systems
+        append!(
+            eqs, namespace_initialization_equations(
+                subsys, independent_variables(subsys), visitor
+            )
+        )
+    end
+    ascend_visitor!(visitor, sys, get_initialization_eqs)
+    return eqs
 end
 
 """
@@ -2947,7 +2991,7 @@ end
         y[1:10] = foo(x)
         z = foo(x)
     end # returns `[y; z]`
-    @named y 1:10 i -> foo(x*i)  # This is not recommended
+    @named y 1:10 i -> foo(x * i)  # This is not recommended
 
 Pass the LHS name to the model. When it's calling anything that's not an
 AbstractSystem, it wraps all keyword arguments in `default_to_parentscope` so
@@ -3535,17 +3579,22 @@ end
 
 _keytype(::Type{<:Pair{T, V}}) where {T, V} = T
 _keytype(::Type{T}) where {T} = keytype(T)
-function Symbolics.substitute(sys::AbstractSystem, rules::Union{Vector{<:Pair}, Dict})
+function Symbolics.substitute(
+        sys::AbstractSystem, rules::Union{Vector{<:Pair}, Dict}; verbose = Standard()
+    )
     if get_continuous_events(sys) !== nothing && !isempty(get_continuous_events(sys)) ||
             has_discrete_events(sys) && get_discrete_events(sys) !== nothing &&
             !isempty(get_discrete_events(sys))
-        @warn "`substitute` only supports performing substitutions in equations. This system has events, which will not be updated."
+        @SciMLMessage(
+            "`substitute` only supports performing substitutions in equations. This system has events, which will not be updated.",
+            _process_verbose_param(verbose), :substitute_skips_events
+        )
     end
     return if _keytype(eltype(rules)) <: Symbol
         dict = todict(rules)
         systems = get_systems(sys)
         # post-walk to avoid infinite recursion
-        @set! sys.systems = map(Base.Fix2(substitute, dict), systems)
+        @set! sys.systems = map(s -> substitute(s, dict; verbose), systems)
         something(get(rules, nameof(sys), nothing), sys)
     elseif sys isa System
         rules = todict(
@@ -3584,7 +3633,7 @@ function Symbolics.substitute(sys::AbstractSystem, rules::Union{Vector{<:Pair}, 
             get_initialization_eqs(sys), rules
         )
         @set! newsys.constraints = substitute(get_constraints(sys), rules)
-        @set! newsys.systems = map(s -> substitute(s, rules), get_systems(sys))
+        @set! newsys.systems = map(s -> substitute(s, rules; verbose), get_systems(sys))
     else
         error("substituting symbols is not supported for $(typeof(sys))")
     end
@@ -3789,8 +3838,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 
 is_diff_equation(eq1) # true
 is_diff_equation(eq2) # false
@@ -3817,8 +3866,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 
 is_alg_equation(eq1) # false
 is_alg_equation(eq2) # true
@@ -3840,8 +3889,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys = System([eq1, eq2], t)
 
 alg_equations(osys) # returns `[0 ~ p - d*X(t)]`.
@@ -3860,8 +3909,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys = System([eq1, eq2], t)
 
 diff_equations(osys) # returns `[Differential(t)(X(t)) ~ p - d*X(t)]`.
@@ -3881,8 +3930,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = System([eq1], t)
 @named osys2 = System([eq2], t)
 
@@ -3903,8 +3952,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = System([eq1], t)
 @named osys2 = System([eq2], t)
 
@@ -3926,8 +3975,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = ([eq1], t)
 @named osys2 = ([eq2], t)
 osys12 = compose(sys1, [osys2])
@@ -3951,8 +4000,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = tem([eq1], t)
 @named osys2 = tem([eq2], t)
 osys12 = compose(osys1, [osys2])
@@ -3976,8 +4025,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = System([eq1], t)
 @named osys2 = System([eq2], t)
 osys12 = compose(osys1, [osys2])
@@ -4002,8 +4051,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = tem([eq1], t)
 @named osys2 = tem([eq2], t)
 osys12 = compose(osys1, [osys2])
