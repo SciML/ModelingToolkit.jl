@@ -633,14 +633,16 @@ function restore_static_buffers(oldbufs::Tuple, newbufs::Tuple)
 end
 
 const HardwareFloat = Union{Float16, Float32, Float64}
+const BigFloatConstant = Union{BigFloat, AbstractArray{BigFloat}}
 
 # Whether widening `T1` to accommodate an untouched `T2` can be exact and keep the structure.
-function _is_exact_float_promotion(::Type{T1}, ::Type{T2}) where {T1, T2}
-    if T1 <: AbstractArray || T2 <: AbstractArray
-        return T1 <: Array{<:HardwareFloat} && T2 <: Array{<:HardwareFloat} &&
-            ndims(T1) == ndims(T2)
-    end
-    return T1 <: HardwareFloat && (T2 <: HardwareFloat || T2 === BigFloat)
+_is_exact_float_promotion(::Type, ::Type) = false
+_is_exact_float_promotion(::Type{<:HardwareFloat}, ::Type{<:HardwareFloat}) = true
+_is_exact_float_promotion(::Type{<:Union{Integer, HardwareFloat}}, ::Type{BigFloat}) = true
+function _is_exact_float_promotion(
+        ::Type{Array{T1, N}}, ::Type{Array{T2, N}}
+    ) where {T1 <: Number, T2 <: Number, N}
+    return _is_exact_float_promotion(T1, T2)
 end
 
 # If `keep_untouched`, widen the narrowed type with the type of each untouched old value where exact, so
@@ -667,7 +669,7 @@ function narrow_buffer_type_and_fallback_undefs(
         end
     end
     newerbuf = similar(newbuf, type)
-    exact_bigfloat = keep_untouched && type === BigFloat
+    exact_bigfloat = keep_untouched && type <: BigFloatConstant
     for i in eachindex(newbuf)
         val = isassigned(newbuf, i) ? newbuf[i] : oldbuf[i]
         newerbuf[i] = exact_bigfloat ? _exact_bigfloat_constant(val) : val
@@ -675,17 +677,23 @@ function narrow_buffer_type_and_fallback_undefs(
     return newerbuf
 end
 
+# The active BigFloat precision can be smaller than the source significand.
 _exact_bigfloat_constant(val) = val
 function _exact_bigfloat_constant(val::HardwareFloat)
-    # The active BigFloat precision can be smaller than the source significand.
     return BigFloat(val; precision = max(precision(BigFloat), precision(typeof(val))))
+end
+function _exact_bigfloat_constant(val::Integer)
+    return BigFloat(val; precision = max(precision(BigFloat), ndigits(val; base = 2)))
+end
+function _exact_bigfloat_constant(val::AbstractArray{<:Union{Integer, HardwareFloat}})
+    return map(_exact_bigfloat_constant, val)
 end
 
 set_remade_parameter!(p, val, idx) = setindex!(p, val, idx)
 @inline function set_remade_parameter!(
-        p::MTKParameters, val::HardwareFloat, idx::ParameterIndex{SciMLStructures.Constants}
+        p::MTKParameters, val, idx::ParameterIndex{SciMLStructures.Constants}
     )
-    if length(idx.idx) == 2 && eltype(p.constant[first(idx.idx)]) === BigFloat
+    if eltype(p.constant[first(idx.idx)]) <: BigFloatConstant
         return setindex!(p, _exact_bigfloat_constant(val), idx)
     end
     return setindex!(p, val, idx)
@@ -1042,7 +1050,7 @@ end
             tunables, initials, discretes, constants, nonnumerics, caches
         )
     end
-    set_value! = any(==(BigFloat), constantsT) ? set_remade_parameter! : setindex!
+    set_value! = any(T -> T <: BigFloatConstant, constantsT) ? set_remade_parameter! : setindex!
     if idxs <: AbstractArray
         push!(
             expr.args, :(

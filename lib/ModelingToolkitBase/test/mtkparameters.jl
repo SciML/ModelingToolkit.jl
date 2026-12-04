@@ -659,6 +659,30 @@ end
     end
     @test getp(bsys, b1)(newps) == b1_value
     @test getp(bsys, b2)(newps) == replacement
+
+    old = BigFloat("1.234567890123456789")
+    ps = MTKParameters(bsys, [b1 => old, b2 => big(3.0), x => 1.0])
+    for new in (2, 9007199254740993, typemin(Int), big(2)^300 + 1, true),
+            idx in ([b2], (parameter_index(bsys, b2),))
+
+        newps = setprecision(() -> remake_buffer(bsys, ps, idx, (new,)), BigFloat, 24)
+        @test getp(bsys, b1)(newps) == old
+        @test getp(bsys, b2)(newps) == new
+    end
+
+    @parameters M1[1:2, 1:2]::BigFloat [tunable = false] M2[1:2, 1:2]::BigFloat [tunable = false]
+    @named msys = System([D(x) ~ sum(M1) + sum(M2)], t)
+    msys = complete(msys)
+    old = BigFloat("1.234567890123456789") .* [1 2; 3 4]
+    ps = MTKParameters(msys, [M1 => old, M2 => ones(BigFloat, 2, 2), x => 1.0])
+    for new in (Float32[1.1 1.2; 1.3 1.4], [1.1 1.2; 1.3 1.4], 2^53 .+ [1 3; 5 7]),
+            idx in ([M2], (parameter_index(msys, M2),))
+
+        newps = setprecision(() -> remake_buffer(msys, ps, idx, (new,)), BigFloat, 24)
+        @test getp(msys, M1)(newps) isa Matrix{BigFloat}
+        @test getp(msys, M1)(newps) == old
+        @test getp(msys, M2)(newps) == new
+    end
     # different array wrappers are not promoted (that would give an abstract buffer type)
     # Base copies the untouched matrix into the `Diagonal{Float32}` buffer, which needs
     # `convert(Diagonal{Float32}, ::Matrix{Float64})`; Julia 1.10 does not define it.
