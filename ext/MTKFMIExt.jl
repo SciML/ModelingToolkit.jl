@@ -132,7 +132,7 @@ unsupported.
   system, this needs to be an algorithm that will solve for the new algebraic variables.
   For example, `OrdinaryDiffEqCore.BrownFullBasicInit()`.
 - `stop_time`: An optional hard limit passed to the Co-Simulation FMU at initialization.
-  The native experiment stop time is undefined when `stop_time` is omitted or `NaN`.
+  It defaults to the solve endpoint; `NaN` leaves the native stop time undefined.
   Communication ends at the solve endpoint or an earlier explicit limit. The host solve
   continues to its endpoint using the last FMU sample.
 - `type`: Either `:ME` or `:CS` depending on whether `fmu` is a Model Exchange or
@@ -312,9 +312,8 @@ function MTK.FMIComponent(
         push!(params, wrapper)
         append!(observed, der_observed)
     elseif type == :CS
-        experiment_stop = Float64(something(stop_time, NaN))
-        native_stop = isnan(experiment_stop) ? nothing : experiment_stop
-        _functor = CSFunctor(length(output_value_references), native_stop, communication_step_size)
+        experiment_stop = stop_time === nothing ? nothing : Float64(stop_time)
+        _functor = CSFunctor(length(output_value_references), experiment_stop, communication_step_size)
         @parameters (functor::CSFunctor)(..)[1:length(__mtk_internal_o)] = _functor
         # for co-simulation, we need to ensure the output buffer is solved for
         # during initialization
@@ -911,7 +910,7 @@ function schedule_cs_step!(ctx, wrapper, integrator)
     else
         to <= finish || return nothing
         # The native sum can round above the host grid point.
-        ctx.stop_time !== nothing && from + ctx.dt > ctx.stop_time && return nothing
+        ctx.native_stop[] !== nothing && from + ctx.dt > ctx.native_stop[] && return nothing
     end
     to > from ||
         throw(ArgumentError("The FMU communication period must advance time at $from."))
@@ -926,13 +925,15 @@ function initialize_cs_times!(ctx, o, integrator)
     start, finish = integrator.sol.prob.tspan
     finish >= start ||
         throw(ArgumentError("The solve endpoint must be at or after the start time for a Co-Simulation FMU."))
-    stop_time = ctx.stop_time
-    if stop_time !== nothing && stop_time < start
+    stop_time = something(ctx.stop_time, Float64(finish))
+    native_stop = isnan(stop_time) ? nothing : stop_time
+    ctx.native_stop[] = native_stop
+    if native_stop !== nothing && native_stop < start
         throw(ArgumentError("The FMU experiment stop_time must be at or after the solve start time."))
     end
     ctx.grid_start[] = start
     ctx.step_index[] = 0
-    ctx.communication_end[] = min(Float64(finish), something(stop_time, Inf))
+    ctx.communication_end[] = min(Float64(finish), something(native_stop, Inf))
     ctx.t_last[] = o.t
     return schedule_cs_step!(ctx, o.wrapper, integrator)
 end
@@ -948,6 +949,7 @@ struct CSFunctor
     communication_end::Base.RefValue{Float64}
     t_last::Base.RefValue{Float64}
     stop_time::Union{Nothing, Float64}
+    native_stop::Base.RefValue{Union{Nothing, Float64}}
     grid_start::Base.RefValue{Float64}
     step_index::Base.RefValue{Int}
     step_time::Base.RefValue{Float64}
@@ -955,10 +957,10 @@ struct CSFunctor
 end
 
 CSFunctor(output_count, stop_time, dt) =
-    CSFunctor(output_count, Ref(NaN), Ref(NaN), stop_time, Ref(NaN), Ref(0), Ref(NaN), dt)
+    CSFunctor(output_count, Ref(NaN), Ref(NaN), stop_time, Ref{Union{Nothing, Float64}}(stop_time === nothing || isnan(stop_time) ? nothing : stop_time), Ref(NaN), Ref(0), Ref(NaN), dt)
 
 function (fn::CSFunctor)(wrapper, states, inputs, params, t)
-    get_instance_CS!(wrapper, as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params), t, fn.stop_time)
+    get_instance_CS!(wrapper, as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params), t, fn.native_stop[])
     out = zeros(eltype(states), fn.output_count)
     isempty(out) || get_cs_outputs!(wrapper, out)
     return out
@@ -982,7 +984,7 @@ function fmiCSInitialize!(m, o, _, integrator)
     reset_instance!(wrapper)
     initialize_cs_times!(ctx, o, integrator)
     states = haskey(m, :states) ? m.states : ()
-    get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, ctx.stop_time)
+    get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, ctx.native_stop[])
     return read_cs_values!(m, wrapper)
 end
 
@@ -1027,7 +1029,7 @@ function fmiCSStep!(m, o, _, integrator)
         end
     end
     states = haskey(m, :states) ? m.states : ()
-    get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, ctx.stop_time)
+    get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, ctx.native_stop[])
     do_cs_step!(wrapper, from, h)
     ctx.t_last[] = to
     ctx.step_index[] += 1
