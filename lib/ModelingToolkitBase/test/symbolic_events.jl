@@ -2231,6 +2231,33 @@ end
     end
 end
 
+@testset "Out-of-place affects share unsplit parameter storage" begin
+    @variables x(t)
+    @discretes q(t) = 1.0
+    for (equation, affect_type) in (
+            (q ~ 0.5, ModelingToolkitBase.ExplicitAffect),
+            (q^3 + q ~ 0.625, ModelingToolkitBase.ImplicitAffect),
+        )
+        @testset "$affect_type" begin
+            ev = SymbolicDiscreteCallback([0.5], [equation]; discrete_parameters = [q])
+            @named model = System([D(x) ~ q], t, [x], [q]; discrete_events = [ev])
+            sys = mtkcompile(model; split = false)
+            aff = ModelingToolkitBase.compile_equational_affect(
+                affects(only(discrete_events(sys))), sys
+            )
+            @test aff isa affect_type
+            prob = ODEProblem{false, SciMLBase.FullSpecialize}(sys, [x => 0.0], (0.0, 1.0))
+            integ = init(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+            sol = solve!(integ)
+            @test SciMLBase.successful_retcode(sol)
+            @test integ.p === sol.prob.p
+            @test getp(sys, q)(sol) ≈ 0.5
+            @test sol(1.0; idxs = x) ≈ 0.75
+            @test sol(1.0; idxs = q * x) ≈ 0.375
+        end
+    end
+end
+
 @testset "Out-of-place mixed resets read `Pre` values before writing" begin
     using StaticArrays: SA
     @variables x(t)

@@ -942,17 +942,27 @@ function _convert_affect_values(buffer, values)
     return map(v -> v isa AbstractArray ? convert.(T, v) : convert(T, v), values)
 end
 
-function _remake_explicit_affect_parameters(write_parameters!, remake_parameters, integ, values)
-    p = parameter_values(integ)
-    buffer = SciMLBase.unwrap_parameters(p)
-    buffer isa AbstractArray || return remake_parameters(integ, values)
+function _compile_affect_parameter_setter(sys, syms)
+    isempty(syms) && return nothing
+    remake_parameters = setp_oop(sys, syms)
+    has_index_cache(sys) && get_index_cache(sys) !== nothing && return remake_parameters
 
-    mutable_buffer = ArrayInterface.ismutable(buffer)
-    new_buffer = mutable_buffer ? copy(buffer) : Array(buffer)
-    write_parameters!(new_buffer, values)
-    mutable_buffer || (new_buffer = ArrayInterface.restructure(buffer, new_buffer))
-    return p isa SciMLBase.DespecializedParameters ?
-        SciMLBase.DespecializedParameters(new_buffer) : new_buffer
+    write_parameters! = setp(sys, syms; run_hook = false)
+    return function (integ, values)
+        p = parameter_values(integ)
+        buffer = SciMLBase.unwrap_parameters(p)
+        buffer isa AbstractArray || return remake_parameters(integ, values)
+        if ArrayInterface.ismutable(buffer)
+            write_parameters!(buffer, values)
+            return p
+        end
+
+        new_buffer = Array(buffer)
+        write_parameters!(new_buffer, values)
+        new_buffer = ArrayInterface.restructure(buffer, new_buffer)
+        return p isa SciMLBase.DespecializedParameters ?
+            SciMLBase.DespecializedParameters(new_buffer) : new_buffer
+    end
 end
 
 function (ea::ExplicitAffect)(integ)
@@ -1002,7 +1012,7 @@ arrays directly; `remake` is then called to produce a transient local copy with 
 - `u_setter!`: writes solved unknowns back into the parent integrator (in-place)
 - `p_setter!`: writes solved parameters back into the parent integrator (in-place)
 - `u_setter_oop`: `setsym_oop` writer for out-of-place parent state updates (or `nothing`)
-- `p_setter_oop`: `setp_oop` writer for out-of-place parent parameter updates (or `nothing`)
+- `p_setter_oop`: setter returning updated parent parameter storage (or `nothing`)
 - `u_getter`: reads solved unknowns from the affect solution
 - `p_getter`: reads solved parameters from the affect solution
 - `affprob`: the pre-built `ImplicitDiscreteProblem` (mutated in-place each call)
@@ -1803,17 +1813,7 @@ Base.@nospecializeinfer function compile_explicit_affect(
     u_syms = collect(@view lhss[is_u])
     p_syms = collect(@view lhss[is_p])
     u_setter_oop = isempty(u_syms) ? nothing : setsym_oop(sys, u_syms)
-    p_setter_oop = if isempty(p_syms)
-        nothing
-    elseif wrap_mtkparameters
-        setp_oop(sys, p_syms)
-    else
-        write_parameters! = setp(sys, p_syms; run_hook = false)
-        remake_parameters = setp_oop(sys, p_syms)
-        (integ, values) -> _remake_explicit_affect_parameters(
-            write_parameters!, remake_parameters, integ, values
-        )
-    end
+    p_setter_oop = _compile_affect_parameter_setter(sys, p_syms)
 
     return ExplicitAffect(
         dvs_to_update, ps_to_update, reset_jumps, u_up!, u_up, p_up!, p_up,
@@ -1851,7 +1851,7 @@ Base.@nospecializeinfer function compile_implicit_affect(
     u_setter! = setsym(sys, dvs_to_update)
     p_setter! = setsym(sys, ps_to_update)
     u_setter_oop = isempty(dvs_to_update) ? nothing : setsym_oop(sys, dvs_to_update)
-    p_setter_oop = isempty(ps_to_update) ? nothing : setp_oop(sys, ps_to_update)
+    p_setter_oop = _compile_affect_parameter_setter(sys, ps_to_update)
     u_getter = getsym(affsys, dvs_to_update)
     p_getter = getsym(affsys, ps_to_update)
 
