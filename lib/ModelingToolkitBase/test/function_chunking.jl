@@ -124,10 +124,11 @@ end
     du = zeros(nbig)
     run_expr(expr_iip, du, ubig, pbig, 0.0)
     @test du == expected
-    @test du ≈ [
+    analytical = [
         0.7 * (ubig[mod1(i + 1, nbig)] - 2ubig[i] + ubig[mod1(i - 1, nbig)])^2 / (1 + ubig[i]^2)
             for i in 1:nbig
     ]
+    @test du ≈ analytical
     prob = ODEProblem(bigsys, [bigsys.x => ubig, only(parameters(bigsys)) => 0.7], (0.0, 1.0))
     du_prob = zeros(nbig)
     prob.f(du_prob, ubig, prob.p, 0.0)
@@ -135,11 +136,15 @@ end
 
     @testset "in-place-only RHS" begin
         _, only_iip = MTKB.generate_rhs(bigsys; expression = Val{true}, iip_config = (false, true))
-        @test expect_chunked(only_iip)
+        @test count_helpers(only_iip) == 0
         oop, iip = MTKB.generate_rhs(bigsys; expression = Val{false}, iip_config = (false, true))
         fill!(du, NaN)
         @test iip(du, ubig, pbig, 0.0) === du
         @test du == expected
+        @test du ≈ analytical
+        shared = copy(ubig)
+        @test iip(shared, shared, pbig, 0.0) === shared
+        @test shared ≈ analytical
         @test_throws MTKB.Symbolics.FunctionUnimplementedError oop(ubig, pbig, 0.0)
     end
 
@@ -278,7 +283,7 @@ end
 @testset "sparse Jacobian" begin
     jac_exprs(; kwargs...) = MTKB.generate_jacobian(sys; sparse = true, expression = Val{true}, kwargs...)
     wrapped_jac_expr(; kwargs...) = wrapped_sparse_jacobian_expr(sys; kwargs...)
-    oop_ref, iip_ref = jac_exprs(; chunk_size = 0)
+    _, iip_ref = jac_exprs(; chunk_size = 0)
     @test count_helpers_nested(iip_ref) == 0
     pattern = similar(MTKB.W_sparsity(sys), Float64)
     Jref = copy(pattern)
@@ -294,9 +299,10 @@ end
     @test run_expr(wrapped, J, u, p, 0.0) === J
     @test J == Jref
     @test rowvals(J) == rowvals(Jref) && J.colptr == Jref.colptr
-    # The out-of-place function is not chunked.
-    @test oop == oop_ref
-    @test run_expr(oop, u, p, 0.0) == Jref
+    @test count_helpers_nested(oop) == 0
+    J_oop = run_expr(oop, u, p, 0.0)
+    @test J_oop == Jref
+    @test rowvals(J_oop) == rowvals(Jref) && J_oop.colptr == Jref.colptr
 
     @testset "one-sided callbacks with a forced split" begin
         for config in ((true, false), (false, true))

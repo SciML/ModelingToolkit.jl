@@ -1050,7 +1050,6 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
     helper_iip_config = (vcat_oop, true)
     oop_helpers = Expr[]
     iip_helpers = Expr[]
-    oop = nothing
     for range in chunk_ranges
         helper_opts = setproperties(
             opts, (;
@@ -1066,10 +1065,8 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
     end
     iip = _call_chunks(iip_helpers, true)
     iip === nothing && return nothing
-    if !want_oop
-        # The helper's disabled out-of-place stub has the same arity as the whole function.
-        return (opts.require_chunking ? nothing : oop), iip
-    elseif vcat_oop
+    !want_oop && return nothing, iip
+    if vcat_oop
         oop = _call_chunks(oop_helpers, false)
     else
         whole_opts = setproperties(
@@ -1171,7 +1168,8 @@ Base.@nospecializeinfer function build_function_wrapper(
     # A very large function is split into helpers that each fill a slice of the output, decided
     # here from the reachable statements, before any of the work below is done on the whole
     # function. The chunked in-place function requires that `out` does not alias any input.
-    if chunk_size != 0 && opts.codegen.iip_config[2] && !wrap_delays &&
+    want_oop, want_iip = opts.codegen.iip_config
+    if chunk_size != 0 && want_iip && (want_oop || opts.require_chunking) && !wrap_delays &&
             !create_bindings && isempty(compress_args) && isempty(extra_assignments) &&
             pref === nothing &&
             all(==(identity), opts.codegen.wrap_code) && opts.codegen.outputidxs === nothing &&

@@ -553,10 +553,9 @@ $GENERATE_X_KWARGS
 - `checkbounds`: Whether to check correctness of indices at runtime if `sparse`.
   Also forwarded to `build_function_wrapper`.
 
-The in-place function of a large Jacobian may write entries as they are computed. The
-sparse writer uses the whole-matrix function if it cannot establish that the stored
-values are disjoint from state and parameter storage, including split parameter buffers.
-The dense fast path requires its output to be disjoint from the inputs.
+The chunked sparse writer uses the whole-matrix function if it cannot establish that
+the stored values are disjoint from state and parameter storage, including split
+parameter buffers.
 
 All other keyword arguments are forwarded to [`build_function_wrapper`](@ref).
 """
@@ -597,10 +596,6 @@ function generate_jacobian(
                 codegen_function_options = setproperties(opts.codegen, (; wrap_code))
             )
         )
-        iip = arraymaker_jacobian_iip(sys, jac, collect(Any, args), opts, res[2])
-        if iip !== nothing
-            res = (res[1], iip)
-        end
     end
     return maybe_compile_function(
         expression, wrap_gfw, (2, nargs, is_split(sys)), res;
@@ -647,13 +642,6 @@ function sparse_jacobian_iip(
     return jacobian_with_fallback(signature, body, matrix_iip, opts)
 end
 
-"""
-Fewest entries an in-place Jacobian has to write for it to be generated as an `ArrayMaker`
-by [`arraymaker_jacobian_iip`](@ref). Below this the two forms take the same time to
-compile.
-"""
-const JACOBIAN_ARRAYMAKER_MIN = 1000
-
 const JACOBIAN_FALLBACK_ARG = :__mtk_jacobian_fallback
 
 function jacobian_with_fallback(signature, body, matrix_iip, opts)
@@ -697,124 +685,6 @@ function sparse_jacobian_alias_guard(signature, nzval, fast)
     slow = Expr(:call, JACOBIAN_FALLBACK_ARG)
     append!(slow.args, signature.args)
     return Expr(:if, Expr(:&&, state_disjoint, parameters_disjoint), fast, slow)
-end
-
-# Whether the writes of a dense Jacobian generated as an `ArrayMaker` are right for the
-# output `out`: they are not checked, convert to its element type and start with zeros,
-# which an element type with units, for one, does not convert from.
-function jacobian_output_matches(out, sz::NTuple{2, Int})
-    return out isa Array{<:Union{Real, Complex}} && size(out) == sz
-end
-
-# The writes of a sparse Jacobian generated as an `ArrayMaker` are not checked.
-function assert_nzval_length(nzval, nvals::Int)
-    length(nzval) == nvals || throw(
-        DimensionMismatch(
-            lazy"The Jacobian has $nvals stored values, but the matrix it is written to has $(length(nzval))."
-        )
-    )
-    return nothing
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-The in-place function of the Jacobian `jac` generated from an `ArrayMaker` in which every
-entry is a region of one element, or `nothing` if it is not to be generated that way.
-`matrix_iip` is the in-place function generated from the matrix of expressions.
-
-Code generation writes the entries of such an `ArrayMaker` that are constants from tables,
-and the others in batches, as soon as their values are computed
-(`eager_scalar_writes`). For a matrix of expressions it generates a statement per entry
-instead, structural zeros included, after all of the values were computed, which takes
-much longer to compile for a large Jacobian. A dense Jacobian is a region of zeros followed
-by one region per other entry, and a sparse one is the vector of its stored values, which
-are written to the stored values of the output.
-
-Those writes are not checked, convert to the element type of the output, and for a dense
-Jacobian write zeros before the other entries. So for a dense Jacobian the function that
-is returned only does this for an output that is an `Array` of real or complex numbers
-of the size of the Jacobian, and calls `matrix_iip` for any other. A sparse Jacobian checks
-the length of `nzval` and calls `matrix_iip` unless those values are disjoint from the state
-and parameter storage.
-`matrix_iip` is only compiled when called.
-
-Writing the entries as they are computed requires that the Jacobian that is written to
-does not share memory with any of the other arguments.
-
-This needs a version of Symbolics with the `eager_scalar_writes` option. It is not done
-for a Jacobian with fewer than `JACOBIAN_ARRAYMAKER_MIN` entries to write, nor if the
-options ask for something that only the matrix of expressions is generated with: bounds
-checks of the writes, `skipzeros`, `outputidxs`, wrappers of the generated code or
-optimization rules.
-"""
-function arraymaker_jacobian_iip(
-        sys::System, jac::AbstractMatrix, args::Vector{Any},
-        opts::GeneratedFunctionOptions, matrix_iip::Expr
-    )
-    codegen = opts.codegen
-    hasfield(typeof(codegen), :eager_scalar_writes) || return nothing
-    codegen.iip_config == (true, true) || return nothing
-    codegen.optimize === nothing && codegen.outputidxs === nothing && !codegen.skipzeros || return nothing
-    all(==(identity), codegen.wrap_code) || return nothing
-    signature = matrix_iip.args[1]
-    all(arg -> arg isa Symbol, signature.args) || return nothing
-    out = signature.args[1]::Symbol
-    jac isa SparseMatrixCSC && SparseArrays.nnz(jac) < JACOBIAN_ARRAYMAKER_MIN && return nothing
-
-    regions = Vector{UnitRange{Int}}[]
-    values = SymbolicT[]
-    body = Expr(:block)
-    if jac isa SparseMatrixCSC
-        # The writes are not checked, so with `checkbounds` the pattern of the output has to be.
-        codegen.checkbounds && get_iv(sys) === nothing && return nothing
-        for (k, val) in enumerate(nonzeros(jac))
-            push!(regions, [k:k])
-            push!(values, SU.Const{VartypeT}(SymbolicT[unwrap(val)]))
-        end
-        target = Expr(:., out, QuoteNode(:nzval))
-        if codegen.checkbounds
-            # checking the indices of a sparse `J` at runtime is expensive for large systems
-            I, J, _ = findnz(W_sparsity(sys))
-            push!(body.args, Expr(:call, assert_jac_length, out, I, J))
-        end
-        push!(body.args, Expr(:call, assert_nzval_length, target, length(values)))
-    elseif jac isa Matrix
-        codegen.checkbounds && return nothing
-        n, m = size(jac)
-        push!(regions, [1:n, 1:m])
-        push!(values, SU.Fill(SU.ShapeVecT((1:n, 1:m)))(SU.Const{VartypeT}(0)))
-        for j in 1:m, i in 1:n
-            val = unwrap(jac[i, j])
-            SU._iszero(val) && continue
-            push!(regions, [i:i, j:j])
-            push!(values, SU.Const{VartypeT}(reshape(SymbolicT[val], 1, 1)))
-        end
-        length(values) > JACOBIAN_ARRAYMAKER_MIN || return nothing
-        target = out
-    else
-        return nothing
-    end
-    fill_entries = build_function_wrapper(
-        sys, SU.ArrayMaker{VartypeT}(regions, values), copy(args),
-        BuildFunctionWrapperOptions(;
-            u_arg = 1,
-            codegen_function_options = setproperties(codegen, (; eager_scalar_writes = true))
-        )
-    )[2]
-
-    fast = Expr(:call, fill_entries, target)
-    append!(fast.args, @view signature.args[2:end])
-    if jac isa SparseMatrixCSC
-        push!(body.args, sparse_jacobian_alias_guard(signature, target, fast))
-    else
-        slow = Expr(:call, JACOBIAN_FALLBACK_ARG)
-        append!(slow.args, signature.args)
-        matches = Expr(:call, jacobian_output_matches, out, (n, m))
-        push!(body.args, Expr(:if, matches, fast, slow))
-    end
-    push!(body.args, out)
-    return jacobian_with_fallback(signature, body, matrix_iip, opts)
 end
 
 """
