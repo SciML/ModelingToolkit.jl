@@ -1876,6 +1876,25 @@ end
 """
     $TYPEDSIGNATURES
 
+Given a symbolic variable `x`, split it into the indexed array and the indices used to
+index it. Operators wrapping the element are looked through, so `Sample(clk)(x[1])`
+returns `(Sample(clk)(x), [1])`, matching [`split_indexed_var`](@ref). Return `nothing`
+if `x` is not an element access of an array.
+"""
+function split_indexed_var_indices(x::SymbolicT)
+    arr, isarr = split_indexed_var(x)
+    isarr || return nothing
+    inner = x
+    while iscall(inner) && operation(inner) isa Operator && length(arguments(inner)) == 1
+        inner = only(arguments(inner))
+    end
+    iscall(inner) && operation(inner) === getindex || return nothing
+    return arr, arguments(inner)[(begin + 1):end]
+end
+
+"""
+    $TYPEDSIGNATURES
+
 Given a symbolic variable `x`, assume `split_indexed_var(x)[2]` is `true`. Return the
 corresponding `SymbolicUtils.StableIndex`.
 """
