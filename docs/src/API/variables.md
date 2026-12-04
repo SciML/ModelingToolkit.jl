@@ -388,11 +388,13 @@ For systems that contain parameters with metadata like described above, have som
 In the example below, we define a system with tunable parameters and extract bounds vectors
 
 ```@example metadata
-@variables x(t)=0 u(t)=0 [input=true] y(t)=0 [output=true]
+@variables x(t) = 0 u(t) = 0 [input = true] y(t) = 0 [output = true]
 @parameters T [tunable = true, bounds = (0, Inf)]
 @parameters k [tunable = true, bounds = (0, Inf)]
-eqs = [D(x) ~ (-x + k * u) / T # A first-order system with time constant T and gain k
-       y ~ x]
+eqs = [
+    D(x) ~ (-x + k * u) / T # A first-order system with time constant T and gain k
+    y ~ x
+]
 sys = System(eqs, t, name = :tunable_first_order)
 ```
 
@@ -422,6 +424,11 @@ ModelingToolkit makes heavy use of "operators". These are custom functions that 
 to symbolic variables. The most common operator is the
 [Differential operator](https://docs.sciml.ai/Symbolics/stable/manual/derivatives/), defined
 in Symbolics.jl.
+
+With Symbolics.jl 7.49 or later, ModelingToolkit and ModelingToolkitBase also re-export
+`Curl`, `Divergence`, `Grad`, `Laplacian`, and `NormalDerivative`.
+See the [Symbolics.jl derivative reference](https://docs.sciml.ai/Symbolics/stable/manual/derivatives/)
+for their definitions and examples.
 
 ModelingToolkit also defines a plethora of custom operators.
 

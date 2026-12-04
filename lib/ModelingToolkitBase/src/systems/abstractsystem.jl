@@ -679,6 +679,9 @@ function complete(
         newsys = expand_connections(sys)
         newsys = ModelingToolkitBase.flatten(newsys)
         newsys = discrete_unknowns_to_parameters(newsys)
+        if split
+            @set! newsys.ps = gather_array_param_elements(get_ps(newsys))
+        end
         @set! newsys.parameter_bindings_graph = ParameterBindingsGraph(newsys)
         newsys = remove_bound_parameters_from_ps(newsys)
         check_no_bound_initial_conditions(newsys)
@@ -874,6 +877,23 @@ end
 """
     $(TYPEDSIGNATURES)
 
+Replace each element of a sized array parameter in `ps` with the array itself, placed at
+its first element. With `split = true` the parameter buffers, initialization and code
+generation address a sized array parameter through its parent, so the system holds the
+whole array even when only some elements are listed or used.
+"""
+function gather_array_param_elements(ps::Vector{SymbolicT})
+    gathered = OrderedSet{SymbolicT}()
+    for p in ps
+        arr, isarr = split_indexed_var(p)
+        push!(gathered, isarr && symbolic_has_known_size(arr) ? arr : p)
+    end
+    return collect(gathered)
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
 Given a flattened array of parameters `params` and a collection of all (unscalarized)
 parameters in the system `all_ps`, unscalarize the elements in `params` and append
 to `buffer` in the same order as they are present in `params`. Effectively, if
@@ -931,6 +951,8 @@ const SYS_PROPS = [
     :domain
     :ivs
     :dvs
+    :analytic
+    :analytic_func
     :connector_type
     :preface
     :initializesystem
@@ -2974,7 +2996,7 @@ end
         y[1:10] = foo(x)
         z = foo(x)
     end # returns `[y; z]`
-    @named y 1:10 i -> foo(x*i)  # This is not recommended
+    @named y 1:10 i -> foo(x * i)  # This is not recommended
 
 Pass the LHS name to the model. When it's calling anything that's not an
 AbstractSystem, it wraps all keyword arguments in `default_to_parentscope` so
@@ -3821,8 +3843,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 
 is_diff_equation(eq1) # true
 is_diff_equation(eq2) # false
@@ -3849,8 +3871,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 
 is_alg_equation(eq1) # false
 is_alg_equation(eq2) # true
@@ -3872,8 +3894,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys = System([eq1, eq2], t)
 
 alg_equations(osys) # returns `[0 ~ p - d*X(t)]`.
@@ -3892,8 +3914,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys = System([eq1, eq2], t)
 
 diff_equations(osys) # returns `[Differential(t)(X(t)) ~ p - d*X(t)]`.
@@ -3913,8 +3935,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = System([eq1], t)
 @named osys2 = System([eq2], t)
 
@@ -3935,8 +3957,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = System([eq1], t)
 @named osys2 = System([eq2], t)
 
@@ -3958,8 +3980,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = ([eq1], t)
 @named osys2 = ([eq2], t)
 osys12 = compose(sys1, [osys2])
@@ -3983,8 +4005,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = tem([eq1], t)
 @named osys2 = tem([eq2], t)
 osys12 = compose(osys1, [osys2])
@@ -4008,8 +4030,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = System([eq1], t)
 @named osys2 = System([eq2], t)
 osys12 = compose(osys1, [osys2])
@@ -4034,8 +4056,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = tem([eq1], t)
 @named osys2 = tem([eq2], t)
 osys12 = compose(osys1, [osys2])
