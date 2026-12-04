@@ -2231,29 +2231,47 @@ end
     end
 end
 
-@testset "Out-of-place affects share unsplit parameter storage" begin
+@testset "Out-of-place affects share writable parameter storage" begin
+    using StaticArrays: SA
     @variables x(t)
     @discretes q(t) = 1.0
     for (equation, affect_type) in (
             (q ~ 0.5, ModelingToolkitBase.ExplicitAffect),
             (q^3 + q ~ 0.625, ModelingToolkitBase.ImplicitAffect),
         )
-        @testset "$affect_type" begin
+        @testset "$affect_type, split=$split, static=$static" for (split, static) in
+            ((false, false), (true, false), (true, true))
             ev = SymbolicDiscreteCallback([0.5], [equation]; discrete_parameters = [q])
             @named model = System([D(x) ~ q], t, [x], [q]; discrete_events = [ev])
-            sys = mtkcompile(model; split = false)
+            sys = mtkcompile(model; split)
             aff = ModelingToolkitBase.compile_equational_affect(
                 affects(only(discrete_events(sys))), sys
             )
             @test aff isa affect_type
-            prob = ODEProblem{false, SciMLBase.FullSpecialize}(sys, [x => 0.0], (0.0, 1.0))
-            integ = init(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+            u0 = static ? SA[x => 0.0] : [x => 0.0]
+            options = static ? (; p_constructor = collect) : (;)
+            prob = ODEProblem{false, SciMLBase.FullSpecialize}(sys, u0, (0.0, 1.0); options...)
+            integ = init(
+                prob, Tsit5(); alias = SciMLBase.ODEAliasSpecifier(alias_p = true),
+                abstol = 1.0e-10, reltol = 1.0e-10
+            )
+            p = parameter_values(integ)
             sol = solve!(integ)
             @test SciMLBase.successful_retcode(sol)
-            @test integ.p === sol.prob.p
-            @test getp(sys, q)(sol) ≈ 0.5
-            @test sol(1.0; idxs = x) ≈ 0.75
-            @test sol(1.0; idxs = q * x) ≈ 0.375
+            @test parameter_values(integ) === p
+            @test sol.prob.p === p
+            @test getp(sys, q)(p) ≈ 0.5
+            @test getp(sys, q)(sol.prob) ≈ 0.5
+            @test getp(sys, q)(integ) ≈ 0.5
+            if split
+                @test sol.ps[q] ≈ [1.0, 0.5]
+            else
+                @test getp(sys, q)(sol) ≈ 0.5
+            end
+            if !static
+                @test sol(1.0; idxs = x) ≈ 0.75
+                @test sol(1.0; idxs = q * x) ≈ 0.375
+            end
         end
     end
 end

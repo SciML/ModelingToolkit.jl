@@ -945,9 +945,43 @@ end
 function _compile_affect_parameter_setter(sys, syms)
     isempty(syms) && return nothing
     remake_parameters = setp_oop(sys, syms)
-    has_index_cache(sys) && get_index_cache(sys) !== nothing && return remake_parameters
-
     write_parameters! = setp(sys, syms; run_hook = false)
+    if has_index_cache(sys) && get_index_cache(sys) !== nothing
+        indices = map(sym -> parameter_index(sys, sym), syms)
+        return function (integ, values)
+            p = parameter_values(integ)
+            params = SciMLBase.unwrap_parameters(p)
+            params isa MTKParameters || return remake_parameters(integ, values)
+            writable = all(indices) do index
+                index isa ParameterIndex || return false
+                (; portion, idx) = index
+                if portion isa SciMLStructures.Tunable
+                    return ArrayInterface.ismutable(params.tunable)
+                elseif portion isa SciMLStructures.Initials
+                    return ArrayInterface.ismutable(params.initials)
+                end
+                buffers = if portion isa SciMLStructures.Discrete
+                    params.discrete
+                elseif portion isa SciMLStructures.Constants
+                    params.constant
+                elseif portion === NONNUMERIC_PORTION
+                    params.nonnumeric
+                elseif portion isa SciMLStructures.Caches
+                    params.caches
+                else
+                    return false
+                end
+                buffer = buffers[idx[1]]
+                if length(idx) > 2
+                    buffer = buffer[idx[2]]
+                end
+                return ArrayInterface.ismutable(buffer isa BlockedArray ? parent(buffer) : buffer)
+            end
+            writable || return remake_parameters(integ, values)
+            write_parameters!(params, values)
+            return p
+        end
+    end
     return function (integ, values)
         p = parameter_values(integ)
         buffer = SciMLBase.unwrap_parameters(p)
