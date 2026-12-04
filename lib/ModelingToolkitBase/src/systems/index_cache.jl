@@ -45,11 +45,13 @@ Base.hash(ri::RecordIndex, h::UInt) = hash(ri.idxs, hash(ri.root, h))
 Base.isequal(a::RecordIndex, b::RecordIndex) = isequal(a.root, b.root) && a.idxs == b.idxs
 Base.:(==)(a::RecordIndex, b::RecordIndex) = isequal(a, b)
 
-function Base.getindex(u::AbstractVector, ri::RecordIndex)
+# Other vector types can define indexing with unrestricted index arguments, which
+# would overlap with record indexing on AbstractVector.
+function Base.getindex(u::Union{StridedVector, StaticVector}, ri::RecordIndex)
     return record_node_value(ri.root, ri.root, u[ri.idxs])
 end
 
-function Base.setindex!(u::AbstractVector, val, ri::RecordIndex)
+function Base.setindex!(u::Union{StridedVector, StaticVector}, val, ri::RecordIndex)
     cval = BSImpl.Const{VartypeT}(val)
     for (i, leaf) in enumerate(record_leaves(ri.root))
         u[ri.idxs[i]] = unwrap_const(record_leaf_entry(leaf, ri.root, cval))
