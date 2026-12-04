@@ -390,6 +390,90 @@ end
 
 eval_or_rgf(::Nothing; kws...) = nothing
 
+"""
+    $(TYPEDEF)
+
+A function that is kept as the expression it was generated as, and only compiled when it
+is called. For a function that generated code refers to but normally does not call.
+
+Equality and hashing depend on the expression and its compilation context.
+"""
+mutable struct LazyGeneratedFunction
+    const expr::Expr
+    const eval_expression::Bool
+    const eval_module::Module
+    const compiler_options::CompilerOptions
+    @atomic f::Any
+    const lock::ReentrantLock
+end
+
+function LazyGeneratedFunction(expr::Expr, opts::GeneratedFunctionOptions)
+    return LazyGeneratedFunction(
+        expr, opts.eval_expression, opts.eval_module, opts.compiler_options, nothing, ReentrantLock()
+    )
+end
+
+function Base.hash(lf::LazyGeneratedFunction, h::UInt)
+    return hash((lf.expr, lf.eval_expression, lf.eval_module, lf.compiler_options), hash(LazyGeneratedFunction, h))
+end
+
+function Base.:(==)(a::LazyGeneratedFunction, b::LazyGeneratedFunction)
+    return a.expr == b.expr && a.eval_expression == b.eval_expression &&
+        a.eval_module === b.eval_module && a.compiler_options == b.compiler_options
+end
+
+function (lf::LazyGeneratedFunction)(args...)
+    f = @atomic lf.f
+    if f === nothing
+        @lock lf.lock begin
+            f = @atomic lf.f
+            if f === nothing
+                (; eval_expression, eval_module, compiler_options) = lf
+                f = eval_or_rgf(lf.expr; eval_expression, eval_module, compiler_options)
+                @atomic lf.f = f
+            end
+        end
+    end
+    return Base.invokelatest(f, args...)
+end
+
+struct GeneratedFunctionWithFallback{N, F} <: Function
+    fast::F
+    fallback::LazyGeneratedFunction
+end
+
+function GeneratedFunctionWithFallback{N}(fast::F, fallback::LazyGeneratedFunction) where {N, F}
+    return GeneratedFunctionWithFallback{N, F}(fast, fallback)
+end
+
+function (f::GeneratedFunctionWithFallback{N})(args::Vararg{Any, N}) where {N}
+    return f.fast(f.fallback, args...)
+end
+
+SciMLBase.numargs(::GeneratedFunctionWithFallback{N}) where {N} = (N,)
+
+struct GeneratedFunctionWithFallbackExpr{N}
+    fast::Expr
+    fallback::LazyGeneratedFunction
+end
+
+function eval_or_rgf(f::GeneratedFunctionWithFallbackExpr{N}; kwargs...) where {N}
+    return GeneratedFunctionWithFallback{N}(eval_or_rgf(f.fast; kwargs...), f.fallback)
+end
+
+as_function_expr(f) = f
+
+function as_function_expr(f::GeneratedFunctionWithFallbackExpr{N}) where {N}
+    (; expr, eval_expression, eval_module, compiler_options) = f.fallback
+    fallback = :(
+        $(LazyGeneratedFunction)(
+            $(QuoteNode(expr)), $eval_expression, $eval_module, $compiler_options,
+            nothing, $(ReentrantLock)()
+        )
+    )
+    return :($(GeneratedFunctionWithFallback{N})($(f.fast), $fallback))
+end
+
 function _inject_compiler_options_meta(expr::Expr, co::CompilerOptions)
     if expr.head === :function || expr.head === :->
         body = expr.args[2]
@@ -791,6 +875,8 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   A chunked in-place function writes each helper's slice directly into `out`, so enabling this
   requires that `out` does not alias any input (an unchunked function happens to tolerate this
   only incidentally).
+- `require_chunking`: Return `nothing` instead of the functions if `chunk_size` does not lead
+  to a split. For callers that only want to generate `expr` in this form if it is chunked.
 - `codegen_function_options`: A [`Symbolics.CodegenFunctionOptions`](@ref) holding the
   code-generation options forwarded to `codegen_function`. `build_function_wrapper` reads
   `wrap_code` and `optimize` from it and writes the transformed values back (the composed
@@ -817,6 +903,7 @@ struct BuildFunctionWrapperOptions
     extra_assignments::Vector{Assignment}
     n_param_buffers::Union{Nothing, Int}
     chunk_size::Int
+    require_chunking::Bool
     codegen::Symbolics.CodegenFunctionOptions
 end
 
@@ -826,7 +913,7 @@ function BuildFunctionWrapperOptions(;
         histfn = DDE_HISTORY_FUN, histfn_symbolic = histfn,
         create_bindings = false, output_type = nothing, mkarray = nothing,
         wrap_mtkparameters = true, extra_assignments = Assignment[],
-        n_param_buffers = nothing, chunk_size::Integer = 0,
+        n_param_buffers = nothing, chunk_size::Integer = 0, require_chunking::Bool = false,
         codegen_function_options::Symbolics.CodegenFunctionOptions = Symbolics.CodegenFunctionOptions()
     )
     # The constructor only accepts valid `build_function_wrapper` options; there is no
@@ -839,7 +926,7 @@ function BuildFunctionWrapperOptions(;
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn, histfn_symbolic, create_bindings, output_type, mkarray,
         wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_size,
-        codegen_function_options
+        require_chunking, codegen_function_options
     )
 end
 
@@ -958,14 +1045,15 @@ end
 # ordinary whole-function one, since its container is decided by the runtime arguments and
 # `vcat` of the slices would not preserve it (it is only compiled if called).
 function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chunk_ranges)
-    vcat_oop = opts.output_type !== nothing || opts.codegen.similarto !== nothing
+    want_oop = opts.codegen.iip_config[1]
+    vcat_oop = want_oop && (opts.output_type !== nothing || opts.codegen.similarto !== nothing)
     helper_iip_config = (vcat_oop, true)
     oop_helpers = Expr[]
     iip_helpers = Expr[]
     for range in chunk_ranges
         helper_opts = setproperties(
             opts, (;
-                chunk_size = 0,
+                chunk_size = 0, require_chunking = false,
                 codegen = setproperties(
                     opts.codegen, (; outputidxs = collect(range), iip_config = helper_iip_config)
                 ),
@@ -977,12 +1065,13 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
     end
     iip = _call_chunks(iip_helpers, true)
     iip === nothing && return nothing
+    !want_oop && return nothing, iip
     if vcat_oop
         oop = _call_chunks(oop_helpers, false)
     else
         whole_opts = setproperties(
             opts, (;
-                chunk_size = 0,
+                chunk_size = 0, require_chunking = false,
                 codegen = setproperties(opts.codegen, (; iip_config = (true, false))),
             )
         )
@@ -1079,7 +1168,8 @@ Base.@nospecializeinfer function build_function_wrapper(
     # A very large function is split into helpers that each fill a slice of the output, decided
     # here from the reachable statements, before any of the work below is done on the whole
     # function. The chunked in-place function requires that `out` does not alias any input.
-    if chunk_size != 0 && opts.codegen.iip_config == (true, true) && !wrap_delays &&
+    want_oop, want_iip = opts.codegen.iip_config
+    if chunk_size != 0 && want_iip && (want_oop || opts.require_chunking) && !wrap_delays &&
             !create_bindings && isempty(compress_args) && isempty(extra_assignments) &&
             pref === nothing &&
             all(==(identity), opts.codegen.wrap_code) && opts.codegen.outputidxs === nothing &&
@@ -1091,6 +1181,7 @@ Base.@nospecializeinfer function build_function_wrapper(
             chunked === nothing || return chunked
         end
     end
+    opts.require_chunking && return nothing
 
     # Subset the `IRStructure` so that optimization passes run on the minimal set of
     # expressions
@@ -1257,7 +1348,7 @@ end
 Base.deepcopy_internal(gfw::GeneratedFunctionWrapper, ::IdDict) = gfw
 
 function GeneratedFunctionWrapper{P}(::Type{Val{true}}, foop, fiip; kwargs...) where {P}
-    return :($(GeneratedFunctionWrapper{_gfw_params_type(P)})($foop, $fiip))
+    return :($(GeneratedFunctionWrapper{_gfw_params_type(P)})($foop, $(as_function_expr(fiip))))
 end
 
 function GeneratedFunctionWrapper{P}(
@@ -1328,7 +1419,7 @@ All other keyword arguments are forwarded to `eval_or_rgf`.
 """
 function maybe_compile_function(
         expression, wrap_gfw::Type{Val{true}},
-        gfw_args::Tuple{Int, Int, Bool}, f::NTuple{2, Expr};
+        gfw_args::Tuple{Int, Int, Bool}, f::Tuple{Expr, Union{Expr, GeneratedFunctionWithFallbackExpr}};
         compiler_options::CompilerOptions = CompilerOptions(), kwargs...
     )
     return GeneratedFunctionWrapper{gfw_args}(expression, f...; compiler_options, kwargs...)
@@ -1336,7 +1427,7 @@ end
 
 function maybe_compile_function(
         expression::Type{Val{false}}, wrap_gfw::Type{Val{false}},
-        gfw_args::Tuple{Int, Int, Bool}, f::NTuple{2, Expr};
+        gfw_args::Tuple{Int, Int, Bool}, f::Tuple{Expr, Union{Expr, GeneratedFunctionWithFallbackExpr}};
         compiler_options::CompilerOptions = CompilerOptions(), kwargs...
     )
     return eval_or_rgf.(f; compiler_options, kwargs...)
@@ -1344,7 +1435,16 @@ end
 
 function maybe_compile_function(
         expression::Type{Val{true}}, wrap_gfw::Type{Val{false}},
-        gfw_args::Tuple{Int, Int, Bool}, f::Union{Expr, NTuple{2, Expr}};
+        gfw_args::Tuple{Int, Int, Bool}, f::Tuple{Expr, Union{Expr, GeneratedFunctionWithFallbackExpr}};
+        compiler_options::CompilerOptions = CompilerOptions(), kwargs...
+    )
+    oop, iip = f
+    return oop, iip isa GeneratedFunctionWithFallbackExpr ? iip.fallback.expr : iip
+end
+
+function maybe_compile_function(
+        expression::Type{Val{true}}, wrap_gfw::Type{Val{false}},
+        gfw_args::Tuple{Int, Int, Bool}, f::Expr;
         compiler_options::CompilerOptions = CompilerOptions(), kwargs...
     )
     return f
