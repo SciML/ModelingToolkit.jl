@@ -2352,9 +2352,13 @@ version = "2.29.10"
 
 [[deps.ModelingToolkitTearing]]
 deps = ["BipartiteGraphs", "CommonSolve", "DocStringExtensions", "Graphs", "LinearAlgebra", "ModelingToolkitBase", "Moshi", "OffsetArrays", "OrderedCollections", "SciMLBase", "Setfield", "SparseArrays", "StateSelection", "SymbolicIndexingInterface", "SymbolicUtils", "Symbolics", "UUIDs"]
-git-tree-sha1 = "ccf2c2242ba77c4d1eb26b4d6b74cd94720db775"
+git-tree-sha1 = "efba5e146a71b53ab060d6d796d15ac793d86ada"
 uuid = "6bb917b9-1269-42b9-9f7c-b0dca72083ab"
-version = "1.20.9"
+version = "1.20.10"
+weakdeps = ["EnzymeCore"]
+
+    [deps.ModelingToolkitTearing.extensions]
+    ModelingToolkitTearingEnzymeCoreExt = "EnzymeCore"
 
 [[deps.MonteCarloMeasurements]]
 deps = ["Distributions", "GenericSchur", "LinearAlgebra", "MacroTools", "Random", "SLEEFPirates", "StaticArrays", "Statistics", "StatsBase"]
