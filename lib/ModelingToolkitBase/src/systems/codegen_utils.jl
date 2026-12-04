@@ -1440,7 +1440,8 @@ function maybe_compile_function(
         gfw_args::Tuple{Int, Int, Bool}, f::Tuple{Expr, Union{Expr, GeneratedFunctionWithFallbackExpr}};
         compiler_options::CompilerOptions = CompilerOptions(), kwargs...
     )
-    return f[1], as_function_expr(f[2])
+    oop, iip = f
+    return oop, iip isa GeneratedFunctionWithFallbackExpr ? iip.fallback.expr : iip
 end
 
 function maybe_compile_function(

@@ -1,5 +1,6 @@
 using ModelingToolkitBase, Test, SparseArrays
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
+using RuntimeGeneratedFunctions: RuntimeGeneratedFunction
 import ModelingToolkitBase as MTKB
 
 # A ring of coupled equations: neighbouring outputs share a little work, distant ones none.
@@ -35,6 +36,10 @@ function build_rhs(sys, rhss; kwargs...)
 end
 
 run_expr(ex, args...) = Base.invokelatest(eval(ex), args...)
+
+wrapped_sparse_jacobian_expr(sys; kwargs...) = MTKB.generate_jacobian(
+    sys; sparse = true, wrap_gfw = Val{true}, kwargs...
+)
 
 # The helper calls of a combined function: the statements of an in-place one, the arguments of
 # the `vcat` of an out-of-place one.
@@ -140,8 +145,7 @@ end
 
     @testset "repeated sparse ODE Jacobian" begin
         state = sin.(1:nbig)
-        _, jac_iip = MTKB.generate_jacobian(bigsys; sparse = true, expression = Val{true})
-        @test count_helpers_nested(jac_iip) > 1
+        @test count_helpers_nested(wrapped_sparse_jacobian_expr(bigsys)) > 1
 
         op = [bigsys.x => state, only(parameters(bigsys)) => 0.7]
         first_prob = ODEProblem(bigsys, op, (0.0, 1.0); jac = true, sparse = true)
@@ -163,6 +167,23 @@ end
         overlapping = view(nonzeros(J), 1:nbig)
         overlapping .= state
         @test second_writer(J, overlapping, second_prob.p, 0.0) === J
+        @test J ≈ expected
+    end
+
+    @testset "unwrapped sparse Jacobian expression" begin
+        state = sin.(1:nbig)
+        expected = ring_jacobian(state, 0.7)
+        J = similar(MTKB.W_sparsity(bigsys), Float64)
+        _, expr = MTKB.generate_jacobian(bigsys; sparse = true)
+        writer = RuntimeGeneratedFunction(ModelingToolkitBase, ModelingToolkitBase, expr)
+
+        fill!(nonzeros(J), NaN)
+        @test writer(J, state, pbig, 0.0) === J
+        @test J ≈ expected
+
+        overlapping = view(nonzeros(J), 1:nbig)
+        overlapping .= state
+        @test writer(J, overlapping, pbig, 0.0) === J
         @test J ≈ expected
     end
 end
@@ -256,6 +277,7 @@ end
 
 @testset "sparse Jacobian" begin
     jac_exprs(; kwargs...) = MTKB.generate_jacobian(sys; sparse = true, expression = Val{true}, kwargs...)
+    wrapped_jac_expr(; kwargs...) = wrapped_sparse_jacobian_expr(sys; kwargs...)
     oop_ref, iip_ref = jac_exprs(; chunk_size = 0)
     @test count_helpers_nested(iip_ref) == 0
     pattern = similar(MTKB.W_sparsity(sys), Float64)
@@ -264,11 +286,12 @@ end
     @test run_expr(iip_ref, Jref, u, p, 0.0) === Jref
     @test !any(isnan, nonzeros(Jref))
 
-    oop, iip = jac_exprs(; chunk_size = 300)
-    @test count_helpers_nested(iip) > 1
+    oop, _ = jac_exprs(; chunk_size = 300)
+    wrapped = wrapped_jac_expr(; chunk_size = 300)
+    @test count_helpers_nested(wrapped) > 1
     J = copy(pattern)
     fill!(nonzeros(J), NaN)
-    @test run_expr(iip, J, u, p, 0.0) === J
+    @test run_expr(wrapped, J, u, p, 0.0) === J
     @test J == Jref
     @test rowvals(J) == rowvals(Jref) && J.colptr == Jref.colptr
     # The out-of-place function is not chunked.
@@ -277,14 +300,14 @@ end
 
     @testset "one-sided callbacks with a forced split" begin
         for config in ((true, false), (false, true))
-            oop, iip = jac_exprs(; chunk_size = 300, iip_config = config)
-            @test (count_helpers_nested(iip) > 1) == config[2]
+            expr = wrapped_jac_expr(; chunk_size = 300, iip_config = config)
+            @test (count_helpers_nested(expr) > 1) == config[2]
             if config[1]
-                @test run_expr(oop, u, p, 0.0) == Jref
-                @test_throws MTKB.Symbolics.FunctionUnimplementedError run_expr(iip, copy(pattern), u, p, 0.0)
+                @test run_expr(expr, u, p, 0.0) == Jref
+                @test_throws MTKB.Symbolics.FunctionUnimplementedError run_expr(expr, copy(pattern), u, p, 0.0)
             else
-                @test_throws MTKB.Symbolics.FunctionUnimplementedError run_expr(oop, u, p, 0.0)
-                @test run_expr(iip, copy(pattern), u, p, 0.0) == Jref
+                @test_throws MTKB.Symbolics.FunctionUnimplementedError run_expr(expr, u, p, 0.0)
+                @test run_expr(expr, copy(pattern), u, p, 0.0) == Jref
             end
         end
     end
@@ -299,7 +322,7 @@ end
             return Core.eval(@__MODULE__, expr)
         end
         Core.eval(eval_module, :(const eval = $evaluate))
-        _, expr = jac_exprs(; chunk_size = 300, eval_expression = true, eval_module)
+        expr = wrapped_jac_expr(; chunk_size = 300, eval_expression = true, eval_module)
         writer = eval(expr)
         function write_overlapping()
             J = copy(pattern)
@@ -326,7 +349,7 @@ end
         GC.@preserve values begin
             state = unsafe_wrap(Vector{Float64}, pointer(values, 2), n)
             state .= u
-            @test run_expr(iip, J, state, p, 0.0) == Jref
+            @test run_expr(wrapped, J, state, p, 0.0) == Jref
         end
     end
 
@@ -334,15 +357,16 @@ end
     @test jac_exprs()[2] == iip_ref
 
     # The check of the sparsity pattern of the output stays outside of the helpers.
-    checked = jac_exprs(; chunk_size = 300, checkbounds = true)[2]
+    checked = wrapped_jac_expr(; chunk_size = 300, checkbounds = true)
     @test count_helpers_nested(checked) > 1
     J = copy(pattern)
     @test run_expr(checked, J, u, p, 0.0) == Jref
     @test_throws AssertionError run_expr(checked, sparse(ones(n, n)), u, p, 0.0)
+    @test_throws AssertionError run_expr(jac_exprs(; chunk_size = 300, checkbounds = true)[2], sparse(ones(n, n)), u, p, 0.0)
     @test_throws AssertionError run_expr(jac_exprs(; chunk_size = 0, checkbounds = true)[2], sparse(ones(n, n)), u, p, 0.0)
 
     # Optimization rules of the caller are given the sparse matrix, so nothing is split.
-    @test count_helpers_nested(jac_exprs(; chunk_size = 300, optimize = Any[])[2]) == 0
+    @test count_helpers_nested(wrapped_jac_expr(; chunk_size = 300, optimize = Any[])) == 0
 
     # A system without an independent variable.
     @variables y[1:n]
@@ -350,12 +374,12 @@ end
     nlsys = mtkcompile(System([0 ~ c * y[i]^2 + y[mod1(i + 1, n)] - y[mod1(i + 7, n)] * y[i] for i in 1:n]; name = :nl))
     nlp = MTKB.MTKParameters(nlsys, [c => 0.3])
     nlref = MTKB.generate_jacobian(nlsys; sparse = true, expression = Val{true}, chunk_size = 0)
-    nlchunked = MTKB.generate_jacobian(nlsys; sparse = true, expression = Val{true}, chunk_size = 300)
-    @test count_helpers_nested(nlchunked[2]) > 1 && count_helpers_nested(nlref[2]) == 0
+    nlchunked = wrapped_sparse_jacobian_expr(nlsys; chunk_size = 300)
+    @test count_helpers_nested(nlchunked) > 1 && count_helpers_nested(nlref[2]) == 0
     Jnl = run_expr(nlref[1], u, nlp)
     Jnl2 = copy(Jnl)
     fill!(nonzeros(Jnl2), NaN)
-    @test run_expr(nlchunked[2], Jnl2, u, nlp) === Jnl2
+    @test run_expr(nlchunked, Jnl2, u, nlp) === Jnl2
     @test Jnl2 == Jnl
 
     # Asked for the in-place function only, a chunked build does not generate the other one.
@@ -395,7 +419,7 @@ end
     expected = ring_jacobian(state, k)
     for split in (false, true)
         ring = split ? sys : ring_system(n; split)
-        _, expr = MTKB.generate_jacobian(ring; sparse = true, chunk_size = 300, expression = Val{true})
+        expr = wrapped_sparse_jacobian_expr(ring; chunk_size = 300)
         @test count_helpers_nested(expr) > 1
         gen_writer() = MTKB.generate_jacobian(
             ring; sparse = true, chunk_size = 300, expression = Val{false}, wrap_gfw = Val{true}

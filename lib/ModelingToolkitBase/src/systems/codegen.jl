@@ -544,10 +544,11 @@ Generate the jacobian function for the equations of a [`System`](@ref).
 
 $GENERATE_X_KWARGS
 - `simplify`, `sparse`: Forwarded to [`calculate_jacobian`](@ref).
-- `chunk_size`: If `sparse`, how the in-place function is split into helper functions that
-  each fill a slice of the stored values. The default, `-1`, splits very large Jacobians
-  automatically. `0` never splits. A positive value is the number of symbolic statements
-  to aim for in each helper.
+- `chunk_size`: For sparse Jacobians, controls splitting the in-place writer into helpers
+  when `expression = Val{false}` or `wrap_gfw = Val{true}`. Each helper fills a slice
+  of the stored values. The default, `-1`, splits very large Jacobians
+  automatically. `0` never splits. A positive value is the target number of symbolic
+  statements per helper. Unwrapped expressions use the whole-matrix writer.
 
 - `checkbounds`: Whether to check correctness of indices at runtime if `sparse`.
   Also forwarded to `build_function_wrapper`.
@@ -624,16 +625,25 @@ function sparse_jacobian_iip(
     all(arg -> arg isa Symbol, signature.args) || return nothing
     out = signature.args[1]::Symbol
 
-    body = Expr(:block)
+    nzval = Expr(:., out, QuoteNode(:nzval))
+    write_values = if VERSION < v"1.11" && !opts.eval_expression && expression_val(opts) === Val{false}
+        # Julia 1.10 boxes scalar arithmetic inside the opaque closures for the chunks.
+        (; eval_module, compiler_options) = opts
+        for call in @view fill_vals.args[2].args[1:(end - 1)]
+            call.args[1] = eval_or_rgf(call.args[1]; eval_module, compiler_options)
+        end
+        Expr(:let, Expr(:(=), out, nzval), fill_vals.args[2])
+    else
+        call = Expr(:call, fill_vals, nzval)
+        append!(call.args, @view signature.args[2:end])
+        call
+    end
     if get_iv(sys) !== nothing && opts.codegen.checkbounds
         # checking the indices of a sparse `J` at runtime is expensive for large systems
         I, J, _ = findnz(W_sparsity(sys))
-        push!(body.args, Expr(:call, assert_jac_length, out, I, J))
+        write_values = Expr(:block, Expr(:call, assert_jac_length, out, I, J), write_values)
     end
-    nzval = Expr(:., out, QuoteNode(:nzval))
-    call = Expr(:call, fill_vals, nzval)
-    append!(call.args, @view signature.args[2:end])
-    push!(body.args, sparse_jacobian_alias_guard(signature, nzval, call), out)
+    body = Expr(:block, sparse_jacobian_alias_guard(signature, nzval, write_values), out)
     return jacobian_with_fallback(signature, body, matrix_iip, opts)
 end
 
@@ -836,10 +846,12 @@ function chunked_sparse_jacobian(
         )
     )
     chunked === nothing && return nothing
+    codegen_function_options = opts.codegen
+    if get_iv(sys) !== nothing && opts.codegen.checkbounds
+        codegen_function_options = setproperties(opts.codegen, (; wrap_code = assert_jac_length_header(sys)))
+    end
     oop, matrix_iip = build_function_wrapper(
-        sys, jac, copy(args), BuildFunctionWrapperOptions(;
-            u_arg = 1, codegen_function_options = opts.codegen
-        )
+        sys, jac, copy(args), BuildFunctionWrapperOptions(; u_arg = 1, codegen_function_options)
     )
     iip = sparse_jacobian_iip(sys, chunked[2], matrix_iip, opts)
     iip === nothing && return nothing
