@@ -504,46 +504,45 @@ function is_discrete_like_symbolic(sym::SymbolicT, iv::SymbolicT)
     return is_variable_like_symbolic(sym, iv) || iscall(sym) && operation(sym) isa Hold
 end
 
-function main_callback_affects(event)
-    return event isa SymbolicContinuousCallback ? (event.affect, event.affect_neg) : (event.affect,)
-end
-
-function add_callback_parameter_writes!(writes, sys, affects)
-    for affect in affects
-        if affect isa AffectSystem
-            union!(writes, discretes(affect))
-        elseif affect isa ImperativeAffect
-            syms = SymbolicT[]
-            for sym in modified(affect)
-                sym = unwrap(sym)
-                if sym isa SymbolicT
-                    push!(syms, sym)
-                elseif sym isa AbstractArray
-                    append!(syms, Iterators.map(unwrap, sym))
-                else
-                    error("Unhandled case in `ImperativeAffect`. Please open an issue in ModelingToolkit.jl")
+function parse_callbacks_for_discretes!(sys::AbstractSystem, events::Vector, disc_param_callbacks::Dict{SymbolicT, BitSet}, constant_buffers::Dict{TypeT, Set{SymbolicT}}, nonnumeric_buffers::Dict{TypeT, Set{SymbolicT}}, offset::Int)
+    discs = Set{SymbolicParam}()
+    affects = Union{AffectSystem, ImperativeAffect, Nothing}[]
+    for (i, event) in enumerate(events)
+        empty!(discs)
+        empty!(affects)
+        if event isa SymbolicContinuousCallback
+            push!(affects, event.affect)
+            push!(affects, event.affect_neg)
+        else
+            push!(affects, event.affect)
+        end
+        for affect in affects
+            if affect isa AffectSystem
+                union!(discs, discretes(affect))
+            elseif affect isa ImperativeAffect
+                syms = SymbolicT[]
+                for sym in modified(affect)
+                    sym = unwrap(sym)
+                    if sym isa SymbolicT
+                        push!(syms, sym)
+                    elseif sym isa AbstractArray
+                        append!(syms, Iterators.map(unwrap, sym))
+                    else
+                        error("Unhandled case in `ImperativeAffect`. Please open an issue in ModelingToolkit.jl")
+                    end
                 end
-            end
-            for sym in syms
-                if is_parameter(sys, sym)
-                    push!(writes, sym)
-                else
-                    arr, isarr = split_indexed_var(sym)
-                    if isarr && is_parameter(sys, arr)
-                        push!(writes, arr)
+                for sym in syms
+                    if is_parameter(sys, sym)
+                        push!(discs, sym)
+                    else
+                        arr, isarr = split_indexed_var(sym)
+                        if isarr && is_parameter(sys, arr)
+                            push!(discs, arr)
+                        end
                     end
                 end
             end
         end
-    end
-    return writes
-end
-
-function parse_callbacks_for_discretes!(sys::AbstractSystem, events::Vector, disc_param_callbacks::Dict{SymbolicT, BitSet}, constant_buffers::Dict{TypeT, Set{SymbolicT}}, nonnumeric_buffers::Dict{TypeT, Set{SymbolicT}}, offset::Int)
-    discs = Set{SymbolicParam}()
-    for (i, event) in enumerate(events)
-        empty!(discs)
-        add_callback_parameter_writes!(discs, sys, main_callback_affects(event))
 
         for sym in discs
             if !is_parameter(sys, sym)

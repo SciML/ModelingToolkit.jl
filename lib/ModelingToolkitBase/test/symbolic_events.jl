@@ -2663,7 +2663,7 @@ end
 @testset "replaying discretes needs split parameters (split: $split)" for split in (true, false)
     @variables x(t) = 1.0 [irreducible = true]
     @variables u(t)[1:2] = [5.0, 20.0] total(t)
-    @discretes p(t) = 1.0 unwritten(t) = 1.0
+    @discretes p(t) = 1.0
     write_event = SymbolicDiscreteCallback(
         [0.25], [x ~ 2.0, p ~ 2.0]; discrete_parameters = [p],
         reinitializealg = SciMLBase.NoInit()
@@ -2677,10 +2677,9 @@ end
     end
     sys = mtkcompile(
         System(
-            [D(x) ~ 0.0, D(u) ~ [1.0, 4.0]], t, [x, u], [p, unwritten]; observed = [total ~ sum(u)],
+            [D(x) ~ 0.0, D(u) ~ [1.0, 4.0]], t, [x, u], [p]; observed = [total ~ sum(u)],
             discrete_events = [
                 write_event, capture(:xp, (; x, p)), capture(:x, (; x)), capture(:total, (; total)),
-                capture(:unwritten, (; unwritten)),
             ], name = :sys
         ); split
     )
@@ -2696,10 +2695,36 @@ end
         end
     end
     @test readers[:xp](sol.u[first(saves)], prob.p, 0.25) == (; x = 1.0, p = 1.0)
-    @test readers[:unwritten](sol, first(saves)).unwritten == 1.0
 
     partial = solve(prob, Tsit5(); save_idxs = [u[1]])
     @test_throws ArgumentError readers[:total](partial, 1)
+end
+
+@testset "saved-index replay rejects an unpartitioned discrete written through setp" begin
+    @variables x(t) = 0.0
+    @discretes p(t) = 1.0
+    writer = ModelingToolkitBase.ImperativeAffect() do m, o, ctx, integ
+        set_p!(integ, 2.0)
+        return (;)
+    end
+    live_values = Float64[]
+    reader = Ref{Any}()
+    observe = ModelingToolkitBase.ImperativeAffect(observed = (; p)) do m, o, ctx, integ, observed_at
+        push!(live_values, o.p)
+        reader[] = observed_at
+        return (;)
+    end
+    events = [
+        SymbolicDiscreteCallback([0.25], writer; reinitializealg = SciMLBase.NoInit()),
+        SymbolicDiscreteCallback([0.125, 0.375], observe; reinitializealg = SciMLBase.NoInit()),
+    ]
+    @mtkcompile sys = System([D(x) ~ p], t, [x], [p]; discrete_events = events) split = false
+    prob = ODEProblem(sys, [], (0.0, 0.5))
+    set_p! = setp(prob, p)
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test live_values == [1.0, 2.0]
+    @test_throws ArgumentError reader[](sol, firstindex(sol.t))
 end
 
 @testset "replay of a discrete written only at $slot" for slot in (:initialize, :finalize)

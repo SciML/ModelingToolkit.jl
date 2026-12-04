@@ -12,11 +12,10 @@ The function `f` will be called with `observed` and `modified` `NamedTuple`s tha
 An affect can instead define `f(modified, observed, ctx, integ, observed_at)` to
 evaluate its observations at another state, parameter set, and time with
 `observed_at(u, p, t)`. For a timeseries solution, `observed_at(sol, i)` evaluates
-them at the saved index `i`. Replay requires saved history for each observed discrete
-parameter that a callback can update, including in its `initialize` or `finalize`
-affect. This requires split parameters (`split = true`, the default) and the original,
-unsliced solution with discrete saving enabled and save-position metadata. Unwritten
-discrete parameters can be replayed with either parameter layout. Every unknown the observations
+them at the saved index `i`. Each discrete parameter read by the observations
+requires a saved partition. This requires split parameters (`split = true`, the
+default) and the original, unsliced solution with discrete saving enabled and
+save-position metadata. Every unknown the observations
 read, directly or through observed variables, must be saved: with `save_idxs`, include
 all of them. Missing data or incompatible metadata raises an `ArgumentError`.
 If both signatures apply, the four-argument call takes precedence.
@@ -308,8 +307,7 @@ On a delay system the generated readers also take the history function,
 - `obs_partitions`: discrete timeseries indexes needed by the observed expressions
 - `mod_partitions`: discrete timeseries indexes written by the affect
 - `obs_states`: ranges of the unknown indexes read by the observed expressions
-- `obs_missing_discrete_history`: whether any observed discrete parameter that a callback
-  can write lacks a timeseries partition
+- `obs_missing_discrete_history`: whether any observed discrete parameter lacks a timeseries partition
 """
 struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF, OP, MP, OS}
     user_affect::UF
@@ -352,7 +350,7 @@ end
 function (observed_at::AffectObservations)(sol::SciMLBase.AbstractTimeseriesSolution, i::Integer)
     check_saved_states(sol, observed_at.states)
     if observed_at.missing_discrete_history
-        throw(ArgumentError("Observation replay requires a save partition for each observed discrete parameter that callbacks can update"))
+        throw(ArgumentError("Observation replay requires a saved partition for each observed discrete parameter"))
     end
     p = solution_index_parameter_values(sol, i, observed_at.partitions)
     return observed_at(state_values(sol, i), p, current_time(sol)[i])
@@ -516,7 +514,7 @@ function discrete_replay_requirements(sys, deps)
     is_time_dependent(sys) || return (), false
     iv = get_iv(sys)::SymbolicT
     partitions = BitSet()
-    unpartitioned = Set{SymbolicT}()
+    missing_history = false
     for var in deps
         root, projected = split_field_access(var)
         dynamic_index = has_symbolic_subscript(var)
@@ -527,24 +525,10 @@ function discrete_replay_requirements(sys, deps)
         end
         if idx === nothing && root_idx === nothing && is_discrete_like_symbolic(root, iv) &&
                 (is_parameter(sys, root) || (projected && !dynamic_index && is_parameter(sys, var)))
-            push!(unpartitioned, default_toterm(root))
+            missing_history = true
         end
     end
-
-    isempty(unpartitioned) && return Tuple(partitions), false
-
-    writes = Set{SymbolicT}()
-    for events in (continuous_events(sys), discrete_events(sys)), event in events
-        empty!(writes)
-        add_callback_parameter_writes!(
-            writes, sys, (main_callback_affects(event)..., event.initialize, event.finalize)
-        )
-        for sym in writes
-            root, _ = split_field_access(sym)
-            default_toterm(root) in unpartitioned && return Tuple(partitions), true
-        end
-    end
-    return Tuple(partitions), false
+    return Tuple(partitions), missing_history
 end
 
 # `state_values(sol, i)` fills unsaved unknowns with their initial values
