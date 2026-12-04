@@ -549,12 +549,13 @@ $GENERATE_X_KWARGS
   automatically. `0` never splits. A positive value is the number of symbolic statements
   to aim for in each helper.
 
-The in-place function of a large Jacobian may write entries before all of them were
-computed. A sparse Jacobian that shares stored values with the state uses the whole-matrix
-writer instead. Outputs still must not share memory with other inputs, or with the state
-for the dense fast path.
 - `checkbounds`: Whether to check correctness of indices at runtime if `sparse`.
   Also forwarded to `build_function_wrapper`.
+
+The in-place function of a large Jacobian may write entries as they are computed. The
+sparse writer uses the whole-matrix function if it cannot establish that the stored
+values are disjoint from state and parameter storage, including split parameter buffers.
+The dense fast path requires its output to be disjoint from the inputs.
 
 All other keyword arguments are forwarded to [`build_function_wrapper`](@ref).
 """
@@ -612,9 +613,9 @@ end
 The in-place function of a sparse Jacobian, given `fill_vals`, the in-place function that
 fills a vector with its stored values in the order they are stored. It has the signature
 of `fill_vals`, checks the sparsity pattern of its output if `checkbounds`, and returns
-the output. It calls `fill_vals` on the stored values unless they overlap the state, in
-which case `matrix_iip` finishes reading the state before writing. Returns `nothing` if
-the signature of `fill_vals` is not a list of names.
+the output. It calls `fill_vals` when the stored values are disjoint from the state and
+parameter storage. Otherwise `matrix_iip` finishes computing entries before writing.
+Returns `nothing` if the signature does not support the fast writer.
 """
 function sparse_jacobian_iip(
         sys::System, fill_vals::Expr, matrix_iip::Expr, opts::GeneratedFunctionOptions
@@ -632,8 +633,8 @@ function sparse_jacobian_iip(
     nzval = Expr(:., out, QuoteNode(:nzval))
     call = Expr(:call, fill_vals, nzval)
     append!(call.args, @view signature.args[2:end])
-    push!(body.args, sparse_jacobian_alias_guard(signature, nzval, call, matrix_iip, opts), out)
-    return Expr(:function, signature, body)
+    push!(body.args, sparse_jacobian_alias_guard(signature, nzval, call), out)
+    return jacobian_with_fallback(signature, body, matrix_iip, opts)
 end
 
 """
@@ -643,71 +644,49 @@ compile.
 """
 const JACOBIAN_ARRAYMAKER_MIN = 1000
 
-"""
-    $(TYPEDEF)
+const JACOBIAN_FALLBACK_ARG = :__mtk_jacobian_fallback
 
-A function that is kept as the expression it was generated as, and only compiled when it
-is called. For a function that generated code refers to but normally does not call.
-
-Equality and hashing depend on the expression and its compilation context.
-"""
-mutable struct LazyGeneratedFunction
-    const expr::Expr
-    const eval_expression::Bool
-    const eval_module::Module
-    const compiler_options::CompilerOptions
-    @atomic f::Any
-    const lock::ReentrantLock
-end
-
-function LazyGeneratedFunction(expr::Expr, opts::GeneratedFunctionOptions)
-    return LazyGeneratedFunction(
-        expr, opts.eval_expression, opts.eval_module, opts.compiler_options, nothing, ReentrantLock()
+function jacobian_with_fallback(signature, body, matrix_iip, opts)
+    JACOBIAN_FALLBACK_ARG in signature.args && return nothing
+    fast_signature = Expr(:tuple, JACOBIAN_FALLBACK_ARG)
+    append!(fast_signature.args, signature.args)
+    return GeneratedFunctionWithFallbackExpr{length(signature.args)}(
+        Expr(:function, fast_signature, body), LazyGeneratedFunction(matrix_iip, opts)
     )
 end
 
-function Base.hash(lf::LazyGeneratedFunction, h::UInt)
-    return hash((lf.expr, lf.eval_expression, lf.eval_module, lf.compiler_options), hash(LazyGeneratedFunction, h))
-end
+# Containers with indirect storage use the whole-matrix writer unless each buffer is disjoint.
+sparse_jacobian_input_disjoint(nzval, input) = false
+sparse_jacobian_input_disjoint(nzval, ::Nothing) = true
+sparse_jacobian_input_disjoint(nzval, input::Union{Number, StaticArrays.SArray}) = isbits(input)
 
-function Base.:(==)(a::LazyGeneratedFunction, b::LazyGeneratedFunction)
-    return a.expr == b.expr && a.eval_expression == b.eval_expression &&
-        a.eval_module === b.eval_module && a.compiler_options == b.compiler_options
-end
-
-function (lf::LazyGeneratedFunction)(args...)
-    f = @atomic lf.f
-    if f === nothing
-        @lock lf.lock begin
-            f = @atomic lf.f
-            if f === nothing
-                (; eval_expression, eval_module, compiler_options) = lf
-                f = eval_or_rgf(lf.expr; eval_expression, eval_module, compiler_options)
-                @atomic lf.f = f
-            end
-        end
-    end
-    return Base.invokelatest(f, args...)
-end
-
-# The whole-matrix writer handles state containers whose storage cannot be checked directly.
-sparse_jacobian_state_disjoint(nzval, u) = false
-
-function sparse_jacobian_state_disjoint(nzval::Vector{T}, u::Vector{S}) where {T, S}
-    isconcretetype(T) && isconcretetype(S) || return false
-    return GC.@preserve nzval u begin
+function sparse_jacobian_input_disjoint(nzval::Vector{T}, input::Array{S}) where {T, S}
+    isempty(input) && return true
+    isbitstype(T) && isbitstype(S) || return false
+    return GC.@preserve nzval input begin
         out_start = UInt(pointer(nzval))
-        state_start = UInt(pointer(u))
-        out_start <= state_start ? state_start - out_start >= sizeof(nzval) :
-            out_start - state_start >= sizeof(u)
+        in_start = UInt(pointer(input))
+        out_start <= in_start ? in_start - out_start >= sizeof(nzval) :
+            out_start - in_start >= sizeof(input)
     end
 end
 
-function sparse_jacobian_alias_guard(signature, nzval, fast, matrix_iip, opts)
-    disjoint = Expr(:call, sparse_jacobian_state_disjoint, nzval, signature.args[2])
-    slow = Expr(:call, LazyGeneratedFunction(matrix_iip, opts))
+function sparse_jacobian_input_disjoint(nzval, inputs::Tuple)
+    return all(Base.Fix1(sparse_jacobian_input_disjoint, nzval), inputs)
+end
+
+function sparse_jacobian_input_disjoint(nzval, p::MTKParameters)
+    return sparse_jacobian_input_disjoint(
+        nzval, (p.tunable, p.initials, p.discrete, p.constant, p.nonnumeric, p.caches)
+    )
+end
+
+function sparse_jacobian_alias_guard(signature, nzval, fast)
+    state_disjoint = Expr(:call, sparse_jacobian_input_disjoint, nzval, signature.args[2])
+    parameters_disjoint = Expr(:call, sparse_jacobian_input_disjoint, nzval, signature.args[3])
+    slow = Expr(:call, JACOBIAN_FALLBACK_ARG)
     append!(slow.args, signature.args)
-    return Expr(:if, disjoint, fast, slow)
+    return Expr(:if, Expr(:&&, state_disjoint, parameters_disjoint), fast, slow)
 end
 
 # Whether the writes of a dense Jacobian generated as an `ArrayMaker` are right for the
@@ -746,7 +725,8 @@ Those writes are not checked, convert to the element type of the output, and for
 Jacobian write zeros before the other entries. So for a dense Jacobian the function that
 is returned only does this for an output that is an `Array` of real or complex numbers
 of the size of the Jacobian, and calls `matrix_iip` for any other. A sparse Jacobian checks
-the length of `nzval` and calls `matrix_iip` if those values share memory with the state.
+the length of `nzval` and calls `matrix_iip` unless those values are disjoint from the state
+and parameter storage.
 `matrix_iip` is only compiled when called.
 
 Writing the entries as they are computed requires that the Jacobian that is written to
@@ -816,16 +796,15 @@ function arraymaker_jacobian_iip(
     fast = Expr(:call, fill_entries, target)
     append!(fast.args, @view signature.args[2:end])
     if jac isa SparseMatrixCSC
-        push!(body.args, sparse_jacobian_alias_guard(signature, target, fast, matrix_iip, opts))
+        push!(body.args, sparse_jacobian_alias_guard(signature, target, fast))
     else
-        # `matrix_iip` is only lowered and compiled if it is called.
-        slow = Expr(:call, LazyGeneratedFunction(matrix_iip, opts))
+        slow = Expr(:call, JACOBIAN_FALLBACK_ARG)
         append!(slow.args, signature.args)
         matches = Expr(:call, jacobian_output_matches, out, (n, m))
         push!(body.args, Expr(:if, matches, fast, slow))
     end
     push!(body.args, out)
-    return Expr(:function, signature, body)
+    return jacobian_with_fallback(signature, body, matrix_iip, opts)
 end
 
 """

@@ -3,14 +3,26 @@ using ModelingToolkitBase: t_nounits as t, D_nounits as D
 import ModelingToolkitBase as MTKB
 
 # A ring of coupled equations: neighbouring outputs share a little work, distant ones none.
-function ring_system(n; name = :ring)
+function ring_system(n; name = :ring, split = true)
     @variables x(t)[1:n]
     @parameters k
     eqs = [
         D(x[i]) ~ k * (x[mod1(i + 1, n)] - 2x[i] + x[mod1(i - 1, n)])^2 / (1 + x[i]^2)
             for i in 1:n
     ]
-    return mtkcompile(System(eqs, t; name))
+    return mtkcompile(System(eqs, t; name); split)
+end
+
+function ring_jacobian(state, k)
+    n = length(state)
+    rows = collect(1:n)
+    prev = mod1.(rows .- 1, n)
+    next = mod1.(rows .+ 1, n)
+    delta = state[prev] .- 2 .* state .+ state[next]
+    denom = 1 .+ state .^ 2
+    neighbor = 2k .* delta ./ denom
+    diagonal = -2 .* neighbor .- 2k .* state .* delta .^ 2 ./ denom .^ 2
+    return sparse([rows; rows; rows], [prev; rows; next], [neighbor; diagonal; neighbor])
 end
 
 function build_rhs(sys, rhss; kwargs...)
@@ -126,28 +138,32 @@ end
         @test_throws MTKB.Symbolics.FunctionUnimplementedError oop(ubig, pbig, 0.0)
     end
 
-    @testset "automatic sparse Jacobian with overlapping state" begin
+    @testset "repeated sparse ODE Jacobian" begin
         state = sin.(1:nbig)
-        rows = collect(1:nbig)
-        prev = mod1.(rows .- 1, nbig)
-        next = mod1.(rows .+ 1, nbig)
-        delta = state[prev] .- 2 .* state .+ state[next]
-        denom = 1 .+ state .^ 2
-        neighbor = 2 * 0.7 .* delta ./ denom
-        diagonal = -2 .* neighbor .- 2 * 0.7 .* state .* delta .^ 2 ./ denom .^ 2
-        analytical = sparse([rows; rows; rows], [prev; rows; next], [neighbor; diagonal; neighbor])
-
         _, jac_iip = MTKB.generate_jacobian(bigsys; sparse = true, expression = Val{true})
         @test count_helpers_nested(jac_iip) > 1
-        J = similar(MTKB.W_sparsity(bigsys), Float64)
+
+        op = [bigsys.x => state, only(parameters(bigsys)) => 0.7]
+        first_prob = ODEProblem(bigsys, op, (0.0, 1.0); jac = true, sparse = true)
+        second_prob = ODEProblem(bigsys, op, (0.0, 1.0); jac = true, sparse = true)
+        first_writer = first_prob.f.jac
+        second_writer = second_prob.f.jac
+        @test typeof(first_writer.f_iip) === typeof(second_writer.f_iip)
+
+        J = copy(first_prob.f.jac_prototype)
+        expected = ring_jacobian(state, 0.7)
+        time_write(writer, params) = @timed Base.invokelatest(writer, J, state, params, 0.0)
         fill!(nonzeros(J), NaN)
-        @test run_expr(jac_iip, J, state, pbig, 0.0) === J
-        @test J ≈ analytical
+        @test time_write(first_writer, first_prob.p).value === J
+        @test J ≈ expected
+        fill!(nonzeros(J), NaN)
+        @test time_write(second_writer, second_prob.p).bytes < 4096
+        @test J ≈ expected
 
         overlapping = view(nonzeros(J), 1:nbig)
         overlapping .= state
-        @test run_expr(jac_iip, J, overlapping, pbig, 0.0) === J
-        @test J ≈ analytical
+        @test second_writer(J, overlapping, second_prob.p, 0.0) === J
+        @test J ≈ expected
     end
 end
 
@@ -370,5 +386,39 @@ end
             MTKB.GeneratedFunctionOptions(; compiler_options = MTKB.CompilerOptions(; optlevel = 1)),
         )
         @test default != MTKB.LazyGeneratedFunction(expr, opts)
+    end
+end
+
+@testset "forced sparse Jacobian with overlapping parameters" begin
+    state = sin.(1:n)
+    k = 0.7
+    expected = ring_jacobian(state, k)
+    for split in (false, true)
+        ring = split ? sys : ring_system(n; split)
+        _, expr = MTKB.generate_jacobian(ring; sparse = true, chunk_size = 300, expression = Val{true})
+        @test count_helpers_nested(expr) > 1
+        gen_writer() = MTKB.generate_jacobian(
+            ring; sparse = true, chunk_size = 300, expression = Val{false}, wrap_gfw = Val{true}
+        )
+        first_writer, writer = gen_writer(), gen_writer()
+        @test typeof(first_writer.f_iip) === typeof(writer.f_iip)
+        @test only(MTKB.SciMLBase.numargs(writer.f_iip)) == 4
+
+        params = split ? p : [k]
+        J = similar(MTKB.W_sparsity(ring), Float64)
+        @test writer(J, state, params, 0.0) === J
+        @test J ≈ expected
+
+        overlapping = view(nonzeros(J), 1:1)
+        parameter_inputs = if split
+            (overlapping, MTKB.MTKParameters(overlapping, p.initials, p.discrete, p.constant, p.nonnumeric, p.caches))
+        else
+            (overlapping,)
+        end
+        for params in parameter_inputs
+            overlapping[1] = k
+            @test writer(J, state, params, 0.0) === J
+            @test J ≈ expected
+        end
     end
 end

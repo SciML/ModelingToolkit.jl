@@ -390,6 +390,90 @@ end
 
 eval_or_rgf(::Nothing; kws...) = nothing
 
+"""
+    $(TYPEDEF)
+
+A function that is kept as the expression it was generated as, and only compiled when it
+is called. For a function that generated code refers to but normally does not call.
+
+Equality and hashing depend on the expression and its compilation context.
+"""
+mutable struct LazyGeneratedFunction
+    const expr::Expr
+    const eval_expression::Bool
+    const eval_module::Module
+    const compiler_options::CompilerOptions
+    @atomic f::Any
+    const lock::ReentrantLock
+end
+
+function LazyGeneratedFunction(expr::Expr, opts::GeneratedFunctionOptions)
+    return LazyGeneratedFunction(
+        expr, opts.eval_expression, opts.eval_module, opts.compiler_options, nothing, ReentrantLock()
+    )
+end
+
+function Base.hash(lf::LazyGeneratedFunction, h::UInt)
+    return hash((lf.expr, lf.eval_expression, lf.eval_module, lf.compiler_options), hash(LazyGeneratedFunction, h))
+end
+
+function Base.:(==)(a::LazyGeneratedFunction, b::LazyGeneratedFunction)
+    return a.expr == b.expr && a.eval_expression == b.eval_expression &&
+        a.eval_module === b.eval_module && a.compiler_options == b.compiler_options
+end
+
+function (lf::LazyGeneratedFunction)(args...)
+    f = @atomic lf.f
+    if f === nothing
+        @lock lf.lock begin
+            f = @atomic lf.f
+            if f === nothing
+                (; eval_expression, eval_module, compiler_options) = lf
+                f = eval_or_rgf(lf.expr; eval_expression, eval_module, compiler_options)
+                @atomic lf.f = f
+            end
+        end
+    end
+    return Base.invokelatest(f, args...)
+end
+
+struct GeneratedFunctionWithFallback{N, F} <: Function
+    fast::F
+    fallback::LazyGeneratedFunction
+end
+
+function GeneratedFunctionWithFallback{N}(fast::F, fallback::LazyGeneratedFunction) where {N, F}
+    return GeneratedFunctionWithFallback{N, F}(fast, fallback)
+end
+
+function (f::GeneratedFunctionWithFallback{N})(args::Vararg{Any, N}) where {N}
+    return f.fast(f.fallback, args...)
+end
+
+SciMLBase.numargs(::GeneratedFunctionWithFallback{N}) where {N} = (N,)
+
+struct GeneratedFunctionWithFallbackExpr{N}
+    fast::Expr
+    fallback::LazyGeneratedFunction
+end
+
+function eval_or_rgf(f::GeneratedFunctionWithFallbackExpr{N}; kwargs...) where {N}
+    return GeneratedFunctionWithFallback{N}(eval_or_rgf(f.fast; kwargs...), f.fallback)
+end
+
+as_function_expr(f) = f
+
+function as_function_expr(f::GeneratedFunctionWithFallbackExpr{N}) where {N}
+    (; expr, eval_expression, eval_module, compiler_options) = f.fallback
+    fallback = :(
+        $(LazyGeneratedFunction)(
+            $(QuoteNode(expr)), $eval_expression, $eval_module, $compiler_options,
+            nothing, $(ReentrantLock)()
+        )
+    )
+    return :($(GeneratedFunctionWithFallback{N})($(f.fast), $fallback))
+end
+
 function _inject_compiler_options_meta(expr::Expr, co::CompilerOptions)
     if expr.head === :function || expr.head === :->
         body = expr.args[2]
@@ -1266,7 +1350,7 @@ end
 Base.deepcopy_internal(gfw::GeneratedFunctionWrapper, ::IdDict) = gfw
 
 function GeneratedFunctionWrapper{P}(::Type{Val{true}}, foop, fiip; kwargs...) where {P}
-    return :($(GeneratedFunctionWrapper{_gfw_params_type(P)})($foop, $fiip))
+    return :($(GeneratedFunctionWrapper{_gfw_params_type(P)})($foop, $(as_function_expr(fiip))))
 end
 
 function GeneratedFunctionWrapper{P}(
@@ -1337,7 +1421,7 @@ All other keyword arguments are forwarded to `eval_or_rgf`.
 """
 function maybe_compile_function(
         expression, wrap_gfw::Type{Val{true}},
-        gfw_args::Tuple{Int, Int, Bool}, f::NTuple{2, Expr};
+        gfw_args::Tuple{Int, Int, Bool}, f::Tuple{Expr, Union{Expr, GeneratedFunctionWithFallbackExpr}};
         compiler_options::CompilerOptions = CompilerOptions(), kwargs...
     )
     return GeneratedFunctionWrapper{gfw_args}(expression, f...; compiler_options, kwargs...)
@@ -1345,7 +1429,7 @@ end
 
 function maybe_compile_function(
         expression::Type{Val{false}}, wrap_gfw::Type{Val{false}},
-        gfw_args::Tuple{Int, Int, Bool}, f::NTuple{2, Expr};
+        gfw_args::Tuple{Int, Int, Bool}, f::Tuple{Expr, Union{Expr, GeneratedFunctionWithFallbackExpr}};
         compiler_options::CompilerOptions = CompilerOptions(), kwargs...
     )
     return eval_or_rgf.(f; compiler_options, kwargs...)
@@ -1353,7 +1437,15 @@ end
 
 function maybe_compile_function(
         expression::Type{Val{true}}, wrap_gfw::Type{Val{false}},
-        gfw_args::Tuple{Int, Int, Bool}, f::Union{Expr, NTuple{2, Expr}};
+        gfw_args::Tuple{Int, Int, Bool}, f::Tuple{Expr, Union{Expr, GeneratedFunctionWithFallbackExpr}};
+        compiler_options::CompilerOptions = CompilerOptions(), kwargs...
+    )
+    return f[1], as_function_expr(f[2])
+end
+
+function maybe_compile_function(
+        expression::Type{Val{true}}, wrap_gfw::Type{Val{false}},
+        gfw_args::Tuple{Int, Int, Bool}, f::Expr;
         compiler_options::CompilerOptions = CompilerOptions(), kwargs...
     )
     return f
