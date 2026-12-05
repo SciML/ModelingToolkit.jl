@@ -908,7 +908,7 @@ function schedule_cs_step!(ctx, wrapper, integrator)
     from < finish || return nothing
     to = ctx.grid_start[] + ctx.dt * (ctx.step_index[] + 1)
     if isnan(ctx.stop_time)
-        from < to < finish || return nothing
+        to >= finish && return nothing
     elseif variable_communication_step(wrapper)
         to = min(to, finish)
     else
@@ -1033,6 +1033,11 @@ end
 
 function fmiCSStep!(m, o, _, integrator)
     ctx = o.functor
+    # Match the periodic callback's iteration limit for the default schedule.
+    if isnan(ctx.stop_time) && hasfield(typeof(integrator), :iter) && integrator.iter == integrator.opts.maxiters
+        SciMLBase.derivative_discontinuity!(integrator, false)
+        return nothing
+    end
     wrapper = o.wrapper
     to = ctx.step_time[]
     from, h = cs_step_interval(ctx, wrapper, ctx.t_last[], to)

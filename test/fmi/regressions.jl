@@ -117,6 +117,19 @@ end
     end
 
     @testset "Default experiment schedule" begin
+        @testset "Iteration limit with options: $options" for options in ((;), (; stop_time = NaN))
+            fmu, requests, _, hooks = instrumented_adder()
+            GC.@preserve hooks begin
+                sys = adder_system(fmu; options...)
+                prob = ODEProblem(sys, [sys.adder.c => 0.0], (0.0, 0.025))
+                sol = solve(prob, Tsit5(); adaptive = false, dt = 0.01, maxiters = 1)
+                @test sol.retcode == SciMLBase.ReturnCode.MaxIters
+                @test sol.t[end] == 0.01
+                @test isempty(requests)
+                @test sol[sys.adder.c][end] == 0.0
+            end
+        end
+
         @testset "FMI $version, fixed steps: $fixed, options: $options" for version in (2, 3),
                 fixed in (false, true), options in ((;), (; stop_time = NaN))
             calls = Tuple{Float64, Bool, Float64}[]
@@ -384,6 +397,17 @@ end
     end
 
     @testset "Fixed-step Co-Simulation endpoint grid" begin
+        @testset "Default period must advance the clock" begin
+            start, period = 1.7e9, 1.0e-8
+            fmu, requests, _, hooks = instrumented_adder()
+            GC.@preserve hooks begin
+                sys = adder_system(fmu; communication_step_size = period)
+                prob = ODEProblem(sys, [sys.adder.c => 0.0], (start, start + 2.0e-6))
+                @test_throws ArgumentError("The FMU communication period must advance time at $start.") solve(prob, Tsit5())
+                @test isempty(requests)
+            end
+        end
+
         @testset "On-grid endpoint with stop_time = $stop_time" for stop_time in (nothing, 0.06)
             fmu, requests, limit, hooks = instrumented_adder(; strict = true)
             GC.@preserve hooks begin
