@@ -244,6 +244,31 @@ end
         end
     end
 
+    @testset "SimpleAdder Co-Simulation parameter remake" begin
+        path = joinpath(FIXTURE_FMUS, "SimpleAdder.fmu")
+        tspan = (0.0, 1.005) # Include the periodic sample at 1.0.
+        sys = adder_system(loadFMU(path; type = :CS))
+        prob = ODEProblem(sys, [sys.adder.c => 0.0], tspan)
+        initial = solve(prob, Tsit5())
+        @test SciMLBase.successful_retcode(initial)
+        @test initial[sys.adder.out2][end] ≈ 8.0
+
+        remade = solve(remake(prob; p = [sys.adder.value => 5.0]), Tsit5())
+        @test SciMLBase.successful_retcode(remade)
+        remade_out2 = remade[sys.adder.out2][end]
+        @test remade_out2 ≈ 16.0
+
+        fresh_sys = adder_system(loadFMU(path; type = :CS))
+        fresh = solve(
+            ODEProblem(fresh_sys, [fresh_sys.adder.c => 0.0, fresh_sys.adder.value => 5.0], tspan),
+            Tsit5()
+        )
+        @test SciMLBase.successful_retcode(fresh)
+        fresh_out2 = fresh[fresh_sys.adder.out2][end]
+        @test fresh_out2 ≈ 16.0
+        @test fresh_out2 ≈ remade_out2
+    end
+
     @testset "Experiment limit before $finish, fixed steps: $fixed" for fixed in (false, true), finish in (0.025, 10.0)
         fmu, requests, limit, hooks = instrumented_adder(; fixed)
         stop_time = 0.023
