@@ -7,8 +7,11 @@ using SymbolicIndexingInterface, SciMLStructures
 using SciMLStructures: Tunable
 using ModelingToolkitBase: t_nounits as t, D_nounits as D, observed
 using DynamicQuantities
-using DiffEqBase: BrownFullBasicInit
+using DiffEqBase: BrownFullBasicInit, DEVerbosity
 import DiffEqNoiseProcess
+using LinearSolve: LinearVerbosity, OpenBLASLUFactorization
+using Logging: Info
+using ModelingToolkitBase: SCCNonlinearSolve, SciMLLogging
 using Setfield: @set!
 import SymbolicUtils as SU
 
@@ -2529,6 +2532,93 @@ if @isdefined(ModelingToolkit)
             sum(abs2, sol[x])
         end
         @test_nowarn ForwardDiff.gradient(costfn, [1.2])
+    end
+end
+
+@testset "Linear initialization solver verbosity" begin
+    @parameters k
+    @variables x(t) y(t)
+    @named plant = System(
+        [D(x) ~ -x, D(y) ~ -y], t, [x, y], [k];
+        initialization_eqs = [2x + 2y ~ 2, 2x + 2k * y ~ 4]
+    )
+    sys = complete(plant)
+    function make_problem(kval; kwargs...)
+        return ODEProblem(
+            sys, [k => kval], (0.0, 1.0);
+            guesses = [x => 1.0, y => 1.0], kwargs...
+        )
+    end
+    initprob(prob) = prob.f.initialization_data.initializeprob
+
+    alg = SCCNonlinearSolve.SCCAlg(; linalg = OpenBLASLUFactorization())
+    prob = make_problem(3.0)
+    quiet = initprob(prob)
+    @test quiet isa SciMLBase.SCCNonlinearProblem && only(quiet.probs) isa SciMLBase.LinearProblem
+    sol = @test_logs min_level = Info solve(quiet, alg)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[x] ≈ 0.5
+
+    custom = LinearVerbosity(; preset = SciMLLogging.None(), blas_success = SciMLLogging.WarnLevel)
+    for (initialization_verbosity, level) in ((SciMLLogging.Detailed(), :info), (custom, :warn))
+        verbose = MTKVerbosity(; initialization_verbosity)
+        diagnostic = make_problem(3.0; verbose)
+        for (outer, expected_x, expected_y) in (
+                (diagnostic, 0.5, 0.5),
+                (SciMLBase.remake(diagnostic; p = [k => 5.0]), 0.75, 0.25),
+            )
+            u0, _, success = @test_logs (level, r"BLAS LU factorization .* completed successfully") min_level = Info SciMLBase.get_initial_values(
+                outer, outer, outer.f, SciMLBase.OverrideInit(), Val(true);
+                nlsolve_alg = alg, abstol = 1.0e-8, reltol = 1.0e-8
+            )
+            @test success
+            @test u0[variable_index(outer, x)] ≈ expected_x
+            @test u0[variable_index(outer, y)] ≈ expected_y
+        end
+        @test_logs min_level = Info solve(initprob(diagnostic), alg; verbose = SciMLLogging.None())
+    end
+
+    for singular in (
+            make_problem(1.0), make_problem(1.0; verbose = DEVerbosity(SciMLLogging.None())),
+            SciMLBase.remake(prob; p = [k => 1.0]),
+        )
+        failed = @test_logs (:warn, r"Solver failed") min_level = Info solve(initprob(singular), alg)
+        @test failed.retcode == SciMLBase.ReturnCode.Failure
+    end
+
+    verbose = MTKVerbosity(de_verbosity = DEVerbosity(SciMLLogging.None()))
+    singular = initprob(make_problem(1.0; verbose))
+    failed = @test_logs (:warn, r"BLAS/LAPACK .*Matrix is singular") min_level = Info solve(singular, alg)
+    @test failed.retcode == SciMLBase.ReturnCode.Failure
+
+    direct = ModelingToolkitBase.InitializationProblem(
+        sys, 0.0, [k => 1.0]; guesses = [x => 1.0, y => 1.0], verbose = custom
+    )
+    failed = @test_logs min_level = Info solve(direct, alg)
+    @test failed.retcode == SciMLBase.ReturnCode.Failure
+
+    @variables z(t)
+    @named transition = System(
+        [D(x) ~ -x, D(y) ~ -y, D(z) ~ -z], t, [x, y, z], [k];
+        initialization_eqs = [2x + 2y + 2z ~ 2, 2x + 2k * y + 4z ~ 4]
+    )
+    transition = complete(transition)
+    guesses = [x => 0.3, y => 0.3, z => 0.3]
+    verbose = MTKVerbosity(initialization_verbosity = custom)
+    nonlinear = ODEProblem(transition, [k => 3.0, z => y^2], (0.0, 1.0); guesses, verbose)
+    oldinit = initprob(nonlinear)
+    @test oldinit isa SciMLBase.AbstractNonlinearProblem
+    @test !(oldinit isa SciMLBase.SCCNonlinearProblem && all(p -> p isa SciMLBase.LinearProblem, oldinit.probs))
+    fresh = ODEProblem(transition, [k => 3.0, z => 2y], (0.0, 1.0); guesses, verbose)
+    remade = SciMLBase.remake(nonlinear; u0 = [z => 2y])
+    for outer in (fresh, remade)
+        affine = initprob(outer)
+        @test affine isa SciMLBase.SCCNonlinearProblem && only(affine.probs) isa SciMLBase.LinearProblem
+        sol = @test_logs (:warn, r"BLAS LU factorization .* completed successfully") min_level = Info solve(affine, alg)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x] ≈ 0.25
+        @test sol[y] ≈ 0.25
+        @test sol[z] ≈ 0.5
     end
 end
 

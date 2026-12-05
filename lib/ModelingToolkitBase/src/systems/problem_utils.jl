@@ -1619,7 +1619,7 @@ properly.
 
 $(TYPEDFIELDS)
 """
-struct InitializationMetadata{R <: ReconstructInitializeprob, GUU, SIU}
+struct InitializationMetadata{R <: ReconstructInitializeprob, GUU, SIU, V}
     """
     The operating point used to construct the initialization.
     """
@@ -1641,6 +1641,10 @@ struct InitializationMetadata{R <: ReconstructInitializeprob, GUU, SIU}
     Whether the initialization uses the independent variable.
     """
     time_dependent_init::Bool
+    """
+    The selected affine solver verbosity. `nothing` uses the default warning policy.
+    """
+    linear_initialization_verbosity::V
     """
     `ReconstructInitializeprob` for this initialization problem.
     """
@@ -2346,6 +2350,7 @@ struct SciMLProblemOptions{expression}
     implicit_dae::Bool
     guesses::SymmapT
     verbosity::MTKVerbosity
+    default_linear_initialization_verbosity::Bool
     initialization_eqs::Vector{Equation}
     fully_determined::Union{Nothing, Bool}
     check_initialization_units::Bool
@@ -2409,9 +2414,11 @@ function SciMLProblemOptions(
         verbosity, warn_cyclic_dependency, :warn_cyclic_dependency,
         :SciMLProblemOptions, :cyclic_dependency => WarnLevel
     )
+    default_linear_initialization_verbosity =
+        !(verbose isa Union{MTKVerbosity, AbstractVerbosityPreset, Bool})
     return SciMLProblemOptions{E}(
         fn_opts, floatT, u0Type, u0_eltype, build_initializeprob, implicit_dae, guesses,
-        verbosity, initialization_eqs, fully_determined,
+        verbosity, default_linear_initialization_verbosity, initialization_eqs, fully_determined,
         check_initialization_units, tofloat, u0_constructor, p_constructor, check_length,
         symbolic_u0, circular_dependency_max_cycle_length,
         circular_dependency_max_cycles, initsys_mtkcompile_kwargs, substitution_limit,
@@ -2437,6 +2444,12 @@ function _fullspecialize_map_options(opts::SciMLProblemOptions)
     )
 end
 
+function _selected_linear_initialization_verbosity(opts::SciMLProblemOptions)
+    opts.default_linear_initialization_verbosity && return nothing
+    verbosity = opts.verbosity
+    return _initialization_solver_verbosities(verbosity.initialization_verbosity, verbosity).linear
+end
+
 """
     $(TYPEDSIGNATURES)
 
@@ -2454,6 +2467,7 @@ function maybe_build_initialization_problem(
         opts::SciMLProblemOptions;
         specialize = SciMLBase.AutoDespecialize,
         map_specialize = specialize,
+        linear_initialization_verbosity = _selected_linear_initialization_verbosity(opts),
         # Intercept `expression` because we don't support it here yet
         expression = Val{false}, kwargs...
     )
@@ -2477,7 +2491,7 @@ function maybe_build_initialization_problem(
     # The outer problem constructor already warns about these keywords.
     init_kwargs = (; (k => v for (k, v) in kwargs if !haskey(STRUCTURAL_KWARGS, k))...)
     initializeprob = ModelingToolkitBase.InitializationProblem{iip, specialize}(
-        sys, t, op, opts; guesses, fast_path = true, init_kwargs...
+        sys, t, op, opts; guesses, fast_path = true, linear_initialization_verbosity, init_kwargs...
     )
     initsys = initializeprob.f.sys::System
     needs_remake = false
@@ -2540,7 +2554,7 @@ function maybe_build_initialization_problem(
         orig_op,
         as_atomic_dict_with_defaults(Dict{SymbolicT, SymbolicT}(guesses), COMMON_NOTHING),
         Vector{Equation}(initialization_eqs),
-        use_scc, time_dependent_init,
+        use_scc, time_dependent_init, linear_initialization_verbosity,
         ReconstructInitializeprob(
             sys, initsys; u0_constructor,
             p_constructor, eval_expression, eval_module, is_steadystateprob,
