@@ -381,6 +381,11 @@ function eval_or_rgf(
             eval_module = _resolve_fallback_eval_module(compiler_options)
         end
     end
+    if Meta.isexpr(expr, :., 2) && expr.args[1] === @__MODULE__
+        reference = expr.args[2]
+        reference === QuoteNode(:_oop_unimplemented) && return _oop_unimplemented
+        reference === QuoteNode(:_iip_unimplemented) && return _iip_unimplemented
+    end
     if eval_expression
         return eval_module.eval(expr)
     else
@@ -1217,11 +1222,24 @@ Base.@nospecializeinfer function build_function_wrapper(
     # rest (`nanmath`, `checkbounds`, `iip_config`, ...), so `codegen_function` still sees a
     # single concrete `CodegenFunctionOptions` type and is compiled once.
     codegen_options = setproperties(opts.codegen, (; wrap_code, similarto, optimize))
-    return Symbolics.codegen_function(ir, expr, args, codegen_options)
+    result = Symbolics.codegen_function(ir, expr, args, codegen_options)
+    # A module-level reference lets explicitly disabled variants serialize across processes.
+    # Construct the reference expressions here so each caller owns its mutable syntax.
+    if result isa NTuple{2, Expr}
+        oop, iip = result
+        return (
+            codegen_options.iip_config[1] ? oop : :($ModelingToolkitBase._oop_unimplemented),
+            codegen_options.iip_config[2] ? iip : :($ModelingToolkitBase._iip_unimplemented),
+        )
+    end
+    return result
 end
 
 resolve_optimize_option(x) = x
 resolve_optimize_option(::Nothing) = nothing
+
+_oop_unimplemented(args...) = throw(Symbolics.FunctionUnimplementedError("out-of-place"))
+_iip_unimplemented(args...) = throw(Symbolics.FunctionUnimplementedError("in-place"))
 
 """
     $(TYPEDEF)
