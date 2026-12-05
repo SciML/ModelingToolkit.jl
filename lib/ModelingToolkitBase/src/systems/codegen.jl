@@ -223,9 +223,10 @@ struct PromotedZeros{T} end
 (::PromotedZeros{T})(sz) where {T} = zeros(T, sz)
 
 numeric_eltype(x::Number) = typeof(x)
-numeric_eltype(::AbstractArray{Union{Missing, Float64}}) = Float64
 function numeric_eltype(x::AbstractArray{T}) where {T}
     isconcretetype(T) && !(T <: AbstractArray) && return T <: Number ? T : Union{}
+    S = Base.nonmissingtype(T)
+    isconcretetype(S) && S <: Union{Float16, Float32, Float64} && return S
     return mapreduce(numeric_eltype, promote_type, x; init = Union{})
 end
 numeric_eltype(x::Tuple) = promote_numeric_eltypes(x...)
@@ -245,7 +246,8 @@ end
 Promote `Float64` with the numeric element types of `args`, including parameter buffers and
 ignoring non-numeric values such as callable parameters. The result is the element type of a
 real residual, so complex inputs contribute their real component type. Buffers with concrete
-element types or `Union{Missing, Float64}` can contribute a type without scanning their entries.
+scalar element types or a single `Float16`, `Float32`, or `Float64` alternative alongside
+`Missing` can contribute a type without scanning their entries.
 """
 @inline function promoted_residual_eltype(args...)
     T = promote_type(Float64, promote_numeric_eltypes(args...))

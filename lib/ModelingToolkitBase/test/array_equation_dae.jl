@@ -609,12 +609,12 @@ end
     @test J ≈ fill(sin(0.3), n)
 end
 
-struct ResidualSamples <: AbstractVector{Union{Missing, Float64}}
-    values::Vector{Union{Missing, Float64}}
+struct ResidualSamples{T} <: AbstractVector{Union{Missing, T}}
+    values::Vector{Union{Missing, T}}
     reads::Base.RefValue{Int}
 end
 Base.size(samples::ResidualSamples) = size(samples.values)
-Base.IndexStyle(::Type{ResidualSamples}) = IndexLinear()
+Base.IndexStyle(::Type{<:ResidualSamples}) = IndexLinear()
 function Base.getindex(samples::ResidualSamples, i::Int)
     samples.reads[] += 1
     return samples.values[i]
@@ -623,11 +623,11 @@ end
 sample_gain(samples, t) = coalesce(samples[round(Int, t)], 2.0)
 @register_symbolic sample_gain(samples::AbstractVector, t::Real)
 
-@testset "OOP DAE residual reads only the requested sample" begin
+@testset "OOP DAE residual reads only the requested $T sample" for T in (Float64, Float32)
     n = 20
     @independent_variables t
     @variables u(t)[1:n]
-    @parameters samples::Vector{Union{Missing, Float64}}
+    @parameters samples::Vector{Union{Missing, T}}
     D = Differential(t)
     sys = complete(
         System([D(u) ~ sample_gain(samples, t) .* u], t, [u], [samples]; name = :sys);
@@ -636,8 +636,8 @@ sample_gain(samples, t) = coalesce(samples[round(Int, t)], 2.0)
     f = DAEFunction{false}(sys)
     du, state = fill(0.5, n), ones(n)
     for len in (16, 10_000)
-        table = ResidualSamples(fill!(Vector{Union{Missing, Float64}}(undef, len), missing), Ref(0))
-        table.values[end] = 3.0
+        table = ResidualSamples{T}(fill!(Vector{Union{Missing, T}}(undef, len), missing), Ref(0))
+        table.values[end] = T(3)
         for (time, gain) in ((1.0, 2.0), (Float64(len), 3.0))
             table.reads[] = 0
             @test f(du, state, [table], time) == fill(gain - 0.5, n)
