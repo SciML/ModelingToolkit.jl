@@ -10,7 +10,7 @@ function stream_finite_difference(f, x; step = 1.0e-5)
 end
 
 @testset "instream runtime derivatives" begin
-    for (ni, no) in [(2, 0), (3, 0), (1, 1), (2, 1)]
+    for (ni, no) in [(2, 0), (3, 0), (1, 1), (2, 1), (0, 2)]
         n = ni + no
         @variables v[1:(2 * n)]
         vars = collect(v)

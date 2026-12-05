@@ -851,14 +851,15 @@ function _generate_connection_set!(
         end
     end
 
-    # all connectors are eventually inside connectors, and all flow variables
+    # all connectors are eventually inside connectors, and flow and stream variables
     # need at least a singleton connectionset (hyperedge) with the inside variant
     for s in subsys
         isconnector(s) || continue
         is_domain_connector(s) && continue
         push!(namespace, nameof(s))
         for v in unknowns(s)
-            Flow === get_connection_type(v) || continue
+            connection_type = get_connection_type(v)
+            (connection_type === Flow || connection_type === Stream) || continue
             add_connection_edge!(connection_state, (ConnectionVertex(namespace, v, false),))
         end
         pop!(namespace)
@@ -1128,35 +1129,60 @@ end
 """
     $(TYPEDSIGNATURES)
 
+The record literal equivalent to `x`, built from its own fields: `s` becomes
+`St(s.p, s.h)`, recursing through nested records and array-valued fields.
+"""
+function record_as_literal(x::SymbolicT)
+    return BSImpl.Const{VartypeT}(record_node_value(x, x, record_leaves(x)))
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
 Replace every record equation of `sys` with one equation per leaf, each inheriting the
 provenance of the equation it was split from.
 
 This runs before structural analysis because equations are canonicalized into the residual
 `rhs - lhs`, and a record cannot be subtracted. Arrays can, so they stay whole until
-`scalarize_tearing_state_eqs!`.
+`scalarize_tearing_state_eqs!`. With `lower_arguments=true`, record arguments in the
+equations are expressed as literals over their leaves for incidence analysis.
 """
 function expand_record_equations(
-        sys::AbstractSystem, source_info::EquationSourceInformation
+        sys::AbstractSystem, source_info::EquationSourceInformation;
+        lower_arguments = false,
     )
     eqs = equations(sys)
-    any(is_record_equation, eqs) || return sys, source_info
-    new_eqs = Equation[]
-    new_source = Vector{Symbol}[]
-    new_is_connection = BitVector()
-    for (i, eq) in enumerate(eqs)
-        expanded = flatten_equation(eq)
-        append!(new_eqs, expanded)
-        src = source_info.eqs_source[i]
-        isconn = source_info.is_connection_equation[i]
-        for _ in eachindex(expanded)
-            push!(new_source, src)
-            push!(new_is_connection, isconn)
+    if any(is_record_equation, eqs)
+        new_eqs = Equation[]
+        new_source = Vector{Symbol}[]
+        new_is_connection = BitVector()
+        for (i, eq) in enumerate(eqs)
+            expanded = flatten_equation(eq)
+            append!(new_eqs, expanded)
+            src = source_info.eqs_source[i]
+            isconn = source_info.is_connection_equation[i]
+            for _ in eachindex(expanded)
+                push!(new_source, src)
+                push!(new_is_connection, isconn)
+            end
         end
-    end
-    @set! sys.eqs = new_eqs
-    return sys, EquationSourceInformation(
+        source_info = EquationSourceInformation(
             new_source, new_is_connection, source_info.init_eqs_source
         )
+        @set! sys.eqs = new_eqs
+        eqs = new_eqs
+    end
+    if lower_arguments && any(v -> Symbolics.issymstruct(v) || is_symstruct_field(v), unknowns(sys))
+        ir = get_irstructure(sys)
+        records = Set{SymbolicT}()
+        search_record_arguments!(SU.IRStructureSearchBuffer(ir, records), eqs)
+        filter!(!isparameter, records)
+        if !isempty(records)
+            rules = Dict{SymbolicT, SymbolicT}(r => record_as_literal(r) for r in records)
+            @set! sys.eqs = substitute_record_arguments(ir, eqs, rules)
+        end
+    end
+    return sys, source_info
 end
 
 
@@ -1378,7 +1404,9 @@ function expand_instream(
                         push!(args, inner_streamvars[i][svar_idx])
                     end
                     append!(args, outer_flowvars)
-                    append!(args, outer_streamvars)
+                    for outer_svar in outer_streamvars
+                        push!(args, instream(outer_svar)[svar_idx])
+                    end
                     expr = BSImpl.Term{VartypeT}(
                         instream_rt, args;
                         type = Real, shape = SU.ShapeVecT()
@@ -1465,7 +1493,7 @@ function instream_rt(
     # outer: ck.m_flow
     inner_f, inner_s, outer_f, outer_s = _instream_split(ins, outs, vars)
 
-    T = float(first(inner_f))
+    T = float(first(isempty(inner_f) ? outer_f : inner_f))
     si = zero(T)
     num = den = zero(T)
     for f in inner_f
@@ -1485,8 +1513,8 @@ function instream_rt(
     for j in 1:outer_n
         @inbounds f = outer_f[j]
         @inbounds s = outer_s[j]
-        num += _positivemax(-f, si) * s
-        den += _positivemax(-f, si)
+        num += _positivemax(f, si) * s
+        den += _positivemax(f, si)
     end
     return num / den
     #=
@@ -1525,12 +1553,13 @@ function _instream_derivative(::Val{ni}, ::Val{no}, args, idx) where {ni, no}
         end
     end
     num = den = dnum = dden = Symbolics.SConst(0)
-    for (fi, hi) in zip(flow_indices, stream_indices)
-        flow, stream = -args[fi], args[hi]
+    for (j, (fi, hi)) in enumerate(zip(flow_indices, stream_indices))
+        orientation = j <= ni ? -1 : 1
+        flow, stream = orientation * args[fi], args[hi]
         weight = _positivemax(flow, si)
         dweight = (Symbolics.@derivative_rule _positivemax(flow, si) 2) * dsi
         if fi == idx
-            dweight -= Symbolics.@derivative_rule _positivemax(flow, si) 1
+            dweight += orientation * (Symbolics.@derivative_rule _positivemax(flow, si) 1)
         end
         num += weight * stream
         den += weight
