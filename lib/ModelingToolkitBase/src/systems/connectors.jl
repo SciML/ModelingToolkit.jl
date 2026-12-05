@@ -356,7 +356,7 @@ function _stream_alpha(si)
     si > 0 && return _stream_alpha_cubic(si)
     return zero(si)
 end
-function _stream_alpha(si::SymbolicT)
+function _stream_alpha(si::SU.BasicSymbolic)
     return ifelse(si > STREAM_EPS, 1, ifelse(si > 0, _stream_alpha_cubic(si), 0))
 end
 function _positivemax(m, si)
@@ -364,11 +364,13 @@ function _positivemax(m, si)
     return alpha * max(m, 0) + (1 - alpha) * STREAM_EPS
 end
 @register_symbolic _positivemax(m, tol)
-# At a positive-part kink, use the inactive branch's derivative.
-Symbolics.@register_derivative _positivemax(m, si) 1 Symbolics.SConst(
-    _stream_alpha(si) * ifelse(m > 0, 1, 0)
+# The centered slope preserves the derivative of a differentiable mixture at coupled flow reversals.
+_positive_part_slope(m) = ifelse(m > 0, 1, ifelse(m >= 0, 1 // 2, 0))
+
+Symbolics.@register_derivative _positivemax(m, si) 1 SU.Const{VartypeT}(
+    _stream_alpha(si) * _positive_part_slope(m)
 )
-Symbolics.@register_derivative _positivemax(m, si) 2 Symbolics.SConst(
+Symbolics.@register_derivative _positivemax(m, si) 2 SU.Const{VartypeT}(
     ifelse((si > 0) & (si < STREAM_EPS), 6 * si / STREAM_EPS^2 * (1 - si / STREAM_EPS), 0) *
         (max(m, 0) - STREAM_EPS)
 )
@@ -1550,19 +1552,20 @@ Symbolics.@register_derivative instream_rt(args...) I _instream_derivative(
 )
 
 function _instream_derivative(::Val{ni}, ::Val{no}, args, idx) where {ni, no}
-    idx <= 2 && return Symbolics.SConst(0)
+    idx <= 2 && return SU.Const{VartypeT}(0)
     flow_indices = [3:(2 + ni); (3 + 2 * ni):(2 + 2 * ni + no)]
     stream_indices = [(3 + ni):(2 + 2 * ni); (3 + 2 * ni + no):length(args)]
-    si = Symbolics.SConst(0)
-    dsi = Symbolics.SConst(0)
+    si = SU.Const{VartypeT}(0)
+    dsi = SU.Const{VartypeT}(0)
     for (j, fi) in enumerate(flow_indices)
-        flow = j <= ni ? -args[fi] : args[fi]
+        orientation = j <= ni ? -1 : 1
+        flow = orientation * args[fi]
         si += max(flow, 0)
         if fi == idx
-            dsi = ifelse(flow > 0, j <= ni ? -1 : 1, 0)
+            dsi = orientation * _positive_part_slope(flow)
         end
     end
-    num = den = dnum = dden = Symbolics.SConst(0)
+    num = den = dnum = dden = SU.Const{VartypeT}(0)
     for (j, (fi, hi)) in enumerate(zip(flow_indices, stream_indices))
         orientation = j <= ni ? -1 : 1
         flow, stream = orientation * args[fi], args[hi]
@@ -1579,5 +1582,5 @@ function _instream_derivative(::Val{ni}, ::Val{no}, args, idx) where {ni, no}
         end
         dden += dweight
     end
-    return Symbolics.SConst((dnum - num / den * dden) / den)
+    return SU.Const{VartypeT}((dnum - num / den * dden) / den)
 end

@@ -10,7 +10,7 @@ function stream_finite_difference(f, x; step = 1.0e-5)
 end
 
 @testset "instream runtime derivatives" begin
-    for (ni, no) in [(2, 0), (3, 0), (1, 1), (2, 1), (0, 2)]
+    for (ni, no, kink_slope) in ((2, 0, 0.5), (3, 0, 0.375), (1, 1, 0.0), (2, 1, 0.5), (0, 2, 0.0))
         n = ni + no
         @variables v[1:(2 * n)]
         vars = collect(v)
@@ -37,8 +37,9 @@ end
         x[flows] .= -1.0
         x[streams] .= 2:(n + 1)
         x[first(flows)] = 0.0
-        @test all(isfinite, gradfun(x))
-        @test iszero(gradfun(x)[first(flows)])
+        actual = gradfun(x)
+        @test all(isfinite, actual)
+        @test actual[first(flows)] == kink_slope
     end
 end
 
@@ -62,6 +63,19 @@ Base.zero(::StreamDivisionCounter) = 0.0
             @test weight ≈ alpha * max(m, 0) + (1 - alpha) * eps
         end
     end
+end
+
+@testset "Symbolic stream smoothing" begin
+    @variables m si
+    alpha = Num(ModelingToolkitBase._stream_alpha(Symbolics.value(si)))
+    alpha_fn = Symbolics.build_function(alpha, si; expression = Val(false))
+    @test alpha_fn(0.0) == 0
+    @test alpha_fn(5.0e-5) == 0.5
+    @test alpha_fn(1.0) == 1
+
+    dweight = Symbolics.derivative(ModelingToolkitBase._positivemax(m, si), si)
+    dweight_fn = Symbolics.build_function(dweight, m, si; expression = Val(false))
+    @test dweight_fn(2.0e-5, 5.0e-5) ≈ -1.2
 end
 
 if @isdefined(ModelingToolkit)
@@ -118,6 +132,34 @@ if @isdefined(ModelingToolkit)
                     @test J[idx(sys.c.z), idx(sys.a.x)] ≈ 1 / 3
                     @test J[idx(sys.c.z), idx(sys.b.x)] ≈ 2 / 3
                 end
+            end
+        end
+    end
+
+    @testset "Multi-source stream Jacobian at flow reversal" begin
+        @variables q(t) = 0.0
+        for (rate_ratio, fixed_rate, second_stream, slope) in (
+                (1.0, 1.0, 4.0, -1.0),
+                (1.0, 5.0e-5, 4.0, -20000 / 7),
+                (2.5, 5.0e-5, 5.0, -300000 / 49),
+            )
+            @named a = JacobianStreamSource(rate = q, start = 2.0)
+            @named b = JacobianStreamSource(rate = -rate_ratio * q, start = second_stream)
+            @named c = JacobianStreamSource(rate = fixed_rate, start = 3.0)
+            @named receiver = JacobianStreamReceiver()
+            sys = mtkcompile(
+                System(
+                    [D(q) ~ -1, connect(a.port, b.port, c.port, receiver.port)], t;
+                    name = :reversing_mixer, systems = [a, b, c, receiver]
+                )
+            )
+            row = findfirst(isequal(sys.receiver.z), unknowns(sys))
+            col = findfirst(isequal(q), unknowns(sys))
+            for sparse in (false, true)
+                prob = ODEProblem(sys, [], (0.0, 1.0); jac = true, sparse)
+                J = sparse ? copy(prob.f.jac_prototype) : zeros(length(prob.u0), length(prob.u0))
+                prob.f.jac(J, prob.u0, prob.p, 0.0)
+                @test J[row, col] ≈ slope
             end
         end
     end
