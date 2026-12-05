@@ -244,4 +244,84 @@ end
             end
         end
     end
+
+    @testset "Legacy constructor forwarding" begin
+        @variables x(t) z
+        @parameters gain
+        @named ode = System([D(x) ~ gain * x], t)
+        @named nonlinear = System([z^3 ~ gain])
+        @named optimization = OptimizationSystem((z - gain)^2)
+        ode = complete(ode)
+        tspan = (0.0, 1.0)
+
+        @testset "Optimization, in-place = $iip" for (ctor, iip) in
+            ((OptimizationProblem, true), (OptimizationProblem{false}, false))
+            prob = @test_logs (:warn, r"deprecated") ctor(
+                complete(optimization), [z => 2.0], [gain => 3.0]
+            )
+            @test SciMLBase.isinplace(prob) == iip
+            @test prob.f(prob.u0, prob.p) ≈ 1.0
+        end
+
+        if @isdefined(ModelingToolkit)
+            scc = mtkcompile(nonlinear)
+            @testset "SCC, in-place = $iip" for (ctor, iip) in
+                ((SCCNonlinearProblem, true), (SCCNonlinearProblem{false}, false))
+                prob = @test_logs (:warn, r"deprecated") ctor(scc, [z => 1.5], [gain => 8.0])
+                @test SciMLBase.isinplace(prob) == iip
+                @test SciMLBase.specialization(prob.f) === SciMLBase.AutoSpecialize
+                sol = solve(prob, NewtonRaphson())
+                @test SciMLBase.successful_retcode(sol)
+                @test sol[z] ≈ 2.0
+            end
+        end
+
+        @testset "Operating point with $(typeof(p))" for p in (nothing, SciMLBase.NullParameters())
+            @testset "ODEProblem" begin
+                prob = @test_logs (:warn, r"deprecated") ODEProblem(
+                    ode, (x => 2.0, gain => 3.0), tspan, p
+                )
+                @test only(prob.u0) == 2.0
+                @test prob.ps[gain] == 3.0
+            end
+            @testset "NonlinearProblem" begin
+                prob = @test_logs (:warn, r"deprecated") NonlinearProblem(
+                    complete(nonlinear), (z => 2.0, gain => 3.0), p
+                )
+                @test only(prob.u0) == 2.0
+                @test prob.ps[gain] == 3.0
+            end
+        end
+
+        @testset "Static state with absent parameters" begin
+            @parameters default_gain = 3.0
+            @named with_defaults = System([D(x) ~ default_gain * x], t)
+            prob = @test_logs (:warn, r"deprecated") ODEProblem(
+                complete(with_defaults), SA[x => 2.0], tspan, nothing
+            )
+            @test prob.u0 isa SVector
+            @test !SciMLBase.isinplace(prob)
+            @test only(prob.u0) == 2.0
+            @test prob.ps[default_gain] == 3.0
+        end
+
+        @testset "Static state with a separate parameter map" begin
+            prob = @test_logs (:warn, r"deprecated") ODEProblem(
+                ode, SA[x => 2.0], tspan, [gain => 3.0]
+            )
+            @test prob.u0 isa Vector
+            @test SciMLBase.isinplace(prob)
+            @test only(prob.u0) == 2.0
+            @test prob.ps[gain] == 3.0
+        end
+
+        @testset "Explicit specialization in migration warning" begin
+            ctor = ODEProblem{false, SciMLBase.FullSpecialize}
+            warning = r"Use\s+`ODEProblem\{false, (?:SciMLBase\.)?FullSpecialize\}\("
+            legacy = @test_logs (:warn, warning) ctor(ode, [x => 2.0], tspan, [gain => 3.0])
+            replacement = ctor(ode, [x => 2.0, gain => 3.0], tspan)
+            @test !SciMLBase.isinplace(legacy)
+            @test !SciMLBase.isinplace(replacement)
+        end
+    end
 end
