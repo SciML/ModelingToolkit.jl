@@ -363,6 +363,7 @@ include("systems/systems.jl")
 include("debugging.jl")
 
 include("inputoutput.jl")
+include("input_affine_form.jl")
 
 include("deprecations.jl")
 
@@ -431,6 +432,7 @@ export liouville_transform, change_independent_variable,
     add_accumulations, noise_to_brownians, Girsanov_transform, change_of_variables,
     fractional_to_ordinary, linear_fractional_to_ordinary
 export respecialize
+export input_affine_form
 export PDESystem
 export Differential, expand_derivatives, @derivatives
 export Equation

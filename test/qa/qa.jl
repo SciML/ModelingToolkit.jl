@@ -143,7 +143,7 @@ const REEXPORTED_API = (
     :ImperativeAffect, :ImplicitDiscreteSystem,
     :independent_variable, :independent_variables, :InfiniteOptCollocation,
     :InfiniteOptDynamicOptProblem, :Initial, :initial_conditions, :initialization_equations,
-    :InitializationProblem, :inputs, :instream, :irreducibles, :is_alg_equation, :is_bound,
+    :InitializationProblem, :input_affine_form, :inputs, :instream, :irreducibles, :is_alg_equation, :is_bound,
     :is_diff_equation, :iscomplete, :isdisturbance, :isinitial, :isinput, :isirreducible,
     :isoutput, :isparameter, :istunable, :JuMPCollocation, :JuMPDynamicOptProblem, :jumps,
     :JumpSystem, :limited, :limitnew, :limitold, :linear_fractional_to_ordinary,
