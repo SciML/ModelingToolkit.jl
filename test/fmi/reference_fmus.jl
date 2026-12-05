@@ -1,4 +1,7 @@
-using Test, FMI, FMIZoo
+using Test
+using FMI: simulateME
+using FMIImport: loadFMU
+import FMIZoo
 using OrdinaryDiffEq: Tsit5
 
 # Later releases name their archives differently than FMIZoo expects.
@@ -13,8 +16,10 @@ end
         fmu = reference_fmu("Dahlquist", version; type = :ME)
         sol = simulateME(
             fmu, (0.0, time); solver = Tsit5(), recordValues = ["x"],
-            saveat = [time], showProgress = false
+            saveat = [time], showProgress = false, abstol = 1.0e-10, reltol = 1.0e-9
         )
         @test sol.success
+        @test last(sol.values.t) == time
+        @test only(last(sol.values.saveval)) ≈ exp(-time) rtol = 1.0e-8
     end
 end
