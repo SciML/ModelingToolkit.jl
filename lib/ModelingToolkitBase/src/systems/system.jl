@@ -400,17 +400,11 @@ struct System <: IntermediateDeprecationSystem
             check_variables(unknowns, iv)
             check_parameters(ps, iv)
             check_equations(eqs, iv)
-            Neq = length(eqs)
-            if noise_eqs isa Matrix{SymbolicT}
-                N1 = size(noise_eqs, 1)
-            elseif noise_eqs isa Vector{SymbolicT}
-                N1 = length(noise_eqs)
-            elseif noise_eqs === nothing
-                N1 = Neq
-            else
-                error()
+            if noise_eqs !== nothing
+                noise_rows = size(noise_eqs, 1)
+                drift_rows = count_equation_rows(eqs)
+                noise_rows == drift_rows || throw(IllFormedNoiseEquationsError(noise_rows, drift_rows))
             end
-            N1 == Neq || throw(IllFormedNoiseEquationsError(N1, Neq))
             if noise_eqs !== nothing && !isempty(brownians)
                 throw(
                     ArgumentError(
@@ -428,7 +422,8 @@ struct System <: IntermediateDeprecationSystem
             if noise_eqs === nothing
                 check_units(u, eqs)
             else
-                check_units(u, eqs, noise_eqs)
+                drift_rows = u === nothing ? eqs : scalarize_array_equations(eqs)
+                check_units(u, drift_rows, noise_eqs)
             end
             if iv !== nothing
                 check_units(u, jumps, iv)
@@ -1665,9 +1660,10 @@ Construct a system of equations with associated noise terms. Instead of specifyi
 using [`@brownians`](@ref) variables, it is specified using a noise matrix `noise`. `iv` is
 the independent variable of the system.
 
-In the general case, `noise` should be a `N x M` matrix where `N` is the number of
-equations (`length(eqs)`) and `M` is the number of independent random variables.
-`noise[i, j]` is the diffusion term for equation `i` and random variable `j`. If the noise
+In the general case, `noise` should be a `N x M` matrix where `N` is the number of scalar
+drift rows and `M` is the number of independent random variables. An array equation
+contributes one row per element in column-major order.
+`noise[i, j]` is the diffusion term for drift row `i` and random variable `j`. If the noise
 is diagonal (`N == M` and `noise[i, j] == 0` for all `i != j`) it can be specified as a
 `Vector` of length `N` corresponding to the diagonal of the noise matrix. As a special
 case, if all equations have the same noise then all rows of `noise` are identical. This
@@ -1689,7 +1685,7 @@ function SDESystem(
         if !(noise isa Vector)
             throw(ArgumentError("Expected noise to be a vector if `is_scalar_noise`"))
         end
-        noise = repeat(reshape(noise, (1, :)), length(eqs))
+        noise = repeat(reshape(noise, (1, :)), count_equation_rows(eqs))
     end
     return System(eqs, iv; noise_eqs = noise, kwargs...)
 end
@@ -1709,7 +1705,7 @@ function SDESystem(
         if !(noise isa Vector)
             throw(ArgumentError("Expected noise to be a vector if `is_scalar_noise`"))
         end
-        noise = repeat(reshape(noise, (1, :)), length(eqs))
+        noise = repeat(reshape(noise, (1, :)), count_equation_rows(eqs))
     end
     return System(eqs, iv, dvs, ps; noise_eqs = noise, kwargs...)
 end
@@ -1738,15 +1734,14 @@ end
 
 struct IllFormedNoiseEquationsError <: Exception
     noise_eqs_rows::Int
-    eqs_length::Int
+    drift_rows::Int
 end
 
 function Base.showerror(io::IO, err::IllFormedNoiseEquationsError)
     return print(
         io, """
-        Noise equations are ill-formed. The number of rows must match the number of drift \
-        equations. `size(neqs, 1) == $(err.noise_eqs_rows) != length(eqs) == \
-        $(err.eqs_length)`.
+        Noise equations are ill-formed. Expected $(err.drift_rows) diffusion rows, one per \
+        scalar drift row, but received $(err.noise_eqs_rows).
         """
     )
 end
