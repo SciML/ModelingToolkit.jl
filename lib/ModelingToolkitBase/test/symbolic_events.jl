@@ -2638,3 +2638,138 @@ end
         @test ran == Dict(slot => 1 for slot in lifecycle_slots)
     end
 end
+
+@testset "Nested NamedTuple ImperativeAffect" begin
+    @variables x(t) y(t) z(t) w(t)
+    obs = (; a = (; b = (x, y)))
+    mod = (; p = (; q = y, r = z))
+    affect = ModelingToolkitBase.ImperativeAffect(mod, obs) do mod, obs, ctx, integ
+        @test integ[x] ≈ obs.a.b[1]
+        @test integ[y] ≈ obs.a.b[2]
+        @test integ[y] ≈ mod.p.q
+        @test integ[z] ≈ mod.p.r
+        return (; p = (; q = obs.a.b[1]))
+    end
+    event = [1.0] => affect
+    @mtkcompile sys = System([D(x) ~ x, D(y) ~ y, D(z) ~ z], t; discrete_events = [event])
+    prob = ODEProblem(sys, [x => 1.0, y => 2.0, z => 3.0], (0.0, 2.0))
+    sol = solve(prob, Tsit5(); abstol = 1.0e-9, reltol = 1.0e-9)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[y, end] ≈ exp(2)
+    @test sol[z, end] ≈ 3 * exp(2)
+end
+
+@testset "ImperativeAffect observations with nested named fields" begin
+    @variables x(t)
+    for items in (((; x),), [(; x)])
+        seen = []
+        affect = ModelingToolkitBase.ImperativeAffect(observed = (; items)) do _, o, _, _
+            push!(seen, only(o.items).x)
+            return (;)
+        end
+        @mtkcompile sys = System([D(x) ~ 1], t; discrete_events = [[1.0] => affect])
+        prob = ODEProblem(sys, [x => 1.0], (0.0, 2.0))
+        solve(prob, Tsit5())
+        value = only(seen)
+        @test value isa Float64 && value ≈ 2.0
+    end
+end
+
+@testset "ImperativeAffect hook-free nested parameter setter" begin
+    @variables x(t)
+    @discretes p(t)
+    modified = (; group = (; items = ((; p),)))
+    affect = ModelingToolkitBase.ImperativeAffect(; modified) do m, _, _, _
+        return (; group = (; items = ((; p = only(m.group.items).p + 1),)))
+    end
+    @mtkcompile sys = System([D(x) ~ p], t; discrete_events = [[1.0] => affect])
+    prob = ODEProblem(sys, [x => 0.0, p => 1.0], (0.0, 2.0))
+    hooked = ModelingToolkitBase.compile_functional_affect(affect, sys)
+    standin = AffectStandIn(copy(prob.u0), deepcopy(prob.p), 1.0)
+    hooked(standin)
+    @test getp(sys, p)(standin) == 2.0
+    @test length(standin.hook_calls) == 1
+
+    empty!(standin.hook_calls)
+    ModelingToolkitBase.without_parameter_hooks(hooked)(standin)
+    @test getp(sys, p)(standin) == 3.0
+    @test isempty(standin.hook_calls)
+end
+
+@testset "ImperativeAffect nested named fields in a subsystem" begin
+    @variables x(t)
+    affect = ModelingToolkitBase.ImperativeAffect(modified = (; group = [(; x)])) do _, _, _, _
+        return (; group = [(; x = 10.0)])
+    end
+    @named child = System([D(x) ~ 1], t; discrete_events = [[1.0] => affect])
+    @mtkcompile sys = System(Equation[], t; systems = [child])
+    prob = ODEProblem(sys, [child.x => 0.0], (0.0, 2.0))
+    sol = solve(prob, Tsit5())
+    @test sol[child.x, end] ≈ 11.0
+end
+
+@testset "ImperativeAffect with no modified variables" begin
+    @variables x(t)
+    for returned in ((;), (; x = 10.0))
+        calls = Ref(0)
+        affect = ModelingToolkitBase.ImperativeAffect(modified = (;)) do _, _, _, _
+            calls[] += 1
+            return returned
+        end
+        @mtkcompile sys = System([D(x) ~ 1], t; discrete_events = [[1.0] => affect])
+        prob = ODEProblem(sys, [x => 0.0], (0.0, 2.0))
+        if isempty(returned)
+            sol = solve(prob, Tsit5())
+            @test sol[x, end] ≈ 2.0
+        else
+            @test_throws "Tried to write back to x" solve(prob, Tsit5())
+        end
+        @test calls[] == 1
+    end
+end
+
+@testset "Nested discrete parameter in ImperativeAffect" begin
+    @variables x(t)
+    @discretes p(t)
+    affect = ModelingToolkitBase.ImperativeAffect(modified = (; group = (; p))) do _, _, _, _
+        return (; group = (; p = 2.0))
+    end
+    @mtkcompile sys = System([D(x) ~ p], t; discrete_events = [[1.0] => affect])
+    @test is_timeseries_parameter(sys, p)
+
+    prob = ODEProblem(sys, [x => 0.0, p => 1.0], (0.0, 2.0))
+    sol = solve(prob, Tsit5())
+    @test sol.ps[p] == [1.0, 2.0]
+    @test sol[x, end] ≈ 3.0
+end
+
+@testset "ImperativeAffect missing leaves in nested declarations" begin
+    @variables y(t) missing_leaf(t)
+    @mtkcompile sys = System([D(y) ~ 1], t)
+    field = (; x = missing_leaf)
+    for declaration in (field, (; items = [field]), (; items = (field,)))
+        for (keyword, diagnostic) in (
+                ((; observed = declaration), r"Observed equation .* refers to missing variable\(s\) [^;]*missing_leaf\(t\)"),
+                ((; modified = declaration), r"Modified equation .* refers to missing variable\(s\) [^;]*missing_leaf\(t\)"),
+            )
+            affect = ModelingToolkitBase.ImperativeAffect((m, o, ctx, integ) -> (;); keyword...)
+            @test_throws diagnostic ModelingToolkitBase.compile_functional_affect(affect, sys)
+        end
+    end
+end
+
+@testset "ImperativeAffect callback-only parameter discovery" begin
+    @variables x(t)
+    @parameters reset
+    affect = ModelingToolkitBase.ImperativeAffect(modified = (; x), observed = (; items = [(; reset)])) do _, o, _, _
+        return (; x = only(o.items).reset)
+    end
+    event = SymbolicDiscreteCallback([1.0], affect)
+    deps = Set{ModelingToolkitBase.SymbolicT}()
+    SymbolicUtils.search_variables!(deps, event)
+    @test unwrap(reset) in deps
+    ps = filter(ModelingToolkitBase.isparameter, collect(deps))
+    @mtkcompile sys = System([D(x) ~ 1], t, [x], ps; discrete_events = [event])
+    prob = ODEProblem(sys, [x => 0.0, reset => 4.0], (0.0, 2.0))
+    @test solve(prob, Tsit5())[x, end] ≈ 5.0
+end
