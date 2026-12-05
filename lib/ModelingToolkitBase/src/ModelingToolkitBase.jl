@@ -22,7 +22,7 @@ using Reexport: Reexport, @reexport
         reset_aggregated_jumps!
     # ONLY here for the invalidations
     import REPL
-    using OffsetArrays: Origin
+    using OffsetArrays: Origin, no_offset_view
     import BlockArrays: BlockedArray, Block, blocksize, blocksizes
     import BandedMatrices: BandedMatrices, BandedMatrix, bandwidths
 end
