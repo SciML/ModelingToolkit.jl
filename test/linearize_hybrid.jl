@@ -333,6 +333,54 @@ end
         @test p.A ≈ [-3 * sol(0.7; idxs = xs)^2;;]
     end
 
+    @testset "Solution with an event at the linearization time" begin
+        @variables xs(t) = 1.0 us(t) ys(t)
+        @discretes qs(t)
+        event = ModelingToolkit.SymbolicDiscreteCallback(
+            [0.5], [qs ~ 3.0, xs ~ 5.0]; discrete_parameters = [qs], iv = t
+        )
+        @named source = System(
+            [D(xs) ~ -xs], t, [xs, qs], [];
+            discrete_events = [event], initial_conditions = [qs => 1.0]
+        )
+        ssource = mtkcompile(source)
+        @named lin = System([D(xs) ~ -xs + us, ys ~ us^2 + xs], t)
+        # A clocked variable with the name of the discrete parameter of the solution.
+        k = ShiftIndex(Clock(dt))
+        qc = only(@variables qs(t))
+        @variables uc(t)
+        @named lind = System([qc(k) ~ qc(k - 1)^2 + uc(k)], t; initialization_eqs = [qc(k - 1) ~ 1.0])
+        for tspan in ((0.0, 1.0), (1.0, 0.0))
+            sol = solve(ODEProblem(ssource, [], tspan); tstops = [0.5])
+            # The state after the event.
+            p = linearize_hybrid(lin, [us], [ys]; op = LinearizationOpPoint(sol, 0.5; op = Dict(us => 1.0))).partitions[1]
+            @test p.x0 ≈ [5.0]
+            @test p.D ≈ [2.0;;]
+            # The clocked partition takes the value of the discrete parameter after the event.
+            p = linearize_hybrid(lind, [uc], [qc]; op = LinearizationOpPoint(sol, 0.5; op = Dict(uc => 0.0))).partitions[1]
+            @test p.A ≈ [6.0;;]
+        end
+    end
+
+    @testset "Solution with coincident events at the linearization time" begin
+        import Sundials
+        import SciMLBase as SB
+        @variables xs(t) = 1.0 zs(t) ys(t)
+        @named source = System([D(xs) ~ -xs, zs ~ 2xs], t)
+        ssource = mtkcompile(source)
+        reset1 = SB.DiscreteCallback((u, t, integ) -> t == 0.5, integ -> (integ.u[1] = 5.0))
+        reset2 = SB.DiscreteCallback((u, t, integ) -> t == 0.5, integ -> (integ.u[1] = 9.0))
+        sol = solve(
+            ODEProblem(ssource, [], (0.0, 1.0)), Sundials.CVODE_BDF();
+            tstops = [0.5], callback = SB.CallbackSet(reset1, reset2), dense = false
+        )
+        @named lin = System([D(xs) ~ -xs, ys ~ zs^2 + xs], t)
+        # The state and the observed input are both taken after the last event.
+        p = linearize_hybrid(lin, [zs], [ys]; op = LinearizationOpPoint(sol, 0.5)).partitions[1]
+        @test p.x0 ≈ [9.0]
+        @test p.D ≈ [36.0;;]
+    end
+
     @testset "Array values" begin
         @variables x(t) (u(t))[1:2] y(t)
         @named sys = System([D(x) ~ -x + u[1]^2 + u[2]^2, y ~ x], t)
