@@ -609,6 +609,45 @@ end
     @test J ≈ fill(sin(0.3), n)
 end
 
+struct ResidualSamples <: AbstractVector{Union{Missing, Float64}}
+    values::Vector{Union{Missing, Float64}}
+    reads::Base.RefValue{Int}
+end
+Base.size(samples::ResidualSamples) = size(samples.values)
+Base.IndexStyle(::Type{ResidualSamples}) = IndexLinear()
+function Base.getindex(samples::ResidualSamples, i::Int)
+    samples.reads[] += 1
+    return samples.values[i]
+end
+
+sample_gain(samples, t) = coalesce(samples[round(Int, t)], 2.0)
+@register_symbolic sample_gain(samples::AbstractVector, t::Real)
+
+@testset "OOP DAE residual reads only the requested sample" begin
+    n = 20
+    @independent_variables t
+    @variables u(t)[1:n]
+    @parameters samples::Vector{Union{Missing, Float64}}
+    D = Differential(t)
+    sys = complete(
+        System([D(u) ~ sample_gain(samples, t) .* u], t, [u], [samples]; name = :sys);
+        split = false
+    )
+    f = DAEFunction{false}(sys)
+    du, state = fill(0.5, n), ones(n)
+    for len in (16, 10_000)
+        table = ResidualSamples(fill!(Vector{Union{Missing, Float64}}(undef, len), missing), Ref(0))
+        table.values[end] = 3.0
+        for (time, gain) in ((1.0, 2.0), (Float64(len), 3.0))
+            table.reads[] = 0
+            @test f(du, state, [table], time) == fill(gain - 0.5, n)
+            @test table.reads[] == 1
+        end
+        J = ForwardDiff.jacobian(x -> f(du, x, [table], Float64(len)), state)
+        @test J == [3.0 * (i == j) for i in 1:n, j in 1:n]
+    end
+end
+
 @testset "OOP DAE residual keeps a whole-function wrapper" begin
     for n in (4, 20)
         sys, _ = scaled_array_dae(n)
@@ -672,6 +711,26 @@ end
             Base.invokelatest(f, du, fill(x, n), [2.0], 0.0, extra...; keywords...)
         end
         @test J == fill(2.0, n)
+    end
+end
+
+@testset "OOP DAE residual accepts write-only wrapper arguments" begin
+    n = 20
+    sys, _ = scaled_array_dae(n; split = false)
+    du, u, p = fill(0.5, n), ones(n), [2.0]
+    for arg in (:_, :(_::Int), :__)
+        @testset "$arg" begin
+            wrap = ex -> Func([ex.args; arg], ex.kwargs, ex.body, ex.pre)
+            oop_expr, _ = generate_rhs(
+                sys; implicit_dae = true, expression = Val{true}, wrap_code = (wrap, identity)
+            )
+            f = eval(oop_expr)
+            @test Base.invokelatest(f, du, u, p, 0.0, 1) == fill(1.5, n)
+            J = ForwardDiff.derivative(1.0) do x
+                Base.invokelatest(f, du, fill(x, n), p, 0.0, 1)
+            end
+            @test J == fill(2.0, n)
+        end
     end
 end
 

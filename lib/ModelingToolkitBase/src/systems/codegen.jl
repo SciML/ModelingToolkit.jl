@@ -196,16 +196,19 @@ end
 
 # Name bound by a function argument, which may have a default, an annotation or a splat.
 bound_name(arg) = arg
+function bound_name(name::Symbol)
+    text = String(name)
+    return !isempty(text) && all(==('_'), text) ? nothing : name
+end
 bound_name(arg::Expr) = bound_name(first(arg.args))
 bound_name(arg::Assignment) = bound_name(arg.lhs)
-bound_name(arg::DestructuredArgs) = arg.name
+bound_name(arg::DestructuredArgs) = bound_name(arg.name)
 
-function residual_allocator_arg(arg)
-    name = bound_name(arg)
+function residual_allocator_arg(name)
     name isa SymbolicT && return name
     name isa Symbol || throw(
         ArgumentError(
-            "Cannot form a residual allocator argument from $(typeof(arg))."
+            "Cannot form a residual allocator argument from $(typeof(name))."
         )
     )
     return SSym(name; type = Any, shape = SU.ShapeVecT())
@@ -220,6 +223,7 @@ struct PromotedZeros{T} end
 (::PromotedZeros{T})(sz) where {T} = zeros(T, sz)
 
 numeric_eltype(x::Number) = typeof(x)
+numeric_eltype(::AbstractArray{Union{Missing, Float64}}) = Float64
 function numeric_eltype(x::AbstractArray{T}) where {T}
     isconcretetype(T) && !(T <: AbstractArray) && return T <: Number ? T : Union{}
     return mapreduce(numeric_eltype, promote_type, x; init = Union{})
@@ -240,9 +244,8 @@ end
 
 Promote `Float64` with the numeric element types of `args`, including parameter buffers and
 ignoring non-numeric values such as callable parameters. The result is the element type of a
-real residual, so complex inputs contribute their real component type. For concretely typed
-buffers the result depends only on the argument types. Other buffers are resolved from their
-entries.
+real residual, so complex inputs contribute their real component type. Buffers with concrete
+element types or `Union{Missing, Float64}` can contribute a type without scanning their entries.
 """
 @inline function promoted_residual_eltype(args...)
     T = promote_type(Float64, promote_numeric_eltypes(args...))
@@ -269,7 +272,9 @@ function branch_on_residual_eltype(default::Expr, promoted::Expr)
         throw(ArgumentError("Expected a generated `function` expression."))
     eltype_call = Expr(:call, promoted_residual_eltype)
     for arg in default.args[1].args
-        Meta.isexpr(arg, :parameters) || push!(eltype_call.args, bound_name(arg))
+        Meta.isexpr(arg, :parameters) && continue
+        name = bound_name(arg)
+        name === nothing || push!(eltype_call.args, name)
     end
     cond = Expr(:call, ===, eltype_call, Float64)
     return Expr(
@@ -316,8 +321,13 @@ function returned_value(ex, bindings = Dict{Symbol, Any}())
 end
 
 function residual_allocator_term(args, allocator = similar_for_residual)
+    bindings = SymbolicT[]
+    for arg in args
+        name = bound_name(arg)
+        name === nothing || push!(bindings, residual_allocator_arg(name))
+    end
     return STerm(
-        allocator, map(residual_allocator_arg, args);
+        allocator, bindings;
         type = SU.FnType{Tuple, Any, Any},
         shape = SU.ShapeVecT(),
     )
