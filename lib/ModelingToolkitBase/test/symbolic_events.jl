@@ -2239,6 +2239,68 @@ end
     end
 end
 
+@testset "Discretes updated alongside unknowns read the pre-event state" begin
+    @variables x(t)
+    @discretes q(t) = 0.0
+    cb = SymbolicDiscreteCallback([1.0] => [x ~ -Pre(x), q ~ x]; discrete_parameters = [q])
+    @mtkcompile sys = System([D(x) ~ -1.0], t, [x], [q]; discrete_events = [cb])
+    sol = solve(ODEProblem(sys, [x => 0.5], (0.0, 2.0)), Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+    @test sol(1.5; idxs = q) ≈ 0.5
+end
+
+@testset "Mixed explicit affects allocate independently of state size" begin
+    @variables x(t)
+    @discretes q(t) = 0.0
+    allocated_affect(affect!, integ) = @allocated affect!(integ)
+    for (rhs, expected) in ((Pre(q) + 1, 2.0), (x, 3.0))
+        cb = SymbolicDiscreteCallback(
+            [1.0] => [x ~ -Pre(x), q ~ rhs]; discrete_parameters = [q]
+        )
+        @mtkcompile sys = System([D(x) ~ -1.0], t, [x], [q]; discrete_events = [cb])
+        prob = ODEProblem(sys, [x => 3.0], (0.0, 2.0))
+        affect! = only(get_callback(prob).discrete_callbacks).affect!
+        q_idx = parameter_index(sys, q)
+        small, large = map((4, 4096)) do n
+            integ = (; u = fill(3.0, n), p = deepcopy(prob.p), t = 1.0)
+            affect!(integ)
+            @test integ.u[1] == -3.0
+            bytes = allocated_affect(affect!, integ)
+            @test integ.u[1] == 3.0
+            @test integ.p[q_idx] == expected
+            bytes
+        end
+        @test large <= small + 256
+    end
+end
+
+@testset "Mixed explicit affects snapshot aliased discrete outputs" begin
+    @variables x(t)
+    @discretes a(t)[1:2] b(t)[1:2] saved(t)[1:2]
+    cb = SymbolicDiscreteCallback(
+        [1.0] => [a[1] ~ Pre(a[1]) + 10.0, b ~ Pre(a), saved ~ Pre(saved) + Pre(a)];
+        discrete_parameters = [a, b, saved]
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [a, b, saved]; discrete_events = [cb])
+    prob = ODEProblem(
+        sys, [x => 3.0, a => [1.0, 2.0], b => [0.0, 0.0], saved => [0.0, 0.0]],
+        (0.0, 2.0)
+    )
+    a_idx, a_first_idx, b_idx, saved_idx = parameter_index.((sys,), (a, a[1], b, saved))
+    update_state!(integ) = (integ.u .*= -1)
+    # Provide array results directly because symbolic array equations may be scalarized.
+    rhs(integ) = (integ.p[a_idx], integ.p[a_first_idx] + 10.0, view(integ.u, 1:2))
+    indices = (b_idx, a_first_idx, saved_idx)
+    for (read_values, output_indices) in ((rhs, indices), (reverse ∘ rhs, reverse(indices)))
+        affect! = ModelingToolkitBase.MixedExplicitAffect(false, update_state!, read_values, output_indices)
+        integ = (; u = [3.0, 4.0, 5.0], p = deepcopy(prob.p), t = 1.0)
+        affect!(integ)
+        @test integ.u == [-3.0, -4.0, -5.0]
+        @test integ.p[a_idx] == [11.0, 2.0]
+        @test integ.p[b_idx] == [1.0, 2.0]
+        @test integ.p[saved_idx] == [3.0, 4.0]
+    end
+end
+
 @testset "ODEProblems built from the same system have the same type" begin
     @variables x(t)
     @parameters a t1
