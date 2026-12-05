@@ -194,8 +194,14 @@ function similar_for_residual(prototype, extras...)
     end
 end
 
+# Name bound by a function argument, which may have a default, an annotation or a splat.
+bound_name(arg) = arg
+bound_name(arg::Expr) = bound_name(first(arg.args))
+bound_name(arg::Assignment) = bound_name(arg.lhs)
+bound_name(arg::DestructuredArgs) = arg.name
+
 function residual_allocator_arg(arg)
-    name = arg isa DestructuredArgs ? arg.name : arg
+    name = bound_name(arg)
     name isa SymbolicT && return name
     name isa Symbol || throw(
         ArgumentError(
@@ -205,9 +211,113 @@ function residual_allocator_arg(arg)
     return SSym(name; type = Any, shape = SU.ShapeVecT())
 end
 
-function residual_allocator_term(args)
+"""
+    PromotedZeros{T}()
+
+Residual allocator returning `zeros(T, sz)`.
+"""
+struct PromotedZeros{T} end
+(::PromotedZeros{T})(sz) where {T} = zeros(T, sz)
+
+numeric_eltype(x::Number) = typeof(x)
+function numeric_eltype(x::AbstractArray{T}) where {T}
+    isconcretetype(T) && !(T <: AbstractArray) && return T <: Number ? T : Union{}
+    return mapreduce(numeric_eltype, promote_type, x; init = Union{})
+end
+numeric_eltype(x::Tuple) = promote_numeric_eltypes(x...)
+function numeric_eltype(p::MTKParameters)
+    return promote_numeric_eltypes(p.tunable, p.initials, p.discrete, p.constant)
+end
+numeric_eltype(x) = Union{}
+
+@inline promote_numeric_eltypes() = Union{}
+@inline function promote_numeric_eltypes(x, xs...)
+    return promote_type(numeric_eltype(x), promote_numeric_eltypes(xs...))
+end
+
+"""
+    promoted_residual_eltype(args...)
+
+Promote `Float64` with the numeric element types of `args`, including parameter buffers and
+ignoring non-numeric values such as callable parameters. The result is the element type of a
+real residual, so complex inputs contribute their real component type. For concretely typed
+buffers the result depends only on the argument types. Other buffers are resolved from their
+entries.
+"""
+@inline function promoted_residual_eltype(args...)
+    T = promote_type(Float64, promote_numeric_eltypes(args...))
+    return T <: Complex ? real(T) : T
+end
+
+"""
+    promoted_zeros(args...)
+
+Return a `PromotedZeros` allocator for `promoted_residual_eltype(args...)`.
+"""
+@inline promoted_zeros(args...) = PromotedZeros{promoted_residual_eltype(args...)}()
+
+"""
+    branch_on_residual_eltype(default, promoted)
+
+Combine two generated out-of-place functions with identical signatures into one that runs
+`default` when `promoted_residual_eltype` of its arguments is `Float64` and
+`promoted` otherwise. For concretely typed arguments the compiler removes the untaken
+branch.
+"""
+function branch_on_residual_eltype(default::Expr, promoted::Expr)
+    Meta.isexpr(default, :function) && Meta.isexpr(default.args[1], :tuple) ||
+        throw(ArgumentError("Expected a generated `function` expression."))
+    eltype_call = Expr(:call, promoted_residual_eltype)
+    for arg in default.args[1].args
+        Meta.isexpr(arg, :parameters) || push!(eltype_call.args, bound_name(arg))
+    end
+    cond = Expr(:call, ===, eltype_call, Float64)
+    return Expr(
+        :function, default.args[1],
+        Expr(:block, Expr(:if, cond, default.args[2], promoted.args[2]))
+    )
+end
+
+# Whether the object `val` appears anywhere in the lowered expression `ex`.
+function expr_references(ex, val)
+    ex === val && return true
+    return ex isa Expr && any(arg -> expr_references(arg, val), ex.args)
+end
+
+"""
+    returned_value(ex, bindings = Dict{Symbol, Any}())
+
+Return the value of the lowered expression `ex`, following variables to their initializers.
+A call is represented by its resolved callee `f` alone, as `Expr(:call, f)`.
+"""
+function returned_value(ex, bindings = Dict{Symbol, Any}())
+    ex isa Symbol && return get(bindings, ex, ex)
+    ex isa Expr || return ex
+    if ex.head === :block
+        value = nothing
+        for arg in ex.args
+            arg isa LineNumberNode || (value = returned_value(arg, bindings))
+        end
+        return value
+    elseif ex.head === :let
+        scope = copy(bindings)
+        returned_value(ex.args[1], scope)
+        return returned_value(ex.args[2], scope)
+    elseif ex.head === :(=)
+        value = returned_value(ex.args[2], bindings)
+        ex.args[1] isa Symbol && (bindings[ex.args[1]] = value)
+        return value
+    elseif ex.head === :call
+        return Expr(:call, returned_value(ex.args[1], bindings))
+    elseif ex.head in (:function, :->, :macrocall, :local, :return)
+        return returned_value(last(ex.args), bindings)
+    end
+    return ex
+end
+
+function residual_allocator_term(args, allocator = similar_for_residual)
     return STerm(
-        similar_for_residual, map(residual_allocator_arg, args);
+        allocator, map(residual_allocator_arg, args);
         type = SU.FnType{Tuple, Any, Any},
         shape = SU.ShapeVecT(),
     )
@@ -226,13 +336,26 @@ function inject_similar_for_residual(body, alloc_term)
     end
 end
 
-function wrap_oop_similar_for_residual(fn)
+function wrap_oop_similar_for_residual(fn, allocator = similar_for_residual)
     fn isa Func || return fn
     isempty(fn.args) && return fn
-    alloc_term = residual_allocator_term(fn.args)
+    alloc_term = residual_allocator_term(fn.args, allocator)
     return Func(
         fn.args, fn.kwargs, inject_similar_for_residual(fn.body, alloc_term),
         fn.pre
+    )
+end
+
+function with_residual_allocator(codegen_opts, allocator)
+    oop_wrap, iip_wrap = codegen_opts.wrap_code
+    return setproperties(
+        codegen_opts,
+        (;
+            wrap_code = (
+                Base.Fix2(wrap_oop_similar_for_residual, allocator) ∘ oop_wrap,
+                iip_wrap,
+            ),
+        )
     )
 end
 
@@ -269,8 +392,10 @@ $GENERATE_X_KWARGS
 All other keyword arguments are forwarded to [`build_function_wrapper`](@ref).
 
 An array equation is kept as one equation whose value fills a contiguous block of the
-output. Out of place, such a residual is allocated with the element type promoted from
-the function arguments, so that `Dual` inputs propagate.
+output. Out of place, a residual buffer takes the element type promoted from the function
+arguments, so that `Dual` inputs propagate. An implicit-DAE residual buffer is real: complex
+arguments contribute their real component type. An implicit-DAE residual that is built
+directly from its element values takes their element type.
 """
 function generate_rhs(
         sys::System, opts::GeneratedFunctionOptions;
@@ -393,31 +518,37 @@ function generate_rhs(
 
     u_arg = scalar ? -1 : (implicit_dae ? 2 : 1)
     codegen_opts = opts.codegen
-    if !implicit_dae && assemble_residuals && rhss isa SymbolicT &&
-            Code.supports_with_allocator(rhss)
-        # `ArrayMaker` otherwise allocates a `Float64` buffer out of place.
-        oop_wrap, iip_wrap = codegen_opts.wrap_code
-        codegen_opts = setproperties(
-            codegen_opts,
-            (; wrap_code = (wrap_oop_similar_for_residual ∘ oop_wrap, iip_wrap))
+    # `ArrayMaker` otherwise allocates a `Float64` buffer out of place.
+    alloc_residual = assemble_residuals && rhss isa SymbolicT &&
+        Code.supports_with_allocator(rhss)
+    if alloc_residual && !implicit_dae
+        codegen_opts = with_residual_allocator(codegen_opts, similar_for_residual)
+    end
+    wrapper_opts = function (codegen_function_options)
+        # In-place SciML functions receive an output buffer distinct from their inputs.
+        return BuildFunctionWrapperOptions(;
+            p_start, extra_assignments = copy(extra_assignments), u_arg, n_param_buffers,
+            p_end_kw..., chunk_size = -1, codegen_function_options
         )
     end
     if implicit_dae && assemble_residuals &&
             hasfield(typeof(codegen_opts), :scalarize_single_element_regions)
-        # Write a one-element slice equation through a view of the output rather than
-        # scalarizing it, so the residual works on arrays that disallow scalar indexing.
-        # Older Symbolics versions lack the option and keep the scalarized form.
+        # Write one-element slice equations through an output view for arrays without scalar indexing.
         codegen_opts = setproperties(codegen_opts, (; scalarize_single_element_regions = false))
     end
-    # Very large right-hand sides are chunked automatically. This is sound because in-place
-    # SciML functions are called with an `out` (`du`) that is distinct from `u` and `p`, as the
-    # SciMLBase in-place function documentation states for `f(du, u, p, t)`.
-    res = build_function_wrapper(
-        sys, rhss, collect(Any, args), BuildFunctionWrapperOptions(;
-            p_start, extra_assignments, u_arg, n_param_buffers, p_end_kw...,
-            chunk_size = -1, codegen_function_options = codegen_opts
-        )
-    )
+    res = build_function_wrapper(sys, rhss, collect(Any, args), wrapper_opts(codegen_opts))
+    # A residual which is not a `zeros` buffer infers its element type from the values.
+    if alloc_residual && implicit_dae && codegen_opts.iip_config[1] &&
+            returned_value(res[1]) == Expr(:call, zeros)
+        oop_opts = setproperties(codegen_opts, (; iip_config = (true, false)))
+        promoted_opts = wrapper_opts(with_residual_allocator(oop_opts, promoted_zeros))
+        promoted = build_function_wrapper(sys, rhss, collect(Any, args), promoted_opts)
+        # A `wrap_code` which supplies the whole function leaves nowhere to install the
+        # allocator.
+        if expr_references(promoted[1], promoted_zeros)
+            res = (branch_on_residual_eltype(res[1], promoted[1]), res[2])
+        end
+    end
     nargs = length(args) - length(p) + 1
     if is_dde(sys)
         p_start += 1
