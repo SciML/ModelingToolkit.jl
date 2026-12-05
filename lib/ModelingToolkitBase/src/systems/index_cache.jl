@@ -164,12 +164,8 @@ function IndexCache(sys::AbstractSystem)
     events = Union{SymbolicContinuousCallback, SymbolicDiscreteCallback}[cevs; devs]
     parse_callbacks_for_discretes!(sys, cevs, disc_param_callbacks, constant_buffers, nonnumeric_buffers, 0)
     parse_callbacks_for_discretes!(sys, devs, disc_param_callbacks, constant_buffers, nonnumeric_buffers, length(cevs))
-    # The discrete-parameter buffer layout must be deterministic. `Dict`/`Set` iteration
-    # over the discrete parameters (`keys`) or their symtypes (`Set{TypeT}`) is
-    # objectid-based and unstable for freshly-created-per-compile parameter types, so
-    # order everything by the stable `canonical_sort_key` of the parameters: partitions by
-    # their sorted contents, symtypes by first appearance in canonical parameter order, and
-    # the parameters within each symtype likewise.
+    # `Dict`/`Set` order is `objectid`-based for types created at runtime, so the buffer
+    # layout is derived from the canonical parameter order instead.
     clock_partitions = sort!(unique(collect(values(disc_param_callbacks))); by = collect)::Vector{BitSet}
     sorted_disc_params = canonical_sort(keys(disc_param_callbacks))
     disc_symtypes = TypeT[]
@@ -577,15 +573,8 @@ end
 function get_buffer_sizes_and_idxs(::Type{BufT}, sys::AbstractSystem, buffers::Dict) where {BufT}
     idxs = BufT()
     buffer_sizes = BufferTemplate[]
-    # The buffer layout (which type maps to which buffer, and which symbol to which slot)
-    # must be deterministic. Iterating `buffers::Dict{TypeT,Set}` directly is NOT: the buffer
-    # types can be freshly-created per compile (e.g. `FunctionWrapper`/closure types), so
-    # their `Dict`/`Set` iteration order is `objectid`-based and varies run-to-run within a
-    # single session. Order the buckets (and the symbols within each) by the stable
-    # `canonical_sort_key` of the symbolic parameters instead.
     sorted_buffers = [(T, canonical_sort(buf)) for (T, buf) in buffers]
-    sort!(sorted_buffers; by = b -> canonical_sort_key(first(b[2])),
-        alg = Base.Sort.DEFAULT_STABLE)
+    sorted_buffers = sorted_buffers[canonical_sortperm([first(b) for (_, b) in sorted_buffers])]
     for (i, (T, buf)) in enumerate(sorted_buffers)
         for (j, p) in enumerate(buf)
             ttp = default_toterm(p)

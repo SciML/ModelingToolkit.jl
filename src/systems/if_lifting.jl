@@ -22,11 +22,17 @@ struct CondRewriter{V <: MTKVerbosity}
     The verbosity specifier controlling diagnostic output.
     """
     verbose::V
+    """
+    Names which generated condition variables must not take.
+    """
+    occupied_names::Set{Symbol}
 end
 
-function CondRewriter(iv, verbose::MTKVerbosity = MTKVerbosity())
+function CondRewriter(
+        iv, verbose::MTKVerbosity = MTKVerbosity(), occupied_names = Set{Symbol}()
+    )
     conditions = OrderedCollections.OrderedDict{Any, @NamedTuple{dependency, expression}}()
-    return CondRewriter(iv, conditions, verbose)
+    return CondRewriter(iv, conditions, verbose, occupied_names)
 end
 
 """
@@ -48,10 +54,13 @@ function new_cond_sym(cw::CondRewriter, expr, dep)
         cw.conditions[existing_var] = (dependency = (dep | existing_dep), expression = expr)
         return existing_var
     end
-    # generate a new condition variable. Use a deterministic, insertion-order-based name
-    # (rather than `gensym`, whose global counter makes the generated variable names — and
-    # thus the simplified system — differ run-to-run).
-    cvar = Symbol(:ifelse_cond_, length(cw.conditions) + 1)
+    # Numbered per system rather than `gensym`ed so that compilation is reproducible
+    n = length(cw.conditions) + 1
+    while Symbol(:ifelse_cond_, n) in cw.occupied_names
+        n += 1
+    end
+    cvar = Symbol(:ifelse_cond_, n)
+    push!(cw.occupied_names, cvar)
     st = symtype(expr)
     iv = cw.iv
     cv = unwrap(first(@discretes $(cvar)(iv)::st = true)) # TODO: real init
@@ -575,7 +584,12 @@ function IfLifting(sys::System, verbose::MTKVerbosity)
     if !is_time_dependent(sys)
         throw(ArgumentError("IfLifting is only supported for time-dependent systems."))
     end
-    cw = CondRewriter(get_iv(sys), verbose)
+    occupied_names = Set{Symbol}(
+        getname(v)
+            for v in Iterators.flatten((unknowns(sys), parameters(sys), observables(sys)))
+            if hasname(v)
+    )
+    cw = CondRewriter(get_iv(sys), verbose, occupied_names)
 
     eqs = copy(equations(sys))
     obs = copy(observed(sys))

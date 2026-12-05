@@ -1,65 +1,53 @@
-using ModelingToolkit
-using ModelingToolkit: t_nounits as t, D_nounits as D, IfLifting, get_index_cache
+using ModelingToolkit, OrdinaryDiffEq
+using ModelingToolkit: t_nounits as t, D_nounits as D, IfLifting, parameter_index,
+    continuous_events
+using ModelingToolkitBase: canonical_sort, conditions
+using Symbolics: unwrap
 using Test
 import Symbolics
 
-# Regression tests for hash/objectid-order non-determinism in simplification.
-#
-# Symbolic hashing (and `objectid` of freshly-created-per-compile types) is not stable
-# across sessions / SymbolicUtils versions / GC of the weak hash-cons cache. Several
-# pipeline stages used to order observable output (parameter buffer layout, generated
-# callbacks/parameters) by iterating `Dict`/`Set` collections keyed by such values, so the
-# compiled structure could differ run-to-run within a single session. These tests compile
-# the same model many times (with `GC.gc(true)` between runs to provoke hash-cons eviction)
-# and assert the compiled structure is identical every time.
-
+# Types created anew on every compile have `objectid`-based hashes. Repeated compilation
+# with GC pressure exposes any `Dict`/`Set` iteration order that reaches the output.
 const NRUNS = 150
 
-"""Compile `build()` `NRUNS` times with GC stress; return the number of distinct
-`dump`-strings observed (should be 1)."""
 function ndistinct(build, dump)
-    seen = Set{UInt}()
+    seen = Set{String}()
     for _ in 1:NRUNS
-        push!(seen, hash(dump(build())))
+        push!(seen, dump(build()))
         GC.gc(true)
     end
     return length(seen)
 end
 
-@testset "Deterministic nonnumeric/constant parameter buffer layout (index_cache)" begin
-    # Parameters whose symtypes are freshly created on every build mimic the
-    # FunctionWrapper/closure parameter types that multibody-style models route into the
-    # nonnumeric buffers. The `Dict{Type,Set}` that lays out those buffers must not be
-    # iterated in `objectid` order.
+@testset "Deterministic nonnumeric parameter buffer layout" begin
     function build()
         @variables x(t) = 1.0
         @parameters k = 1.0
         ps = ModelingToolkit.SymbolicParam[k]
         for i in 1:6
-            # a genuinely fresh, empty struct type on every build
             nm = gensym(:NN)
-            FT = @eval Main (struct $nm end; $nm)
-            p = ModelingToolkit.toparam(Symbolics.unwrap(Symbolics.variable(Symbol(:nn, i); T = FT)))
+            FT = @eval Main (
+                struct $nm end;
+                $nm
+            )
+            p = ModelingToolkit.toparam(unwrap(Symbolics.variable(Symbol(:nn, i); T = FT)))
             push!(ps, ModelingToolkit.setdefault(p, FT.instance))
         end
         return mtkcompile(System([D(x) ~ -k * x], t, [x], ps; name = :sys))
     end
-    function dump(ss)
-        ic = get_index_cache(ss)
-        io = IOBuffer()
-        for p in sort(parameters(ss); by = string)
-            println(io, p, " => ", ModelingToolkit.parameter_index(ss, p))
-        end
-        # normalize the fresh gensym type names so only ORDER differences remain
-        replace(String(take!(io)), r"##NN#\d+" => "NN")
+    function slots(ss)
+        ps = sort(parameters(ss); by = string)
+        return [string(p) => parameter_index(ss, p).idx for p in ps]
     end
-    @test ndistinct(build, dump) == 1
+    ss = build()
+    @test slots(ss)[2:end] == ["nn$i" => (i, 1) for i in 1:6]
+    @test ndistinct(build, string ∘ slots) == 1
 end
 
-@testset "Deterministic if-lifting (condition vars, parameters, callbacks)" begin
+@testset "Deterministic if-lifting" begin
     function build()
-        @variables x1(t)=0.1 x2(t)=0.2 x3(t)=0.3 x4(t)=0.4
-        @parameters a=1.0 b=2.0 c=3.0
+        @variables x1(t) = 0.1 x2(t) = 0.2 x3(t) = 0.3 x4(t) = 0.4
+        @parameters a = 1.0 b = 2.0 c = 3.0
         eqs = [
             D(x1) ~ ifelse(x2 < 0.5, a * x2, -a * x2) + ifelse(x3 > 0.1, 0.1, -0.1)
             D(x2) ~ ifelse(x1 < 0.0, b, -b) + ifelse(x4 < x3, 1.0, 2.0)
@@ -71,11 +59,35 @@ end
     function dump(ss)
         io = IOBuffer()
         for sec in (equations, unknowns, parameters, observed)
-            for e in sec(ss)
-                println(io, string(e))
-            end
+            foreach(e -> println(io, e), sec(ss))
         end
-        String(take!(io))
+        foreach(cb -> println(io, conditions(cb)), continuous_events(ss))
+        return String(take!(io))
     end
     @test ndistinct(build, dump) == 1
+end
+
+@testset "Condition variables do not capture user variables" begin
+    @variables x(t)
+    @discretes ifelse_cond_1(t)::Bool
+    eqs = [D(x) ~ ifelse(t < 1, 1, 2) + ifelse(ifelse_cond_1, 10, 0)]
+    @named sys = System(eqs, t, [x], [ifelse_cond_1])
+    ss = mtkcompile(sys; additional_passes = [IfLifting])
+    @test sort(string.(parameters(ss))) == ["ifelse_cond_1(t)", "ifelse_cond_2(t)"]
+    prob = ODEProblem(ss, [ss.x => 0.0, ss.ifelse_cond_1 => false], (0.0, 2.0))
+    sol = solve(prob, Tsit5())
+    @test !sol.ps[ss.ifelse_cond_1]
+    @test sol(2.0; idxs = ss.x) ≈ 3.0
+end
+
+@testset "`canonical_sort` does not depend on the input order" begin
+    @variables a(t)[1:200] z(t)
+    exprs = unwrap.([a[129], D(z), z^3, a[128], z, z^2])
+    expected = string.(canonical_sort(exprs))
+    @test findfirst(==(string(a[128])), expected) < findfirst(==(string(a[129])), expected)
+    for shift in 0:(length(exprs) - 1)
+        permuted = circshift(exprs, shift)
+        @test string.(canonical_sort(permuted)) == expected
+        @test string.(canonical_sort(reverse(permuted))) == expected
+    end
 end

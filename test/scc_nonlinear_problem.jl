@@ -415,6 +415,30 @@ end
     @test SciMLBase.successful_retcode(sol)
 end
 
+float64_exp(x) = exp(x)
+@register_symbolic float64_exp(x)::Float64
+
+@testset "Linear SCC copies states into the `Real` cache among equal eltypes" begin
+    @variables u v w
+    @parameters p::Float64
+    eqs = [0 ~ u^3 + u + float64_exp(p), 0 ~ v^3 + v - u, 0 ~ u * w - v]
+    @mtkcompile sys = System(eqs, [u, v, w], [p])
+    prob = SCCNonlinearProblem(
+        sys, [u => 1.0, v => 1.0, w => 1.0, p => 0.5]; combine_sccs = false
+    )
+    @test prob.probs[end] isa LinearProblem
+    @test map(eltype, prob.p.caches) == (Float64, Float64)
+    for _ in 1:2
+        sol = solve(prob)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[u]^3 + sol[u] ≈ -exp(0.5)
+        @test sol[v]^3 + sol[v] ≈ sol[u]
+        @test sol[u] * sol[w] ≈ sol[v]
+        @test prob.p.caches[1] == [exp(0.5)]
+        @test prob.p.caches[2] ≈ [sol[u], sol[v]]
+    end
+end
+
 @testset "`subexpressions_not_involving_vars!`" begin
     @variables x[1:3]
     @parameters (f::Function)(..)
