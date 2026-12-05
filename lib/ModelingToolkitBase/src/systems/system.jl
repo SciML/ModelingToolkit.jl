@@ -486,6 +486,129 @@ function defsdict(x::Union{AbstractDict, AbstractArray{<:Pair}})
     return result
 end
 
+defsdict(x::SymmapT, resolve_symbol) = defsdict(x)
+function defsdict(x::Vector{Any}, resolve_symbol)
+    isempty(x) && return defsdict(x)
+    return defsdict(Dict(x), resolve_symbol)
+end
+function defsdict(x::AbstractArray{<:Pair}, resolve_symbol)
+    any(entry -> first(entry) isa Symbol, x) || return defsdict(x)
+    # Keep the last value for each original key before comparing distinct aliases.
+    return defsdict(Dict(x), resolve_symbol)
+end
+function defsdict(x::AbstractDict, resolve_symbol)
+    any(k -> k isa Symbol, keys(x)) || return defsdict(x)
+    named_values = SymmapT()
+    for (k, v) in x
+        k isa Symbol || continue
+        key = resolve_symbol(k)
+        validate_given_atomic_array_key(key)
+        value = SU.Const{VartypeT}(v)
+        check_system_keyword_alias(named_values, key, value)
+        named_values[key] = value
+    end
+
+    # Compare each explicit key against resolved names. Explicit keys still overwrite
+    # one another in input order when no name is supplied for their variable.
+    result = copy(named_values)
+    for (k, v) in x
+        k isa Symbol && continue
+        key = unwrap(k)
+        validate_given_atomic_array_key(key)
+        value = SU.Const{VartypeT}(v)
+        check_system_keyword_alias(named_values, key, value)
+        result[key] = value
+    end
+    return result
+end
+
+function check_system_keyword_alias(named_values, key, value)
+    previous = get(named_values, key, nothing)
+    if previous !== nothing && !isequal(previous, value)
+        throw(ArgumentError("Conflicting values for $key in a System keyword map."))
+    end
+    return nothing
+end
+
+function system_keyword_variables(sys::System)
+    vars = Iterators.flatten((get_unknowns(sys), get_ps(sys), (eq.lhs for eq in get_observed(sys))))
+    return (first(split_field_access(var)) for var in vars)
+end
+
+function system_keyword_name_options(path::AbstractString)
+    literal = Symbol(path)
+    normalized = Symbol(replace(path, '.' => NAMESPACE_SEPARATOR))
+    return literal === normalized ? (literal,) : (literal, normalized)
+end
+
+function collect_qualified_system_keyword_matches!(matches, systems, path::AbstractString, parents = ())
+    isempty(systems) && return nothing
+    # Try full names before shorter prefixes, retaining literal dots as well as normalized names.
+    for separator in Iterators.reverse(findall(c -> c == NAMESPACE_SEPARATOR || c == '.', path))
+        prefix = SubString(path, firstindex(path), prevind(path, separator))
+        suffix = SubString(path, nextind(path, separator))
+        names = system_keyword_name_options(suffix)
+        for child_name in system_keyword_name_options(prefix), child in systems
+            nameof(child) === child_name || continue
+            children = (parents..., child)
+            for var in system_keyword_variables(child)
+                if hasname(var) && getname(var) in names
+                    # Apply scope at each boundary, starting at the owning subsystem.
+                    qualified_var = foldr((sys, var) -> namespace_expr(var, sys), children; init = var)
+                    push!(matches, (map(nameof, children)..., getname(var)) => qualified_var)
+                end
+            end
+            collect_qualified_system_keyword_matches!(matches, get_systems(child), suffix, children)
+        end
+    end
+    return nothing
+end
+
+function collect_system_keyword_paths!(paths, sys::System, key::Symbol, suffix, prefix = nameof(sys))
+    for var in system_keyword_variables(sys)
+        hasname(var) || continue
+        name = getname(var)
+        name === key || endswith(string(name), suffix) || continue
+        push!(paths, renamespace(prefix, name))
+    end
+    for child in get_systems(sys)
+        collect_system_keyword_paths!(paths, child, key, suffix, renamespace(prefix, nameof(child)))
+    end
+    return nothing
+end
+
+function resolve_system_keyword_key(key::Symbol, local_names, systems, system_name)
+    path = string(key)
+    if occursin(NAMESPACE_SEPARATOR, path) || occursin('.', path)
+        matches = Pair{Tuple, SymbolicT}[]
+        for name in system_keyword_name_options(path)
+            var = get(local_names, name, nothing)
+            var === nothing || push!(matches, (name,) => var)
+        end
+        collect_qualified_system_keyword_matches!(matches, systems, path)
+        variables = Set(last.(matches))
+        if length(variables) > 1
+            descriptions = sort!(unique!(["$route => $var" for (route, var) in matches]))
+            paths = join(descriptions, " and ")
+            throw(ArgumentError("Ambiguous System keyword name $key. It matches $paths."))
+        end
+        isempty(variables) || return only(variables)
+    else
+        local_var = get(local_names, key, nothing)
+        local_var === nothing || return local_var
+        candidates = Set{Symbol}()
+        suffix = string(NAMESPACE_SEPARATOR, key)
+        for child in systems
+            collect_system_keyword_paths!(candidates, child, key, suffix)
+        end
+        if !isempty(candidates)
+            names = join(sort!(collect(candidates)), ", ")
+            throw(ArgumentError("System $system_name has no local variable named $key. Use a qualified name from $names."))
+        end
+    end
+    throw(ArgumentError("System $system_name does not have a variable named $key."))
+end
+
 as_atomicmap(::Type{T}, x::AtomicMapT{T}) where {T} = x
 function as_atomicmap(::Type{T}, x::Union{AbstractDict, AbstractArray{<:Pair}}) where {T}
     result = AtomicMapT{T}()
@@ -548,6 +671,14 @@ instead.
 
 All other keyword arguments are named identically to the corresponding fields in
 [`System`](@ref).
+
+The `initial_conditions`, `guesses`, and `bindings` maps accept symbolic keys and `Symbol`
+names. Names refer to unknowns, parameters, or observed left-hand sides. An unqualified
+name refers to a variable at this system's level. Use `.` or `₊` to qualify the path to a
+subsystem variable. The variable's scope determines its resulting name. In a sequence of
+entries, the last value for each original key is stored. Variable discovery uses only
+the last entry for each `Symbol` name and still visits all entries with explicit symbolic
+keys. When a name resolves to the same variable as another key, their values must agree.
 
 # Returns
 
@@ -642,13 +773,29 @@ function System(
     end
     var_to_name = Dict{Symbol, SymbolicT}()
 
-    bindings = defsdict(bindings)
-    initial_conditions = defsdict(initial_conditions)
-    guesses = defsdict(guesses)
+    resolve_key = let dvs = dvs, ps = ps, systems = systems
+        function (key)
+            if isempty(var_to_name)
+                collect_var_to_name!(var_to_name, dvs)
+                collect_var_to_name!(var_to_name, ps)
+                collect_var_to_name!(var_to_name, SymbolicT[eq.lhs for eq in observed])
+            end
+            return resolve_system_keyword_key(key, var_to_name, systems, name)
+        end
+    end
+    bindings = defsdict(bindings, resolve_key)
+    initial_conditions = defsdict(initial_conditions, resolve_key)
+    guesses = defsdict(guesses, resolve_key)
     all_dvs = as_atomic_array_set(dvs)
-    if iv === nothing
-        for k in keys(bindings)
-            k in all_dvs || continue
+    if iv === nothing && !isempty(bindings)
+        binding_unknowns = isempty(systems) ? all_dvs : copy(all_dvs)
+        for child in systems, var in namespace_variables(child)
+            push_as_atomic_array!(binding_unknowns, var)
+        end
+        for (k, v) in bindings
+            # Keep the local check and ignore child entries that the binding filter drops.
+            unknowns_to_check = v === COMMON_NOTHING ? all_dvs : binding_unknowns
+            k in unknowns_to_check || continue
             throw(
                 ArgumentError(
                     """
@@ -847,6 +994,22 @@ function System(eqs::Vector{Equation}, dvs, ps; kwargs...)
     return System(eqs, nothing, dvs, ps; kwargs...)
 end
 
+system_keyword_entry_uses_name(entry::Pair) = first(entry) isa Symbol
+function system_keyword_entry_uses_name(entry)
+    applicable(iterate, entry) || return false
+    item = iterate(entry)
+    return item !== nothing && first(item) isa Symbol
+end
+
+system_keyword_discovery_entries(entries) = entries
+function system_keyword_discovery_entries(entries::Union{AbstractArray{<:Pair}, Vector{Any}})
+    any(system_keyword_entry_uses_name, entries) || return entries
+    # Only name-based entries are pruned. Discover variables from all explicit entries.
+    explicit = Iterators.filter(!system_keyword_entry_uses_name, entries)
+    named = Dict(Iterators.filter(system_keyword_entry_uses_name, entries))
+    return Iterators.flatten((explicit, named))
+end
+
 """
     $(TYPEDSIGNATURES)
 
@@ -992,10 +1155,10 @@ function System(eqs::Vector{Equation}, iv; kwargs...)
         collect_vars!(allunknowns, ps, arguments(v)[1], iv)
     end
 
-    for pair in get(kwargs, :initial_conditions, ())
+    for pair in system_keyword_discovery_entries(get(kwargs, :initial_conditions, ()))
         collect_vars!(allunknowns, ps, pair, iv)
     end
-    for pair in get(kwargs, :bindings, ())
+    for pair in system_keyword_discovery_entries(get(kwargs, :bindings, ()))
         collect_vars!(allunknowns, ps, pair, iv)
     end
 
@@ -1047,10 +1210,10 @@ function System(eqs::Vector{Equation}; kwargs...)
         collect_vars!(allunknowns, ps, eq, nothing)
     end
 
-    for pair in get(kwargs, :initial_conditions, ())
+    for pair in system_keyword_discovery_entries(get(kwargs, :initial_conditions, ()))
         collect_vars!(allunknowns, ps, pair, nothing)
     end
-    for pair in get(kwargs, :bindings, ())
+    for pair in system_keyword_discovery_entries(get(kwargs, :bindings, ()))
         collect_vars!(allunknowns, ps, pair, nothing)
     end
 
