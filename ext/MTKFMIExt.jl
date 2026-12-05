@@ -124,21 +124,19 @@ unsupported.
 - `tolerance`: The tolerance to provide to the FMU. Not used for v3 FMUs since it is not
   supported by FMI.jl.
 - `communication_step_size`: The periodic interval at which communication with CoSimulation
-  FMUs will occur, converted to `Float64`. Required for Co-Simulation. Variable-step FMUs
-  can take a shorter final step. Fixed-step FMUs take full steps and hold the last sample
-  through any remaining interval.
+  FMUs will occur, converted to `Float64`. Required for Co-Simulation.
 - `reinitializealg`: The DAE initialization algorithm to use for the callback managing the
   FMU. For CoSimulation FMUs whose states/outputs are used in algebraic equations of the
   system, this needs to be an algorithm that will solve for the new algebraic variables.
   For example, `OrdinaryDiffEqCore.BrownFullBasicInit()`.
-- `stop_time`: An optional hard experiment limit for the Co-Simulation FMU. An explicit
-  limit applies both when evaluating symbolic initialization equations and when starting
-  communication. When omitted, the provisional initialization instance has an undefined
-  limit. The communication instance uses the current solve endpoint for variable-step FMUs
-  when that endpoint is finite and after the start time. Otherwise, and for fixed-step FMUs,
-  its limit is undefined. `NaN` leaves the limit undefined on both instances.
-  Communication ends at the solve endpoint or an earlier explicit limit.
-  The host solve continues to its endpoint using the last FMU sample.
+- `stop_time`: The native experiment stop time for Co-Simulation. When omitted or set
+  to `NaN`, symbolic initialization passes a defined stop with value `NaN`, and
+  communication uses the solve endpoint as its native stop. Both fixed-step and
+  variable-step FMUs take full periodic steps strictly before the solve endpoint.
+  An explicit non-`NaN` limit applies to both instances and bounds communication
+  along with the solve endpoint. In that mode variable-step FMUs can take a shorter
+  final step, and fixed-step FMUs take full steps that fit. The host holds the last
+  FMU sample through any remaining interval.
 - `type`: Either `:ME` or `:CS` depending on whether `fmu` is a Model Exchange or
   CoSimulation FMU respectively.
 - `name`: The name of the system.
@@ -316,7 +314,7 @@ function MTK.FMIComponent(
         push!(params, wrapper)
         append!(observed, der_observed)
     elseif type == :CS
-        experiment_stop = stop_time === nothing ? nothing : Float64(stop_time)
+        experiment_stop = Float64(something(stop_time, NaN))
         _functor = CSFunctor(length(output_value_references), experiment_stop, communication_step_size)
         @parameters (functor::CSFunctor)(..)[1:length(__mtk_internal_o)] = _functor
         # for co-simulation, we need to ensure the output buffer is solved for
@@ -909,12 +907,14 @@ function schedule_cs_step!(ctx, wrapper, integrator)
     finish = ctx.communication_end[]
     from < finish || return nothing
     to = ctx.grid_start[] + ctx.dt * (ctx.step_index[] + 1)
-    if variable_communication_step(wrapper)
+    if isnan(ctx.stop_time)
+        from < to < finish || return nothing
+    elseif variable_communication_step(wrapper)
         to = min(to, finish)
     else
         to <= finish || return nothing
         # The native sum can round above the host grid point.
-        ctx.native_stop[] !== nothing && from + ctx.dt > ctx.native_stop[] && return nothing
+        from + ctx.dt > ctx.stop_time && return nothing
     end
     to > from ||
         throw(ArgumentError("The FMU communication period must advance time at $from."))
@@ -929,18 +929,13 @@ function initialize_cs_times!(ctx, o, integrator)
     start, finish = integrator.sol.prob.tspan
     finish >= start ||
         throw(ArgumentError("The solve endpoint must be at or after the start time for a Co-Simulation FMU."))
-    native_start, host_end = Float64(o.t), Float64(finish)
-    infer_stop = ctx.stop_time === nothing && variable_communication_step(o.wrapper) &&
-        isfinite(host_end) && host_end > native_start
-    native_stop = infer_stop ? host_end : configured_cs_stop(ctx.stop_time)
-    ctx.native_stop[] = native_stop
-    if native_stop !== nothing && native_stop < start
+    if ctx.stop_time < start
         throw(ArgumentError("The FMU experiment stop_time must be at or after the solve start time."))
     end
     ctx.grid_start[] = start
     ctx.step_index[] = 0
-    ctx.communication_end[] = min(host_end, something(native_stop, Inf))
-    ctx.t_last[] = native_start
+    ctx.communication_end[] = min(Float64(finish), cs_stop_time(ctx, integrator))
+    ctx.t_last[] = o.t
     return schedule_cs_step!(ctx, o.wrapper, integrator)
 end
 
@@ -954,8 +949,7 @@ struct CSFunctor
     output_count::Int
     communication_end::Base.RefValue{Float64}
     t_last::Base.RefValue{Float64}
-    stop_time::Union{Nothing, Float64}
-    native_stop::Base.RefValue{Union{Nothing, Float64}}
+    stop_time::Float64
     grid_start::Base.RefValue{Float64}
     step_index::Base.RefValue{Int}
     step_time::Base.RefValue{Float64}
@@ -963,12 +957,13 @@ struct CSFunctor
 end
 
 CSFunctor(output_count, stop_time, dt) =
-    CSFunctor(output_count, Ref(NaN), Ref(NaN), stop_time, Ref{Union{Nothing, Float64}}(nothing), Ref(NaN), Ref(0), Ref(NaN), dt)
+    CSFunctor(output_count, Ref(NaN), Ref(NaN), stop_time, Ref(NaN), Ref(0), Ref(NaN), dt)
 
-configured_cs_stop(stop_time) = stop_time === nothing || isnan(stop_time) ? nothing : stop_time
+cs_stop_time(ctx, integrator) =
+    isnan(ctx.stop_time) ? Float64(last(integrator.sol.prob.tspan)) : ctx.stop_time
 
 function (fn::CSFunctor)(wrapper, states, inputs, params, t)
-    get_instance_CS!(wrapper, as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params), t, configured_cs_stop(fn.stop_time))
+    get_instance_CS!(wrapper, as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params), t, fn.stop_time)
     out = zeros(eltype(states), fn.output_count)
     isempty(out) || get_cs_outputs!(wrapper, out)
     return out
@@ -992,7 +987,7 @@ function fmiCSInitialize!(m, o, _, integrator)
     reset_instance!(wrapper)
     initialize_cs_times!(ctx, o, integrator)
     states = haskey(m, :states) ? m.states : ()
-    get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, ctx.native_stop[])
+    get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, cs_stop_time(ctx, integrator))
     return read_cs_values!(m, wrapper)
 end
 
@@ -1018,11 +1013,8 @@ function read_cs_values!(m, wrapper)
     return m
 end
 
-function fmiCSStep!(m, o, _, integrator)
-    ctx = o.functor
-    from = ctx.t_last[]
-    to = ctx.step_time[]
-    wrapper = o.wrapper
+function cs_step_interval(ctx, wrapper, from, to)
+    isnan(ctx.stop_time) && return (to - ctx.dt, ctx.dt)
     variable_step = variable_communication_step(wrapper)
     h = variable_step ? to - from : ctx.dt
     if variable_step && from + h > ctx.communication_end[]
@@ -1036,8 +1028,16 @@ function fmiCSStep!(m, o, _, integrator)
             error("FMI Co-Simulation step endpoint $requested diverged from scheduled grid time $to.")
         end
     end
+    return from, h
+end
+
+function fmiCSStep!(m, o, _, integrator)
+    ctx = o.functor
+    wrapper = o.wrapper
+    to = ctx.step_time[]
+    from, h = cs_step_interval(ctx, wrapper, ctx.t_last[], to)
     states = haskey(m, :states) ? m.states : ()
-    get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, ctx.native_stop[])
+    get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, cs_stop_time(ctx, integrator))
     do_cs_step!(wrapper, from, h)
     ctx.t_last[] = to
     ctx.step_index[] += 1
