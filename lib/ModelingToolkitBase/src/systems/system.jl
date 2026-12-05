@@ -486,6 +486,75 @@ function defsdict(x::Union{AbstractDict, AbstractArray{<:Pair}})
     return result
 end
 
+"""
+    $(TYPEDSIGNATURES)
+
+Like [`defsdict`](@ref), but for user-provided `bindings`, which may also be keyed on
+elements or slices of a symbolic array (`p[1] => 1.0`, `p[1:2] => [1.0, 2.0]`). Such keys
+are folded into a binding for the whole array. Every element of the array must then be
+bound, and an array cannot be bound both as a whole and element-wise.
+"""
+bindingsdict(x::SymmapT) = x
+bindingsdict(x::Vector{Any}) = isempty(x) ? SymmapT() : bindingsdict(Dict(x))
+function bindingsdict(x::Union{AbstractDict, AbstractArray{<:Pair}})
+    result = SymmapT()
+    whole_keys = Set{SymbolicT}()
+    indexed_roots = OrderedSet{SymbolicT}()
+    for (k, v) in x
+        k = unwrap(k)
+        root, kind = split_composite_var(k)
+        if kind === COMPOSITE_ARRAY
+            root in whole_keys && throw(ConflictingArrayBindingError(root, k))
+            push!(indexed_roots, root)
+            write_possibly_indexed_array!(result, k, SU.Const{VartypeT}(v), COMMON_NOTHING)
+        else
+            validate_given_atomic_array_key(k)
+            k in indexed_roots && throw(ConflictingArrayBindingError(k, k))
+            push!(whole_keys, k)
+            result[k] = SU.Const{VartypeT}(v)
+        end
+    end
+    for root in indexed_roots
+        vals = collect(result[root])
+        unbound = SymbolicT[]
+        for (idx, elval) in zip(SU.stable_eachindex(root), vec(vals))
+            elval === COMMON_NOTHING && push!(unbound, root[idx])
+        end
+        isempty(unbound) || throw(PartialArrayBindingError(root, unbound))
+    end
+    return result
+end
+
+struct ConflictingArrayBindingError <: Exception
+    root::SymbolicT
+    k::SymbolicT
+end
+
+function Base.showerror(io::IO, err::ConflictingArrayBindingError)
+    return print(
+        io, """
+        Symbolic array $(err.root) was given a binding both as a whole and element-wise \
+        (via $(err.k)). Provide either a single binding for the whole array or bindings \
+        for its elements.
+        """
+    )
+end
+
+struct PartialArrayBindingError <: Exception
+    root::SymbolicT
+    unbound::Vector{SymbolicT}
+end
+
+function Base.showerror(io::IO, err::PartialArrayBindingError)
+    return print(
+        io, """
+        Elements of symbolic array $(err.root) were given bindings, but not all of them. \
+        Bindings are stored for the whole array, so every element must be bound. Missing \
+        bindings for: $(join(err.unbound, ", ")).
+        """
+    )
+end
+
 as_atomicmap(::Type{T}, x::AtomicMapT{T}) where {T} = x
 function as_atomicmap(::Type{T}, x::Union{AbstractDict, AbstractArray{<:Pair}}) where {T}
     result = AtomicMapT{T}()
@@ -642,7 +711,7 @@ function System(
     end
     var_to_name = Dict{Symbol, SymbolicT}()
 
-    bindings = defsdict(bindings)
+    bindings = bindingsdict(bindings)
     initial_conditions = defsdict(initial_conditions)
     guesses = defsdict(guesses)
     all_dvs = as_atomic_array_set(dvs)
