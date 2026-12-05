@@ -136,7 +136,7 @@ function mtkcompile!(
         outputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
         disturbance_inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
         verbose::MTKVerbosity = MTKVerbosity(),
-        kwargs...
+        discrete_compiler_passes = nothing, kwargs...
     )
     if !is_time_dependent(state.sys)
         MTKTearing.scalarize_tearing_state_eqs!(state)
@@ -151,10 +151,14 @@ function mtkcompile!(
     # if it's continuous keep going, if not then error unless given trait impl in additional passes
     ci = MTKTearing.ClockInference(state)
     ci = MTKTearing.infer_clocks!(ci)
+    additional_passes = isnothing(discrete_compiler_passes) ? get(kwargs, :additional_passes, nothing) : discrete_compiler_passes
+    if any(c -> c isa SciMLBase.PeriodicClock && c.dt !== nothing, ci.all_clocks) &&
+            additional_passes !== nothing && any(discrete_compile_pass, additional_passes)
+        ci = substitute_sample_time!(ci)
+    end
     tss, clocked_inputs, continuous_id, id_to_clock = MTKTearing.split_system(ci)
     if !isempty(tss) && continuous_id == 0
         # do a trait check here - handle fully discrete system
-        additional_passes = get(kwargs, :additional_passes, nothing)
         if !isnothing(additional_passes) && any(discrete_compile_pass, additional_passes)
             # take the first discrete compilation pass given for now
             discrete_pass_idx = findfirst(discrete_compile_pass, additional_passes)
@@ -181,13 +185,12 @@ function mtkcompile!(
         make_eqs_zero_equals!(tss[continuous_id])
         # simplify as normal
         sys = _mtkcompile!(
-            tss[continuous_id]; simplify,
+            tss[continuous_id];
             inputs, outputs, disturbance_inputs,
             discrete_inputs = OrderedSet{SymbolicT}(clocked_inputs[continuous_id]),
             check_consistency, fully_determined, verbose,
             kwargs...
         )
-        additional_passes = get(kwargs, :additional_passes, nothing)
         if !isnothing(additional_passes) && any(discrete_compile_pass, additional_passes)
             discrete_pass_idx = findfirst(discrete_compile_pass, additional_passes)
             discrete_compile = additional_passes[discrete_pass_idx]
