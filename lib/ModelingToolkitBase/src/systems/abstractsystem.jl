@@ -635,6 +635,10 @@ function discover_globalscoped(sys::AbstractSystem)
     newparams = OrderedSet{SymbolicT}()
     iv::Union{SymbolicT, Nothing} = has_iv(sys) ? get_iv(sys) : nothing
     collect_scoped_vars!(newunknowns, newparams, sys, iv; depth = -1)
+    # A `GlobalScope`d parameter can be given an initial condition by one subsystem and
+    # not be used in any equation. It is still a parameter of the root system, and leaving
+    # it out would leave its initial condition referring to a parameter that doesn't exist.
+    collect_globalscoped_initial_parameters!(newparams, sys, iv)
     setdiff!(newunknowns, observables(sys))
     # Find parameters that were discovered scalarized, and add the array instead.
     # We can push to the set while iterating over it because it is an `OrderedSet`
@@ -649,6 +653,8 @@ function discover_globalscoped(sys::AbstractSystem)
     @set! sys.unknowns = unique!(vcat(get_unknowns(sys), collect(newunknowns)))
     return sys
 end
+
+collect_globalscoped_initial_parameters!(parameters, ::AbstractSystem, iv) = nothing
 
 """
 $(TYPEDSIGNATURES)
