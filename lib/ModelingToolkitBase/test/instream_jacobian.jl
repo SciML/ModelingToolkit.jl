@@ -42,6 +42,28 @@ end
     end
 end
 
+struct StreamDivisionCounter <: Real
+    x::Float64
+end
+const STREAM_DIVISIONS = Ref(0)
+Base.:/(a::StreamDivisionCounter, b::Real) = (STREAM_DIVISIONS[] += 1; a.x / b)
+Base.promote_rule(::Type{StreamDivisionCounter}, ::Type{<:Real}) = Float64
+Base.Float64(a::StreamDivisionCounter) = a.x
+Base.one(::StreamDivisionCounter) = 1.0
+Base.zero(::StreamDivisionCounter) = 0.0
+
+@testset "positivemax smoothing is lazy outside the smoothing band" begin
+    eps = ModelingToolkitBase.STREAM_EPS
+    for (si, alpha, divisions) in [(0.0, 0.0, 0), (eps / 2, 0.5, 1), (1.0, 1.0, 0)]
+        for m in (-0.3, 0.7)
+            STREAM_DIVISIONS[] = 0
+            weight = ModelingToolkitBase._positivemax(m, StreamDivisionCounter(si))
+            @test STREAM_DIVISIONS[] == divisions
+            @test weight ≈ alpha * max(m, 0) + (1 - alpha) * eps
+        end
+    end
+end
+
 if @isdefined(ModelingToolkit)
     @connector function JacobianStreamPort(; name)
         @variables p(t) m(t) [connect = Flow] h(t) [connect = Stream]

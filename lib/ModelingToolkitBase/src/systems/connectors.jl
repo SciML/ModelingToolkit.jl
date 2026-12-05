@@ -346,8 +346,18 @@ end
 #positivemax(m, ::Any; tol=nothing)= max(m, something(tol, 1e-8))
 #_positivemax(m, tol) = ifelse((-tol <= m) & (m <= tol), ((3 * tol - m) * (tol + m)^3)/(16 * tol^3) + tol, max(m, tol))
 const STREAM_EPS = 1.0e-4
+function _stream_alpha_cubic(si)
+    r = si / STREAM_EPS
+    return r^2 * (3 - 2 * r)
+end
+# Branch so the cubic is only evaluated inside the smoothing band; `ifelse` is eager.
 function _stream_alpha(si)
-    return ifelse(si > STREAM_EPS, 1, ifelse(si > 0, (si / STREAM_EPS)^2 * (3 - 2 * si / STREAM_EPS), 0))
+    si > STREAM_EPS && return one(si)
+    si > 0 && return _stream_alpha_cubic(si)
+    return zero(si)
+end
+function _stream_alpha(si::SymbolicT)
+    return ifelse(si > STREAM_EPS, 1, ifelse(si > 0, _stream_alpha_cubic(si), 0))
 end
 function _positivemax(m, si)
     alpha = _stream_alpha(si)
