@@ -89,6 +89,46 @@ MTK.get_unit(x::DQ.AbstractQuantity) = screen_unit(x)
 const unitless = DQ.Quantity(1.0)
 get_literal_unit(x) = screen_unit(something(__get_literal_unit(x), unitless))
 
+const UnitExponent = typeof(DQ.ulength(unitless))
+
+function is_builtin_symbolic_unit(key)
+    if isdefined(DQ.SymbolicUnits, key) && getfield(DQ.SymbolicUnits, key) isa DQ.Quantity
+        return true
+    end
+    # DynamicQuantities appends this suffix to constants whose names overlap with units.
+    name = Symbol(chopsuffix(String(key), "_constant"))
+    isdefined(DQ.SymbolicConstants, name) || return false
+    constant = getfield(DQ.SymbolicConstants, name)
+    return constant isa DQ.Quantity && !iszero(DQ.dimension(constant)[key])
+end
+
+function MTK.unit_toexpr(unit::DQ.Quantity{T, D}, packages) where {
+        T <: Union{Int, Float16, Float32, Float64, Rational{Int}},
+        D <: Union{DQ.Dimensions{UnitExponent}, DQ.SymbolicDimensions{UnitExponent}},
+    }
+    dimensions = DQ.dimension(unit)
+    if dimensions isa DQ.SymbolicDimensions &&
+            any(key -> !iszero(dimensions[key]) && !is_builtin_symbolic_unit(key), keys(dimensions))
+        normalized = oneunit(unit)
+        unit = DQ.uexpand(
+            DQ.Quantity(float(DQ.ustrip(normalized)), DQ.dimension(normalized))
+        )
+        dimensions = DQ.dimension(unit)
+    end
+    kwargs = Expr(:parameters)
+    for key in keys(dimensions)
+        power = dimensions[key]
+        iszero(power) && continue
+        exponent = isinteger(power) ? Int(power) : Rational(power)
+        push!(kwargs.args, Expr(:kw, key, exponent))
+    end
+    package = get!(packages, DQ) do
+        gensym(:unit_package)
+    end
+    dimension_expr = Expr(:call, Expr(:., package, QuoteNode(nameof(typeof(dimensions)))), kwargs)
+    return :($package.Quantity($(DQ.ustrip(unit)), $dimension_expr))
+end
+
 """
 Find the unit of a symbolic item.
 """

@@ -138,6 +138,7 @@ end
         @safetestset "PerTaskValue test" include("per_task_value.jl")
         @testset "Distributed Test" include("distributed.jl")
         @testset "Serialization" include("serialization.jl")
+        @safetestset "Unit metadata serialization" include("unit_serialization.jl")
     end
 
     if GROUP == "All" || GROUP == "RegressionI"
