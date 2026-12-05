@@ -48,3 +48,4 @@ jobs:
       projects: "lib/ModelingToolkitBase"
       group-env-name: "GROUP"
       group-env-value: ${{ matrix.group }}
+      runner: ${{ matrix.group == 'Optimization' && 'ubuntu-24.04' || '' }}
