@@ -5,6 +5,7 @@ using Symbolics
 using SciMLBase
 using SymbolicIndexingInterface: getp
 using OrdinaryDiffEqBDF: DFBDF
+using LinearAlgebra: Diagonal
 using DiffEqBase: BrownFullBasicInit
 
 # A system whose interior is written as one array equation over slices, as produced by a
@@ -433,6 +434,46 @@ end
     f(out, du, u, nothing, 0.0)
     @test out == expected
     @test f(du, u, nothing, 0.0) == expected
+end
+
+@testset "One-based observed alias of an offset derivative" begin
+    @independent_variables t
+    @variables x(t)[0:3] v(t)[1:4] z(t)
+    D = Differential(t)
+    vars = [[x[i] for i in 0:3]; z]
+    du = [2.0, 5.0, 11.0, 19.0, 29.0]
+    u = zeros(5)
+    observed = [v ~ D(x)]
+    sys = complete(System([zeros(4) ~ D(x), D(z) ~ v[1]], t, vars, []; observed, name = :observed_origin))
+    f = DAEFunction(sys)
+    out = similar(du)
+    f(out, du, u, nothing, 0.0)
+    @test out[end] == du[1] - du[end]
+    @test f(du, u, nothing, 0.0)[end] == du[1] - du[end]
+
+    forced = complete(System([D(x) ~ du[1:4] .* t, D(z) ~ v[1]], t, vars, []; observed, name = :observed_forced))
+    prob = DAEProblem(DAEFunction{true}(forced), zeros(5), [0.0, 0.0, 0.0, 0.0, 10.0], (0.0, 1.0), nothing; differential_vars = trues(5))
+    sol = solve(prob, DFBDF(); reltol = 1.0e-8, abstol = 1.0e-10)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol(1.0; idxs = z) ≈ 11.0 rtol = 1.0e-7
+end
+
+@testset "One-based matrix times an offset derivative" begin
+    @independent_variables t
+    @variables x(t)[0:3]
+    D = Differential(t)
+    weights = [3.0, 5.0, 7.0, 9.0]
+    eq = zeros(4) ~ Diagonal(weights) * D(x)
+    sys = complete(System([eq], t, [x[i] for i in 0:3], []; name = :derivative_product))
+    f = DAEFunction(sys)
+    du = [1.0, 3.0, 7.0, 13.0]
+    u = zeros(4)
+    out = similar(du)
+    @test f(du, u, nothing, 0.0) == weights .* du
+    @test begin
+        f(out, du, u, nothing, 0.0)
+        out == weights .* du
+    end
 end
 
 @testset "One-based forcing for whole offset derivatives" begin
