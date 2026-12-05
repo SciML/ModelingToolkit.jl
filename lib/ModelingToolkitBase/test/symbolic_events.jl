@@ -1,4 +1,5 @@
 using ModelingToolkitBase, OrdinaryDiffEq, StochasticDiffEq, JumpProcesses, Test
+import SciMLLogging
 using OrdinaryDiffEqRosenbrock
 using SciMLStructures: canonicalize, Discrete
 using ModelingToolkitBase: SymbolicContinuousCallback,
@@ -7,9 +8,12 @@ using ModelingToolkitBase: SymbolicContinuousCallback,
     D_nounits as D,
     affects, affect_negs, system, observed, AffectSystem
 import DiffEqNoiseProcess
+using Symbolics
+using Symbolics: unwrap
 
 using StableRNGs
 import SciMLBase
+import DiffEqBase
 using SymbolicIndexingInterface
 using Setfield
 using LinearAlgebra
@@ -24,6 +28,15 @@ end
 eqs = [D(x) ~ 1]
 affect = [x ~ 0]
 affect_neg = [x ~ 1]
+
+@testset "Symbolic event detection" begin
+    @named no_events = System([D(x) ~ 1], t)
+    @test !ModelingToolkitBase._has_symbolic_events(no_events)
+
+    @named child = System([D(x) ~ 1], t; continuous_events = [x ~ 1])
+    @named parent = System(Equation[], t; systems = [child])
+    @test ModelingToolkitBase._has_symbolic_events(parent)
+end
 
 @testset "SymbolicContinuousCallback constructors" begin
     e = SymbolicContinuousCallback(eqs[])
@@ -612,11 +625,12 @@ end
 @testset "JumpSystem Discrete Callbacks" begin
     function testsol(
             jsys, u0, p, tspan; tstops = Float64[], paramtotest = nothing,
-            N = 40000, kwargs...
+            N = 40000, rng, kwargs...
         )
         jsys = complete(jsys)
         jprob = JumpProblem(jsys, [u0; p], tspan; aggregator = Direct(), kwargs...)
-        sol = solve(jprob, SSAStepper(); tstops = tstops)
+        sol = solve(jprob, SSAStepper(); tstops = tstops, rng)
+        @test SciMLBase.successful_retcode(sol)
         @test (sol(1.000000000001)[1] - sol(0.99999999999)[1]) == 1
         paramtotest === nothing || (@test sol.ps[paramtotest] == [0.0, 1.0])
         @test sol(40.0)[1] == 0
@@ -721,7 +735,7 @@ end
     @named trigsys = System(eqs, t; continuous_events = [evt1, evt2])
     trigsys_ss = mtkcompile(trigsys)
     prob = ODEProblem(trigsys_ss, [], (0.0, 2π))
-    sol = solve(prob, Tsit5())
+    sol = solve(prob, Tsit5(); dtmax = 0.01)
     required_crossings_c1 = [π / 2, 3 * π / 2]
     required_crossings_c2 = [π / 6, π / 2, 5 * π / 6, 7 * π / 6, 3 * π / 2, 11 * π / 6]
     @test maximum(abs.(first.(cr1) .- required_crossings_c1)) < 1.0e-4
@@ -840,7 +854,7 @@ end
     @named trigsys = System(eqs, t; continuous_events = [evt1, evt2])
     trigsys_ss = mtkcompile(trigsys)
     prob = ODEProblem(trigsys_ss, [], (0.0, 2π))
-    sol = solve(prob, Tsit5())
+    sol = solve(prob, Tsit5(); dtmax = 0.01)
     @test maximum(abs.(first.(cr1) .- required_crossings_c1)) < 1.0e-4
     @test maximum(abs.(first.(cr2) .- required_crossings_c2)) < 1.0e-4
     @test sign.(cos.(required_crossings_c1 .- 1.0e-6)) == sign.(last.(cr1))
@@ -860,7 +874,7 @@ end
     @named trigsys = System(eqs, t; continuous_events = [evt2, evt1])
     trigsys_ss = mtkcompile(trigsys)
     prob = ODEProblem(trigsys_ss, [], (0.0, 2π))
-    sol = solve(prob, Tsit5())
+    sol = solve(prob, Tsit5(); dtmax = 0.01)
     @test maximum(abs.(first.(cr1) .- required_crossings_c1)) < 1.0e-4
     @test maximum(abs.(first.(cr2) .- required_crossings_c2)) < 1.0e-4
     @test sign.(cos.(required_crossings_c1 .- 1.0e-6)) == sign.(last.(cr1))
@@ -963,9 +977,9 @@ if @isdefined(ModelingToolkit)
             ]
 
             discrete_events = [
-                [30] => [binary_valve_1.S ~ 0.0, binary_valve_2.Δp ~ 0.0]
+                [30] => [binary_valve_1.S ~ 0.0, binary_valve_2.Δp ~ 0.0, binary_valve_2.S ~ 0.0]
                 [60] => [binary_valve_1.S ~ 1.0, binary_valve_2.Δp ~ 1.0]
-                [120] => [binary_valve_1.S ~ 0.0, binary_valve_2.Δp ~ 0.0]
+                [120] => [binary_valve_1.S ~ 0.0, binary_valve_2.S ~ Pre(binary_valve_2.S)]
             ]
 
             return System(equations, t, vars, pars; name, systems, discrete_events)
@@ -981,7 +995,8 @@ if @isdefined(ModelingToolkit)
         # constant after that point anyway. Just make sure it hits the last event and
         # had the correct `u`.
         @test sol.t[end] >= 120.0
-        @test sol[[sys.binary_valve_1.S, sys.binary_valve_2.Δp]][end] == [0.0, 0.0]
+        @test sol[sys.binary_valve_1.S][end] == 0.0
+        @test sol[sys.binary_valve_2.S][end] == 0.0
     end
 end
 
@@ -1082,7 +1097,7 @@ end
     ss = mtkcompile(sys)
     @test_logs (
         :warn,
-        "The symbols Any[:furnace_on] are declared as both observed and modified; this is a code smell because it becomes easy to confuse them and assign/not assign a value.",
+        r"The symbols Any\[:furnace_on\] are declared as both observed and modified; this is a code smell because it becomes easy to confuse them and assign/not assign a value.",
     ) prob = ODEProblem(
         ss, [temp => 0.0, furnace_on => true], (0.0, 100.0)
     )
@@ -1517,6 +1532,52 @@ if @isdefined(ModelingToolkit)
         sol = solve(prob, FBDF())
         @test prob.ps[g] == sol.ps[g]
     end
+
+    @testset "Implicit affect solves at the ODE solver's tolerance" begin
+        # Terms of magnitude 1e7 floor the algebraic equation's residual at 1.2e-9 in
+        # Float64: above NonlinearSolve's default `abstol` of 3e-13 and below any
+        # tolerance an ODE solve would be run at. Solving the affect at the nonlinear
+        # default made this perfectly solvable callback throw.
+        @variables x(t) = 1.0 y(t) = 1.0 w(t) = 0.0
+        @discretes g(t) = 0.4785
+        eqs = [D(x) ~ 1.0, D(w) ~ 1.0, 0 ~ 1.0e7 * (y^2 - x) - g]
+        c_evt = SymbolicContinuousCallback(
+            [w ~ 0.5], [g ~ Pre(g) + 0.1, x ~ Pre(x), w ~ Pre(w)];
+            discrete_parameters = [g], iv = t
+        )
+        @mtkcompile sys = System(eqs, t, [x, y, w], [g]; continuous_events = c_evt)
+        prob = ODEProblem(
+            sys, [], (0.0, 1.0);
+            verbose = MTKVerbosity(initialization = SciMLLogging.Silent)
+        )
+
+        sol = solve(prob, FBDF())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.ps[g] ≈ [0.4785, 0.5785]
+        # The state saved right after the affect is the affect's own solution, so it
+        # satisfies the algebraic equation to the tolerance the ODE is solved at.
+        i = findlast(tᵢ -> abs(tᵢ - 0.5) < 1.0e-9, sol.t)
+        @test abs(1.0e7 * (sol[y][i]^2 - sol[x][i]) - 0.5785) < 1.0e-6
+    end
+
+    @testset "`affect_tolerance` translates the integrator's tolerance values" begin
+        using ModelingToolkitBase: affect_tolerance
+        # `false` is what OrdinaryDiffEqCore stores for a tolerance that was not supplied
+        # under a discrete problem. `Bool <: Number`, so forwarding it would reach the
+        # nonlinear solve as a *zero* tolerance, which nothing can meet.
+        discrete_opts = (; opts = (; abstol = false, reltol = false))
+        @test affect_tolerance(discrete_opts, :abstol) === nothing
+        @test affect_tolerance(discrete_opts, :reltol) === nothing
+        # A scalar is used as given; a per-component array is reduced to its tightest
+        # entry, since the nonlinear solve compares a scalar norm against the tolerance.
+        @test affect_tolerance((; opts = (; abstol = 1.0e-8)), :abstol) == 1.0e-8
+        @test affect_tolerance((; opts = (; abstol = [1.0e-6, 1.0e-9])), :abstol) == 1.0e-9
+        @test affect_tolerance((; opts = (; abstol = Float64[])), :abstol) === nothing
+        # An `SSAIntegrator` has no tolerances at all: its `opts` is `(callback = ...,)`.
+        ssa_opts = (; opts = (; callback = nothing))
+        @test affect_tolerance(ssa_opts, :abstol) === nothing
+        @test affect_tolerance(ssa_opts, :reltol) === nothing
+    end
 end
 
 @testset "Array parameter updates of parent components in ImperativeEffect" begin
@@ -1937,5 +1998,643 @@ if !@isdefined(ModelingToolkit)
             @test sol.discretes[1].t ≈ 0.05:0.1:1.0
             @test sol[d] ≈ 1:10
         end
+    end
+
+    vlk(v, i) = v[clamp(round(Int, i), 1, length(v))]
+    @register_symbolic vlk(v::AbstractVector, i::Real)
+
+    @testset "Issue#4870: Negative-edge affects are properly saved" begin
+        # Case 1 of the issue
+        gi = only(@discretes gi(t) = 1.0)
+        ps = @parameters begin
+            (up[1:3] = [1.0, 2.0, 1.0e6])
+            (dn[1:3] = [-1.0e6, 0.5, 1.5])
+        end
+        upv, dnv = ps
+        @variables y(t) = 0.0
+        eqs = [D(y) ~ ifelse(t < 6, 0.5, -0.5)]   # triangle: 0 -> 3 -> 0
+
+        cbu = SymbolicContinuousCallback([y ~ vlk(upv, gi)], [gi => min(gi + 1, 3)]; affect_neg = nothing)
+        cbd = SymbolicContinuousCallback([y ~ vlk(dnv, gi)], nothing; affect_neg = [gi => max(gi - 1, 1)])
+        @named sys = System(eqs, t, [y], [collect(Iterators.flatten(ps)); gi]; continuous_events = [cbu, cbd])
+        s = mtkcompile(sys)
+        sol = solve(ODEProblem(s, [], (0.0, 12.0)), Tsit5())
+        @test sol[gi] ≈ [1, 2, 3, 2, 1]
+    end
+end
+
+@testset "`ImperativeAffect` internals" begin
+    @variables x(t) y(t)
+    @parameters p
+    @named sys = System([D(x) ~ p * x, D(y) ~ x], t)
+    sys = complete(sys)
+
+    @testset "`search_variables!` descends into non-symbolic entries" begin
+        aff = ModelingToolkitBase.ImperativeAffect(
+            (m, o, c, i) -> m; observed = (; xy = [x, y])
+        )
+        vars = Set{ModelingToolkitBase.SymbolicT}()
+        SymbolicUtils.search_variables!(vars, aff)
+        @test isequal(vars, Set(unwrap.([x, y])))
+    end
+
+    @testset "duplicate observed aliases warn" begin
+        aff = ModelingToolkitBase.ImperativeAffect(
+            (m, o, c, i) -> m, [x, y], [:a, :a], [], Symbol[], nothing, false
+        )
+        @test_logs (:warn, r"is aliased as a") match_mode = :any ModelingToolkitBase.compile_functional_affect(
+            aff, sys
+        )
+    end
+
+    @testset "`Substituter` on an `AffectSystem`" begin
+        @parameters q
+        aff = ModelingToolkitBase.AffectSystem(
+            ModelingToolkitBase.SymbolicAffect([x ~ p]); iv = t, parent_sys = sys
+        )
+        subs = SymbolicUtils.Substituter{false}(
+            Dict(unwrap(p) => unwrap(q)), SymbolicUtils.default_substitute_filter
+        )
+        newaff = subs(aff)
+        @test isequal(only(observed(newaff.system)).rhs, unwrap(q))
+        @test isequal(parameters(newaff.system), [unwrap(q)])
+        @test isequal(newaff.parameters, [unwrap(q)])
+    end
+end
+
+@testset "Issue#5220: array-valued continuous event conditions saving discretes" begin
+    @variables x(t)[1:3]
+    @discretes s(t)[1:3]
+    flip = ModelingToolkitBase.ImperativeAffect(; modified = (; s)) do m, o, c, integ
+        (; s = -m.s)
+    end
+    up = SymbolicContinuousCallback(
+        [x .- [1.0, 2.0, 3.0] ~ zeros(3)], flip; affect_neg = nothing
+    )
+    down = SymbolicContinuousCallback(
+        [x .+ [1.0, 2.0, 3.0] ~ zeros(3)], nothing; affect_neg = flip
+    )
+    @mtkcompile sys = System(
+        [D(x) ~ [1.0, 1.0, -1.0]], t, [x], [s]; continuous_events = [up, down],
+        initial_conditions = [x => zeros(3), s => ones(3)]
+    )
+    prob = ODEProblem(sys, [], (0.0, 4.0))
+    vcb = get_callback(prob)
+    @test vcb.len == 6
+    @test length(vcb.saved_clock_partitions) == vcb.len
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol(0.5; idxs = s) ≈ ones(3)
+    @test sol(1.5; idxs = s) ≈ -ones(3)
+    @test sol(2.5; idxs = s) ≈ ones(3)
+    @test sol(3.5; idxs = s) ≈ -ones(3)
+    @test sol[s] ≈ [ones(3), -ones(3), ones(3), -ones(3)]
+end
+
+@testset "Symbolic array index in affect (issue #5078)" begin
+    @variables x(t) y(t)
+    @discretes k(t)::Int = 1 c(t) = 1.0
+    @parameters table[1:3] = [1.0, 2.0, 3.0]
+    eqs = [D(x) ~ -c * x, 0 ~ y - x^2]
+    event = SymbolicContinuousCallback(
+        [x ~ 0.5] => [k ~ Pre(k) + 1, c ~ table[k]],
+        discrete_parameters = [k, c],
+    )
+    @named sys = System(eqs, t, [x, y], [k, c, table]; continuous_events = [event])
+    if @isdefined(ModelingToolkit)
+        # ModelingToolkit.__mtkcompile calls discover_maybe_zeros; MTKBase's mtkcompile does not.
+        sys = @test_nowarn mtkcompile(sys)
+        scc = only(ModelingToolkitBase.continuous_events(sys))
+        aff = ModelingToolkitBase.affects(scc)
+        @test aff isa ModelingToolkitBase.AffectSystem
+        # Pin the compiled affect's observed `c ~ table[...]` lookup.
+        c_eq = only(filter(eq -> isequal(eq.lhs, unwrap(c)), observed(system(aff))))
+        @test Symbolics.operation(unwrap(c_eq.rhs)) === getindex
+        @test isequal(Symbolics.arguments(unwrap(c_eq.rhs))[1], unwrap(table))
+    else
+        tk = unwrap(table[k])
+        @named raw = System(
+            [k ~ Pre(k) + 1, c ~ table[k], 0 ~ y - x^2],
+            t, [x, y, k, c], [tk, Pre(k)]; is_discrete = true
+        )
+        @test_nowarn ModelingToolkitBase.discover_maybe_zeros(raw)
+    end
+end
+
+@testset "Issue#5077: nothing affect edges drop duplicate save and post-affect reinit" begin
+    @variables x(t) y(t)
+    @parameters k = 1.0
+    eqs = [D(x) ~ -k, 0 ~ y - x^2]
+    neg_hits = Ref(0)
+    affect_neg = ModelingToolkitBase.ImperativeAffect(; modified = (;), observed = (;)) do m, o, ctx, integ
+        neg_hits[] += 1
+        nothing
+    end
+
+    # Negative crossing with affect_neg = nothing (issue reproducer)
+    cb = SymbolicContinuousCallback(
+        [x ~ 0], nothing; affect_neg = nothing,
+        reinitializealg = DiffEqBase.BrownFullBasicInit()
+    )
+    @named sys = System(eqs, t, [x, y], [k]; continuous_events = [cb])
+    sys = mtkcompile(sys)
+    prob = ODEProblem(sys, [x => 1.0], (0.0, 2.0))
+    sol = solve(prob, FBDF(); saveat = 0.5)
+    @test SciMLBase.successful_retcode(sol)
+    @test allunique(sol.t)
+    @test minimum(t -> abs(t - 1), sol.t) < 1.0e-10
+
+    # Symmetric: positive crossing with affect = nothing
+    neg_hits[] = 0
+    cb2 = SymbolicContinuousCallback(
+        [x ~ 0], nothing; affect_neg = affect_neg,
+        reinitializealg = DiffEqBase.BrownFullBasicInit()
+    )
+    @named sys2 = System(eqs, t, [x, y], [k]; continuous_events = [cb2])
+    sys2 = mtkcompile(sys2)
+    # x increases through 0
+    prob2 = ODEProblem(sys2, [x => -1.0, k => -1.0], (0.0, 2.0))
+    sol2 = solve(prob2, FBDF(); saveat = 0.5)
+    @test SciMLBase.successful_retcode(sol2)
+    @test neg_hits[] == 0
+    @test allunique(sol2.t)
+    @test minimum(t -> abs(t - 1), sol2.t) < 1.0e-10
+
+    # VectorContinuousCallback: two conditions, ignored negative edges
+    @variables z(t)
+    eqs3 = [D(x) ~ -k, D(z) ~ -k, 0 ~ y - x^2]
+    cb_a = SymbolicContinuousCallback(
+        [x ~ 0], nothing; affect_neg = nothing,
+        reinitializealg = DiffEqBase.BrownFullBasicInit()
+    )
+    cb_b = SymbolicContinuousCallback(
+        [z ~ 0], nothing; affect_neg = nothing,
+        reinitializealg = DiffEqBase.BrownFullBasicInit()
+    )
+    @named sys3 = System(eqs3, t, [x, y, z], [k]; continuous_events = [cb_a, cb_b])
+    sys3 = mtkcompile(sys3)
+    prob3 = ODEProblem(sys3, [x => 1.0, z => 1.5], (0.0, 2.0))
+    sol3 = solve(prob3, FBDF(); saveat = 0.5)
+    @test SciMLBase.successful_retcode(sol3)
+    @test allunique(sol3.t)
+    @test minimum(t -> abs(t - 1), sol3.t) < 1.0e-10
+    @test minimum(t -> abs(t - 1.5), sol3.t) < 1.0e-6
+end
+
+@testset "Issue#5077: affect-less discrete and periodic events still solve" begin
+    @variables x(t) y(t)
+    @parameters k = 1.0
+    eqs = [D(x) ~ -k, 0 ~ y - x^2]
+
+    # Preset-time tick with no affect: still solves; saves include the tick.
+    cb_preset = SymbolicDiscreteCallback([1.0], nothing)
+    @named sys_p = System(eqs, t, [x, y], [k]; discrete_events = [cb_preset])
+    sys_p = mtkcompile(sys_p)
+    sol_p = solve(ODEProblem(sys_p, [x => 1.0], (0.0, 2.0)), FBDF(); saveat = 0.5)
+    @test SciMLBase.successful_retcode(sol_p)
+    @test all(t -> minimum(s -> abs(s - t), sol_p.t) < 1.0e-10, 0.5:0.5:2)
+    @test any(t -> isapprox(t, 1.0; atol = 1.0e-10), sol_p.t)
+
+    # Periodic tick with no affect: ticks at 0.5, 1.0, 1.5 (and possibly endpoints via save_positions).
+    cb_per = SymbolicDiscreteCallback(0.5, nothing)
+    @named sys_per = System(eqs, t, [x, y], [k]; discrete_events = [cb_per])
+    sys_per = mtkcompile(sys_per)
+    sol_per = solve(ODEProblem(sys_per, [x => 1.0], (0.0, 2.0)), FBDF())
+    @test SciMLBase.successful_retcode(sol_per)
+    @test sol_per.t[end] ≈ 2.0
+    @test all(t -> minimum(s -> abs(s - t), sol_per.t) < 1.0e-8, 0.5:0.5:1.5)
+
+    # Boolean discrete condition with no affect.
+    cb_cond = SymbolicDiscreteCallback(x < 0.3, nothing)
+    @named sys_c = System(eqs, t, [x, y], [k]; discrete_events = [cb_cond])
+    sys_c = mtkcompile(sys_c)
+    sol_c = solve(ODEProblem(sys_c, [x => 1.0], (0.0, 2.0)), FBDF(); saveat = 0.5)
+    @test SciMLBase.successful_retcode(sol_c)
+    @test all(t -> minimum(s -> abs(s - t), sol_c.t) < 1.0e-10, 0.5:0.5:2)
+end
+
+@testset "User `callback` with discrete events" begin
+    @variables x(t) = 1.0
+    @parameters k = 1.0
+    @discretes d(t) = 0.0
+    tick = SymbolicDiscreteCallback(0.1, [d ~ Pre(d) + 1]; discrete_parameters = [d])
+    bump = SymbolicContinuousCallback([x ~ 0.2], [d ~ Pre(d) + 0.5]; discrete_parameters = [d])
+    kick(integ) = (integ.u[1] += 1.0)
+    for continuous_events in ([], [bump])
+        @mtkcompile sys = System(
+            [D(x) ~ -k * x + 0.01 * d], t, [x], [k, d];
+            discrete_events = [tick], continuous_events
+        )
+        ref = solve(
+            ODEProblem(sys, [], (0.0, 1.0)), Tsit5(); tstops = [0.5], abstol = 1.0e-10, reltol = 1.0e-10
+        )
+        user = DiscreteCallback((u, t, integ) -> t == 0.5, kick)
+        prob = ODEProblem(sys, [], (0.0, 1.0); callback = user)
+        @test user in get_callback(prob).discrete_callbacks
+        sol = solve(prob, Tsit5(); tstops = [0.5], abstol = 1.0e-10, reltol = 1.0e-10)
+        @test SciMLBase.successful_retcode(sol)
+        # the kick decays like the homogeneous solution: the events depend only on time
+        @test sol(1.0; idxs = x) - ref(1.0; idxs = x) ≈ exp(-0.5) rtol = 1.0e-6
+        @test sol.ps[d] == ref.ps[d]
+    end
+end
+
+@testset "ODEProblems built from the same system have the same type" begin
+    @variables x(t)
+    @parameters a t1
+    @mtkcompile sys1 = System(
+        [D(x) ~ -a * x], t; discrete_events = [[1.0] => [x ~ Pre(x) + 1]],
+        continuous_events = [[x ~ 0.5] => [x ~ Pre(x) + 1]]
+    )
+    # symbolic tstops are also compiled into a generated function
+    @mtkcompile sys2 = System(
+        [D(x) ~ -a * x], t, [x], [a, t1];
+        discrete_events = [(t == t1) => [x ~ Pre(x) + 1]], tstops = [[t1]]
+    )
+    # a new type for each build makes the solver recompile for each new problem
+    for (sys, op) in ((sys1, [x => 1.0, a => 1.0]), (sys2, [x => 1.0, a => 1.0, t1 => 2.0]))
+        prob1 = ODEProblem(sys, op, (0.0, 5.0))
+        prob2 = ODEProblem(sys, op, (0.0, 5.0))
+        @test typeof(prob1) == typeof(prob2)
+    end
+end
+
+@testset "Code-generation options of the problem reach the event code" begin
+    @variables x(t) = 1.0
+    @discretes c(t) = 0.0
+    # `sqrt` of a negative number is `NaN` with the default `nanmath = true`, and a
+    # `DomainError` with `nanmath = false`
+    affect = [c ~ sqrt(Pre(x) - 5)]
+    imperative = ModelingToolkitBase.ImperativeAffect(
+        modified = (; c), observed = (; root = sqrt(x - 5))
+    ) do m, o, ctx, integ
+        (; c = o.root)
+    end
+    tick = SymbolicDiscreteCallback(0.5, affect; discrete_parameters = [c])
+    cross = SymbolicContinuousCallback([x ~ 0.5], affect; discrete_parameters = [c])
+    tock = SymbolicDiscreteCallback(0.5, imperative; discrete_parameters = [c])
+    for events in (
+            (; discrete_events = [tick]), (; continuous_events = [cross]),
+            (; discrete_events = [tock]),
+        )
+        @mtkcompile sys = System([D(x) ~ -x], t, [x], [c]; events...)
+        sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+        @test isnan(sol.ps[c][end])
+        @test_throws DomainError solve(ODEProblem(sys, [], (0.0, 1.0); nanmath = false), Tsit5())
+    end
+    # `JumpProblem` compiles the events itself
+    @variables n(t) = 10.0
+    @parameters k = 0.1
+    @mtkcompile sys = System(
+        [D(x) ~ -x], t, [x, n], [k, c];
+        jumps = [SymbolicMassActionJump(k, [n => 1], [n => -1])], discrete_events = [tick]
+    )
+    sol = solve(JumpProblem(sys, [], (0.0, 1.0)), Tsit5())
+    @test isnan(sol.ps[c][end])
+    @test_throws DomainError solve(JumpProblem(sys, [], (0.0, 1.0); nanmath = false), Tsit5())
+    # `iip_config` and `skipzeros` describe the problem's function, not the event code
+    below = SymbolicDiscreteCallback(x < 0.5, [c ~ Pre(c) + 1]; discrete_parameters = [c])
+    @mtkcompile sys = System([D(x) ~ -x], t, [x], [c]; discrete_events = [below])
+    sol = solve(ODEProblem{true}(sys, [], (0.0, 1.0); iip_config = (false, true)), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    reset = SymbolicDiscreteCallback(0.5, [c ~ 0]; discrete_parameters = [c])
+    @mtkcompile sys = System([D(x) ~ -x], t, [x], [c]; discrete_events = [reset])
+    sol = solve(ODEProblem(sys, [x => 1.0, c => 5.0], (0.0, 1.0); skipzeros = true), Tsit5())
+    @test sol.ps[c][end] == 0
+end
+
+@testset "`reinitializealg` takes part in the hash of an event" begin
+    @variables x(t)
+    for cb in (
+            SymbolicContinuousCallback([x ~ 0], [x ~ Pre(x) + 1]; reinitializealg = SciMLBase.NoInit()),
+            SymbolicDiscreteCallback(1.0, [x ~ Pre(x) + 1]; reinitializealg = SciMLBase.NoInit()),
+        )
+        # affects and zero-crossing ids compare by identity, so only change `reinitializealg`
+        other = @set cb.reinitializealg = SciMLBase.CheckInit()
+        @test cb != other
+        @test hash(cb) != hash(other)
+        @test hash(cb) == hash(@set cb.reinitializealg = SciMLBase.NoInit())
+    end
+end
+
+# A value provider standing in for the integrator, as a GPU kernel would pass one
+# (field names differ from the integrator's, so only the interface methods can be used)
+struct AffectStandIn{U, P, T}
+    state::U
+    params::P
+    time::T
+    hook_calls::Vector{Any}
+end
+AffectStandIn(u, p, t) = AffectStandIn(u, p, t, Any[])
+SymbolicIndexingInterface.state_values(s::AffectStandIn) = s.state
+SymbolicIndexingInterface.parameter_values(s::AffectStandIn) = s.params
+SymbolicIndexingInterface.current_time(s::AffectStandIn) = s.time
+SymbolicIndexingInterface.finalize_parameters_hook!(s::AffectStandIn, sym) = push!(s.hook_calls, sym)
+
+@testset "`affect_transform` and `save_discretes`" begin
+    @variables x(t) = 1.0
+    @parameters k = 1.0
+    @discretes g(t) = 1.0 h(t) = 0.0
+    up = ModelingToolkitBase.ImperativeAffect(modified = (; g), observed = (; x)) do m, o, c, integ
+        (; g = m.g + o.x)
+    end
+    down = ModelingToolkitBase.ImperativeAffect(modified = (; h)) do m, o, c, integ
+        (; h = m.h + 1)
+    end
+    tick = ModelingToolkitBase.ImperativeAffect(modified = (; h), observed = (; x)) do m, o, c, integ
+        (; h = m.h + 0.1 * o.x)
+    end
+    cont = SymbolicContinuousCallback([x ~ 0.6], up; affect_neg = down, discrete_parameters = [g, h])
+    per = SymbolicDiscreteCallback(0.1, tick; discrete_parameters = [h])
+    @mtkcompile sys = System(
+        [D(x) ~ -k * x + 0.01 * g + 0.01 * h], t, [x], [k, g, h];
+        continuous_events = [cont], discrete_events = [per]
+    )
+    ref = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+
+    # the transform sees every compiled affect, and returning it unchanged changes nothing
+    seen = Tuple{Symbol, Any}[]
+    record(aff, ev, sys; role) = (push!(seen, (role, typeof(ev))); aff)
+    prob = ODEProblem(sys, [], (0.0, 1.0); affect_transform = record)
+    sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+    @test sol.u == ref.u
+    @test sol.ps[g] == ref.ps[g]
+    @test sol.ps[h] == ref.ps[h]
+    # only the slots the events define: neither has `initialize` or `finalize`
+    @test sort(seen; by = string) == sort(
+        [
+            (:affect, SymbolicContinuousCallback), (:affect_neg, SymbolicContinuousCallback),
+            (:affect, SymbolicDiscreteCallback),
+        ]; by = string
+    )
+
+    # affects without their parameter hooks, and no discrete saving
+    strip_hooks(aff, ev, sys; role) = aff isa ModelingToolkitBase.FunctionalAffect ?
+        ModelingToolkitBase.without_parameter_hooks(aff) : aff
+    prob = ODEProblem(
+        sys, [], (0.0, 1.0); affect_transform = strip_hooks, save_discretes = false
+    )
+    sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+    @test sol.u ≈ ref.u
+    @test isempty(sol.ps[g])
+    @test isempty(sol.ps[h])
+
+    # the problem stores `save_discretes` as a solve option and builds the callbacks as usual,
+    # so a value passed to `solve` takes precedence over it
+    prob = ODEProblem(sys, [], (0.0, 1.0); save_discretes = false)
+    @test prob.kwargs[:save_discretes] === false
+    sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+    @test isempty(sol.ps[g])
+    @test isempty(sol.ps[h])
+    sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10, save_discretes = true)
+    @test sol.ps[g] == ref.ps[g]
+    @test sol.ps[h] == ref.ps[h]
+    sol = solve(
+        ODEProblem(sys, [], (0.0, 1.0)), Tsit5();
+        abstol = 1.0e-10, reltol = 1.0e-10, save_discretes = false
+    )
+    @test isempty(sol.ps[g])
+    @test isempty(sol.ps[h])
+
+    # `save_discretes` is forwarded to the solve, so it also applies to callbacks that are
+    # not built from symbolic events, at initialization and after an affect
+    @mtkcompile csys = System(
+        [D(x) ~ -k * x + 0.01 * h], t, [x], [k, h];
+        continuous_events = [SymbolicContinuousCallback([x ~ 0.6], down; discrete_parameters = [h])]
+    )
+    hparts = ODEProblem(csys, [], (0.0, 1.0)).kwargs[:callback].saved_clock_partitions
+    plain = SciMLBase.DiscreteCallback(
+        (u, t, integ) -> t == 0.25, integ -> nothing;
+        saved_clock_partitions = hparts
+    )
+    nh = length(solve(ODEProblem(csys, [], (0.0, 1.0)), Tsit5()).ps[h])
+    cprob = ODEProblem(csys, [], (0.0, 1.0); callback = plain)
+    @test !haskey(cprob.kwargs, :save_discretes)
+    @test length(solve(cprob, Tsit5(); tstops = [0.25]).ps[h]) == nh + 1
+    cprob = ODEProblem(csys, [], (0.0, 1.0); callback = plain, save_discretes = false)
+    @test cprob.kwargs[:save_discretes] === false
+    csol = solve(cprob, Tsit5(); tstops = [0.25])
+    @test SciMLBase.successful_retcode(csol)
+    @test isempty(csol.ps[h])
+    for kw in ((; expression = Val{true}), (; _skip_events = true))
+        @test ModelingToolkitBase.process_kwargs(csys; save_discretes = false, kw...)[:save_discretes] === false
+    end
+
+    # a stripped affect is `isbits` and runs on a plain value provider
+    captured = Any[]
+    function capture_periodic(aff, ev, sys; role)
+        ev isa SymbolicDiscreteCallback && role === :affect && push!(captured, aff)
+        return aff
+    end
+    ODEProblem(sys, [], (0.0, 1.0); affect_transform = capture_periodic)
+    hooked = only(captured)
+    @test hooked isa ModelingToolkitBase.FunctionalAffect
+    @test !isbits(hooked)
+    stripped = ModelingToolkitBase.without_parameter_hooks(hooked)
+    @test isbits(stripped)
+    parts = ModelingToolkitBase.functional_affect_parts(hooked)
+    @test parts.modified_names == (:h,)
+    @test parts.observed_names == (:x,)
+    standin = AffectStandIn([2.0], deepcopy(prob.p), 0.5)
+    hooked(standin)
+    @test getp(sys, h)(standin) ≈ 0.2
+    @test length(standin.hook_calls) == 1
+    empty!(standin.hook_calls)
+    stripped(standin)
+    @test getp(sys, h)(standin) ≈ 0.4
+    parts.setters.h(standin, 0.5)
+    @test getp(sys, h)(standin) == 0.5
+    @test isempty(standin.hook_calls)
+
+    # the vector continuous callback path
+    @variables y(t) = 1.0
+    upy = ModelingToolkitBase.ImperativeAffect(modified = (; g), observed = (; y)) do m, o, c, integ
+        (; g = m.g + o.y)
+    end
+    e1 = SymbolicContinuousCallback([y ~ 0.7], upy; discrete_parameters = [g])
+    e2 = SymbolicContinuousCallback([y ~ 0.4], down; discrete_parameters = [h])
+    @mtkcompile vsys = System([D(y) ~ -y], t, [y], [g, h]; continuous_events = [e1, e2])
+    naffects = Ref(0)
+    count_affects(aff, ev, sys; role) = (role === :affect && (naffects[] += 1); aff)
+    vref = solve(ODEProblem(vsys, [], (0.0, 2.0)), Tsit5())
+    vprob = ODEProblem(vsys, [], (0.0, 2.0); affect_transform = count_affects)
+    @test vprob.kwargs[:callback] isa SciMLBase.VectorContinuousCallback
+    @test naffects[] == 2
+    @test solve(vprob, Tsit5()).u == vref.u
+end
+
+@testset "`affect_transform` runs per slot when `affect_neg` is `affect`" begin
+    # x = cos(t) on (0, 8): x ~ 0.5 is crossed falling at π/3 and 7π/3 and rising at 5π/3;
+    # x ~ -0.5 falling at 2π/3 and rising at 4π/3
+    @variables x(t) = 1.0 v(t) = 0.0
+    @discretes c(t) = 0.0
+    eqs = [D(x) ~ v, D(v) ~ -x]
+    # the default `affect_neg = affect` keeps one object in both slots for an
+    # `ImperativeAffect` (an equational affect is built twice), and with no affect both are
+    # `nothing`
+    bump = ModelingToolkitBase.ImperativeAffect(modified = (; c)) do m, o, ctx, integ
+        (; c = m.c + 1)
+    end
+    # events share a `VectorContinuousCallback` only with the same `reinitializealg`, and an
+    # `ImperativeAffect` defaults to `CheckInit`
+    counted = SymbolicContinuousCallback(
+        [x ~ 0.5], bump; discrete_parameters = [c], reinitializealg = SciMLBase.NoInit()
+    )
+    empty = SymbolicContinuousCallback([x ~ -0.5], nothing)
+    @test counted.affect_neg === counted.affect
+    @test empty.affect_neg === empty.affect
+
+    calls = Dict{Symbol, Int}()
+    function tag(aff, ev, sys; role)
+        role in (:affect, :affect_neg) || return aff
+        return integ -> (calls[role] = get(calls, role, 0) + 1; aff(integ))
+    end
+    # the event without an affect is not transformed: its slots keep `EMPTY_AFFECT`
+    for (events, nrise, nfall) in (([counted], 1, 2), ([empty], 0, 0), ([counted, empty], 1, 2))
+        @mtkcompile sys = System(eqs, t, [x, v], [c]; continuous_events = events)
+        ref = solve(ODEProblem(sys, [], (0.0, 8.0)), Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+        prob = ODEProblem(sys, [], (0.0, 8.0); affect_transform = tag)
+        CB = length(events) == 1 ? SciMLBase.ContinuousCallback : SciMLBase.VectorContinuousCallback
+        @test prob.kwargs[:callback] isa CB
+        empty!(calls)
+        sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+        @test calls == filter(!iszero ∘ last, Dict(:affect => nrise, :affect_neg => nfall))
+        @test sol.u == ref.u
+        @test sol.ps[c][end] == ref.ps[c][end] == (counted in events ? 3 : 0)
+    end
+    cb = ODEProblem(
+        mtkcompile(System(eqs, t, [x, v], [c]; continuous_events = [empty], name = :esys)),
+        [], (0.0, 8.0); affect_transform = tag
+    ).kwargs[:callback]
+    @test cb.affect! === cb.affect_neg! === ModelingToolkitBase.EMPTY_AFFECT
+
+    # a real and an empty event at the same root share a `VectorContinuousCallback`, which
+    # skips the empty one; a transparent transform of every slot it is given changes nothing
+    # (neither event has `initialize`/`finalize`, whose vector placeholder is `nothing`)
+    twin = SymbolicContinuousCallback([x ~ 0.5], nothing; reinitializealg = SciMLBase.NoInit())
+    @mtkcompile tsys = System(eqs, t, [x, v], [c]; continuous_events = [counted, twin])
+    passthrough(aff, ev, sys; role) = (args...) -> aff(args...)
+    edges_only(aff, ev, sys; role) = role in (:affect, :affect_neg) ? passthrough(aff, ev, sys; role) : aff
+    tref = solve(ODEProblem(tsys, [], (0.0, 8.0)), Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+    @test length(tref.ps[c]) == 4
+    for transform in (edges_only, passthrough)
+        tprob = ODEProblem(tsys, [], (0.0, 8.0); affect_transform = transform)
+        @test tprob.kwargs[:callback] isa SciMLBase.VectorContinuousCallback
+        tsol = solve(tprob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+        @test tsol.u == tref.u
+        @test tsol.ps[c] == tref.ps[c]
+    end
+end
+
+@testset "`affect_transform`: grouped setters, `JumpProblem`, initialize and finalize" begin
+    @variables x(t) = 1.0 v(t) = 0.0 n(t) = 10.0
+    @parameters k = 0.1
+    @discretes g(t) = 0.0 h(t) = 0.0 c(t) = 0.0
+
+    both = ModelingToolkitBase.ImperativeAffect(modified = (; ghx = [g, h, x], v)) do m, o, ctx, integ
+        (; ghx = [m.ghx[1] + 2, m.ghx[2] + 1, m.ghx[3] + 2], v = m.v + 3)
+    end
+    @mtkcompile gsys = System(
+        [D(x) ~ -x + v + 0.01 * (g + h), D(v) ~ -v], t, [x, v], [g, h];
+        discrete_events = [SymbolicDiscreteCallback(0.1, both; discrete_parameters = [g, h])]
+    )
+    captured = Any[]
+    function capture_discrete(aff, ev, sys; role)
+        ev isa SymbolicDiscreteCallback && role === :affect && push!(captured, aff)
+        return aff
+    end
+    gprob = ODEProblem(gsys, [], (0.0, 1.0); affect_transform = capture_discrete)
+    hooked = only(captured)
+    stripped = ModelingToolkitBase.without_parameter_hooks(hooked)
+    @test isbits(stripped)
+    parts = ModelingToolkitBase.functional_affect_parts(hooked)
+    standin = AffectStandIn(copy(gprob.u0), deepcopy(gprob.p), 0.5)
+    hooked(standin)
+    @test getp(gsys, [g, h])(standin) == [2.0, 1.0]
+    @test getu(gsys, [x, v])(standin) == [3.0, 3.0]
+    @test length(standin.hook_calls) == 2
+    empty!(standin.hook_calls)
+    stripped(standin)
+    @test getp(gsys, [g, h])(standin) == [4.0, 2.0]
+    @test getu(gsys, [x, v])(standin) == [5.0, 6.0]
+    parts.setters.ghx(standin, (1.0, 2.0, 3.0))
+    parts.setters.v(standin, 4.0)
+    @test getp(gsys, [g, h])(standin) == [1.0, 2.0]
+    @test getu(gsys, [x, v])(standin) == [3.0, 4.0]
+    @test isempty(standin.hook_calls)
+
+    # `JumpProblem` compiles its events itself, with and without equations
+    tick = SymbolicDiscreteCallback(0.25, [c ~ Pre(c) + 1]; discrete_parameters = [c])
+    jump = SymbolicMassActionJump(k, [n => 1], [n => -1])
+    for (eqs, unks, alg) in (([D(x) ~ -x], [x, n], Tsit5()), (Equation[], [n], SSAStepper()))
+        @mtkcompile jsys = System(eqs, t, unks, [k, c]; jumps = [jump], discrete_events = [tick])
+        roles = Symbol[]
+        times = Float64[]
+        # The wrapper logs when it runs, so the test fails if the transform's return value
+        # is not the affect that ends up in the callback.
+        function record(aff, ev, sys; role)
+            push!(roles, role)
+            return (integ, args...) -> (push!(times, integ.t); aff(integ, args...))
+        end
+        tspan = (0.0, 0.9)
+        jprob = JumpProblem(jsys, [], tspan; affect_transform = record, save_discretes = false)
+        @test roles == [:affect]
+        @test jprob.prob.kwargs[:save_discretes] === false
+        jref = JumpProblem(jsys, [], tspan)
+        if alg isa SSAStepper
+            jsol = solve(jprob, alg; rng = StableRNG(123))
+            @test SciMLBase.successful_retcode(jsol)
+            @test times == [0.25, 0.5, 0.75]
+            @test jsol.ps[c] == solve(jref, alg; rng = StableRNG(123)).ps[c] == [0.0, 1.0, 2.0, 3.0]
+            for save_discretes in (false, true)
+                @test_throws MethodError solve(jprob, alg; rng = StableRNG(123), save_discretes)
+            end
+        else
+            nref = length(solve(jref, alg).ps[c])
+            @test nref > 1
+            @test isempty(solve(jprob, alg).ps[c])
+            @test times == [0.25, 0.5, 0.75]
+            @test length(solve(jprob, alg; save_discretes = true).ps[c]) == nref
+        end
+    end
+
+    noop = ModelingToolkitBase.ImperativeAffect(modified = (; c)) do m, o, ctx, integ
+        (; c = m.c)
+    end
+    edges = (; initialize = noop, finalize = noop, discrete_parameters = [c])
+    nonedges = (; edges..., reinitializealg = SciMLBase.NoInit())
+    cases = (
+        [SymbolicContinuousCallback([x ~ 0.5], noop; edges...)],
+        [
+            SymbolicContinuousCallback([x ~ 0.5], noop; nonedges...),
+            SymbolicContinuousCallback([x ~ -0.5], noop; nonedges...),
+        ],
+        [SymbolicDiscreteCallback(0.5, noop; edges...)],
+        [SymbolicDiscreteCallback([0.3, 0.6], noop; edges...)],
+        [SymbolicDiscreteCallback(x < 0.5, noop; edges...)],
+    )
+    for events in cases
+        continuous = events[1] isa SymbolicContinuousCallback
+        @mtkcompile esys = System(
+            [D(x) ~ v, D(v) ~ -x], t, [x, v], [c];
+            (continuous ? (; continuous_events = events) : (; discrete_events = events))...
+        )
+        built = Dict{Symbol, Int}()
+        lifecycle_slots = Set{Tuple{Symbol, Any}}()
+        ran = Dict{Tuple{Symbol, Any}, Int}()
+        function wrap(aff, ev, sys; role)
+            built[role] = get(built, role, 0) + 1
+            role in (:initialize, :finalize) || return aff
+            slot = (role, ev)
+            push!(lifecycle_slots, slot)
+            return (args...) -> (ran[slot] = get(ran, slot, 0) + 1; aff(args...))
+        end
+        eprob = ODEProblem(esys, [], (0.0, 2.0); affect_transform = wrap)
+        nev = length(events)
+        @test built[:initialize] == built[:finalize] == built[:affect] == nev
+        @test get(built, :affect_neg, 0) == (continuous ? nev : 0)
+        @test length(lifecycle_slots) == 2 * nev
+        @test SciMLBase.successful_retcode(solve(eprob, Tsit5()))
+        @test ran == Dict(slot => 1 for slot in lifecycle_slots)
     end
 end

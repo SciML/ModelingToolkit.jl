@@ -3,7 +3,7 @@
 - https://github.com/epirecipes/sir-julia/blob/master/markdown/function_map/function_map.md
 - https://en.wikipedia.org/wiki/Compartmental_models_in_epidemiology#Deterministic_versus_stochastic_epidemic_models
 =#
-using ModelingToolkitBase, SymbolicIndexingInterface, Test
+using ModelingToolkitBase, SciMLBase, SymbolicIndexingInterface, Test
 using ModelingToolkitBase: t_nounits as t
 using Setfield: @set!
 
@@ -11,6 +11,41 @@ missing_guess_value = if @isdefined(ModelingToolkit)
     MissingGuessValue.Error()
 else
     MissingGuessValue.Constant(1.0)
+end
+
+@enum ShiftedPhase rising falling
+
+@testset "A shift index applied to a symbolic" begin
+    kc = ShiftIndex(Clock(0.25))
+
+    # a variable that is not a number is shifted as a number is
+    @variables p(t)::ShiftedPhase
+    @test Symbolics.symtype(p(kc)) === ShiftedPhase
+    @test Symbolics.getmetadata(p(kc), ModelingToolkitBase.VariableTimeDomain) == kc.clock
+    for steps in (-1, 1)
+        shifted = p(kc + steps)
+        @test Symbolics.symtype(shifted) === ShiftedPhase
+        @test operation(shifted) isa Shift
+        @test operation(shifted).steps == steps
+        @test Symbolics.getmetadata(only(arguments(shifted)), ModelingToolkitBase.VariableTimeDomain) == kc.clock
+    end
+end
+
+@testset "A shift index applied to a shifted signal adds the offsets" begin
+    k = ShiftIndex(t)
+    @variables p(t)::ShiftedPhase x(t) u(t)[1:2]
+    for sig in (p, Symbolics.unwrap(p), x, u, u[1])
+        @test isequal(sig(k - 1)(k - 1), sig(k - 2))
+        @test isequal(sig(k - 2)(k + 1), sig(k - 1))
+        @test isequal(sig(k - 1)(k + 1), sig(k))
+        @test isequal(sig(k - 1)(k), sig(k - 1))
+    end
+    # a projection of a shifted signal is shifted along the signal's independent variable
+    @test isequal(operation(Symbolics.unwrap(u(k - 1)[1](k - 1))).t, Symbolics.unwrap(t))
+
+    twice = System([p(k) ~ p(k - 1)(k - 1)], t; name = :phase)
+    once = System([p(k) ~ p(k - 2)], t; name = :phase)
+    @test isequal(equations(twice), equations(once))
 end
 
 # Make sure positive shifts error
@@ -226,8 +261,10 @@ RHS2 = RHS
 
 @variables x(t) y(t) u(t)
 if @isdefined(ModelingToolkit)
-    eqs = [x ~ x(k - 1) + u, u ~ 1, y ~ x + u]
+    eqs = [x ~ x(k - 1) + u, u ~ 1]
     @mtkcompile de = System(eqs, t)
+    @set! de.observed = [ModelingToolkitBase.get_observed(de); [y ~ x + u]]
+    de = complete(de)
 else
     eqs = [x ~ x(k - 1) + u]
     @mtkcompile de = System(eqs, t) inputs = [u]
@@ -332,4 +369,58 @@ end
     discprob = DiscreteProblem(discsys, p, (0, 10); missing_guess_value)
     sol = solve(discprob, FunctionMap())
     @test SciMLBase.successful_retcode(sol)
+end
+
+@testset "`Shift(steps)` constructor" begin
+    s = Shift(2)
+    @test s.t === nothing
+    @test s.steps == 2
+end
+
+@testset "`throw_invalid_operator` names non-derivative operators" begin
+    @variables x(t)
+    err = try
+        ModelingToolkitBase.throw_invalid_operator(Shift(t)(x), x ~ Shift(t)(x), Shift)
+    catch e
+        e
+    end
+    @test err isa ModelingToolkitBase.InvalidSystemException
+    @test occursin("difference variable", sprint(showerror, err))
+end
+
+import ModelingToolkitBase as MTKBase
+import SymbolicUtils as SU
+
+# An operator defined outside ModelingToolkitBase, such as a clock change of another package.
+# Its term denotes the value at the current tick and is not entered by shifts.
+struct LatestValue <: MTKBase.Operator end
+(op::LatestValue)(x) = MTKBase.STerm(op, MTKBase.SArgsT((x,)); type = SU.symtype(x), shape = SU.shape(x))
+SU.promote_symtype(::LatestValue, ::Type{T}) where {T} = T
+SU.promote_shape(::LatestValue, @nospecialize(x::SU.ShapeT)) = x
+Base.nameof(::LatestValue) = :LatestValue
+SU.isbinop(::LatestValue) = false
+
+@testset "Shifts are not distributed into operators other than `Shift` and `Differential`" begin
+    @variables x(t) y(t)
+    k = ShiftIndex(t)
+    term = LatestValue()(x)
+    @test isequal(MTKBase.distribute_shift(Shift(t, -1)(y + term)), y(k - 1) + term)
+    @test isequal(MTKBase.distribute_shift(Shift(t, -1)(Sample(Clock(0.1))(x) + Hold(y))), Sample(Clock(0.1))(x) + Hold(y))
+    @test isequal(MTKBase.distribute_shift(Shift(t, -1)(Shift(t, 1)(x))), x)
+    @test isequal(MTKBase.distribute_shift(Shift(t, -1)(Differential(t)(x))), Differential(t)(Shift(t, -1)(x)))
+end
+
+@testset "`remake` of an integer `DiscreteProblem` with initialization data accepts fractions" begin
+    # The integer `u0` of a `DiscreteProblem` without initialization data (e.g. a pure-jump
+    # `JumpProblem`'s) is kept by `remake`; with initialization data, `u0` may become a float.
+    k = ShiftIndex(t)
+    @variables a(t) b(t)
+    @parameters c
+    @mtkcompile sys = System([a ~ a(k - 1) + 1, b ~ b(k - 1) + 1], t, [a, b], [c])
+    prob = DiscreteProblem(sys, [a(k - 1) => 1, b(k - 1) => 2, c => 1.0], (0, 10); u0_eltype = Int)
+    @test prob.f.initialization_data !== nothing
+    x1 = unknowns(sys)[1]
+    prob2 = remake(prob; u0 = [x1 => 5.5])
+    @test prob2[x1] == 5.5
+    @test eltype(state_values(prob2)) == Float64
 end
