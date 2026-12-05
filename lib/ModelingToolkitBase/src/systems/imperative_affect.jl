@@ -154,7 +154,50 @@ function namespace_affect(affect::ImperativeAffect, s)
 end
 
 function invalid_variables(sys, expr)
-    return setdiff!(SU.search_variables(expr), all_symbols(sys))
+    return invalid_variables(Set{SymbolicT}(all_symbols(sys)), expr)
+end
+
+function has_declared_observation_parent(valid, var)
+    parent, indexed = split_indexed_var(var)
+    indexed && parent in valid || return false
+    while iscall(var) && operation(var) isa Operator
+        var = only(arguments(var))
+    end
+    iscall(var) && operation(var) === getindex || return false
+    indices = Iterators.drop(arguments(var), 1)
+    all(isconst, indices) || return false
+    symbolic_has_known_size(parent) || return true
+
+    parent_axes = SU.shape(parent)
+    length(parent_axes) == length(indices) || return false
+    for (axis, idx) in zip(parent_axes, indices)
+        Base.checkindex(Bool, axis, SU.unwrap_const(idx)) || return false
+    end
+    return true
+end
+
+function invalid_variables(valid::Set{SymbolicT}, expr)
+    vars = Set{SymbolicT}()
+    SU.search_variables!(vars, expr)
+    invalid = SymbolicT[]
+    for var in vars
+        var in valid && continue
+        if SU.symtype(var) <: AbstractArray && symbolic_has_known_size(var)
+            indices = SU.stable_eachindex(var)
+            if !isempty(indices)
+                for idx in indices
+                    sym = var[idx]
+                    (sym in valid || has_declared_observation_parent(valid, sym)) && continue
+                    push!(invalid, sym)
+                end
+                continue
+            end
+        else
+            has_declared_observation_parent(valid, var) && continue
+        end
+        push!(invalid, var)
+    end
+    return invalid
 end
 
 function unassignable_variables(sys, expr)
@@ -415,9 +458,10 @@ function compile_functional_affect(
     ps = parameters(sys)
 
     obs_exprs = observed(affect)
-    if !affect.skip_checks
+    if !affect.skip_checks && !isempty(obs_exprs)
+        valid = Set{SymbolicT}(all_symbols(sys))
         for oexpr in obs_exprs
-            invalid_vars = invalid_variables(sys, oexpr)
+            invalid_vars = invalid_variables(valid, oexpr)
             if length(invalid_vars) > 0
                 error(lazy"Observed equation $(oexpr) in affect refers to missing variable(s) $(invalid_vars); the variables may not have been added (e.g. if a component is missing).")
             end
