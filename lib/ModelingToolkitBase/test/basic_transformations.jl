@@ -3,7 +3,7 @@ using LinearAlgebra, Symbolics
 using ModelingToolkitStandardLibrary.Blocks: RealInput, RealOutput
 using Symbolics: value
 using SymbolicUtils: symtype, _iszero, FnType
-using ModelingToolkitBase: SymbolicContinuousCallback
+using ModelingToolkitBase: SymbolicContinuousCallback, SymbolicDiscreteCallback, discrete_events
 
 @independent_variables t
 D = Differential(t)
@@ -498,6 +498,22 @@ end
     sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
     @test sol[x][end] ≈ exp(-2.0) rtol = 1.0e-8
     @test sol[y][end] ≈ exp(-3.0) rtol = 1.0e-8
+end
+
+@testset "`respecialize` with a scalar discrete predicate" begin
+    @parameters (trigger::AbstractFoo)(..) = Gain(2.0)
+    @variables x(t) = 1.0
+    cb = SymbolicDiscreteCallback(
+        trigger(t) > 0.45; initialize_save_discretes = false, save_positions = (false, true)
+    )
+    @named sys = System([D(x) ~ -trigger(x)], t; discrete_events = [cb])
+    rebuilt = respecialize(complete(sys))
+    concrete = only(filter(p -> string(p) == "trigger", ModelingToolkitBase.get_ps(rebuilt)))
+    event = only(discrete_events(rebuilt))
+    @test symtype(concrete) == FnType{Tuple, Real, Gain}
+    @test isequal(event.conditions, value(concrete(t) > 0.45))
+    @test event.initialize_save_discretes === false
+    @test event.save_positions == (false, true)
 end
 
 @testset "`respecialize` substitutes shared subexpressions once" begin
