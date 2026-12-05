@@ -547,7 +547,10 @@ function add_initialization_parameters(sys::AbstractSystem; split = true, _unhac
     supports_initialization(sys) || return sys
     is_initializesystem(sys) && return sys
 
-    all_initialvars = Set{SymbolicT}()
+    # Ordered, so that the initials buffer lists the unknowns' `Initial`s in the order of
+    # `unknowns(sys)`, then those of the observed variables, the derivatives, the discretes
+    # and the parameters bound to `missing`.
+    all_initialvars = OrderedSet{SymbolicT}()
     # time-independent systems don't initialize unknowns
     # but may initialize parameters using guesses for unknowns
     _sys = _unhack_sys === nothing ? reverse_all_default_reversible_transformations(sys) : _unhack_sys
