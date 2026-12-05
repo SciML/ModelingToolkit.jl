@@ -842,3 +842,5 @@ end
         end
     end
 end
+
+include("instream_jacobian.jl")
