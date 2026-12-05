@@ -16,6 +16,47 @@ using Symbolics
 using Symbolics: unwrap
 using DiffEqBase: isinplace
 
+@testset "Numeric literal equations" begin
+    @variables x(t)
+    decay = D(x) ~ -x
+
+    @testset "Literal identity" begin
+        baseline = mtkcompile(System([decay], t; name = :decay))
+        sys = mtkcompile(System([decay, 0 ~ 0], t; name = :decay))
+        @test isequal(equations(sys), equations(baseline))
+        @test isequal(equations(sys), [decay])
+        prob = ODEProblem(sys, [x => 2.0], (0.0, 1.0))
+        @test prob.f(prob.u0, prob.p, 0.0) == [-2.0]
+    end
+
+    @testset "Literal contradiction" begin
+        sys = System([decay, 0 ~ 1], t; name = :decay)
+        @test_throws ArgumentError("Inconsistent equation 0 ~ 1 has unequal numeric literals.") mtkcompile(sys)
+    end
+end
+
+@testset "Symbolic equation diagnostics" begin
+    @variables x(t)
+    @parameters p g
+    g = GlobalScope(g)
+
+    for (drift, parameter) in ((-x, p), (-g * x, g))
+        identity_eq = parameter ~ parameter
+        sys = System([D(x) ~ drift, identity_eq], t, [x], [parameter]; name = :symbolic_identity)
+        diagnostic = if @isdefined(ModelingToolkit)
+            ErrorException(
+                "The equations of a system must involve the unknowns/observables. " *
+                    "The following equations were found to have no unknowns/observables:\n$identity_eq\n"
+            )
+        else
+            ModelingToolkitBase.ExtraEquationsSystemException(
+                "The system is unbalanced. There are 2 equations and 1 unknowns.\n"
+            )
+        end
+        @test_throws diagnostic mtkcompile(sys)
+    end
+end
+
 missing_guess_value = if @isdefined(ModelingToolkit)
     MissingGuessValue.Error()
 else
