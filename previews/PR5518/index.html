@@ -54,10 +54,10 @@ Build Info:
   Official https://julialang.org/ release
 Platform Info:
   OS: Linux (x86_64-linux-gnu)
-  CPU: 192 × AMD EPYC 9455 48-Core Processor
+  CPU: 128 × AMD EPYC 9354 32-Core Processor
   WORD_SIZE: 64
   LIBM: libopenlibm
-  LLVM: libLLVM-15.0.7 (ORCJIT, generic)
+  LLVM: libLLVM-15.0.7 (ORCJIT, znver3)
 Threads: 1 default, 0 interactive, 1 GC (on 4 virtual cores)
 Environment:
   JULIA_CPU_THREADS = 4
@@ -101,7 +101,7 @@ Environment:
   [96374032] CRlibm v1.2.0
   [159f3aea] Cairo v1.1.1
   [13f3f980] CairoMakie v0.15.17
-  [d360d2e6] ChainRulesCore v1.26.9
+  [d360d2e6] ChainRulesCore v1.26.10
   [ae650224] ChunkSplitters v3.2.0
   [aaaa29a8] Clustering v0.15.8
   [523fee87] CodecBzip2 v0.8.5
@@ -140,7 +140,7 @@ Environment:
   [5732040d] DelayEmbeddings v2.9.0
   [8bb1440f] DelimitedFiles v1.9.1
   [a81e2ce2] DescriptorSystems v1.6.0
-  [2b5f629d] DiffEqBase v7.22.1
+  [2b5f629d] DiffEqBase v7.23.0
   [459566f4] DiffEqCallbacks v4.20.0
   [77a26b50] DiffEqNoiseProcess v5.36.5
   [163ba53b] DiffResults v1.1.0
@@ -408,7 +408,7 @@ Environment:
   [ec057cc2] StructUtils v2.12.1
   [f489334b] StyledStrings v1.0.3
   [2efcf032] SymbolicIndexingInterface v0.3.56
-  [19f23fe9] SymbolicLimits v1.2.2
+  [19f23fe9] SymbolicLimits v1.2.3
   [d1185830] SymbolicUtils v4.56.4
   [0c5d862f] Symbolics v7.51.0
   [3783bdb8] TableTraits v1.0.1
@@ -535,7 +535,7 @@ Environment:
   [8e53e030] libdrm_jll v2.4.134+0
   [2db6ffa8] libevdev_jll v1.13.4+0
   [f638f0a6] libfdk_aac_jll v3.0.0+0
-  [36db933b] libinput_jll v1.28.1+0
+  [36db933b] libinput_jll v1.30.4+0
   [b53b4c65] libpng_jll v1.6.59+1
   [075b6546] libsixel_jll v1.80.702+0
   [9a156e7d] libva_jll v2.24.1+0
@@ -596,4 +596,4 @@ Environment:
   [8e850b90] libblastrampoline_jll v5.11.0+0
   [8e850ede] nghttp2_jll v1.70.0+0
   [3f19e933] p7zip_jll v17.8.3+0
-Info Packages marked with ⌅ have new versions available but compatibility constraints restrict them from upgrading. To see why use `status --outdated -m`</code></pre></details><p>You can also download the <a href="https://github.com/SciML/ModelingToolkit.jl/tree/gh-pages/v11.48.0/assets/Manifest.toml">manifest</a> file and the <a href="https://github.com/SciML/ModelingToolkit.jl/tree/gh-pages/v11.48.0/assets/Project.toml">project</a> file.</p></article><nav class="docs-footer"><a class="docs-footer-nextpage" href="tutorials/ode_modeling/">Getting Started with ModelingToolkit.jl »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Friday 4 December 2026 23:14">Friday 4 December 2026</span>. Using Julia version 1.10.14.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
+Info Packages marked with ⌅ have new versions available but compatibility constraints restrict them from upgrading. To see why use `status --outdated -m`</code></pre></details><p>You can also download the <a href="https://github.com/SciML/ModelingToolkit.jl/tree/gh-pages/v11.48.0/assets/Manifest.toml">manifest</a> file and the <a href="https://github.com/SciML/ModelingToolkit.jl/tree/gh-pages/v11.48.0/assets/Project.toml">project</a> file.</p></article><nav class="docs-footer"><a class="docs-footer-nextpage" href="tutorials/ode_modeling/">Getting Started with ModelingToolkit.jl »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Saturday 5 December 2026 11:47">Saturday 5 December 2026</span>. Using Julia version 1.10.14.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
