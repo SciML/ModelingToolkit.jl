@@ -73,7 +73,7 @@ function feedthrough_problem(fmu, tspan; kwargs...)
 end
 
 @testset "Co-Simulation scheduling and limits" begin
-    function instrumented_adder(; fixed = true, strict = false, calls = nothing, validate = false)
+    function instrumented_adder(; fixed = true, strict = false, calls = nothing, validate = false, permissive = false)
         fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :CS)
         fmu.modelDescription.coSimulation.canHandleVariableCommunicationStepSize = !fixed
         requests = Tuple{Float64, Float64}[]
@@ -85,9 +85,11 @@ end
             calls === nothing || push!(calls, (t0, !iszero(stop_defined), stop))
             limit[] < t0 && return Cuint(FMI.fmi2StatusError)
             validate && rejects_limit(t0, stop_defined, stop) && return Cuint(FMI.fmi2StatusError)
+            # SimpleAdder rejects steps past a defined stop, as FMI 2 requires.
+            native_stop_defined = permissive ? Cint(0) : stop_defined
             return ccall(
                 original_setup, Cuint, (Ptr{Cvoid}, Cint, Cdouble, Cdouble, Cint, Cdouble),
-                instance, tolerance_defined, tolerance, t0, stop_defined, stop
+                instance, tolerance_defined, tolerance, t0, native_stop_defined, stop
             )
         end
         function do_step(instance, point, h, no_reset)
@@ -164,6 +166,27 @@ end
                 @test sol.t[end] == finish
                 @test requests == [(i * period, period) for i in 0:(samples - 1)]
                 @test sol(finish; idxs = sys.adder.c, continuity = :right) ≈ 4 * samples * period
+            end
+        end
+
+        @testset "Restart past the problem endpoint $endpoint with options: $options" for (endpoint, steps) in ((0.035, 5), (0.03, 2)),
+                options in ((;), (; stop_time = NaN))
+            calls = Tuple{Float64, Bool, Float64}[]
+            fmu, requests, _, hooks = instrumented_adder(; calls, permissive = true)
+            GC.@preserve hooks begin
+                sys = adder_system(fmu; options...)
+                prob = ODEProblem(sys, [sys.adder.c => 0.0], (0.0, endpoint))
+                integrator = init(prob, Tsit5(); save_everystep = false)
+                finish = 0.055
+                reinit!(integrator; tf = finish)
+                solve!(integrator)
+                sol = integrator.sol
+                @test sol.retcode == SciMLBase.ReturnCode.Success
+                @test sol.t[end] == finish
+                @test last(calls) == (0.0, true, endpoint)
+                times = [i * 0.01 for i in 1:steps]
+                @test requests == [(time - 0.01, 0.01) for time in times]
+                @test sol(finish; idxs = sys.adder.c, continuity = :right) ≈ 4 * steps * 0.01
             end
         end
 

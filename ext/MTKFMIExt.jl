@@ -135,7 +135,12 @@ unsupported.
   communication uses the problem's `tspan` endpoint as its native stop. Both fixed-step
   and variable-step FMUs take full periodic steps strictly before that endpoint. When
   `reinit!` restarts the integrator with an earlier `tf`, a step that lands exactly on
-  that `tf` is also taken and its sample is published there. An explicit non-`NaN` limit applies to both instances and bounds communication
+  that `tf` is also taken and its sample is published there. When `reinit!` extends the
+  integrator to a later `tf`, the native stop stays at the problem's `tspan` endpoint and
+  full periodic steps continue strictly before the new `tf`, unless a step lands exactly
+  on the problem's `tspan` endpoint, which is skipped and ends communication. An FMU
+  that enforces its experiment stop reports an error on the first step past that
+  endpoint. An explicit non-`NaN` limit applies to both instances and bounds communication
   along with the solve endpoint. In that mode variable-step FMUs can take a shorter
   final step, and fixed-step FMUs take full steps that fit. The host holds the last
   FMU sample through any remaining interval.
@@ -916,22 +921,25 @@ variable_communication_step(wrapper) =
 function prepare_cs_step!(ctx, wrapper, integrator)
     ctx.step_time[] = NaN
     from = ctx.t_last[]
-    finish = ctx.communication_end[]
-    from < finish || return nothing
     to = ctx.grid_start[] + ctx.dt * (ctx.step_index[] + 1)
     host_end = last(integrator.sol.prob.tspan)
     if isnan(ctx.stop_time)
-        to >= finish && return nothing
-        # A restart can end the solve at a pending host stop before the problem endpoint.
+        # Like `PeriodicCallback`: a tick at the problem endpoint ends communication, and
+        # `reinit!` can move the last host stop before or past that endpoint.
+        to == host_end && return nothing
         isempty(DiffEqBase.get_tstops_array(integrator)) && return nothing
         host_end = DiffEqBase.get_tstops_max(integrator)
         to <= host_end || return nothing
-    elseif variable_communication_step(wrapper)
-        to = min(to, finish)
     else
-        to <= finish || return nothing
-        # The native sum can round above the host grid point.
-        from + ctx.dt > ctx.stop_time && return nothing
+        finish = ctx.communication_end[]
+        from < finish || return nothing
+        if variable_communication_step(wrapper)
+            to = min(to, finish)
+        else
+            to <= finish || return nothing
+            # The native sum can round above the host grid point.
+            from + ctx.dt > ctx.stop_time && return nothing
+        end
     end
     to > from ||
         throw(ArgumentError("The FMU communication period must advance time at $from."))

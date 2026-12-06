@@ -118,7 +118,12 @@ fixed-step and variable-step FMUs take full periodic steps strictly before that
 endpoint. The host holds the last FMU sample through the endpoint, even if the
 endpoint is on the communication grid. When `reinit!` restarts the integrator with an
 earlier `tf`, a step that lands exactly on that `tf` is taken and its sample is
-published at `tf`.
+published at `tf`. When `reinit!` extends the integrator to a later `tf`, the native
+stop remains the problem's `tspan` endpoint and communication continues with full
+periodic steps strictly before the new `tf`. If the problem's `tspan` endpoint lies on
+the communication grid, the step due there is skipped and communication ends at that
+point. An FMU that enforces its experiment stop reports an error on the first step past
+the problem's `tspan` endpoint.
 
 An explicit non-`NaN` `stop_time` sets a hard experiment limit during both symbolic
 initialization and communication. Communication runs through the solve endpoint or an
