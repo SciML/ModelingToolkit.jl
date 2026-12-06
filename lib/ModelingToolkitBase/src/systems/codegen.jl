@@ -10,7 +10,7 @@ $EVAL_EXPR_MOD_KWARGS
 """
 
 const EXPERIMENTAL_WARNING = """
-!!! warn
+!!! warning
 
     This API is experimental and may change in a future non-breaking release.
 """

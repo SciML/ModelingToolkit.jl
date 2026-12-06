@@ -24,7 +24,7 @@ to improve a simulation code before it's passed to the solver.
     compatible with forward-mode automatic differentiation is compatible with
     `modelingtoolkitize`.
 
-!!! warn
+!!! warning
 
     `modelingtoolkitize` expressions cannot keep control flow structures (loops), and thus
     equations with long loops will be translated into large expressions, which can increase
