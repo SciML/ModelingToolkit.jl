@@ -370,6 +370,68 @@ end
 hashed_value(::Type{Float64}, h::UInt) = h / 0x1p64
 hashed_value(::Type{T}, h::UInt) where {T <: Integer} = h % T
 
+function guess_name_and_iv(var::SymbolicT)
+    SU.issym(var) && return (getname(var), nothing)
+    SU.isterm(var) || return nothing
+    f = operation(var)
+    f isa SymbolicT && SU.issym(f) || return nothing
+    args = arguments(var)
+    length(args) == 1 && SU.issym(only(args)) || return nothing
+    return (getname(f), getname(only(args)))
+end
+
+function write_guess_name(io, name::Symbol)
+    # Qualified names are stored as a Symbol with namespace separators in place.
+    reserved = ('\\', '"', '(', ')', '[', ']', ',', '.')
+    for (i, component) in enumerate(eachsplit(String(name), NAMESPACE_SEPARATOR; keepempty = true))
+        i == 1 || print(io, NAMESPACE_SEPARATOR)
+        if isempty(component) || any(in(reserved), component)
+            print(io, "var\"")
+            escape_string(io, component, "\"")
+            print(io, '"')
+        else
+            print(io, component)
+        end
+    end
+    return nothing
+end
+
+function stable_guess_hash(var::SymbolicT)
+    indices = nothing
+    if SU.isterm(var) && operation(var) === getindex
+        args = arguments(var)
+        var = args[1]
+        indices = args[2:end]
+        all(i -> unwrap_const(i) isa Integer, indices) || return nothing
+    end
+    parts = guess_name_and_iv(var)
+    parts === nothing && return nothing
+    name, iv = parts
+
+    io = IOBuffer()
+    iv !== nothing && indices !== nothing && print(io, '(')
+    write_guess_name(io, name)
+    if iv !== nothing
+        print(io, '(')
+        write_guess_name(io, iv)
+        print(io, ')')
+        indices !== nothing && print(io, ')')
+    end
+    if indices !== nothing
+        print(io, '[')
+        join(io, (BigInt(unwrap_const(i)) for i in indices), ", ")
+        print(io, ']')
+    end
+    return ntoh(first(reinterpret(UInt64, sha256(take!(io)))))
+end
+
+function hashed_guess(var, T = guess_eltype(var))
+    h = stable_guess_hash(var)
+    h === nothing && return hashed_value(T, hash(var))
+    # Take the high 53 bits so the Float64 conversion is exact and below 1.
+    return T === Float64 ? Float64(h >> 11) * 0x1p-53 : h % T
+end
+
 # The value of `MissingGuessValue.Constant(val)` for `var`, converted to its declared type
 # when that is an integer type
 function missing_constant(var::SymbolicT, val)
@@ -388,13 +450,18 @@ numerical problem from a `System`.
 - `MissingGuessValue.Constant(val::Number)`: Missing guesses are set to the given value
   `val`.
 - `MissingGuessValue.Random(rng::AbstractRNG)`: Missing guesses are set to `rand(rng)`.
-- `MissingGuessValue.HashedRandom`: Missing guesses are set to a
-  deterministically determined random-like value based on the hash of the variable name
+- `MissingGuessValue.HashedRandom()`: Missing guesses for named unknowns and their
+  integer-indexed elements use a SHA-256 seed based on the qualified name, a named
+  independent variable if present, and the indices. These guesses are independent of
+  display aliases and structural hashing. Other symbolic forms use the legacy
+  structural hash and numeric conversion. Supply an explicit guess to target a
+  particular solution.
 - `MissingGuessValue.Error()`: Missing guess values cause an error.
 
 For a variable declared with an integer type, such as `Bool` or `Int`, `Constant` converts
 `val` to that type and throws an error if it cannot, while `Random` and `HashedRandom`
-produce a value of that type.
+produce a value of that type on the full-system route. SCCs use floating-point
+`HashedRandom` guesses.
 
 # Returns
 
@@ -498,9 +565,17 @@ function varmap_to_vars(
             MissingGuessValue.HashedRandom() => begin
                 for var in missing_vars
                     if Symbolics.isarraysymbolic(var)
-                        varmap[var] = [hashed_value(guess_eltype(var), hash(var, hash(i))) for i in SU.stable_eachindex(var)]
+                        T = guess_eltype(var)
+                        indices = SU.stable_eachindex(var)
+                        varmap[var] = if guess_name_and_iv(var) === nothing
+                            [hashed_value(T, hash(var, hash(i))) for i in indices]
+                        else
+                            reshape([hashed_guess(var[i], T) for i in indices], size(var))
+                        end
                     else
-                        write_possibly_indexed_array!(varmap, var, Symbolics.SConst(hashed_value(guess_eltype(var), hash(var))), COMMON_NOTHING)
+                        write_possibly_indexed_array!(
+                            varmap, var, Symbolics.SConst(hashed_guess(var)), COMMON_NOTHING
+                        )
                     end
                 end
             end
