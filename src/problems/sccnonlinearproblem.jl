@@ -834,7 +834,9 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
     end
 end
 
-function calculate_op_from_u0_p(sys::System, u0::Union{Nothing, AbstractVector}, p::MTKParameters)
+function calculate_op_from_u0_p(
+        sys::System, u0::Union{Nothing, AbstractVector}, p::MTKParameters; include_observed = true
+    )
     op = SymmapT()
     if u0 !== nothing
         for (var, val) in zip(unknowns(sys), u0)
@@ -852,9 +854,10 @@ function calculate_op_from_u0_p(sys::System, u0::Union{Nothing, AbstractVector},
         end
     end
 
-    _ss = MTKBase.reverse_all_default_reversible_transformations(sys)
-    for eq in observed(_ss)
-        write_possibly_indexed_array!(op, eq.lhs, eq.rhs, COMMON_NOTHING)
+    if include_observed
+        for eq in observed(MTKBase.reverse_all_default_reversible_transformations(sys))
+            write_possibly_indexed_array!(op, eq.lhs, eq.rhs, COMMON_NOTHING)
+        end
     end
     # Bound parameters are excluded: their values come from the lowered system's own
     # `bindings`, and having them in `op` trips the "Cannot merge without overriding"
@@ -882,6 +885,18 @@ function is_structurally_unbalanced_error(err)
     # `InvalidSystemException` also reports problems unrelated to the structure.
     return fieldcount(T) == 1 && fieldtype(T, 1) <: AbstractString &&
         occursin("singular", getfield(err, 1))
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Whether `vars` holds the variable `k` or, if `k` is an array, any of its elements.
+"""
+function _contains_variable(vars::Set{SymbolicT}, k::SymbolicT)
+    k in vars && return true
+    shape = SU.shape(k)
+    (shape isa SU.Unknown || isempty(shape)) && return false
+    return any(x -> unwrap(x) in vars, Symbolics.scalarize(wrap(k)))
 end
 
 """
@@ -930,14 +945,30 @@ function MTKBase.steady_state_sccprob(sys::System, op; kwargs...)
                 prob.f, state_values(prob), parameter_values(prob)
             )
         end
-        op = calculate_op_from_u0_p(
-            prob.f.sys, state_values(prob), parameter_values(prob)
-        )
-        # `Initial` parameters are generated per system: `prob.f.sys` also has `Initial(D(x))`
-        # for its derivatives, which the time-independent residual system does not. Transfer
-        # only the `Initial` values it has; its initialization system would treat the others
-        # as solvable and add identities `Initial(x) ~ Initial(x)`.
-        filter!(kv -> !MTKBase.isinitial(first(kv)) || is_parameter(ref[], first(kv)), op)
-        return SCCNonlinearProblem(ref[], op)
+        rsys = ref[]
+        odesys = prob.f.sys
+        op = calculate_op_from_u0_p(odesys, state_values(prob), parameter_values(prob); include_observed = false)
+        # The ODE's operating point contains symbols the residual system lacks (derivative
+        # unknowns, `Initial(D(x))`), which its initialization would treat as solvable.
+        known = Set{SymbolicT}(unknowns(rsys))
+        union!(known, observables(rsys))
+        filter!(op) do (k, _)
+            is_parameter(rsys, k) || _contains_variable(known, k)
+        end
+        seeds = SymbolicT[]
+        for obs in observables(odesys)
+            shape = SU.shape(obs)
+            elements = shape isa SU.Unknown || isempty(shape) ? (obs,) : Symbolics.scalarize(wrap(obs))
+            for elem in elements
+                k = unwrap(elem)
+                SymbolicIndexingInterface.is_variable(rsys, k) && push!(seeds, k)
+            end
+        end
+        if !isempty(seeds)
+            for (k, val) in zip(seeds, getu(prob, seeds)(prob))
+                write_possibly_indexed_array!(op, k, Symbolics.SConst(val), COMMON_NOTHING)
+            end
+        end
+        return SCCNonlinearProblem(rsys, op)
     end
 end
