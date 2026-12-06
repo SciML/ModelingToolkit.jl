@@ -164,15 +164,21 @@ function IndexCache(sys::AbstractSystem)
     events = Union{SymbolicContinuousCallback, SymbolicDiscreteCallback}[cevs; devs]
     parse_callbacks_for_discretes!(sys, cevs, disc_param_callbacks, constant_buffers, nonnumeric_buffers, 0)
     parse_callbacks_for_discretes!(sys, devs, disc_param_callbacks, constant_buffers, nonnumeric_buffers, length(cevs))
-    clock_partitions = unique(collect(values(disc_param_callbacks)))::Vector{BitSet}
-    disc_symtypes = Set{TypeT}()
-    for x in keys(disc_param_callbacks)
-        push!(disc_symtypes, symtype(x))
+    # `Dict`/`Set` order is `objectid`-based for types created at runtime, so the buffer
+    # layout is derived from the canonical parameter order instead.
+    clock_partitions = sort!(unique(collect(values(disc_param_callbacks))); by = collect)::Vector{BitSet}
+    sorted_disc_params = canonical_sort(keys(disc_param_callbacks))
+    disc_symtypes = TypeT[]
+    disc_symtype_idx = Dict{TypeT, Int}()
+    for sym in sorted_disc_params
+        st = symtype(sym)::TypeT
+        if !haskey(disc_symtype_idx, st)
+            push!(disc_symtypes, st)
+            disc_symtype_idx[st] = length(disc_symtypes)
+        end
     end
-    disc_symtypes = collect(disc_symtypes)::Vector{TypeT}
-    disc_symtype_idx = Dict{TypeT, Int}(zip(disc_symtypes, eachindex(disc_symtypes)))
     disc_syms_by_symtype = [SymbolicParam[] for _ in disc_symtypes]
-    for sym in keys(disc_param_callbacks)
+    for sym in sorted_disc_params
         push!(disc_syms_by_symtype[disc_symtype_idx[symtype(sym)]], sym)
     end
     disc_syms_by_symtype_by_partition = [Vector{SymbolicParam}[] for _ in disc_symtypes]
@@ -567,7 +573,9 @@ end
 function get_buffer_sizes_and_idxs(::Type{BufT}, sys::AbstractSystem, buffers::Dict) where {BufT}
     idxs = BufT()
     buffer_sizes = BufferTemplate[]
-    for (i, (T, buf)) in enumerate(buffers)
+    sorted_buffers = [(T, canonical_sort(buf)) for (T, buf) in buffers]
+    sorted_buffers = sorted_buffers[canonical_sortperm([first(b) for (_, b) in sorted_buffers])]
+    for (i, (T, buf)) in enumerate(sorted_buffers)
         for (j, p) in enumerate(buf)
             ttp = default_toterm(p)
             rp = renamespace(sys, p)
