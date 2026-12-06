@@ -333,6 +333,8 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     :wrap_symbolic_linear_interface,
     # ModelingToolkitTearing
     :backshift_expr, :ClockInference, :DefaultReassembleAlgorithm, :get_time_domain,
+    # src/systems/clock_inference.jl needs the vertex type because tearing has no public graph remapping API.
+    :ClockVertex,
     :has_time_domain, :infer_clocks!, :Inferred, :InferredDiscrete, :input_timedomain,
     :InputTimeDomainElT, :IOTimeDomainArgsT, :output_timedomain,
     :scalarize_tearing_state_eqs!, :shift_discrete_system, :split_system,
