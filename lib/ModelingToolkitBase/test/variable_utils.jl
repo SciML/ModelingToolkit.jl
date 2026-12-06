@@ -1,6 +1,7 @@
 using ModelingToolkitBase, Test
 using ModelingToolkitBase: value, parse_variable, unwrap
-using SymbolicUtils: <ₑ
+using OrderedCollections: OrderedSet
+using SymbolicUtils: <ₑ, BasicSymbolic, SymReal
 import SymbolicUtils as SU
 using Symbolics: VartypeT
 using Symbolics
@@ -19,6 +20,70 @@ ref = sort([β, δ, α], lt = <ₑ)
 sol = sort(Num.(ModelingToolkitBase.get_variables(expr)), lt = <ₑ)
 @test all(x -> x isa Num, sol[i] == ref[i] for i in 1:3)
 @test all(isequal(sol[i], ref[i]) for i in 1:3)
+
+@testset "collect_expression_vars!" begin
+    @independent_variables τ
+    @variables X(τ) Y(τ) Z(τ) = α x(τ) z(..) a
+    @parameters k_obs k_ratio eps_val p lag tf k
+    iv = unwrap(τ)
+    integral = Symbolics.Integral(τ in (0, tf))(x)
+    outer = Symbolics.Integral(τ in (0, k))
+    compound_endpoint = Symbolics.Integral(τ in (0, k - integral))(x)
+    complex_expr = a + im * p
+
+    for (expr, expr_iv, unknowns, parameters) in (
+            (k_obs + k_ratio * (X + eps_val) + τ, iv, (X,), (k_obs, k_ratio, eps_val)),
+            (Y + Z, iv, (Y, Z), (α,)),
+            (Differential(τ)(x) + p, iv, (x,), (p,)),
+            (z(τ - lag), iv, (z(τ),), (lag,)),
+            (integral, iv, (x,), (tf,)),
+            (-integral, iv, (x,), (tf,)),
+            (k * integral, iv, (x,), (tf, k)),
+            (-outer(integral), iv, (x,), (tf, k)),
+            (compound_endpoint, iv, (x,), (k, tf)),
+            (sin(compound_endpoint), iv, (x,), (k, tf)),
+            (complex_expr, nothing, (a,), (p,)),
+            ([complex_expr], nothing, (a,), (p,)),
+        )
+        us = OrderedSet{BasicSymbolic{SymReal}}()
+        ps = OrderedSet{BasicSymbolic{SymReal}}()
+        ModelingToolkitBase.collect_expression_vars!(us, ps, expr, expr_iv)
+        @test issetequal(us, unwrap.(unknowns))
+        @test issetequal(ps, unwrap.(parameters))
+    end
+
+    @testset "Shared integral endpoints" begin
+        allocations = map((6, 12)) do levels
+            chain = foldl(1:levels; init = integral) do inner, _
+                Symbolics.Integral(τ in (-inner, inner))(x)
+            end
+            us = OrderedSet{BasicSymbolic{SymReal}}()
+            ps = OrderedSet{BasicSymbolic{SymReal}}()
+            ModelingToolkitBase.collect_expression_vars!(us, ps, chain, iv)
+            @test issetequal(us, [unwrap(x)])
+            @test issetequal(ps, [unwrap(tf)])
+            @allocated ModelingToolkitBase.collect_expression_vars!(us, ps, chain, iv)
+        end
+        @test allocations[2] < 10 * allocations[1]
+    end
+
+    @testset "Scoped integral endpoints" begin
+        @independent_variables t
+        @parameters p
+        @variables x(t)
+        a = Symbolics.Integral(t in (0, LocalScope(p)))(x)
+        b = Symbolics.Integral(t in (0, GlobalScope(p)))(x)
+
+        @testset "$order, depth $depth" for (order, expr) in (
+                    ("Local scope first", atan(a, b)), ("Global scope first", atan(b, a)),
+                ), depth in (0, -1)
+            us = OrderedSet{BasicSymbolic{SymReal}}()
+            ps = OrderedSet{BasicSymbolic{SymReal}}()
+            ModelingToolkitBase.collect_expression_vars!(us, ps, expr, unwrap(t); depth)
+            @test issetequal(ps, [unwrap(p)])
+        end
+    end
+end
 
 @parameters γ
 s = α => γ
