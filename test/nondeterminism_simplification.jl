@@ -67,6 +67,36 @@ end
     @test ndistinct(build, dump) == 1
 end
 
+@testset "Deterministic if-lifting of commutative operands" begin
+    function callback_layout(combine)
+        @variables x(t)
+        ps = map(1:6) do i
+            name = gensym(:ConditionParameter)
+            T = @eval Main (
+                struct $name <: Real end;
+                $name
+            )
+            return ModelingToolkit.toparam(unwrap(Symbolics.variable(Symbol(:p, i); T)))
+        end
+        rhs = combine(ifelse(x < p + i, x, -x) for (i, p) in enumerate(ps))
+        @named sys = System([D(x) ~ rhs], t, [x], ps)
+        ss = mtkcompile(sys; additional_passes = [IfLifting])
+        return [
+            string(only(conditions(cb))) => string(only(cb.affect.modified))
+                for cb in continuous_events(ss)
+        ]
+    end
+
+    @testset "$combine" for combine in (sum, prod)
+        expected = callback_layout(combine)
+        @test length(unique(first.(expected))) == 6
+        @test sort(last.(expected)) == ["ifelse_cond_$i(t)" for i in 1:6]
+        layouts = [callback_layout(combine) for _ in 1:16]
+        @test length(unique([expected; layouts...])) == 6
+        @test all(==(expected), layouts)
+    end
+end
+
 @testset "Condition variables do not capture user variables" begin
     @variables x(t)
     @discretes ifelse_cond_1(t)::Bool
@@ -78,6 +108,16 @@ end
     sol = solve(prob, Tsit5())
     @test !sol.ps[ss.ifelse_cond_1]
     @test sol(2.0; idxs = ss.x) ≈ 3.0
+end
+
+@testset "Condition variables do not capture the independent variable" begin
+    @independent_variables ifelse_cond_1
+    @variables x(ifelse_cond_1)
+    d = Differential(ifelse_cond_1)
+    @named sys = System([d(x) ~ ifelse(ifelse_cond_1 < 1, 1, 2)], ifelse_cond_1)
+    lifted = IfLifting(sys)
+    @test isequal(lifted.ifelse_cond_1, ifelse_cond_1)
+    @test string(only(parameters(lifted))) == "ifelse_cond_2(ifelse_cond_1)"
 end
 
 @testset "`canonical_sort` does not depend on the input order" begin

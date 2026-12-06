@@ -245,6 +245,15 @@ function expression_is_time_dependent(expr, iv)
     end
 end
 
+function if_lifting_order_key(expr::BasicSymbolic)
+    iscall(expr) || return repr(string(expr))
+    keys = String[if_lifting_order_key(arg) for arg in arguments(expr)]
+    if SU.isadd(expr) || SU.ismul(expr)
+        sort!(keys)
+    end
+    return string(repr(string(operation(expr))), '(', join(keys, ','), ')')
+end
+
 """
     $(TYPEDSIGNATURES)
 
@@ -278,7 +287,10 @@ function rewrite_ifs(cw::CondRewriter, expr, dep)
         )
     end
 
-    # recurse into the rest of the cases
+    if SU.isadd(expr) || SU.ismul(expr)
+        order = sortperm(String[if_lifting_order_key(arg) for arg in args])
+        args = [args[i] for i in order]
+    end
     args = map(ex -> rewrite_ifs(cw, ex, dep), args)
     return maketerm(typeof(expr), op, args, metadata(expr))
 end
@@ -589,7 +601,9 @@ function IfLifting(sys::System, verbose::MTKVerbosity)
             for v in Iterators.flatten((unknowns(sys), parameters(sys), observables(sys)))
             if hasname(v)
     )
-    cw = CondRewriter(get_iv(sys), verbose, occupied_names)
+    iv = get_iv(sys)
+    push!(occupied_names, getname(iv))
+    cw = CondRewriter(iv, verbose, occupied_names)
 
     eqs = copy(equations(sys))
     obs = copy(observed(sys))
