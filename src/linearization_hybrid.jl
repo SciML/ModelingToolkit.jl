@@ -327,6 +327,8 @@ struct HybridOperatingPoint{S}
     explicit::Vector{SymbolicT}
     sol::S
     t::Float64
+    """The state of `sol` at `t` from which values of other variables are evaluated."""
+    state::Any
 end
 
 function HybridOperatingPoint(op::AbstractDict, t)
@@ -336,7 +338,7 @@ function HybridOperatingPoint(op::AbstractDict, t)
     end
     explicit = collect(SymbolicT, keys(dict))
     _expand_array_values!(dict, explicit)
-    return HybridOperatingPoint(dict, explicit, nothing, Float64(t))
+    return HybridOperatingPoint(dict, explicit, nothing, Float64(t), nothing)
 end
 
 function HybridOperatingPoint(op::LinearizationOpPoint, t)
@@ -349,19 +351,12 @@ function HybridOperatingPoint(op::LinearizationOpPoint, t)
     t = Float64(op.t)
     sol_sys = MTKBase.indp_to_system(sol)
     dict = Dict{SymbolicT, Any}()
-    u = sol(t)
-    for (i, v) in enumerate(unknowns(sol_sys))
-        dict[v] = u[i]
+    state, params, _ = _solution_snapshot(sol, t)
+    for (v, uv) in zip(unknowns(sol_sys), state.u)
+        dict[v] = uv
     end
-    for p in parameters(sol_sys)
-        if SymbolicIndexingInterface.is_timeseries_parameter(sol, p)
-            val = _solution_value(sol, p, t)
-            val === nothing && continue
-            dict[p] = val
-        else
-            dict[p] = getp(sol, p)(sol)
-        end
-    end
+    # Initialization determines the parameters without a value at `t`.
+    merge!(dict, params)
     explicit = SymbolicT[]
     for (k, v) in op.op
         k = _normalize_op_key(unwrap(k))
@@ -369,7 +364,7 @@ function HybridOperatingPoint(op::LinearizationOpPoint, t)
         push!(explicit, k)
     end
     _expand_array_values!(dict, explicit)
-    return HybridOperatingPoint(dict, explicit, sol, t)
+    return HybridOperatingPoint(dict, explicit, sol, t, state)
 end
 
 # A shifted variable `x(k - n)` in an operating point refers to the history variable `xₜ₋ₙ`
@@ -407,15 +402,16 @@ function _expand_array_values!(dict::Dict{SymbolicT, Any}, explicit::Vector{Symb
     return dict
 end
 
-# The value of `var` in `sol` at time `t`, or `nothing` when it is not available (a discrete
-# variable before its first tick, or a variable the solution does not know).
-function _solution_value(sol, var, t)
-    try
-        val = sol(t; idxs = var)
-        return val
+# The value of `var` in the state `state` of `sol`, or `nothing` when it is not available (a
+# value that depends on a discrete parameter before its first tick, or a variable the solution
+# does not know).
+function _solution_value(sol, state, var)
+    val = try
+        SymbolicIndexingInterface.getsym(MTKBase.indp_to_system(sol), var)(state)
     catch
         return nothing
     end
+    return _has_nan(val) ? nothing : val
 end
 
 """
@@ -426,7 +422,7 @@ The operating-point value of `var`, or `nothing` if none is available.
 function _op_value(op::HybridOperatingPoint, var::SymbolicT)
     haskey(op.dict, var) && return op.dict[var]
     op.sol === nothing && return nothing
-    val = _solution_value(op.sol, var, op.t)
+    val = _solution_value(op.sol, op.state, var)
     val === nothing && return nothing
     op.dict[var] = val
     return val
