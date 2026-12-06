@@ -3080,6 +3080,16 @@ macro namespace(expr)
     return esc(_config(expr, true))
 end
 
+function assign_metadata!(sys, isconnector::Bool, __mtk_gui_name, mod::Module)
+    if isdefined(sys, :gui_metadata) && getfield(sys, :gui_metadata) === nothing
+        if isconnector
+            Setfield.@set!(sys.connector_type = connector_type(sys))
+        end
+        return Setfield.@set!(sys.gui_metadata = GUIMetadata(GlobalRef(mod, __mtk_gui_name)))
+    end
+    return sys
+end
+
 function component_post_processing(__source__, expr, isconnector)
     @assert expr isa Expr && (
         expr.head == :function || (
@@ -3095,25 +3105,16 @@ function component_post_processing(__source__, expr, isconnector)
     fname = sig.args[1]
     args = sig.args[2:end]
 
+    @gensym create_component
     out = quote
         $Base.@__doc__ function $fname($(args...))
             # we need to create a closure to escape explicit return in `body`.
-            res = (() -> $body)()
-            if $isdefined(res, :gui_metadata) && $getfield(res, :gui_metadata) === nothing
-                __mtk_gui_name = $(Meta.quot(fname))
-                if $isconnector
-                    $Setfield.@set!(res.connector_type = $connector_type(res))
-                end
-                $Setfield.@set!(
-                    res.gui_metadata = $GUIMetadata(
-                        $GlobalRef(
-                            @__MODULE__, __mtk_gui_name
-                        )
-                    )
-                )
-            else
-                res
+            function $create_component()
+                $body
             end
+            return $assign_metadata!(
+                $create_component(), $isconnector, $(Meta.quot(fname)), @__MODULE__
+            )
         end
     end
     return set_component_line_number!(__source__, out)
