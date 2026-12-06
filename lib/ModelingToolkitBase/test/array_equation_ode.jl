@@ -246,3 +246,21 @@ end
     prob.f(du, prob.u0, prob.p, 0.0)
     @test du ≈ -ones(4)
 end
+
+@testset "Declared bounds on a whole-array ODE" begin
+    @independent_variables t
+    D = Differential(t)
+    @testset "$prepare, $layout bounds" for prepare in (complete, mtkcompile), layout in (:broadcast, :elementwise)
+        bounds = layout === :broadcast ? (-1.0, 1.0) : ([-1.0, -2.0], [1.0, 2.0])
+        @variables (u(t))[1:2] [bounds = bounds]
+        @named sys = System([D(u) ~ -u], t, [u], [])
+        prob = ODEProblem(prepare(sys), [u => zeros(2)], (0.0, 1.0); enforce_bounds = true)
+        predicate = prob.kwargs[:isoutofdomain]
+        lo, hi = bounds
+        @test !predicate(zero.(prob.u0), prob.p, 0.0)
+        @test !predicate([first(lo), last(lo)], prob.p, 0.0)
+        @test !predicate([first(hi), last(hi)], prob.p, 0.0)
+        @test predicate([first(lo) - 0.1, 0.0], prob.p, 0.0)
+        @test predicate([0.0, last(hi) + 0.1], prob.p, 0.0)
+    end
+end
