@@ -2303,6 +2303,561 @@ end
     @test sol.ps[c][end] == 0
 end
 
+include("replay_affect.jl")
+
+@testset "Replay is internal to imperative affects" begin
+    @variables x(t) = 1.0
+    @discretes p(t) = 1.0
+    writer = ModelingToolkitBase.ImperativeAffect((m, o, ctx, integ) -> (; p = 2.0); modified = (; p))
+    event = SymbolicDiscreteCallback([0.25f0], writer)
+    @mtkcompile sys = System([D(x) ~ p], t, [x], [p]; discrete_events = [event])
+    prob = ODEProblem(sys, [], (0.0f0, 0.5f0))
+    sol = solve(prob, Tsit5())
+    storage = ModelingToolkitBase.discrete_save_storage(sol)
+    @test fieldtype(typeof(storage), :save_times) === Union{Nothing, typeof(sol.t)}
+    @test storage.save_times === sol.t
+
+    reader = ModelingToolkitBase.ImperativeAffect((m, o, ctx, integ, observed_at) -> nothing; observed = (; p))
+    compiled = ModelingToolkitBase.compile_functional_affect(reader, sys)
+    @test_throws MethodError compiled(SciMLBase.init(prob, Tsit5()))
+end
+
+@testset "saved-index observations preserve coincident affect phases" begin
+    @variables phase_x(t) = 1.0 [irreducible = true]
+    @discretes phase_p(t) = 1.0
+    function set_phase(modified, observed, ctx, integrator)
+        return (; phase_x = ctx, phase_p = ctx)
+    end
+    first_event = SymbolicDiscreteCallback(
+        [0.02], ModelingToolkitBase.ImperativeAffect(
+            set_phase; modified = (; phase_x, phase_p), ctx = 2.0
+        ); reinitializealg = SciMLBase.NoInit()
+    )
+    second_event = SymbolicDiscreteCallback(
+        [0.02], ModelingToolkitBase.ImperativeAffect(
+            set_phase; modified = (; phase_x, phase_p), ctx = 3.0
+        ); reinitializealg = SciMLBase.NoInit()
+    )
+    pairs = Tuple{Float64, Float64}[]
+    function read_phases(modified, observed, ctx, integrator, observed_at)
+        sol = SciMLBase.get_sol(integrator)
+        empty!(pairs)
+        for i in eachindex(sol.t)
+            sol.t[i] == 0.02 || continue
+            point = observed_at(sol, i)
+            push!(pairs, (point.phase_x, point.phase_p))
+        end
+        return (;)
+    end
+    read_event = SymbolicDiscreteCallback(
+        [0.03], ModelingToolkitBase.ImperativeAffect(
+            ReplayAffect(read_phases); observed = (; phase_x, phase_p)
+        ); reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System(
+        [D(phase_x) ~ 0.0], t, [phase_x], [phase_p];
+        discrete_events = [first_event, second_event, read_event]
+    )
+    sol = solve(ODEProblem(sys, [], (0.0, 0.04)), Tsit5(); dt = 0.01, adaptive = false)
+    @test SciMLBase.successful_retcode(sol)
+    event_indices = findall(==(0.02), sol.t)
+    @test sol[phase_x][event_indices] == [1.0, 2.0, 2.0, 3.0]
+    @test pairs == [(1.0, 1.0), (2.0, 2.0), (2.0, 2.0), (3.0, 3.0)]
+
+    @testset "initial-time preset affects" begin
+        for t0 in (0.0, 0.5), save_start in (true, false)
+            init_first = SymbolicDiscreteCallback(
+                [t0], ModelingToolkitBase.ImperativeAffect(
+                    set_phase; modified = (; phase_x, phase_p), ctx = 2.0
+                ); reinitializealg = SciMLBase.NoInit()
+            )
+            init_second = SymbolicDiscreteCallback(
+                [t0], ModelingToolkitBase.ImperativeAffect(
+                    set_phase; modified = (; phase_x, phase_p), ctx = 3.0
+                ); reinitializealg = SciMLBase.NoInit()
+            )
+            init_pairs = Tuple{Float64, Float64}[]
+            function read_init_phases(modified, observed, ctx, integrator, observed_at)
+                sol = SciMLBase.get_sol(integrator)
+                empty!(init_pairs)
+                for i in eachindex(sol.t)
+                    sol.t[i] == t0 || continue
+                    point = observed_at(sol, i)
+                    push!(init_pairs, (point.phase_x, point.phase_p))
+                end
+                return (;)
+            end
+            init_read = SymbolicDiscreteCallback(
+                [t0 + 0.03], ModelingToolkitBase.ImperativeAffect(
+                    ReplayAffect(read_init_phases); observed = (; phase_x, phase_p)
+                ); reinitializealg = SciMLBase.NoInit()
+            )
+            @mtkcompile init_sys = System(
+                [D(phase_x) ~ 0.0], t, [phase_x], [phase_p];
+                discrete_events = [init_first, init_second, init_read]
+            )
+            init_sol = solve(
+                ODEProblem(init_sys, [], (t0, t0 + 0.04)), Tsit5();
+                dt = 0.01, adaptive = false, save_start
+            )
+            @test SciMLBase.successful_retcode(init_sol)
+            init_indices = findall(==(t0), init_sol.t)
+            expected = save_start ? [(1.0, 1.0), (3.0, 3.0)] : [(3.0, 3.0)]
+            @test init_sol[phase_x][init_indices] == first.(expected)
+            @test init_pairs == expected
+        end
+    end
+
+    @testset "discarded solutions release discrete save-position bookkeeping" begin
+        kept = solve(ODEProblem(sys, [], (0.0, 0.04)), Tsit5(); dt = 0.01, adaptive = false)
+        kept_ref = WeakRef(ModelingToolkitBase.discrete_save_storage(kept).positions)
+        dropped_refs = WeakRef[]
+        @noinline function run_and_drop!(refs, prob)
+            for _ in 1:50
+                s = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+                push!(refs, WeakRef(ModelingToolkitBase.discrete_save_storage(s).positions))
+                s = nothing
+            end
+            return nothing
+        end
+        run_and_drop!(dropped_refs, ODEProblem(sys, [], (0.0, 0.04)))
+        solve(ODEProblem(sys, [], (0.0, 0.04)), Tsit5(); dt = 0.01, adaptive = false)
+        GC.gc(true)
+        GC.gc(true)
+        @test all(r -> r.value === nothing, dropped_refs)
+        @test kept_ref.value !== nothing
+        kept_indices = findall(==(0.02), kept.t)
+        p_getter = SymbolicIndexingInterface.getp(sys, phase_p)
+        kept_pairs = [
+            (
+                kept[phase_x][i],
+                p_getter(ModelingToolkitBase.solution_index_parameter_values(kept, i)),
+            )
+                for i in kept_indices
+        ]
+        @test kept_pairs == [(1.0, 1.0), (2.0, 2.0), (2.0, 2.0), (3.0, 3.0)]
+    end
+
+    @testset "deferred first partition save uses live pre-affect values" begin
+        @variables def_x(t) = 1.0 [irreducible = true]
+        @discretes def_p(t) = 1.0
+        def_init = SymbolicDiscreteCallback(
+            Float64[], nothing;
+            initialize = ModelingToolkitBase.ImperativeAffect(
+                (m, o, ctx, integ) -> (; def_x = 10.0, def_p = 10.0);
+                modified = (; def_x, def_p)
+            ),
+            reinitializealg = SciMLBase.NoInit(),
+            initialize_save_discretes = false
+        )
+        def_late = SymbolicDiscreteCallback(
+            [0.02], ModelingToolkitBase.ImperativeAffect(
+                (m, o, ctx, integ) -> (; def_x = 11.0, def_p = 11.0);
+                modified = (; def_x, def_p)
+            );
+            reinitializealg = SciMLBase.NoInit(),
+            initialize_save_discretes = false
+        )
+        def_pairs = Tuple{Float64, Float64}[]
+        function read_deferred_pairs(m, o, ctx, integ, observed_at)
+            sol = SciMLBase.get_sol(integ)
+            empty!(def_pairs)
+            for i in eachindex(sol.t)
+                sol.t[i] == 0.02 || continue
+                pt = observed_at(sol, i)
+                push!(def_pairs, (pt.def_x, pt.def_p))
+            end
+            return (;)
+        end
+        def_read = SymbolicDiscreteCallback(
+            [0.03], ModelingToolkitBase.ImperativeAffect(
+                ReplayAffect(read_deferred_pairs); observed = (; def_x, def_p)
+            ); reinitializealg = SciMLBase.NoInit()
+        )
+        @mtkcompile def_sys = System(
+            [D(def_x) ~ 0.0], t, [def_x], [def_p];
+            discrete_events = [def_init, def_late, def_read]
+        )
+        def_sol = solve(ODEProblem(def_sys, [], (0.0, 0.04)), Tsit5(); dt = 0.01, adaptive = false)
+        @test SciMLBase.successful_retcode(def_sol)
+        @test def_sol.discretes[1].t == [0.02]
+        @test def_pairs == [(10.0, 10.0), (11.0, 11.0)]
+    end
+end
+
+@testset "saved-index replay uses original positions and private parameters" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    write_event = SymbolicDiscreteCallback(
+        [0.02], ModelingToolkitBase.ImperativeAffect(
+            (m, o, ctx, integ) -> (; x = 2.0, p = 2.0); modified = (; x, p)
+        ); reinitializealg = SciMLBase.NoInit()
+    )
+    reader = Ref{Any}()
+    read_event = SymbolicDiscreteCallback(
+        [0.03], ModelingToolkitBase.ImperativeAffect(
+            ReplayAffect((m, o, ctx, integ, observed_at) -> (reader[] = observed_at; nothing));
+            observed = (; x, p)
+        ); reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System(
+        [D(x) ~ 0.0], t, [x], [p]; discrete_events = [write_event, read_event]
+    )
+    prob = ODEProblem(sys, [], (0.0, 0.04))
+    sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+    pre, post = findall(==(0.02), sol.t)
+    collection = get_parameter_timeseries_collection(sol)
+    p_getter = getp(sys, p)
+    cache = parameter_values(collection)
+    original = p_getter(cache)
+    @test original == 1.0
+
+    @test reader[](sol, pre) == (; x = 1.0, p = 1.0)
+    @test reader[](sol, post) == (; x = 2.0, p = 2.0)
+    @test_throws ArgumentError reader[](sol[[post]], 1)
+
+    pre_ready = Channel{Nothing}(1)
+    post_ready = Channel{Nothing}(1)
+    pre_task = @async begin
+        buffer = ModelingToolkitBase.solution_index_parameter_values(sol, pre)
+        put!(pre_ready, nothing)
+        take!(post_ready)
+        p_getter(buffer)
+    end
+    post_task = @async begin
+        take!(pre_ready)
+        buffer = ModelingToolkitBase.solution_index_parameter_values(sol, post)
+        put!(post_ready, nothing)
+        p_getter(buffer)
+    end
+    bind(pre_ready, pre_task)
+    bind(post_ready, post_task)
+    @test (fetch(pre_task), fetch(post_task)) == (1.0, 2.0)
+    @test p_getter(cache) == original
+
+    foreach(empty!, ModelingToolkitBase.discrete_save_storage(sol).positions)
+    @test_throws ArgumentError reader[](sol, pre)
+end
+
+@testset "deferred first save of $kind writer replays both phases" for (kind, compiled_type) in (
+        ("an imperative", ModelingToolkitBase.FunctionalAffect),
+        ("an explicit equation", ModelingToolkitBase.ExplicitAffect),
+        ("an implicit equation", ModelingToolkitBase.ImplicitAffect),
+    )
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    options = (; reinitializealg = SciMLBase.NoInit(), initialize_save_discretes = false)
+    writer = if compiled_type === ModelingToolkitBase.FunctionalAffect
+        SymbolicDiscreteCallback(
+            [0.25], ModelingToolkitBase.ImperativeAffect(
+                (m, o, ctx, integ) -> (; x = 2.0, p = 2.0); modified = (; x, p)
+            ); options...
+        )
+    elseif compiled_type === ModelingToolkitBase.ExplicitAffect
+        SymbolicDiscreteCallback([0.25], [x ~ 2.0, p ~ 2.0]; discrete_parameters = [p], options...)
+    else
+        SymbolicDiscreteCallback(
+            [0.25], [x ~ 2.0, 0 ~ p^3 + p - 10.0]; discrete_parameters = [p], options...
+        )
+    end
+    reader = Ref{Any}()
+    read_event = SymbolicDiscreteCallback(
+        [0.4], ModelingToolkitBase.ImperativeAffect(
+            ReplayAffect((m, o, ctx, integ, observed_at) -> (reader[] = observed_at; nothing));
+            observed = (; x, p)
+        ); reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [writer, read_event])
+    compiled = Any[]
+    record(aff, ev, sys; role) = (push!(compiled, aff); aff)
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = record)
+    @test first(compiled) isa compiled_type
+
+    sol = solve(prob, Tsit5())
+    replayed = [reader[](sol, i) for i in findall(==(0.25), sol.t)]
+    @test [point.x for point in replayed] == [1.0, 2.0]
+    @test [point.p for point in replayed] ≈ [1.0, 2.0]
+    # no discrete value was saved by the initial time
+    @test_throws ArgumentError reader[](sol, firstindex(sol.t))
+
+    unsaved = solve(prob, Tsit5(); save_discretes = false)
+    @test_throws ArgumentError reader[](unsaved, findfirst(==(0.25), unsaved.t))
+    @test isempty(ModelingToolkitBase.discrete_save_storage(unsaved).pre_affect_values)
+end
+
+@testset "saved-index replay requires the observed unknowns to be saved (hooks: $hooked)" for hooked in (true, false)
+    @variables x(t) = 10.0 y(t) = 20.0 u(t)[1:2] = [1.0, 2.0] z(t)
+    readers = Dict{Symbol, Any}()
+    function capture(name, time, observed)
+        affect = ModelingToolkitBase.ImperativeAffect(
+            ReplayAffect((m, o, ctx, integ, observed_at) -> (readers[name] = observed_at; nothing)); observed
+        )
+        return SymbolicDiscreteCallback([time], affect; reinitializealg = SciMLBase.NoInit())
+    end
+    @mtkcompile sys = System(
+        [D(x) ~ 2.0, D(y) ~ 4.0, D(u) ~ -u], t, [x, y, u], []; observed = [z ~ 3y],
+        discrete_events = [
+            capture(:xy, 0.6, (; x, y)), capture(:x, 0.7, (; x)),
+            capture(:z, 0.8, (; z)), capture(:u, 0.9, (; u = collect(u))),
+            capture(:pair, 0.95, (; pair = (x, y))),
+        ]
+    )
+    strip_hooks(aff, ev, sys; role) = aff isa ModelingToolkitBase.FunctionalAffect ?
+        ModelingToolkitBase.without_parameter_hooks(aff) : aff
+    prob = ODEProblem(sys, [], (0.0, 1.0); affect_transform = hooked ? nothing : strip_hooks)
+    function replay(name; kwargs...)
+        sol = solve(prob, Tsit5(); tstops = [0.5], kwargs...)
+        return readers[name](sol, findfirst(==(0.5), sol.t))
+    end
+
+    point = replay(:xy)
+    @test point.x ≈ 11.0
+    @test point.y ≈ 22.0
+    @test_throws ArgumentError replay(:xy; save_idxs = [x])
+    @test replay(:x; save_idxs = [x]).x ≈ 11.0
+    @test_throws ArgumentError replay(:z; save_idxs = [x])
+    @test replay(:z; save_idxs = [y]).z ≈ 66.0
+    @test_throws ArgumentError replay(:pair; save_idxs = [x])
+    @test all(replay(:pair; save_idxs = [x, y]).pair .≈ (11.0, 22.0))
+    @test_throws ArgumentError replay(:u; save_idxs = [x, u[1]])
+    @test replay(:u; save_idxs = [u]).u == replay(:u).u
+end
+
+@testset "observed alias with a symbolic subscript" begin
+    @variables x(t) = 0.0 u(t)[1:2] = [5.0, 20.0] z(t)
+    @parameters k::Int = 2
+    point = Ref{Any}()
+    reader = Ref{Any}()
+    read_point = SymbolicDiscreteCallback(
+        [0.75], ModelingToolkitBase.ImperativeAffect(
+            (m, o, ctx, integ) -> (point[] = o; nothing); observed = (; z)
+        ); reinitializealg = SciMLBase.NoInit()
+    )
+    capture_reader = SymbolicDiscreteCallback(
+        [0.8], ModelingToolkitBase.ImperativeAffect(
+            ReplayAffect((m, o, ctx, integ, observed_at) -> (reader[] = observed_at; nothing));
+            observed = (; z)
+        ); reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System(
+        [D(x) ~ 1.0, D(u) ~ [1.0, 4.0]], t, [x, u], [k]; observed = [z ~ u[k]],
+        discrete_events = [read_point, capture_reader]
+    )
+    prob = ODEProblem(sys, [], (0.0, 1.0))
+    function replay(; kwargs...)
+        sol = solve(prob, Tsit5(); tstops = [0.5], kwargs...)
+        return reader[](sol, findfirst(==(0.5), sol.t)).z
+    end
+    @test replay() ≈ 22.0
+    @test point[].z ≈ 23.0
+    @test replay(; save_idxs = [u]) ≈ 22.0
+    @test_throws ArgumentError replay(; save_idxs = [u[1]])
+end
+
+@testset "replayed symbolic subscripts use the saved discrete" begin
+    @variables u(t)[1:2] = [5.0, 20.0] z(t)
+    @discretes k(t)::Int = 2
+    reader = Ref{Any}()
+    events = [
+        SymbolicDiscreteCallback(
+            [0.6], ModelingToolkitBase.ImperativeAffect(
+                (m, o, ctx, integ) -> (; k = 1); modified = (; k)
+            ); reinitializealg = SciMLBase.NoInit()
+        ),
+        SymbolicDiscreteCallback(
+            [0.8], ModelingToolkitBase.ImperativeAffect(
+                ReplayAffect((m, o, ctx, integ, observed_at) -> (reader[] = observed_at; nothing));
+                observed = (; z)
+            ); reinitializealg = SciMLBase.NoInit()
+        ),
+    ]
+    @mtkcompile sys = System(
+        [D(u) ~ [1.0, 4.0]], t, [u], [k]; observed = [z ~ u[k]], discrete_events = events
+    )
+    sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5(); tstops = [0.5])
+    @test reader[](sol, findfirst(==(0.5), sol.t)).z ≈ 22.0
+    @test reader[](sol, lastindex(sol.t)).z ≈ 6.0
+end
+
+@testset "replaying discretes needs split parameters (split: $split)" for split in (true, false)
+    @variables x(t) = 1.0 [irreducible = true]
+    @variables u(t)[1:2] = [5.0, 20.0] total(t)
+    @discretes p(t) = 1.0
+    write_event = SymbolicDiscreteCallback(
+        [0.25], [x ~ 2.0, p ~ 2.0]; discrete_parameters = [p],
+        reinitializealg = SciMLBase.NoInit()
+    )
+    readers = Dict{Symbol, Any}()
+    function capture(name, observed)
+        affect = ModelingToolkitBase.ImperativeAffect(
+            ReplayAffect((m, o, ctx, integ, observed_at) -> (readers[name] = observed_at; nothing)); observed
+        )
+        return SymbolicDiscreteCallback([0.4], affect; reinitializealg = SciMLBase.NoInit())
+    end
+    sys = mtkcompile(
+        System(
+            [D(x) ~ 0.0, D(u) ~ [1.0, 4.0]], t, [x, u], [p]; observed = [total ~ sum(u)],
+            discrete_events = [
+                write_event, capture(:xp, (; x, p)), capture(:x, (; x)), capture(:total, (; total)),
+            ], name = :sys
+        ); split
+    )
+    prob = ODEProblem(sys, [], (0.0, 0.5))
+    sol = solve(prob, Tsit5())
+    saves = findall(==(0.25), sol.t)
+    @test [readers[:x](sol, i).x for i in saves] == [1.0, 2.0]
+    if split
+        @test [readers[:xp](sol, i) for i in saves] == [(; x = 1.0, p = 1.0), (; x = 2.0, p = 2.0)]
+    else
+        for i in saves
+            @test_throws ArgumentError readers[:xp](sol, i)
+        end
+    end
+    @test readers[:xp](sol.u[first(saves)], prob.p, 0.25) == (; x = 1.0, p = 1.0)
+
+    partial = solve(prob, Tsit5(); save_idxs = [u[1]])
+    @test_throws ArgumentError readers[:total](partial, 1)
+end
+
+@testset "saved-index replay rejects an unpartitioned discrete written through setp" begin
+    @variables x(t) = 0.0
+    @discretes p(t) = 1.0
+    writer = ModelingToolkitBase.ImperativeAffect() do m, o, ctx, integ
+        set_p!(integ, 2.0)
+        return (;)
+    end
+    live_values = Float64[]
+    reader = Ref{Any}()
+    reader_affect = ReplayAffect() do m, o, ctx, integ, observed_at
+        push!(live_values, o.p)
+        reader[] = observed_at
+        return (;)
+    end
+    observe = ModelingToolkitBase.ImperativeAffect(reader_affect; observed = (; p))
+    events = [
+        SymbolicDiscreteCallback([0.25], writer; reinitializealg = SciMLBase.NoInit()),
+        SymbolicDiscreteCallback([0.125, 0.375], observe; reinitializealg = SciMLBase.NoInit()),
+    ]
+    @mtkcompile sys = System([D(x) ~ p], t, [x], [p]; discrete_events = events) split = false
+    prob = ODEProblem(sys, [], (0.0, 0.5))
+    set_p! = setp(prob, p)
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test live_values == [1.0, 2.0]
+    @test_throws ArgumentError reader[](sol, firstindex(sol.t))
+end
+
+@testset "replay of a discrete written only at $slot" for slot in (:initialize, :finalize)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0 q(t) = 1.0
+    lifecycle = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; x = 2.0, p = 2.0); modified = (; x, p)
+    )
+    lifecycle_event = SymbolicDiscreteCallback(
+        [0.25]; reinitializealg = SciMLBase.NoInit(), (slot => lifecycle,)...
+    )
+    tick = SymbolicDiscreteCallback(
+        [0.125], [q ~ 3.0]; discrete_parameters = [q], reinitializealg = SciMLBase.NoInit()
+    )
+    readers = Dict{Symbol, Any}()
+    function capture(name, observed)
+        affect = ModelingToolkitBase.ImperativeAffect(
+            ReplayAffect((m, o, ctx, integ, observed_at) -> (readers[name] = observed_at; nothing)); observed
+        )
+        return SymbolicDiscreteCallback([0.375], affect; reinitializealg = SciMLBase.NoInit())
+    end
+    @mtkcompile sys = System(
+        [D(x) ~ 0.0], t, [x], [p, q];
+        discrete_events = [
+            lifecycle_event, tick, capture(:x, (; x)), capture(:p, (; p)),
+            capture(:q, (; q)), capture(:pq, (; p, q)),
+        ]
+    )
+    function hook_free_readers(affect, cb, sys; role)
+        return affect isa ModelingToolkitBase.FunctionalAffect ?
+            ModelingToolkitBase.without_parameter_hooks(affect) : affect
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = hook_free_readers)
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    first_save = firstindex(sol.t)
+    @test readers[:x](sol, first_save).x == 1.0
+    @test readers[:x](sol, findfirst(==(0.375), sol.t)).x == (slot === :initialize ? 2.0 : 1.0)
+    @test readers[:q](sol, first_save).q == 1.0
+    @test readers[:q](sol, lastindex(sol.t)).q == 3.0
+    @test_throws ArgumentError readers[:p](sol, first_save)
+    @test_throws ArgumentError readers[:pq](sol, first_save)
+end
+
+@testset "disabling discrete saves omits pre-affect snapshots" begin
+    @variables x(t) = 0.0
+    @discretes p(t) = 1.0
+    tick = SymbolicDiscreteCallback(
+        [0.25, 0.5, 0.75], ModelingToolkitBase.ImperativeAffect(
+            (m, o, ctx, integ) -> (; p = m.p + 1); modified = (; p)
+        ); reinitializealg = SciMLBase.NoInit(), initialize_save_discretes = false
+    )
+    @mtkcompile sys = System([D(x) ~ p], t, [x], [p]; discrete_events = [tick])
+    for (problem_kw, solve_kw) in (
+            ((; save_discretes = false), (;)),
+            ((; save_discretes = true), (; save_discretes = false)),
+        )
+        prob = ODEProblem(sys, [], (0.0, 1.0); problem_kw...)
+        sol = solve(prob, Tsit5(); dt = 0.25, adaptive = false, solve_kw...)
+        @test sol[x][end] ≈ 2.5
+        @test isempty(sol.ps[p])
+        @test isempty(ModelingToolkitBase.discrete_save_storage(sol).pre_affect_values)
+    end
+end
+
+@testset "discrete-save dispatch is unambiguous for stochastic solutions" begin
+    @test !any(
+        m -> Base.isambiguous(m...),
+        Iterators.product(
+            methods(SciMLBase.save_discretes!, (SciMLBase.AbstractODESolution, Any, ModelingToolkitBase.NestedGetIndex, Any)),
+            methods(SciMLBase.save_discretes!, (SciMLBase.AbstractRODESolution, Any, Any, Any)),
+        )
+    )
+end
+
+@testset "saved-index observations only replay their discrete dependencies ($use_observed)" for use_observed in (false, true)
+    @variables x(t) = 1.0 [irreducible = true]
+    @variables alias_p1(t)
+    @discretes p1(t) = 1.0 p2(t) = 1.0
+    first_clock = SymbolicDiscreteCallback(
+        [0.02], [x ~ 2.0, p1 ~ 2.0]; discrete_parameters = [p1],
+        reinitializealg = SciMLBase.NoInit()
+    )
+    deferred_clock = SymbolicDiscreteCallback(
+        [0.03], [p2 ~ 3.0]; discrete_parameters = [p2],
+        reinitializealg = SciMLBase.NoInit(), initialize_save_discretes = false
+    )
+    pairs = Tuple{Float64, Float64}[]
+    function read_pairs(m, o, ctx, integ, observed_at)
+        sol = SciMLBase.get_sol(integ)
+        for i in findall(==(0.02), sol.t)
+            point = observed_at(sol, i)
+            push!(pairs, (point.x, point.p1))
+        end
+        return (;)
+    end
+    reader = SymbolicDiscreteCallback(
+        [0.04], ModelingToolkitBase.ImperativeAffect(
+            ReplayAffect(read_pairs); observed = (; x, p1 = use_observed ? alias_p1 : p1)
+        ); reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System(
+        [D(x) ~ 0.0], t, [x], [p1, p2]; observed = [alias_p1 ~ p1^2],
+        discrete_events = [first_clock, deferred_clock, reader]
+    )
+    sol = solve(ODEProblem(sys, [], (0.0, 0.05)), Tsit5(); dt = 0.01, adaptive = false)
+    @test SciMLBase.successful_retcode(sol)
+    expected = use_observed ? [(1.0, 1.0), (2.0, 4.0)] : [(1.0, 1.0), (2.0, 2.0)]
+    @test pairs == expected
+    p2_partition = timeseries_parameter_index(sys, sys.p2).timeseries_idx
+    @test sol.discretes[p2_partition].t == [0.03]
+end
+
 @testset "`reinitializealg` takes part in the hash of an event" begin
     @variables x(t)
     for cb in (

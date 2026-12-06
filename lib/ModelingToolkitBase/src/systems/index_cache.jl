@@ -495,6 +495,10 @@ function is_variable_like_symbolic(sym::SymbolicT, iv::SymbolicT)
     end
 end
 
+function is_discrete_like_symbolic(sym::SymbolicT, iv::SymbolicT)
+    return is_variable_like_symbolic(sym, iv) || iscall(sym) && operation(sym) isa Hold
+end
+
 function parse_callbacks_for_discretes!(sys::AbstractSystem, events::Vector, disc_param_callbacks::Dict{SymbolicT, BitSet}, constant_buffers::Dict{TypeT, Set{SymbolicT}}, nonnumeric_buffers::Dict{TypeT, Set{SymbolicT}}, offset::Int)
     discs = Set{SymbolicParam}()
     affects = Union{AffectSystem, ImperativeAffect, Nothing}[]
@@ -545,9 +549,7 @@ function parse_callbacks_for_discretes!(sys::AbstractSystem, events::Vector, dis
                 end
             end
 
-            # Only `foo(t)`-esque parameters can be saved
-            if is_variable_like_symbolic(sym, get_iv(sys)::SymbolicT) ||
-                    iscall(sym) && operation(sym) isa Hold
+            if is_discrete_like_symbolic(sym, get_iv(sys)::SymbolicT)
                 clocks = get!(BitSet, disc_param_callbacks, sym)
                 push!(clocks, i + offset)
             elseif is_variable_floatingpoint(sym)
