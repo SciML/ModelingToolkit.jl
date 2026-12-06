@@ -9,7 +9,7 @@ using Test
 import ModelingToolkit: t_nounits as t, D_nounits as D
 
 # ExplicitImports only sees an extension module once its trigger package is loaded, so
-# every weakdep is loaded here to bring the extensions into the checked module set.
+# load the extensions covered by the package-wide checks here.
 using FMIImport
 using OrdinaryDiffEqBDF
 using OrdinaryDiffEqDefault
@@ -270,7 +270,7 @@ const REEXPORTED_API = (
 #   1.12 on.
 #
 # ExplicitImports reports only the first failing module, so both lists also cover the
-# `ModelingToolkit.StructuralTransformations` submodule and the four extensions; they are
+# `ModelingToolkit.StructuralTransformations` submodule and the loaded extensions; they are
 # larger than the finding counts a single `check_*` call on `ModelingToolkit` reports.
 const NONPUBLIC_EXPLICIT_IMPORTS = (
     # ModelingToolkitBase
@@ -394,3 +394,16 @@ run_qa(
     ),
     reexports_allow = REEXPORTED_API,
 )
+
+using DynamicQuantities
+@testset "DynamicQuantities extension imports" begin
+    ext = Base.get_extension(ModelingToolkit, :MTKDynamicQuantitiesExt)
+    @test ext !== nothing
+    run_explicit_imports(
+        ext, SciMLTesting.ExplicitImports;
+        ei_kwargs = (;
+            # StateSelection.bareiss.nullspace computes an exact integer kernel and has no public entry point.
+            all_qualified_accesses_are_public = (; ignore = (:nullspace,)),
+        ),
+    )
+end
