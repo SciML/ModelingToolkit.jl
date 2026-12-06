@@ -814,29 +814,15 @@ Base.isempty(cb::AbstractCallback) = isempty(cb.conditions)
 ####### Compilation functions ######
 ####################################
 
-struct CompiledCondition{IsDiscrete, F}
+struct CompiledCondition{F}
     f::F
-end
-
-function CompiledCondition{ID}(f::F) where {ID, F}
-    return CompiledCondition{ID, F}(f)
 end
 
 function (cc::CompiledCondition)(out, u, t, integ)
     return cc.f(out, u, parameter_values(integ), t)
 end
 
-function (cc::CompiledCondition{false})(u, t, integ)
-    return if DiffEqBase.isinplace(SciMLBase.get_sol(integ).prob)
-        tmp, = DiffEqBase.get_tmp_cache(integ)
-        cc.f(tmp, u, parameter_values(integ), t)
-        tmp[1]
-    else
-        cc.f(u, parameter_values(integ), t)
-    end
-end
-
-function (cc::CompiledCondition{true})(u, t, integ)
+function (cc::CompiledCondition)(u, t, integ)
     return cc.f(u, parameter_values(integ), t)
 end
 
@@ -1107,9 +1093,13 @@ Base.@nospecializeinfer function compile_condition(
     condit = conditions(cbs)
 
     if !is_discrete(cbs)
-        condit = reduce(vcat, flatten_equations(Vector{Equation}(condit)))
-        condit = condit isa AbstractVector ? [c.lhs - c.rhs for c in condit] :
-            [condit.lhs - condit.rhs]
+        eqs = flatten_equations(Vector{Equation}(condit))
+        condit = if cbs isa SymbolicContinuousCallback
+            eq = first(eqs)
+            eq.lhs - eq.rhs
+        else
+            [eq.lhs - eq.rhs for eq in eqs]
+        end
     end
 
     fs = build_function_wrapper(
@@ -1121,7 +1111,7 @@ Base.@nospecializeinfer function compile_condition(
     fs = GeneratedFunctionWrapper{(2, 3, is_split(sys))}(
         Val{false}, fs...; eval_expression, eval_module
     )
-    return CompiledCondition{is_discrete(cbs)}(fs)
+    return CompiledCondition(fs)
 end
 
 is_discrete(cb::AbstractCallback) = cb isa SymbolicDiscreteCallback
