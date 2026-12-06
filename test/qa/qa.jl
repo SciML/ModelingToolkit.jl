@@ -263,7 +263,7 @@ const REEXPORTED_API = (
 #   (`JuliaTarget`, `CTarget`, ...), and the IR-walking helpers used by alias elimination
 #   and SCC construction. There is no public spelling for any of them.
 #
-#   SciMLBase, Moshi, OffsetArrays and Base. Eight leftovers: SciMLBase's `handle_varmap`,
+#   SciMLBase, Moshi, OffsetArrays and Base. SciMLBase's `handle_varmap`,
 #   `Void`, `ODENLStepData` and `ParamJacobianWrapper`, Moshi's `Match` (the `@match` entry
 #   point), `OffsetArrays.Origin` (imported only to pin invalidations), `Base.RefValue`,
 #   which has no public spelling at all, and `Iterators.map`, which has one only from Julia
@@ -313,6 +313,8 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     # Julia 1.12, so it is still a finding on the `lts` half of the QA matrix; it is used
     # deliberately in alias elimination because a generator would build a closure.
     :map, :RefValue,
+    # Base has no public API for marking a type binding as deprecated.
+    Symbol("@deprecate_binding"),
     # ModelingToolkitBase. `Type` here is the Moshi ADT constructor of
     # `ModelingToolkitBase.StructuralHint`; `Base.Type` is public and is not affected.
     :AnalysisVariable, :apply_limited_lowering, :attach_stage_limiters,
