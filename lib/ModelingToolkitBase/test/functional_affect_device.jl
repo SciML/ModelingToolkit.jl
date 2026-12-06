@@ -7,6 +7,8 @@ using ModelingToolkitBase: ImperativeAffect, SymbolicDiscreteCallback, without_p
 using SymbolicIndexingInterface: state_values, parameter_values, current_time, parameter_index
 import SciMLBase, SymbolicIndexingInterface
 
+include("replay_affect.jl")
+
 struct DeviceAffectProvider{U, P, T}
     state::U
     parameters::P
@@ -33,8 +35,13 @@ end
 @testset verbose = true "hook-free FunctionalAffect on $(cl.device().name)" begin
     @variables x(t) = 2.0f0 [irreducible = true]
     @parameters k = 3.0f0
-    for (f, expected) in ((legacy_affect, 5.5f0), (extended_affect, 6.5f0))
-        @testset "$(nameof(f))" begin
+    for (name, (f, expected)) in pairs(
+            (
+                legacy_affect = (legacy_affect, 5.5f0),
+                extended_affect = (ReplayAffect(extended_affect), 6.5f0),
+            )
+        )
+        @testset "$name" begin
             effect = ImperativeAffect(f; modified = (; x, k), observed = (; value = x + k + t))
             event = SymbolicDiscreteCallback([0.5], effect; reinitializealg = SciMLBase.NoInit())
             @named model = System([D(x) ~ k], t, [x], [k]; discrete_events = [event])

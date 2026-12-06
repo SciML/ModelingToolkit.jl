@@ -2303,6 +2303,25 @@ end
     @test sol.ps[c][end] == 0
 end
 
+include("replay_affect.jl")
+
+@testset "Replay is internal to imperative affects" begin
+    @variables x(t) = 1.0
+    @discretes p(t) = 1.0
+    writer = ModelingToolkitBase.ImperativeAffect((m, o, ctx, integ) -> (; p = 2.0); modified = (; p))
+    event = SymbolicDiscreteCallback([0.25f0], writer)
+    @mtkcompile sys = System([D(x) ~ p], t, [x], [p]; discrete_events = [event])
+    prob = ODEProblem(sys, [], (0.0f0, 0.5f0))
+    sol = solve(prob, Tsit5())
+    storage = ModelingToolkitBase.discrete_save_storage(sol)
+    @test fieldtype(typeof(storage), :save_times) === Union{Nothing, typeof(sol.t)}
+    @test storage.save_times === sol.t
+
+    reader = ModelingToolkitBase.ImperativeAffect((m, o, ctx, integ, observed_at) -> nothing; observed = (; p))
+    compiled = ModelingToolkitBase.compile_functional_affect(reader, sys)
+    @test_throws MethodError compiled(SciMLBase.init(prob, Tsit5()))
+end
+
 @testset "saved-index observations preserve coincident affect phases" begin
     @variables phase_x(t) = 1.0 [irreducible = true]
     @discretes phase_p(t) = 1.0
@@ -2332,7 +2351,7 @@ end
     end
     read_event = SymbolicDiscreteCallback(
         [0.03], ModelingToolkitBase.ImperativeAffect(
-            read_phases; observed = (; phase_x, phase_p)
+            ReplayAffect(read_phases); observed = (; phase_x, phase_p)
         ); reinitializealg = SciMLBase.NoInit()
     )
     @mtkcompile sys = System(
@@ -2370,7 +2389,7 @@ end
             end
             init_read = SymbolicDiscreteCallback(
                 [t0 + 0.03], ModelingToolkitBase.ImperativeAffect(
-                    read_init_phases; observed = (; phase_x, phase_p)
+                    ReplayAffect(read_init_phases); observed = (; phase_x, phase_p)
                 ); reinitializealg = SciMLBase.NoInit()
             )
             @mtkcompile init_sys = System(
@@ -2452,7 +2471,7 @@ end
         end
         def_read = SymbolicDiscreteCallback(
             [0.03], ModelingToolkitBase.ImperativeAffect(
-                read_deferred_pairs; observed = (; def_x, def_p)
+                ReplayAffect(read_deferred_pairs); observed = (; def_x, def_p)
             ); reinitializealg = SciMLBase.NoInit()
         )
         @mtkcompile def_sys = System(
@@ -2477,7 +2496,7 @@ end
     reader = Ref{Any}()
     read_event = SymbolicDiscreteCallback(
         [0.03], ModelingToolkitBase.ImperativeAffect(
-            (m, o, ctx, integ, observed_at) -> (reader[] = observed_at; nothing);
+            ReplayAffect((m, o, ctx, integ, observed_at) -> (reader[] = observed_at; nothing));
             observed = (; x, p)
         ); reinitializealg = SciMLBase.NoInit()
     )
@@ -2544,7 +2563,7 @@ end
     reader = Ref{Any}()
     read_event = SymbolicDiscreteCallback(
         [0.4], ModelingToolkitBase.ImperativeAffect(
-            (m, o, ctx, integ, observed_at) -> (reader[] = observed_at; nothing);
+            ReplayAffect((m, o, ctx, integ, observed_at) -> (reader[] = observed_at; nothing));
             observed = (; x, p)
         ); reinitializealg = SciMLBase.NoInit()
     )
@@ -2571,7 +2590,7 @@ end
     readers = Dict{Symbol, Any}()
     function capture(name, time, observed)
         affect = ModelingToolkitBase.ImperativeAffect(
-            (m, o, ctx, integ, observed_at) -> (readers[name] = observed_at; nothing); observed
+            ReplayAffect((m, o, ctx, integ, observed_at) -> (readers[name] = observed_at; nothing)); observed
         )
         return SymbolicDiscreteCallback([time], affect; reinitializealg = SciMLBase.NoInit())
     end
@@ -2616,7 +2635,7 @@ end
     )
     capture_reader = SymbolicDiscreteCallback(
         [0.8], ModelingToolkitBase.ImperativeAffect(
-            (m, o, ctx, integ, observed_at) -> (reader[] = observed_at; nothing);
+            ReplayAffect((m, o, ctx, integ, observed_at) -> (reader[] = observed_at; nothing));
             observed = (; z)
         ); reinitializealg = SciMLBase.NoInit()
     )
@@ -2647,7 +2666,7 @@ end
         ),
         SymbolicDiscreteCallback(
             [0.8], ModelingToolkitBase.ImperativeAffect(
-                (m, o, ctx, integ, observed_at) -> (reader[] = observed_at; nothing);
+                ReplayAffect((m, o, ctx, integ, observed_at) -> (reader[] = observed_at; nothing));
                 observed = (; z)
             ); reinitializealg = SciMLBase.NoInit()
         ),
@@ -2671,7 +2690,7 @@ end
     readers = Dict{Symbol, Any}()
     function capture(name, observed)
         affect = ModelingToolkitBase.ImperativeAffect(
-            (m, o, ctx, integ, observed_at) -> (readers[name] = observed_at; nothing); observed
+            ReplayAffect((m, o, ctx, integ, observed_at) -> (readers[name] = observed_at; nothing)); observed
         )
         return SymbolicDiscreteCallback([0.4], affect; reinitializealg = SciMLBase.NoInit())
     end
@@ -2709,11 +2728,12 @@ end
     end
     live_values = Float64[]
     reader = Ref{Any}()
-    observe = ModelingToolkitBase.ImperativeAffect(observed = (; p)) do m, o, ctx, integ, observed_at
+    reader_affect = ReplayAffect() do m, o, ctx, integ, observed_at
         push!(live_values, o.p)
         reader[] = observed_at
         return (;)
     end
+    observe = ModelingToolkitBase.ImperativeAffect(reader_affect; observed = (; p))
     events = [
         SymbolicDiscreteCallback([0.25], writer; reinitializealg = SciMLBase.NoInit()),
         SymbolicDiscreteCallback([0.125, 0.375], observe; reinitializealg = SciMLBase.NoInit()),
@@ -2742,7 +2762,7 @@ end
     readers = Dict{Symbol, Any}()
     function capture(name, observed)
         affect = ModelingToolkitBase.ImperativeAffect(
-            (m, o, ctx, integ, observed_at) -> (readers[name] = observed_at; nothing); observed
+            ReplayAffect((m, o, ctx, integ, observed_at) -> (readers[name] = observed_at; nothing)); observed
         )
         return SymbolicDiscreteCallback([0.375], affect; reinitializealg = SciMLBase.NoInit())
     end
@@ -2823,7 +2843,7 @@ end
     end
     reader = SymbolicDiscreteCallback(
         [0.04], ModelingToolkitBase.ImperativeAffect(
-            read_pairs; observed = (; x, p1 = use_observed ? alias_p1 : p1)
+            ReplayAffect(read_pairs); observed = (; x, p1 = use_observed ? alias_p1 : p1)
         ); reinitializealg = SciMLBase.NoInit()
     )
     @mtkcompile sys = System(

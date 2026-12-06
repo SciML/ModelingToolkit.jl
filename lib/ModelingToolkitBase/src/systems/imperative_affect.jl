@@ -2,23 +2,14 @@
     ImperativeAffect(f::Function; modified::NamedTuple, observed::NamedTuple, ctx)
 
 `ImperativeAffect` is a helper for writing affect functions that will compute observed values and
-ensure that modified values are correctly written back into the system. The usual signature is
+ensure that modified values are correctly written back into the system. The affect function `f` needs to have
+the signature
 
 ```
     f(modified::NamedTuple, observed::NamedTuple, ctx, integrator)::NamedTuple
 ```
 
 The function `f` will be called with `observed` and `modified` `NamedTuple`s that are derived from their respective `NamedTuple` definitions.
-An affect can instead define `f(modified, observed, ctx, integ, observed_at)` to
-evaluate its observations at another state, parameter set, and time with
-`observed_at(u, p, t)`. For a timeseries solution, `observed_at(sol, i)` evaluates
-them at the saved index `i`. Each discrete parameter read by the observations
-requires a saved partition. This requires split parameters (`split = true`, the
-default) and the original, unsliced solution with discrete saving enabled and
-save-position metadata. Every unknown the observations
-read, directly or through observed variables, must be saved: with `save_idxs`, include
-all of them. Missing data or incompatible metadata raises an `ArgumentError`.
-If both signatures apply, the four-argument call takes precedence.
 Each  declaration`NamedTuple` should map an expression to a symbol; for example if we pass `observed=(; x = a + b)` this will alias the result of executing `a+b` in the system as `x`
 so the value of `a + b` will be accessible as `observed.x` in `f`. `modified` currently restricts symbolic expressions to only bare variables, so only tuples of the form
 `(; x = y)` or `(; x)` (which aliases `x` as itself) are allowed.
@@ -293,7 +284,7 @@ On a delay system the generated readers also take the history function,
 `MethodError`. Build the call from [`functional_affect_parts`](@ref) instead.
 
 # Fields
-- `user_affect`: the user-supplied function passed to `ImperativeAffect`
+- `user_affect`: the user-supplied function with signature `f(modified, observed, ctx, integ)`
 - `ctx`: user-supplied context object passed through to `user_affect`
 - `reset_jumps`: if `true`, call `reset_aggregated_jumps!` after the affect
 - `mod_og_val_fun`: OOP function that reads the current values of all modified variables
@@ -304,12 +295,8 @@ On a delay system the generated readers also take the history function,
 - `obs_sym_tuple`: `Val` of the `NTuple{M, Symbol}` naming the observed values
 - `upd_funs`: `NamedTuple` of setter callables mapping each modified variable name to its setter
 - `hook_free_upd_funs`: setters without parameter hooks, or `nothing` when `upd_funs` is hook-free
-- `obs_partitions`: discrete timeseries indexes needed by the observed expressions
-- `mod_partitions`: discrete timeseries indexes written by the affect
-- `obs_states`: ranges of the unknown indexes read by the observed expressions
-- `obs_missing_discrete_history`: whether any observed discrete parameter lacks a timeseries partition
 """
-struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF, OP, MP, OS}
+struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF, MP}
     user_affect::UF
     ctx::CTX
     reset_jumps::Bool
@@ -319,10 +306,7 @@ struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF, OP, MP, OS}
     obs_sym_tuple::OST
     upd_funs::UPS
     hook_free_upd_funs::HF
-    obs_partitions::OP
     mod_partitions::MP
-    obs_states::OS
-    obs_missing_discrete_history::Bool
 end
 
 function FunctionalAffect(
@@ -331,7 +315,7 @@ function FunctionalAffect(
     )
     return FunctionalAffect(
         user_affect, ctx, reset_jumps, mod_og_val_fun, obs_fun, mod_names, obs_sym_tuple,
-        upd_funs, hook_free_upd_funs, (), (), (), false
+        upd_funs, hook_free_upd_funs, ()
     )
 end
 
@@ -343,6 +327,8 @@ struct AffectObservations{F, Names, Partitions, States} <: Function
     missing_discrete_history::Bool
 end
 
+prepare_imperative_affect(build_observed_at, f) = f
+
 @inline function (observed_at::AffectObservations)(u, p, t)
     return NamedTuple{unval(observed_at.names)}(observed_at.f(u, p, t))
 end
@@ -352,6 +338,7 @@ function (observed_at::AffectObservations)(sol::SciMLBase.AbstractTimeseriesSolu
     if observed_at.missing_discrete_history
         throw(ArgumentError("Observation replay requires a saved partition for each observed discrete parameter"))
     end
+    # Time-independent parameters used by the reader must stay constant throughout the solve.
     p = solution_index_parameter_values(sol, i, observed_at.partitions)
     return observed_at(state_values(sol, i), p, current_time(sol)[i])
 end
@@ -366,15 +353,9 @@ end
     modvals = fa.mod_og_val_fun(u, p, t)
     upd_component_array = NamedTuple{unval(fa.mod_names)}(modvals)
     # Read the observed expressions
-    observed_at = AffectObservations(
-        fa.obs_fun, fa.obs_sym_tuple, fa.obs_partitions, fa.obs_states,
-        fa.obs_missing_discrete_history
-    )
-    obs_component_array = observed_at(u, p, t)
+    obs_component_array = NamedTuple{unval(fa.obs_sym_tuple)}(fa.obs_fun(u, p, t))
     # Call the user-supplied affect function
-    args = (upd_component_array, obs_component_array, fa.ctx, integ)
-    upd_vals = applicable(fa.user_affect, args...) ? fa.user_affect(args...) :
-        fa.user_affect(args..., observed_at)
+    upd_vals = fa.user_affect(upd_component_array, obs_component_array, fa.ctx, integ)
     # Write back any returned values
     if !isnothing(upd_vals)
         _generated_writeback(integ, fa.upd_funs, upd_vals)
@@ -401,7 +382,7 @@ On systems without delays, the hook-free affect uses the value provider's `state
 (e.g. inside a GPU kernel), usually together with `save_discretes = false` on the problem.
 
 Two parts of the affect still see the value provider itself:
-- the user's function receives it as `integ`, so a stand-in must
+- the user's function receives it as its last argument (`integ`), so a stand-in must
   support whatever that function does with it;
 - with `reset_jumps = true`, the affect calls `reset_aggregated_jumps!` on it, which needs
   an integrator.
@@ -409,8 +390,7 @@ Two parts of the affect still see the value provider itself:
 function without_parameter_hooks(fa::FunctionalAffect)
     return FunctionalAffect(
         fa.user_affect, fa.ctx, fa.reset_jumps, fa.mod_og_val_fun, fa.obs_fun,
-        fa.mod_names, fa.obs_sym_tuple, hook_free_setters(fa), nothing,
-        fa.obs_partitions, fa.mod_partitions, fa.obs_states, fa.obs_missing_discrete_history
+        fa.mod_names, fa.obs_sym_tuple, hook_free_setters(fa), nothing, fa.mod_partitions
     )
 end
 
@@ -477,12 +457,6 @@ function add_observation_dependencies!(deps::Set{SymbolicT}, sys, obs_subber, ex
     return deps
 end
 
-"""
-    $(TYPEDSIGNATURES)
-
-The variables of `sys` read when evaluating `exprs`, including those read through observed
-variables. Arrays and records of unknowns are listed along with their scalar entries.
-"""
 function observation_dependencies(sys, exprs)
     allsyms = all_symbols(sys)
     exprs = map(ex -> symbol_to_symbolic(sys, unwrap(ex); allsyms), exprs)
@@ -491,12 +465,7 @@ function observation_dependencies(sys, exprs)
     )
 end
 
-"""
-    $(TYPEDSIGNATURES)
-
-The indexes of the unknowns of `sys` in `deps`, as a tuple of contiguous ranges. A tuple of
-ranges is `isbits` and stays short for array unknowns.
-"""
+# Contiguous ranges keep the dependency tuple short and isbits for array unknowns.
 function state_dependency_ranges(sys, deps)
     ranges = UnitRange{Int}[]
     for (i, dv) in enumerate(flat_unknowns(sys))
@@ -675,9 +644,14 @@ function compile_functional_affect(
     )
     obs_exprs = Symbolics.scalarize.(obs_exprs)
     obs_fun = build_explicit_observed_function(sys, obs_exprs, opts; output_type = Tuple)
-    obs_deps = observation_dependencies(sys, obs_exprs)
-    obs_partitions, obs_missing_discrete_history = discrete_replay_requirements(sys, obs_deps)
-    obs_sym_tuple = (obs_syms...,)
+    obs_names = Val((obs_syms...,))
+    user_affect = prepare_imperative_affect(func(affect)) do
+        obs_deps = observation_dependencies(sys, obs_exprs)
+        partitions, missing_history = discrete_replay_requirements(sys, obs_deps)
+        return AffectObservations(
+            obs_fun, obs_names, partitions, state_dependency_ranges(sys, obs_deps), missing_history
+        )
+    end
 
     # okay so now to generate the stuff to assign it back into the system
     mod_names = (mod_syms...,)
@@ -691,10 +665,9 @@ function compile_functional_affect(
     )
 
     return FunctionalAffect(
-        func(affect), context(affect), reset_jumps,
-        mod_og_val_fun, obs_fun, Val(mod_names), Val(obs_sym_tuple), upd_funs, hook_free_upd_funs,
-        obs_partitions, discrete_timeseries_indexes(sys, mod_exprs),
-        state_dependency_ranges(sys, obs_deps), obs_missing_discrete_history
+        user_affect, context(affect), reset_jumps,
+        mod_og_val_fun, obs_fun, Val(mod_names), obs_names, upd_funs, hook_free_upd_funs,
+        discrete_timeseries_indexes(sys, mod_exprs)
     )
 end
 

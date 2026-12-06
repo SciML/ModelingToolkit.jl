@@ -638,6 +638,8 @@ end
     @test issetequal(unknowns(sys), Symbolics.unwrap.([s.x, s.y]))
 end
 
+include("replay_affect.jl")
+
 @testset "saved-index replay of a record argument (split: $split)" for split in (true, false)
     @variables x(t) r(t)::Pair2 q(t)
     reader = Ref{Any}()
@@ -648,7 +650,7 @@ end
         return nothing
     end
     event = ModelingToolkitBase.SymbolicDiscreteCallback(
-        [0.75], ModelingToolkitBase.ImperativeAffect(capture; observed = (; q));
+        [0.75], ModelingToolkitBase.ImperativeAffect(ReplayAffect(capture); observed = (; q));
         reinitializealg = SciMLBase.NoInit()
     )
     sys = mtkcompile(

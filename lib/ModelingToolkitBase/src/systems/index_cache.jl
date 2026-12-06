@@ -495,11 +495,6 @@ function is_variable_like_symbolic(sym::SymbolicT, iv::SymbolicT)
     end
 end
 
-"""
-    $TYPEDSIGNATURES
-
-Check if the parameter `sym` can be saved as a discrete: only `foo(iv)`-esque parameters can.
-"""
 function is_discrete_like_symbolic(sym::SymbolicT, iv::SymbolicT)
     return is_variable_like_symbolic(sym, iv) || iscall(sym) && operation(sym) isa Hold
 end

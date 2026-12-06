@@ -1103,9 +1103,9 @@ end
 # Required for DiffEqArray constructor to work during interpolation
 Base.size(::NestedGetIndex) = ()
 
-mutable struct TrackedDiscreteStorage{T, S, V}
+mutable struct TrackedDiscreteStorage{T, S, V, Time}
     buffers::T
-    save_times::Union{Nothing, Vector}
+    save_times::Union{Nothing, Vector{Time}}
     positions::Vector{Vector{Int}}
     pre_affect_values::Dict{Tuple{Int, Int}, V}
     initial_values::S
@@ -1118,7 +1118,7 @@ Base.isempty(c::TrackedDiscreteStorage) = isempty(c.buffers)
 Base.getindex(c::TrackedDiscreteStorage, i) = c.buffers[i]
 Base.firstindex(c::TrackedDiscreteStorage) = firstindex(c.buffers)
 Base.lastindex(c::TrackedDiscreteStorage) = lastindex(c.buffers)
-Base.eltype(::Type{TrackedDiscreteStorage{T, S, V}}) where {T, S, V} = eltype(T)
+Base.eltype(::Type{<:TrackedDiscreteStorage{T}}) where {T} = eltype(T)
 Base.keys(c::TrackedDiscreteStorage) = keys(c.buffers)
 
 function discrete_save_storage(discs::ParameterTimeseriesCollection)
@@ -1131,8 +1131,8 @@ function discrete_save_storage(sol)
     return discrete_save_storage(SymbolicIndexingInterface.get_parameter_timeseries_collection(sol))
 end
 
-function track_discrete_save_times!(storage, times)
-    times isa Vector || return false
+function track_discrete_save_times!(storage::TrackedDiscreteStorage{T, S, V, Time}, times) where {T, S, V, Time}
+    times isa Vector{Time} || return false
     storage.save_times === nothing && (storage.save_times = times)
     return storage.save_times === times
 end
@@ -1232,8 +1232,9 @@ function SciMLBase.create_parameter_timeseries_collection(
     initial_values = Tuple(
         SciMLBase.get_saveable_values(sys, ps, i) for i in 1:num_discretes
     )
-    storage = TrackedDiscreteStorage(
-        Tuple(buffers), nothing, [Int[] for _ in 1:num_discretes],
+    buffer_tuple = Tuple(buffers)
+    storage = TrackedDiscreteStorage{typeof(buffer_tuple), typeof(initial_values), partition_type, eltype(tspan)}(
+        buffer_tuple, nothing, [Int[] for _ in 1:num_discretes],
         Dict{Tuple{Int, Int}, partition_type}(), initial_values
     )
     return ParameterTimeseriesCollection(storage, copy(ps))
