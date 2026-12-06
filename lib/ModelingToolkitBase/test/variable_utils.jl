@@ -318,6 +318,21 @@ end
     end
 end
 
+@testset "`AtomicArrayDictSubstitutionWrapper` does not scan array values that are calls" begin
+    function lookup(n)
+        @parameters A[1:n, 1:n] B[1:n, 1:n] C[1:n, 1:n]
+        dd = ModelingToolkitBase.AtomicArrayDict{ModelingToolkitBase.SymbolicT}()
+        dd[value(C)] = value(A * B)
+        wrapper = ModelingToolkitBase.AtomicArrayDictSubstitutionWrapper(dd)
+        res = @timed get(wrapper, value(C), nothing)
+        return res.value === dd[value(C)], res.bytes
+    end
+    lookup(2)
+    found, bytes = lookup(300)
+    @test found
+    @test bytes < 10^6
+end
+
 @testset "`shift2term` on an already-shifted array variable" begin
     @independent_variables tt
     @variables arr(tt)[1:2]
