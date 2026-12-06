@@ -52,6 +52,10 @@ Information about an expression about its polynomial nature.
 """
 mutable struct PolynomialData
     """
+    Unknowns that occur outside non-polynomial terms.
+    """
+    solo_terms::Set{BasicSymbolic}
+    """
     A list of all non-polynomial terms in the expression.
     """
     non_polynomial_terms::Vector{BasicSymbolic}
@@ -66,9 +70,33 @@ mutable struct PolynomialData
     has_parametric_exponent::Bool
 end
 
-PolynomialData() = PolynomialData(BasicSymbolic[], NonPolynomialReason.T[], false)
+PolynomialData() = PolynomialData(
+    Set{BasicSymbolic}(), BasicSymbolic[], NonPolynomialReason.T[], false
+)
 
 abstract type PolynomialTransformationError <: Exception end
+
+struct UnmatchedUnknowns <: PolynomialTransformationError
+    unmatched::Vector{BasicSymbolic}
+end
+
+function Base.showerror(io::IO, err::UnmatchedUnknowns)
+    return println(
+        io,
+        "Cannot convert system to polynomial: could not find terms to solve for unknowns $(err.unmatched)."
+    )
+end
+
+struct UnmatchedTerms <: PolynomialTransformationError
+    unmatched::Vector{BasicSymbolic}
+end
+
+function Base.showerror(io::IO, err::UnmatchedTerms)
+    return println(
+        io,
+        "Cannot convert system to polynomial: too many terms to match to unknowns. Unmatched terms are $(err.unmatched)."
+    )
+end
 
 struct MultivarTerm <: PolynomialTransformationError
     term::Any
@@ -165,9 +193,12 @@ writing said information to `data`.
 function process_polynomial!(data::PolynomialData, x, wrt)
     x = unwrap(x)
     symbolic_type(x) == NotSymbolic() && return true
+    if any(isequal(x), wrt)
+        push!(data.solo_terms, x)
+        return true
+    end
     iscall(x) || return true
     contains_variable(x, wrt) || return true
-    any(isequal(x), wrt) && return true
 
     if operation(x) in (*, +, -, /)
         # `map` because `all` will early exit, but we want to search
@@ -190,8 +221,10 @@ function process_polynomial!(data::PolynomialData, x, wrt)
             push!(data.non_polynomial_terms, x)
             push!(data.reasons, NonPolynomialReason.ExponentContainsUnknowns)
         end
-        base_polynomial = is_polynomial!(data, b, wrt)
-        return base_polynomial && !exponent_has_unknowns && is_pow_integer
+        # The entire power is substituted when its exponent is non-polynomial.
+        # Its base then cannot also supply standalone matching terms.
+        (!is_pow_integer || exponent_has_unknowns) && return false
+        return is_polynomial!(data, b, wrt)
     end
     push!(data.non_polynomial_terms, x)
     push!(data.reasons, NonPolynomialReason.UnrecognizedOperation)
@@ -205,6 +238,10 @@ Information about how an unknown in the system is substituted for a non-polynomi
 expression to turn the system into a polynomial. Used in `PolynomialTransformation`.
 """
 struct PolynomialTransformationData
+    """
+    The original unknown recovered by this stage.
+    """
+    var::BasicSymbolic
     """
     The new variable to use as an unknown of the transformed system.
     """
@@ -230,15 +267,17 @@ system.
 struct PolynomialTransformation
     """
     Substitutions mapping non-polynomial terms to temporary unknowns. The system
-    is a polynomial in the new unknowns. Currently, each non-polynomial term is a
-    function of a single unknown of the original system.
+    is a polynomial in the new unknowns.
     """
     substitution_rules::Dict{BasicSymbolic, BasicSymbolic}
     """
-    A vector of expressions involving unknowns of the transformed system, mapping
-    back to solutions of the original system.
+    Symbolic recovery stages in evaluation order.
     """
-    all_solutions::Vector{Vector{BasicSymbolic}}
+    solve_stages::Vector{PolynomialTransformationData}
+    """
+    Earlier stages whose unknowns are used by each recovery stage.
+    """
+    stage_dependencies::Vector{Vector{Int}}
     """
     The new unknowns of the transformed system.
     """
@@ -249,7 +288,7 @@ struct PolynomialTransformation
     polydata::Vector{PolynomialData}
 end
 
-function PolynomialTransformation(sys::System)
+function PolynomialTransformation(sys::System; allow_unused_unknowns = false)
     # we need to consider `full_equations` because observed also should be
     # polynomials (if used in equations) and we don't know if observed is used
     # in denominator.
@@ -258,11 +297,10 @@ function PolynomialTransformation(sys::System)
     eqs = full_equations(sys)
     dvs = unknowns(sys)
 
-    # Collect polynomial information about all equations
+    # Match the terms that remain in the residual used by transform_system.
     polydata = map(eqs) do eq
         data = PolynomialData()
-        process_polynomial!(data, eq.lhs, dvs)
-        process_polynomial!(data, eq.rhs, dvs)
+        process_polynomial!(data, eq.rhs - eq.lhs, dvs)
         data
     end
 
@@ -276,38 +314,86 @@ function PolynomialTransformation(sys::System)
     )
     unique!(all_non_poly_terms)
 
-    # each variable can only be replaced by one non-polynomial expression involving
-    # that variable. Keep track of this mapping.
-    var_to_nonpoly = Dict{BasicSymbolic, PolynomialTransformationData}()
+    all_solo_vars = mapreduce(
+        d -> d.solo_terms, union, polydata; init = Set{BasicSymbolic}()
+    )
+    graph = BipartiteGraph(length(dvs), 0)
+    terms = BasicSymbolic[]
+    for (i, var) in enumerate(dvs)
+        var in all_solo_vars || continue
+        push!(terms, var)
+        dst = Graphs.add_vertex!(graph, BipartiteGraphs.DST)
+        add_edge!(graph, i, dst)
+    end
+    for term in all_non_poly_terms
+        push!(terms, term)
+        dst = Graphs.add_vertex!(graph, BipartiteGraphs.DST)
+        for (i, var) in enumerate(dvs)
+            SU.query(isequal(var), term) && add_edge!(graph, i, dst)
+        end
+    end
 
-    is_poly = true
-    transformation_err = nothing
-    for t in all_non_poly_terms
-        # if the term involves multiple unknowns, we can't invert it
-        dvs_in_term = map(x -> SU.query(isequal(x), t), dvs)
-        if count(dvs_in_term) > 1
-            transformation_err = MultivarTerm(t, dvs[dvs_in_term])
-            is_poly = false
-            break
+    if allow_unused_unknowns
+        for i in 𝑠vertices(graph)
+            isempty(𝑠neighbors(graph, i)) || continue
+            push!(terms, dvs[i])
+            dst = Graphs.add_vertex!(graph, BipartiteGraphs.DST)
+            add_edge!(graph, i, dst)
         end
-        # we already have a substitution solving for `var`
-        var = dvs[findfirst(dvs_in_term)]
-        if haskey(var_to_nonpoly, var) && !isequal(var_to_nonpoly[var].term, t)
-            transformation_err = MultipleTermsOfSameVar([t, var_to_nonpoly[var].term], var)
-            is_poly = false
-            break
+    end
+
+    matching = BipartiteGraphs.complete(
+        BipartiteGraphs.maximal_matching(graph), BipartiteGraphs.nsrcs(graph)
+    )
+    inv_matching = BipartiteGraphs.invview(matching)
+    unassigned_dsts = filter(i -> matching[i] == BipartiteGraphs.unassigned, BipartiteGraphs.𝑑vertices(graph))
+    unassigned_srcs = filter(i -> inv_matching[i] == BipartiteGraphs.unassigned, 𝑠vertices(graph))
+    if !isempty(unassigned_srcs)
+        return NotPolynomialError(UnmatchedUnknowns(dvs[unassigned_srcs]), eqs, polydata)
+    end
+    if !isempty(unassigned_dsts)
+        return NotPolynomialError(UnmatchedTerms(terms[unassigned_dsts]), eqs, polydata)
+    end
+
+    digraph = DiCMOBiGraph{false}(graph, matching)
+    components = Graphs.strongly_connected_components(digraph)
+    scc_graph = BipartiteGraphs.MatchedCondensationGraph(digraph, components)
+    toporder = Graphs.topological_sort(scc_graph)
+    stage_index = invperm(toporder)
+    dependencies = map(toporder) do scc
+        prerequisites = Int[stage_index[j] for j in Graphs.inneighbors(scc_graph, scc)]
+        return sort!(unique!(prerequisites))
+    end
+
+    stages = PolynomialTransformationData[]
+    subrules = Dict{BasicSymbolic, BasicSymbolic}()
+    new_dvs = collect(BasicSymbolic, dvs)
+    symbol_names = Set(getname(var) for var in all_symbols(sys) if hasname(var))
+    for scc in components[toporder]
+        if length(scc) != 1
+            dst = inv_matching[first(scc)]
+            return NotPolynomialError(MultivarTerm(terms[dst], dvs[𝑑neighbors(graph, dst)]), eqs, polydata)
         end
-        # we want to solve `term - new_var` for `var`
-        new_var = gensym(Symbol(var))
-        new_var = unwrap(only(@variables $new_var))
+        varidx = only(scc)
+        var = dvs[varidx]
+        t = terms[inv_matching[varidx]]
+        if isequal(t, var)
+            push!(stages, PolynomialTransformationData(var, var, t, BasicSymbolic[var]))
+            continue
+        end
+        name = Symbol("__mtk_polynomial_", varidx)
+        suffix = 0
+        while name in symbol_names
+            suffix += 1
+            name = Symbol("__mtk_polynomial_", varidx, "_", suffix)
+        end
+        push!(symbol_names, name)
+        new_var = unwrap(only(@variables $name))
         invterm = Symbolics.ia_solve(
             t - new_var, var; complex_roots = false, periodic_roots = false, warns = false
         )
-        # if we can't invert it, quit
         if invterm === nothing || isempty(invterm)
-            transformation_err = SymbolicSolveFailure(t, var)
-            is_poly = false
-            break
+            return NotPolynomialError(SymbolicSolveFailure(t, var), eqs, polydata)
         end
         # `ia_solve` returns lazy terms i.e. `asin(1.0)` instead of `pi/2`
         # this just evaluates the constant expressions
@@ -315,38 +401,63 @@ function PolynomialTransformation(sys::System)
         # RootsOf implies Symbolics couldn't solve the inner polynomial because
         # `Nemo` wasn't loaded.
         if any(x -> iscall(x) && operation(x) === Symbolics.RootsOf, invterm)
-            transformation_err = NemoNotLoaded()
-            is_poly = false
-            break
+            return NotPolynomialError(NemoNotLoaded(), eqs, polydata)
         end
-        var_to_nonpoly[var] = PolynomialTransformationData(new_var, t, invterm)
+        subrules[t] = new_var
+        new_dvs[varidx] = new_var
+        push!(stages, PolynomialTransformationData(var, new_var, t, invterm))
     end
 
-    # return the error instead of throwing it, so the user can choose what to do
-    # without having to catch the exception
-    if !is_poly
-        return NotPolynomialError(transformation_err, eqs, polydata)
+    return PolynomialTransformation(subrules, stages, dependencies, new_dvs, polydata)
+end
+
+function build_homotopy_recovery(sys2, all_solutions, denominator)
+    opts = GeneratedFunctionOptions(; expression = Val{false})
+    branches = map(all_solutions) do inverse
+        return build_explicit_observed_function(sys2, inverse, opts)
     end
 
-    subrules = Dict{BasicSymbolic, BasicSymbolic}()
-    # corresponding to each unknown in `dvs`, the list of its possible solutions
-    # in terms of the new unknown.
-    combinations = Vector{BasicSymbolic}[]
-    new_dvs = BasicSymbolic[]
-    for x in dvs
-        if haskey(var_to_nonpoly, x)
-            _data = var_to_nonpoly[x]
-            # map term to new unknown
-            subrules[_data.term] = _data.new_var
-            push!(combinations, _data.inv_term)
-            push!(new_dvs, _data.new_var)
-        else
-            push!(combinations, BasicSymbolic[x])
-            push!(new_dvs, x)
+    function recover(branch, u, p)
+        try
+            candidate = branch(u, p)
+            all(isfinite, candidate) || return nothing
+            if eltype(u) <: Real && !(eltype(candidate) <: Real)
+                all(isreal, candidate) || return nothing
+                candidate = real.(candidate)
+            end
+            return candidate
+        catch err
+            err isa Union{DomainError, DivideError, OverflowError} || rethrow()
+            return nothing
         end
     end
-    all_solutions = vec(collect.(collect(Iterators.product(combinations...))))
-    return PolynomialTransformation(subrules, all_solutions, new_dvs, polydata)
+
+    function unpolynomialize(u, p)
+        return filter!(!isnothing, map(branch -> recover(branch, u, p), branches))
+    end
+
+    function checked_denominator(u, p)
+        values = denominator(u, p)
+        # The single-root solver tests the denominator before choosing among
+        # inverses, and expects a candidate if that check succeeds.
+        if !any(branch -> recover(branch, u, p) !== nothing, branches)
+            push!(values, zero(eltype(u)))
+        end
+        return values
+    end
+    return unpolynomialize, checked_denominator
+end
+
+function recovery_expressions(transformation::PolynomialTransformation, dvs)
+    stages = transformation.solve_stages
+    recovered = Dict{BasicSymbolic, BasicSymbolic}()
+    return map(Iterators.product((stage.inv_term for stage in stages)...)) do inverses
+        empty!(recovered)
+        for (stage, inverse) in zip(stages, inverses)
+            recovered[stage.var] = Symbolics.substitute(inverse, recovered)
+        end
+        return BasicSymbolic[recovered[var] for var in dvs]
+    end |> vec
 end
 
 """
@@ -377,7 +488,6 @@ function transform_system(
     eqs = full_equations(sys)
     polydata = transformation.polydata
     new_dvs = transformation.new_dvs
-    all_solutions = transformation.all_solutions
 
     eqs2 = Equation[]
     denoms = BasicSymbolic[]
@@ -494,12 +604,12 @@ end
 @fallback_iip_specialize function SciMLBase.HomotopyNonlinearFunction{iip, specialize}(
         sys::System; eval_expression = false, eval_module = @__MODULE__,
         p = nothing, fraction_cancel_fn = SymbolicUtils.simplify_fractions,
-        kwargs...
+        allow_unused_unknowns = false, kwargs...
     ) where {iip, specialize}
     if !iscomplete(sys)
         error("A completed `System` is required. Call `complete` or `mtkcompile` on the system before creating a `HomotopyContinuationFunction`")
     end
-    transformation = PolynomialTransformation(sys)
+    transformation = PolynomialTransformation(sys; allow_unused_unknowns)
     if transformation isa NotPolynomialError
         throw(transformation)
     end
@@ -512,7 +622,7 @@ end
     denoms = result.denominators
     polydata = transformation.polydata
     new_dvs = transformation.new_dvs
-    all_solutions = transformation.all_solutions
+    all_solutions = recovery_expressions(transformation, unknowns(sys))
 
     # we want to create f, jac etc. according to `sys2` since that will do the solving
     # but the `sys` inside for symbolic indexing should be the non-polynomial system
@@ -525,15 +635,19 @@ end
     denominator = build_explicit_observed_function(
         sys2, denoms, GeneratedFunctionOptions(; expression = Val{false})
     )
-    unpolynomialize = build_explicit_observed_function(
-        sys2, all_solutions, GeneratedFunctionOptions(; expression = Val{false})
-    )
-
     inv_mapping = Dict(v => k for (k, v) in transformation.substitution_rules)
     polynomialize_terms = [get(inv_mapping, var, var) for var in unknowns(sys2)]
     polynomialize = build_explicit_observed_function(
         sys, polynomialize_terms, GeneratedFunctionOptions(; expression = Val{false})
     )
+
+    if isempty(transformation.substitution_rules)
+        unpolynomialize = build_explicit_observed_function(
+            sys2, all_solutions, GeneratedFunctionOptions(; expression = Val{false})
+        )
+    else
+        unpolynomialize, denominator = build_homotopy_recovery(sys2, all_solutions, denominator)
+    end
 
     return HomotopyNonlinearFunction{iip, specialize}(
         fn; polynomialize, unpolynomialize, denominator
@@ -583,14 +697,24 @@ end
 
 function HomotopyContinuationProblem{iip, spec}(
         sys::System, op;
-        kwargs...
+        check_length = true, kwargs...
     ) where {iip, spec}
     if !iscomplete(sys)
         error("A completed `System` is required. Call `complete` or `mtkcompile` on the system before creating a `HomotopyContinuationProblem`")
     end
+    # Generic problem setup checks the equation count before building the
+    # homotopy function. Give unmatched unknowns their specific diagnostic.
+    if check_length && count_equation_rows(equations(sys)) < length(unknowns(sys))
+        transformation = PolynomialTransformation(sys)
+        if transformation isa NotPolynomialError &&
+                transformation.transformation_err isa UnmatchedUnknowns
+            throw(transformation)
+        end
+    end
     f, u0,
         p = process_SciMLProblem(
-        HomotopyNonlinearFunction{iip, spec}, sys, op; kwargs...
+        HomotopyNonlinearFunction{iip, spec}, sys, op;
+        check_length, allow_unused_unknowns = !check_length, kwargs...
     )
 
     kwargs = _solver_kwargs(NonlinearProblem, filter_kwargs(kwargs))
