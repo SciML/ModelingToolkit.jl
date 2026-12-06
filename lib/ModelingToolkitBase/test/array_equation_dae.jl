@@ -623,7 +623,9 @@ end
 sample_gain(samples, t) = coalesce(samples[round(Int, t)], 2.0)
 @register_symbolic sample_gain(samples::AbstractVector, t::Real)
 
-@testset "OOP DAE residual reads only the requested $T sample" for T in (Float64, Float32)
+@testset "OOP DAE residual reads only the requested $T sample" for (T, gain3) in (
+        (Float64, 3.0), (Float32, 3.0f0), (Int64, 3), (Union{Float32, Float64}, 3.0f0),
+    )
     n = 20
     @independent_variables t
     @variables u(t)[1:n]
@@ -637,7 +639,7 @@ sample_gain(samples, t) = coalesce(samples[round(Int, t)], 2.0)
     du, state = fill(0.5, n), ones(n)
     for len in (16, 10_000)
         table = ResidualSamples{T}(fill!(Vector{Union{Missing, T}}(undef, len), missing), Ref(0))
-        table.values[end] = T(3)
+        table.values[end] = gain3
         for (time, gain) in ((1.0, 2.0), (Float64(len), 3.0))
             table.reads[] = 0
             @test f(du, state, [table], time) == fill(gain - 0.5, n)

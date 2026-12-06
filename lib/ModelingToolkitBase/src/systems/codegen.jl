@@ -222,11 +222,21 @@ Residual allocator returning `zeros(T, sz)`.
 struct PromotedZeros{T} end
 (::PromotedZeros{T})(sz) where {T} = zeros(T, sz)
 
+# `numeric_eltype` of every value of type `T`, or `nothing` if it depends on the values.
+function declared_numeric_eltype(::Type{T}) where {T}
+    if T isa Union
+        a = declared_numeric_eltype(T.a)
+        b = declared_numeric_eltype(T.b)
+        return a === nothing || b === nothing ? nothing : promote_type(a, b)
+    end
+    isconcretetype(T) && !(T <: AbstractArray) || return nothing
+    return T <: Number ? T : Union{}
+end
+
 numeric_eltype(x::Number) = typeof(x)
 function numeric_eltype(x::AbstractArray{T}) where {T}
-    isconcretetype(T) && !(T <: AbstractArray) && return T <: Number ? T : Union{}
-    S = Base.nonmissingtype(T)
-    isconcretetype(S) && S <: Union{Float16, Float32, Float64} && return S
+    S = declared_numeric_eltype(T)
+    S === nothing || return S
     return mapreduce(numeric_eltype, promote_type, x; init = Union{})
 end
 numeric_eltype(x::Tuple) = promote_numeric_eltypes(x...)
@@ -245,9 +255,10 @@ end
 
 Promote `Float64` with the numeric element types of `args`, including parameter buffers and
 ignoring non-numeric values such as callable parameters. The result is the element type of a
-real residual, so complex inputs contribute their real component type. Buffers with concrete
-scalar element types or a single `Float16`, `Float32`, or `Float64` alternative alongside
-`Missing` can contribute a type without scanning their entries.
+real residual, so complex inputs contribute their real component type. A buffer whose
+element type is concrete, or a `Union` of concrete types such as `Union{Missing, Int64}`,
+contributes the promotion of its numeric alternatives without reading its entries; other
+buffers contribute the promotion of their entries' numeric element types.
 """
 @inline function promoted_residual_eltype(args...)
     T = promote_type(Float64, promote_numeric_eltypes(args...))
