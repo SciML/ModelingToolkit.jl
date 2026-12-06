@@ -4,6 +4,7 @@ using ModelingToolkitBase: MTKParameters, ParameterIndex, NONNUMERIC_PORTION, Ab
     SetInitialUnknowns, GeneratedFunctionWrapper, ObservedFunctionCache, MissingGuessValue
 using ModelingToolkitBase: System
 import ModelingToolkitBase as MTK
+import ChainRulesCore as CRC
 import Mooncake
 using Mooncake: @from_rrule, @zero_adjoint, MinimalCtx, NoTangent, NoRData, NoFData, increment_and_get_rdata!
 import SymbolicIndexingInterface: remake_buffer
@@ -28,6 +29,38 @@ function Mooncake.increment_and_get_rdata!(
         Mooncake.increment_and_get_rdata!(fd, NoRData(), td)
     end
     return NoRData()
+end
+
+# The rrules of `remake_buffer` and `SetInitialUnknowns` return the cotangent of an
+# MTKParameters as a ChainRulesCore `Tangent`, which leaves out `caches`.
+function Mooncake.increment_and_get_rdata!(
+        f::Mooncake.FData{<:NamedTuple{(:tunable, :initials, :discrete, :constant, :nonnumeric, :caches)}},
+        r::Mooncake.NoRData,
+        t::CRC.Tangent{<:MTKParameters, <:NamedTuple},
+    )
+    fields = (:tunable, :initials, :discrete, :constant, :nonnumeric, :caches)
+    tangents = map(fields) do field
+        td = getproperty(t, field)
+        td isa CRC.AbstractZero ? nothing : td
+    end
+    return Mooncake.increment_and_get_rdata!(f, r, NamedTuple{fields}(tangents))
+end
+
+# The methods above leave the non-numeric portion out, so the rules get no cotangent for it
+# either; otherwise they would return a callable's cotangent as a structural `Tangent`,
+# which `@from_rrule` cannot accumulate.
+function Mooncake.to_cr_tangent(
+        t::Mooncake.Tangent{<:NamedTuple{(:tunable, :initials, :discrete, :constant, :nonnumeric, :caches)}}
+    )
+    (; tunable, initials, discrete, constant, caches) = t.fields
+    return CRC.Tangent{Any}(;
+        tunable = Mooncake.to_cr_tangent(tunable),
+        initials = Mooncake.to_cr_tangent(initials),
+        discrete = Mooncake.to_cr_tangent(discrete),
+        constant = Mooncake.to_cr_tangent(constant),
+        nonnumeric = CRC.NoTangent(),
+        caches = Mooncake.to_cr_tangent(caches),
+    )
 end
 
 # Fix StackOverflow in tangent_type for recursive/structural types.
