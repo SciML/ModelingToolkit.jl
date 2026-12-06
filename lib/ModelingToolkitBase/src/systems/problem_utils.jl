@@ -3025,34 +3025,29 @@ predicate `(u, p, t) -> Bool` that returns `true` when any bounded unknown leave
 its `[lo, hi]` range in the proposed state `u`. Returns `nothing` if no enforceable
 bounds are found.
 
-A variable's bound is enforceable here only if the variable is an actual unknown in
-the state vector (so it has an index in `u`) and its bounds are concrete numbers.
-Bounds on eliminated (observed) variables, and symbolic bounds that reference
-parameters, are skipped with a warning.
-
-This is used to enforce `@variables x [bounds = (lo, hi)]` during ODE integration by
-injecting the predicate as the problem's `isoutofdomain`; see `process_kwargs`.
+The predicate checks real state entries with concrete real endpoints. Bounds on
+eliminated (observed) variables and non-concrete or non-real endpoints emit a warning.
 """
 function build_bounds_isoutofdomain(sys)
     idxs = Int[]
-    los = Any[]
-    his = Any[]
-    for v in unknowns(sys)
-        hasbounds(v) || continue
-        idx = variable_index(sys, v)
-        if idx === nothing
-            @warn "Variable $v declares `bounds` but was eliminated (observed) during simplification, so it is not in the state vector and its bounds cannot be enforced via isoutofdomain. Skipping."
+    los = Real[]
+    his = Real[]
+    for (idx, v) in enumerate(flat_unknowns(sys))
+        lo, hi = map(Symbolics.value, getbounds(v))
+        if !(lo isa Real && hi isa Real)
+            @warn "Variable $v has symbolic bounds or non-real endpoints ($lo, $hi). Only concrete real bounds can be enforced."
             continue
         end
-        lo, hi = getbounds(v)
-        lo_v, hi_v = unwrap(lo), unwrap(hi)
-        if !(lo_v isa Number && hi_v isa Number)
-            @warn "Variable $v has symbolic bounds ($lo, $hi); enforcing symbolic bounds directly in integration is not yet supported. Skipping."
-            continue
-        end
+        (isfinite(lo) || isfinite(hi)) || continue
         push!(idxs, idx)
-        push!(los, lo_v)
-        push!(his, hi_v)
+        push!(los, lo)
+        push!(his, hi)
+    end
+    for eq in unique(eq -> eq.lhs, observed(sys))
+        v = eq.lhs
+        hasbounds(v) || continue
+        is_variable(sys, v) && continue
+        @warn "Variable $v declares `bounds` but was eliminated during simplification. Its bounds cannot be enforced via isoutofdomain."
     end
     isempty(idxs) && return nothing
     idxs_t = Tuple(idxs)
@@ -3060,8 +3055,9 @@ function build_bounds_isoutofdomain(sys)
     his_t = Tuple(his)
     return function (u, p, t)
         for k in eachindex(idxs_t)
-            i = idxs_t[k]
-            (u[i] < los_t[k] || u[i] > his_t[k]) && return true
+            val = u[firstindex(u) + idxs_t[k] - 1]
+            val isa Real || continue
+            (val < los_t[k] || val > his_t[k]) && return true
         end
         return false
     end
@@ -3116,11 +3112,16 @@ function process_kwargs(
             end
         end
 
-        # opt-in: compile variable `bounds` metadata into an isoutofdomain predicate.
         if enforce_bounds && expression == Val{false}
-            iood = build_bounds_isoutofdomain(sys)
-            if iood !== nothing
-                kwargs1 = merge(kwargs1, (isoutofdomain = iood,))
+            bounds_isoutofdomain = build_bounds_isoutofdomain(sys)
+            if bounds_isoutofdomain !== nothing
+                caller_isoutofdomain = get(kwargs, :isoutofdomain, nothing)
+                isoutofdomain = if caller_isoutofdomain === nothing
+                    bounds_isoutofdomain
+                else
+                    (u, p, t) -> caller_isoutofdomain(u, p, t) || bounds_isoutofdomain(u, p, t)
+                end
+                kwargs = (; kwargs..., isoutofdomain)
             end
         end
     end

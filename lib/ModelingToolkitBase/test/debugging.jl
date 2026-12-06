@@ -5,6 +5,7 @@ import Logging
 using ModelingToolkitBase: t_nounits as t, D_nounits as D, ASSERTION_LOG_VARIABLE
 import DiffEqNoiseProcess
 import SparseConnectivityTracer as SCT
+using Symbolics: Num
 using Test
 
 @testset "Assertion sparsity tracing" begin
@@ -162,4 +163,90 @@ end
         @test occursin("(x(t))[1] ≈ 2) raised to power 2", report)
         @test !occursin("(x(t))[2] ≈", report)
     end
+end
+
+@testset "Declared bounds with complex state values" begin
+    @variables x(t) [bounds = (0.0, 1.0)]
+    @mtkcompile sys = System([D(x) ~ 1.0], t)
+    prob = ODEProblem(sys, [x => 0.5 + 0.5im], (0.0, 1.0))
+    sol = solve(prob, Tsit5(); dt = 0.1, unstable_check = (dt, u, p, t) -> true)
+    @test sol.retcode == SciMLBase.ReturnCode.Unstable
+end
+
+@testset "Declared bounds diagnosis follows the flat state" begin
+    diagnose = SciMLBase.diagnose_symbolic_instability
+
+    @testset "Scalar after an array" begin
+        @variables (v(t))[1:2] y(t) [bounds = (-1.0, 1.0)]
+        @named sys = System([D(v) ~ -v, D(y) ~ -y], t, [v, y], [])
+        sys = complete(sys)
+        u = [0.0, 0.0, 2.0]
+        report = diagnose(sys, u, u)
+        @test occursin("$y exceeded its upper bound 1.0", report)
+        @test !occursin(string(v), report)
+        u = [0.0, 2.0, 0.0]
+        @test isempty(diagnose(sys, u, u))
+    end
+
+    @testset "Array element" begin
+        @variables (v(t))[1:2] [bounds = ([-1.0, -2.0], [1.0, 2.0])]
+        @named sys = System([D(v) ~ -v], t, [v], [])
+        sys = complete(sys)
+        u = [0.0, -3.0]
+        report = diagnose(sys, u, u)
+        @test occursin("$(v[2]) fell below its lower bound -2.0", report)
+        @test !occursin(string(v[1]), report)
+    end
+
+    @testset "Offset-indexed state" begin
+        @variables x(t) [bounds = (0.0, 1.0)]
+        @mtkcompile sys = System([D(x) ~ -x], t)
+        u = [2.0]
+        offset_u = OffsetArray(u, 0:0)
+        report = diagnose(sys, u, u)
+        @test occursin("$x exceeded its upper bound 1.0", report)
+        @test diagnose(sys, offset_u, offset_u) == report
+    end
+end
+
+@testset "Declared bounds compose with a caller's domain predicate" begin
+    @variables x(t) [bounds = (0.0, 1.0)]
+    @mtkcompile sys = System([D(x) ~ 1.0], t)
+    op = [x => 0.5]
+    tspan = (0.0, 1.0)
+    caller_isoutofdomain = (u, p, t) -> u[1] < 0.25
+    prob = ODEProblem(sys, op, tspan; enforce_bounds = true, isoutofdomain = caller_isoutofdomain)
+    predicate = prob.kwargs[:isoutofdomain]
+    @test predicate([1.25], prob.p, 0.0)
+    @test predicate([0.0], prob.p, 0.0)
+    @test !predicate([0.5], prob.p, 0.0)
+
+    prob = ODEProblem(sys, op, tspan)
+    @test !haskey(prob.kwargs, :isoutofdomain)
+    expr = ODEProblem(sys, op, tspan; enforce_bounds = true, expression = Val{true})
+    @test !haskey(Core.eval(@__MODULE__, expr).kwargs, :isoutofdomain)
+end
+
+@testset "Bounds on an eliminated variable" begin
+    @variables x(t) y(t) [bounds = (-1.0, 1.0)]
+    @mtkcompile sys = System([D(x) ~ 1.0, y ~ 4x], t)
+    prob = @test_logs (:warn, r"y\(t\).*eliminated") ODEProblem(
+        sys, [x => 0.0], (0.0, 1.0); enforce_bounds = true
+    )
+    @test !haskey(prob.kwargs, :isoutofdomain)
+end
+
+@testset "Wrapped and parameter-dependent bounds" begin
+    @parameters hi = 1.0
+    @variables x(t) [bounds = (Num(0.0), Num(1.0))] y(t) [bounds = (0.0, hi)]
+    @mtkcompile sys = System([D(x) ~ 1.0, D(y) ~ 1.0], t)
+    prob = @test_logs (:warn, r"y\(t\).*symbolic bounds") ODEProblem(
+        sys, [x => 0.0, y => 0.0], (0.0, 1.0); enforce_bounds = true
+    )
+    predicate = prob.kwargs[:isoutofdomain]
+    @test predicate([2.0, 0.0], prob.p, 0.0)
+    @test !predicate([0.0, 2.0], prob.p, 0.0)
+    report = SciMLBase.diagnose_symbolic_instability(sys, [2.0, 2.0], prob.u0)
+    @test occursin("$x exceeded its upper bound 1.0", report)
+    @test !occursin(string(y), report)
 end
