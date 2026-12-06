@@ -150,3 +150,35 @@ problem with updated state/unknown values.
 parameter values must be of the same types. This is useful for cases where bulk parameter
 replacement is required without needing to change types. For example, optimization methods
 where the gradient is not computed using dual numbers (as demonstrated above).
+
+## Querying the positions of parameters
+
+In the above examples, the order of parameters in the queried parameter object is not known.
+This makes it difficult to provide reasonable initial values for each parameter.
+In the following code snippet the positions of parameters can be matched:
+
+```@example Remake
+x_template = canonicalize(Tunable(), odeprob.p)[1]
+positions = collect(eachindex(x_template))
+prob_ind = remake(
+    odeprob; p = replace(Tunable(), parameter_values(odeprob), positions)
+)
+par_opt = [δ, α, γ, β]
+pos_opt = Int.(prob_ind.ps[par_opt])
+pos_par = zeros(Int, length(x_template))
+for (i, pos) in pairs(pos_opt)
+    pos_par[pos] = i
+end
+
+candidate = [0.5, 1.0, 1.5, 2.0]
+candidate_prob = remake(
+    odeprob; p = replace(Tunable(), parameter_values(odeprob), view(candidate, pos_par))
+)
+@assert candidate_prob.ps[par_opt] == candidate
+```
+
+The temporary problem stores the position of each scalar tunable parameter as its value.
+Querying it in `par_opt` order yields the positions to invert. Include each scalar tunable
+exactly once in `par_opt`. Write the optimizer's initial guess in that order, then pass
+`view(x, pos_par)` as the last argument to `replace` in `loss`.
+For this variant, omit the `DiffCache` and `setter` steps in `loss`.
