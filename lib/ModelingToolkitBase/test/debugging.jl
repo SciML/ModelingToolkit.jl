@@ -173,6 +173,20 @@ end
     @test sol.retcode == SciMLBase.ReturnCode.Unstable
 end
 
+@testset "Declared bounds diagnosis with rational state values" begin
+    @variables q(t) [bounds = (-1 // 10_000_000_001, 1 // 10_000_000_001)]
+    @mtkcompile sys = System([D(q) ~ 1], t)
+    for (value, violation) in (
+            (1 // 10_000_000_000, "exceeded its upper bound 1//10000000001"),
+            (-1 // 10_000_000_000, "fell below its lower bound -1//10000000001"),
+        )
+        u = [value]
+        @test occursin(
+            "$q $violation (value: $value)", SciMLBase.diagnose_symbolic_instability(sys, u, u)
+        )
+    end
+end
+
 @testset "Declared bounds diagnosis follows the flat state" begin
     diagnose = SciMLBase.diagnose_symbolic_instability
 

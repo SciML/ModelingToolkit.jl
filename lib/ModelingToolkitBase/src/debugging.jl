@@ -159,12 +159,12 @@ function SciMLBase.diagnose_symbolic_instability(sys::AbstractSystem, u, uprev)
         if val > hi
             push!(
                 bound_violations,
-                "   $v exceeded its upper bound $hi by $(@sprintf("%.4g", val - hi))"
+                "   $v exceeded its upper bound $hi (value: $val)"
             )
         elseif val < lo
             push!(
                 bound_violations,
-                "   $v fell below its lower bound $lo by $(@sprintf("%.4g", lo - val))"
+                "   $v fell below its lower bound $lo (value: $val)"
             )
         end
     end
