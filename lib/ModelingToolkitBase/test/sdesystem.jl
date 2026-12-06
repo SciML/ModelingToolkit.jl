@@ -1254,3 +1254,41 @@ end
     @test SciMLBase.successful_retcode(sol)
     @test length(sol[x][end]) == 3
 end
+
+@testset "Expanded array flow equations in SDEProblem" begin
+    @connector function SDEFlowPort(; name)
+        vars = @variables p(tt) f(tt)[1:2] [connect = Flow]
+        return System(Equation[], tt, vars, []; name)
+    end
+
+    @named a = SDEFlowPort()
+    @named network = System([D(a.p) ~ a.f[1] - 2 * a.p], tt, [], []; systems = [a])
+    expanded = expand_connections(network)
+    @named sys = System(equations(expanded), tt, unknowns(expanded), []; noise_eqs = [0.25, 0.0, 0.0])
+    op = [a.p => 3.0, a.f => zeros(2)]
+    prob = SDEProblem(complete(sys), op, (0.0, 1.0))
+    u = [3.0, 2.0, 5.0]
+    @test prob.f(u, prob.p, 0.0) == [-4.0, 2.0, 5.0]
+    @test prob.g(u, prob.p, 0.0) == [0.25, 0.0, 0.0]
+    @test diag(prob.f.mass_matrix) == [1.0, 0.0, 0.0]
+    out = fill(NaN, 3)
+    prob.f(out, u, prob.p, 0.0)
+    @test out == [-4.0, 2.0, 5.0]
+    prob.g(out, u, prob.p, 0.0)
+    @test out == [0.25, 0.0, 0.0]
+
+    compiled = SDEProblem(mtkcompile(sys), op, (0.0, 1.0))
+    @test compiled.f(u, compiled.p, 0.0) == [-4.0, 2.0, 5.0]
+    @test compiled.g(u, compiled.p, 0.0) == [0.25, 0.0, 0.0]
+end
+
+@testset "Scalar noise shorthand for array drift" begin
+    @variables x(tt)[1:2]
+    eqs = [D(x) ~ -x]
+    @named inferred = SDESystem(eqs, [0.25], tt; is_scalar_noise = true)
+    @named explicit = SDESystem(eqs, [0.25], tt, [x], []; is_scalar_noise = true)
+    for sys in (inferred, explicit)
+        prob = SDEProblem(complete(sys), [x => [2.0, 5.0]], (0.0, 1.0))
+        @test prob.g(prob.u0, prob.p, 0.0) == [0.25, 0.25]
+    end
+end

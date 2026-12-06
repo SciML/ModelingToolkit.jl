@@ -1,6 +1,8 @@
 using ModelingToolkitBase, SymbolicIndexingInterface, Test
 using ModelingToolkitBase: t_nounits as t
 using StableRNGs
+using FillArrays: Fill
+using Symbolics: @register_symbolic
 
 k = ShiftIndex(t)
 rng = StableRNG(22525)
@@ -96,4 +98,29 @@ end
     fn = ImplicitDiscreteFunction(sys)
     p = MTKParameters(sys, nothing)
     @test_nowarn fn(unext, u, p, 0)
+end
+
+@testset "Shifted array observables in a direct implicit discrete residual" begin
+    @variables x(t) y(t)[1:2] z(t)[1:2]
+    eqs = [Shift(t, 1)(x) ~ x + y[1], Fill(0, 2) ~ z .+ [3, 5]]
+    @named sys = System(eqs, t, [x, y], []; observed = [z ~ y .+ [1, 2]])
+    prob = ImplicitDiscreteProblem(complete(sys), [x => 2.0, y => [3.0, 5.0]], (0, 10))
+    current = [2.0, 3.0, 5.0]
+    next = [11.0, 13.0, 17.0]
+    expected = [-6.0, 17.0, 24.0]
+    @test prob.f(next, current, prob.p, 0) == expected
+    out = fill(NaN, 3)
+    prob.f(out, next, current, prob.p, 0)
+    @test out == expected
+end
+
+discrete_weighted_sum(v) = v[1] + 2 * v[2]
+@register_symbolic discrete_weighted_sum(v::AbstractVector)
+
+@testset "Shifted observable passed as an array" begin
+    @variables x(t) y(t) z(t)[1:2]
+    eqs = [Shift(t, 1)(x) ~ x, 0 ~ y + discrete_weighted_sum(z)]
+    @named sys = System(eqs, t, [x, y], []; observed = [z ~ [3.0, 5.0]])
+    prob = ImplicitDiscreteProblem(complete(sys), [x => 2.0, y => -13.0], (0, 10))
+    @test prob.f([11.0, 17.0], prob.u0, prob.p, 0) == [-9.0, 30.0]
 end
