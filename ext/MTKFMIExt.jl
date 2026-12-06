@@ -132,9 +132,10 @@ unsupported.
   For example, `OrdinaryDiffEqCore.BrownFullBasicInit()`.
 - `stop_time`: The native experiment stop time for Co-Simulation. When omitted or set
   to `NaN`, symbolic initialization passes a defined stop with value `NaN`, and
-  communication uses the solve endpoint as its native stop. Both fixed-step and
-  variable-step FMUs take full periodic steps strictly before the solve endpoint.
-  An explicit non-`NaN` limit applies to both instances and bounds communication
+  communication uses the problem's `tspan` endpoint as its native stop. Both fixed-step
+  and variable-step FMUs take full periodic steps strictly before that endpoint. When
+  `reinit!` restarts the integrator with an earlier `tf`, a step that lands exactly on
+  that `tf` is also taken and its sample is published there. An explicit non-`NaN` limit applies to both instances and bounds communication
   along with the solve endpoint. In that mode variable-step FMUs can take a shorter
   final step, and fixed-step FMUs take full steps that fit. The host holds the last
   FMU sample through any remaining interval.
@@ -918,10 +919,13 @@ function prepare_cs_step!(ctx, wrapper, integrator)
     finish = ctx.communication_end[]
     from < finish || return nothing
     to = ctx.grid_start[] + ctx.dt * (ctx.step_index[] + 1)
+    host_end = last(integrator.sol.prob.tspan)
     if isnan(ctx.stop_time)
         to >= finish && return nothing
-        SciMLBase.has_tstop(integrator) && to < DiffEqBase.get_tstops_max(integrator) ||
-            return nothing
+        # A restart can end the solve at a pending host stop before the problem endpoint.
+        isempty(DiffEqBase.get_tstops_array(integrator)) && return nothing
+        host_end = DiffEqBase.get_tstops_max(integrator)
+        to <= host_end || return nothing
     elseif variable_communication_step(wrapper)
         to = min(to, finish)
     else
@@ -932,9 +936,7 @@ function prepare_cs_step!(ctx, wrapper, integrator)
     to > from ||
         throw(ArgumentError("The FMU communication period must advance time at $from."))
     ctx.step_time[] = to
-    if to < last(integrator.sol.prob.tspan)
-        SciMLBase.add_tstop!(integrator, to)
-    end
+    to < host_end && SciMLBase.add_tstop!(integrator, to)
     return nothing
 end
 

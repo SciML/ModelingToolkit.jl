@@ -6,9 +6,11 @@ ModelingToolkit = "961ee093-0014-501f-94e3-6117800e7a78"
 OrdinaryDiffEq = "1dea7af3-3e70-54e6-95c3-0bf5283fa5ed"
 SafeTestsets = "1bc83da4-3b8d-516f-aca4-4fe02f6d838f"
 SciMLTesting = "09d9d899-5365-40a9-917a-5f67fddea283"
+Sundials = "c3572dad-4567-51f8-b174-8c6c989267f4"
 
 [compat]
 FMI = "0.14"
 FMIImport = "1"
 SafeTestsets = "0.1, 1"
 SciMLTesting = "2.8"
+Sundials = "6.5"

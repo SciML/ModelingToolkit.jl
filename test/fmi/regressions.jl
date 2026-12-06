@@ -1,4 +1,4 @@
-using Test, ModelingToolkit, FMI, FMIZoo, OrdinaryDiffEq
+using Test, ModelingToolkit, FMI, FMIZoo, OrdinaryDiffEq, Sundials
 using ModelingToolkit: SciMLBase, t_nounits as t, D_nounits as D
 import ModelingToolkit as MTK
 
@@ -132,6 +132,38 @@ end
                 expected_requests = [(i * period, period) for i in 0:3]
                 @test requests == expected_requests
                 @test sol[sys.adder.c][end] ≈ 16 * period
+            end
+        end
+
+        @testset "Sundials CVODE_BDF with stop options: $options" for options in ((;), (; stop_time = NaN), (; stop_time = 0.07))
+            period = 0.015625
+            finish = 0.07
+            fmu, requests, _, hooks = instrumented_adder()
+            GC.@preserve hooks begin
+                sys = adder_system(fmu; communication_step_size = period, options...)
+                prob = ODEProblem(sys, [sys.adder.c => 0.0], (0.0, finish))
+                sol = solve(prob, CVODE_BDF(); save_everystep = false)
+                @test SciMLBase.successful_retcode(sol)
+                @test sol.t[end] == finish
+                @test requests == [(i * period, period) for i in 0:3]
+                @test sol[sys.adder.c][end] ≈ 16 * period
+            end
+        end
+
+        @testset "Restart ending at $finish" for (finish, samples) in ((0.046875, 3), (0.0390625, 2))
+            period = 0.015625
+            fmu, requests, _, hooks = instrumented_adder()
+            GC.@preserve hooks begin
+                sys = adder_system(fmu; communication_step_size = period)
+                prob = ODEProblem(sys, [sys.adder.c => 0.0], (0.0, 5 * period))
+                integrator = init(prob, Tsit5(); save_everystep = false)
+                reinit!(integrator; tf = finish)
+                solve!(integrator)
+                sol = integrator.sol
+                @test sol.retcode == SciMLBase.ReturnCode.Success
+                @test sol.t[end] == finish
+                @test requests == [(i * period, period) for i in 0:(samples - 1)]
+                @test sol(finish; idxs = sys.adder.c, continuity = :right) ≈ 4 * samples * period
             end
         end
 

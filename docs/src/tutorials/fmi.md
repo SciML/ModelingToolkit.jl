@@ -113,10 +113,12 @@ more computationally expensive.
 
 The communication period uses `Float64` precision. For FMI 2 and FMI 3, omitting
 `stop_time` or setting it to `NaN` passes a defined stop of `NaN` during symbolic
-initialization and the solve endpoint when communication starts. Both fixed-step and
-variable-step FMUs take full periodic steps strictly before the solve endpoint. The
-host holds the last FMU sample through the endpoint, even if the endpoint is on the
-communication grid.
+initialization and the problem's `tspan` endpoint when communication starts. Both
+fixed-step and variable-step FMUs take full periodic steps strictly before that
+endpoint. The host holds the last FMU sample through the endpoint, even if the
+endpoint is on the communication grid. When `reinit!` restarts the integrator with an
+earlier `tf`, a step that lands exactly on that `tf` is taken and its sample is
+published at `tf`.
 
 An explicit non-`NaN` `stop_time` sets a hard experiment limit during both symbolic
 initialization and communication. Communication runs through the solve endpoint or an
