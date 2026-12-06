@@ -169,6 +169,24 @@ end
             end
         end
 
+        @testset "Host stop added after a restart, options: $options" for options in ((;), (; stop_time = NaN))
+            period = 0.015625
+            fmu, requests, _, hooks = instrumented_adder()
+            GC.@preserve hooks begin
+                sys = adder_system(fmu; communication_step_size = period, options...)
+                prob = ODEProblem(sys, [sys.adder.c => 0.0], (0.0, 5 * period))
+                integrator = init(prob, Tsit5(); save_everystep = false)
+                reinit!(integrator; tf = period / 2)
+                SciMLBase.add_tstop!(integrator, period)
+                solve!(integrator)
+                sol = integrator.sol
+                @test sol.retcode == SciMLBase.ReturnCode.Success
+                @test sol.t[end] == period
+                @test requests == [(0.0, period)]
+                @test sol(period; idxs = sys.adder.c, continuity = :right) ≈ 4 * period
+            end
+        end
+
         @testset "Restart past the problem endpoint $endpoint with options: $options" for (endpoint, steps) in ((0.035, 5), (0.03, 2)),
                 options in ((;), (; stop_time = NaN))
             calls = Tuple{Float64, Bool, Float64}[]

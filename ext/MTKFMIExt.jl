@@ -925,11 +925,11 @@ function prepare_cs_step!(ctx, wrapper, integrator)
     host_end = last(integrator.sol.prob.tspan)
     if isnan(ctx.stop_time)
         # Like `PeriodicCallback`: a tick at the problem endpoint ends communication, and
-        # `reinit!` can move the last host stop before or past that endpoint.
+        # `reinit!` can move the last host stop before or past that endpoint. A tick past
+        # the last host stop stays due in case the caller adds that stop later.
         to == host_end && return nothing
-        isempty(DiffEqBase.get_tstops_array(integrator)) && return nothing
-        host_end = DiffEqBase.get_tstops_max(integrator)
-        to <= host_end || return nothing
+        tstops = DiffEqBase.get_tstops_array(integrator)
+        host_end = isempty(tstops) ? to : DiffEqBase.get_tstops_max(integrator)
     else
         finish = ctx.communication_end[]
         from < finish || return nothing
