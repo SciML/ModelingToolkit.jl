@@ -117,6 +117,24 @@ end
     end
 
     @testset "Default experiment schedule" begin
+        @testset "Task handoff with stop options: $options" for options in ((;), (; stop_time = NaN), (; stop_time = 0.07))
+            period = 0.015625
+            finish = 0.07
+            fmu, requests, _, hooks = instrumented_adder()
+            GC.@preserve hooks begin
+                sys = adder_system(fmu; communication_step_size = period, options...)
+                prob = ODEProblem(sys, [sys.adder.c => 0.0], (0.0, finish))
+                integrator = init(prob, Tsit5(); save_everystep = false)
+                fetch(@async solve!(integrator))
+                sol = integrator.sol
+                @test SciMLBase.successful_retcode(sol)
+                @test sol.t[end] == finish
+                expected_requests = [(i * period, period) for i in 0:3]
+                @test requests == expected_requests
+                @test sol[sys.adder.c][end] ≈ 16 * period
+            end
+        end
+
         @testset "Iteration limit with options: $options" for options in ((;), (; stop_time = NaN))
             fmu, requests, _, hooks = instrumented_adder()
             GC.@preserve hooks begin

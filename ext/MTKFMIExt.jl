@@ -4,6 +4,7 @@ using ModelingToolkit
 using SymbolicIndexingInterface: NotSymbolic, symbolic_type
 using ModelingToolkitBase: t_nounits, D_nounits
 using DocStringExtensions: TYPEDEF, TYPEDFIELDS, TYPEDSIGNATURES
+import DiffEqBase
 import ModelingToolkit as MTK
 import ModelingToolkitBase as MTKBase
 import SciMLBase
@@ -352,15 +353,10 @@ function MTK.FMIComponent(
         step_affect = MTKBase.ImperativeAffect(
             fmiCSStep!; observed = cb_observed, modified = cb_modified
         )
-        condition = if isnan(experiment_stop)
-            communication_step_size
-        else
-            @parameters (step_due::CSStepDue)(..) = CSStepDue()
-            push!(params, step_due)
-            step_due(functor, t) > 0.5
-        end
+        @parameters (step_due::CSStepDue)(..) = CSStepDue()
+        push!(params, step_due)
         instance_management_callback = MTKBase.SymbolicDiscreteCallback(
-            condition, step_affect; initialize = initialize_affect,
+            step_due(functor, t) > 0.5, step_affect; initialize = initialize_affect,
             finalize = finalize_affect, reinitializealg
         )
 
@@ -901,7 +897,17 @@ end
 
 struct CSStepDue end
 
-(::CSStepDue)(functor, t) = t == functor.step_time[] ? 1.0 : 0.0
+function (::CSStepDue)(functor, t)
+    t == functor.step_time[] || return 0.0
+    if isnan(functor.stop_time)
+        integrator = functor.integrator[].value
+        integrator === nothing && return 0.0
+        if hasfield(typeof(integrator), :iter) && integrator.iter == integrator.opts.maxiters
+            return 0.0
+        end
+    end
+    return 1.0
+end
 
 variable_communication_step(wrapper) =
     wrapper.fmu.modelDescription.coSimulation.canHandleVariableCommunicationStepSize === true
@@ -912,9 +918,10 @@ function prepare_cs_step!(ctx, wrapper, integrator)
     finish = ctx.communication_end[]
     from < finish || return nothing
     to = ctx.grid_start[] + ctx.dt * (ctx.step_index[] + 1)
-    default_stop = isnan(ctx.stop_time)
-    if default_stop
+    if isnan(ctx.stop_time)
         to >= finish && return nothing
+        SciMLBase.has_tstop(integrator) && to < DiffEqBase.get_tstops_max(integrator) ||
+            return nothing
     elseif variable_communication_step(wrapper)
         to = min(to, finish)
     else
@@ -924,7 +931,6 @@ function prepare_cs_step!(ctx, wrapper, integrator)
     end
     to > from ||
         throw(ArgumentError("The FMU communication period must advance time at $from."))
-    default_stop && return nothing
     ctx.step_time[] = to
     if to < last(integrator.sol.prob.tspan)
         SciMLBase.add_tstop!(integrator, to)
@@ -939,7 +945,12 @@ function initialize_cs_times!(ctx, o, integrator)
     if ctx.stop_time < start
         throw(ArgumentError("The FMU experiment stop_time must be at or after the solve start time."))
     end
-    ctx.grid_start[] = isnan(ctx.stop_time) ? o.t : start
+    if isnan(ctx.stop_time)
+        ctx.grid_start[] = o.t
+        ctx.integrator[] = WeakRef(integrator)
+    else
+        ctx.grid_start[] = start
+    end
     ctx.step_index[] = 0
     ctx.communication_end[] = min(Float64(finish), cs_stop_time(ctx, integrator))
     ctx.t_last[] = o.t
@@ -961,10 +972,12 @@ struct CSFunctor
     step_index::Base.RefValue{Int}
     step_time::Base.RefValue{Float64}
     dt::Float64
+    # The problem parameters can outlive the integrator.
+    integrator::Base.RefValue{WeakRef}
 end
 
 CSFunctor(output_count, stop_time, dt) =
-    CSFunctor(output_count, Ref(NaN), Ref(NaN), stop_time, Ref(NaN), Ref(0), Ref(NaN), dt)
+    CSFunctor(output_count, Ref(NaN), Ref(NaN), stop_time, Ref(NaN), Ref(0), Ref(NaN), dt, Ref(WeakRef(nothing)))
 
 cs_stop_time(ctx, integrator) =
     isnan(ctx.stop_time) ? Float64(last(integrator.sol.prob.tspan)) : ctx.stop_time
@@ -1041,7 +1054,7 @@ end
 function fmiCSStep!(m, o, _, integrator)
     ctx = o.functor
     wrapper = o.wrapper
-    to = isnan(ctx.stop_time) ? o.t : ctx.step_time[]
+    to = ctx.step_time[]
     from, h = cs_step_interval(ctx, wrapper, ctx.t_last[], to)
     states = haskey(m, :states) ? m.states : ()
     get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, cs_stop_time(ctx, integrator))
