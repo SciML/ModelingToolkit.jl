@@ -352,10 +352,15 @@ function MTK.FMIComponent(
         step_affect = MTKBase.ImperativeAffect(
             fmiCSStep!; observed = cb_observed, modified = cb_modified
         )
-        @parameters (step_due::CSStepDue)(..) = CSStepDue()
-        push!(params, step_due)
+        condition = if isnan(experiment_stop)
+            communication_step_size
+        else
+            @parameters (step_due::CSStepDue)(..) = CSStepDue()
+            push!(params, step_due)
+            step_due(functor, t) > 0.5
+        end
         instance_management_callback = MTKBase.SymbolicDiscreteCallback(
-            step_due(functor, t) > 0.5, step_affect; initialize = initialize_affect,
+            condition, step_affect; initialize = initialize_affect,
             finalize = finalize_affect, reinitializealg
         )
 
@@ -901,13 +906,14 @@ struct CSStepDue end
 variable_communication_step(wrapper) =
     wrapper.fmu.modelDescription.coSimulation.canHandleVariableCommunicationStepSize === true
 
-function schedule_cs_step!(ctx, wrapper, integrator)
+function prepare_cs_step!(ctx, wrapper, integrator)
     ctx.step_time[] = NaN
     from = ctx.t_last[]
     finish = ctx.communication_end[]
     from < finish || return nothing
     to = ctx.grid_start[] + ctx.dt * (ctx.step_index[] + 1)
-    if isnan(ctx.stop_time)
+    default_stop = isnan(ctx.stop_time)
+    if default_stop
         to >= finish && return nothing
     elseif variable_communication_step(wrapper)
         to = min(to, finish)
@@ -918,6 +924,7 @@ function schedule_cs_step!(ctx, wrapper, integrator)
     end
     to > from ||
         throw(ArgumentError("The FMU communication period must advance time at $from."))
+    default_stop && return nothing
     ctx.step_time[] = to
     if to < last(integrator.sol.prob.tspan)
         SciMLBase.add_tstop!(integrator, to)
@@ -936,7 +943,7 @@ function initialize_cs_times!(ctx, o, integrator)
     ctx.step_index[] = 0
     ctx.communication_end[] = min(Float64(finish), cs_stop_time(ctx, integrator))
     ctx.t_last[] = o.t
-    return schedule_cs_step!(ctx, o.wrapper, integrator)
+    return prepare_cs_step!(ctx, o.wrapper, integrator)
 end
 
 """
@@ -1033,20 +1040,15 @@ end
 
 function fmiCSStep!(m, o, _, integrator)
     ctx = o.functor
-    # Match the periodic callback's iteration limit for the default schedule.
-    if isnan(ctx.stop_time) && hasfield(typeof(integrator), :iter) && integrator.iter == integrator.opts.maxiters
-        SciMLBase.derivative_discontinuity!(integrator, false)
-        return nothing
-    end
     wrapper = o.wrapper
-    to = ctx.step_time[]
+    to = isnan(ctx.stop_time) ? o.t : ctx.step_time[]
     from, h = cs_step_interval(ctx, wrapper, ctx.t_last[], to)
     states = haskey(m, :states) ? m.states : ()
     get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, cs_stop_time(ctx, integrator))
     do_cs_step!(wrapper, from, h)
     ctx.t_last[] = to
     ctx.step_index[] += 1
-    schedule_cs_step!(ctx, wrapper, integrator)
+    prepare_cs_step!(ctx, wrapper, integrator)
     return read_cs_values!(m, wrapper)
 end
 

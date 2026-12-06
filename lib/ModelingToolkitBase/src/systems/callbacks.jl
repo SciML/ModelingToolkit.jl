@@ -1371,8 +1371,21 @@ function generate_callback(
                 initialize_save_discretes = trigger_at_init
             )
         elseif is_timed
-            return PeriodicCallback(
-                affect, trigger; initialize, finalize, initializealg = cb.reinitializealg,
+            periodic = PeriodicCallback(affect, trigger; initialize)
+            # A remake can change the time span without rebuilding the callback.
+            function has_interval(integrator)
+                start, finish = integrator.sol.prob.tspan
+                return start != finish
+            end
+            condition = (u, t, integrator) ->
+            has_interval(integrator) && periodic.condition(u, t, integrator)
+            initialize_periodic = function (cb, u, t, integrator)
+                init = has_interval(integrator) ? periodic.initialize : initialize
+                return init(cb, u, t, integrator)
+            end
+            return DiscreteCallback(
+                condition, periodic.affect!; initialize = initialize_periodic,
+                finalize, initializealg = cb.reinitializealg,
                 saved_clock_partitions, initialize_save_discretes = cb.initialize_save_discretes
             )
         else

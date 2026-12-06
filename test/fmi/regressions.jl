@@ -179,6 +179,20 @@ end
                     @test first(requests)[2] == 0.01
                     @test first(filter(>(start), integrator.sol.t)) == start + 0.01
                 end
+
+                @testset "No communication sample at the iteration limit" begin
+                    empty!(requests)
+                    prob = ODEProblem(sys, variables, (0.0, 0.025))
+                    sol = solve(
+                        prob, Tsit5(); adaptive = false, dt = 0.01, maxiters = 1,
+                        save_everystep = false, save_end = false
+                    )
+                    @test sol.retcode == SciMLBase.ReturnCode.MaxIters
+                    @test isempty(requests)
+                    @test 0.01 ∉ sol.t
+                    @test !isempty(sol.discretes)
+                    @test all(partition -> 0.01 ∉ partition.t, sol.discretes)
+                end
             end
         end
     end
