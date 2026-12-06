@@ -2346,9 +2346,9 @@ version = "1.83.0"
 
 [[deps.ModelingToolkitStandardLibrary]]
 deps = ["ChainRulesCore", "DiffEqBase", "LinearAlgebra", "ModelingToolkitBase", "PreallocationTools", "PrecompileTools", "SymbolicUtils", "Symbolics"]
-git-tree-sha1 = "c66038e2017ee2b104ae6e1fb9c1b95ac5eb791c"
+git-tree-sha1 = "d31523c8e3f442e4ba7e0e29d6b95193c8fda262"
 uuid = "16a59e39-deab-5bd0-87e4-056b12336739"
-version = "2.29.10"
+version = "2.29.11"
 
 [[deps.ModelingToolkitTearing]]
 deps = ["BipartiteGraphs", "CommonSolve", "DocStringExtensions", "Graphs", "LinearAlgebra", "ModelingToolkitBase", "Moshi", "OffsetArrays", "OrderedCollections", "SciMLBase", "Setfield", "SparseArrays", "StateSelection", "SymbolicIndexingInterface", "SymbolicUtils", "Symbolics", "UUIDs"]
