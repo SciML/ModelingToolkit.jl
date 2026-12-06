@@ -74,6 +74,14 @@ ic = ModelingToolkitBase.get_index_cache(sys)
     end
 end
 
+@testset "`Initial` parameters follow the order of the unknowns" begin
+    xs = [only(@variables $(Symbol(:x_, i))(t) = Float64(i)) for i in 1:50]
+    sys = complete(System([D(x) ~ -x for x in xs], t; name = :sys))
+    idxs = [parameter_index(sys, Initial(x)) for x in unknowns(sys)]
+    @test all(idx -> idx.portion isa SciMLStructures.Initials, idxs)
+    @test [idx.idx for idx in idxs] == 1:length(xs)
+end
+
 @testset "`complete` gathers array parameter elements into the array" begin
     @parameters p[1:2, 1:2] q r[1:3]
     P = collect(p)
