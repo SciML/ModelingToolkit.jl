@@ -111,18 +111,27 @@ constant until the next time the callback triggers. The periodic interval must b
 `communication_step_size` keyword argument. A smaller step size typically leads to less error but is
 more computationally expensive.
 
-The communication period uses `Float64` precision. The host schedules communication
-through the solve endpoint or an earlier explicit `stop_time`. An explicit `stop_time`
-is passed to the FMU as a hard experiment limit. The FMU's native experiment stop time
-is undefined when `stop_time` is omitted or `NaN`.
+The communication period uses `Float64` precision. For FMI 2 and FMI 3, omitting
+`stop_time` or setting it to `NaN` passes a defined stop of `NaN` during symbolic
+initialization and the problem's `tspan` endpoint when communication starts. Both
+fixed-step and variable-step FMUs take full periodic steps strictly before that
+endpoint. The host holds the last FMU sample through the endpoint, even if the
+endpoint is on the communication grid. When `reinit!` restarts the integrator with an
+earlier `tf`, a step that lands exactly on that `tf` is taken and its sample is
+published at `tf`. When `reinit!` extends the integrator to a later `tf`, the native
+stop remains the problem's `tspan` endpoint and communication continues with full
+periodic steps strictly before the new `tf`. If the problem's `tspan` endpoint lies on
+the communication grid, the step due there is skipped and communication ends at that
+point. An FMU that enforces its experiment stop reports an error on the first step past
+the problem's `tspan` endpoint.
 
-Variable-step FMUs can take a shorter final step to the communication endpoint. If
-rounding would carry the native request past the endpoint, the native step is rounded
+An explicit non-`NaN` `stop_time` sets a hard experiment limit during both symbolic
+initialization and communication. Communication runs through the solve endpoint or an
+earlier explicit limit. Variable-step FMUs can take a shorter final step. If rounding
+would carry the native request past the communication endpoint, the step is rounded
 down and the host publishes the sample at the scheduled time. Fixed-step FMUs take
-full steps on the communication grid as long as the native request stays within any
-explicit experiment limit. The host continues to its solve endpoint, holding the last
-FMU sample through any remaining interval. The FMU schedules host stops only while
-communication steps are due.
+full steps on the communication grid while the native request stays within the
+experiment limit. The host holds the last FMU sample through any remaining interval.
 
 A successful FMI 3 step without early return completes the requested communication
 point even if `lastSuccessfulTime` reports a different internal time. Early return is
