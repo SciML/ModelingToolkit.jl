@@ -632,8 +632,25 @@ function restore_static_buffers(oldbufs::Tuple, newbufs::Tuple)
     end
 end
 
+const HardwareFloat = Union{Float16, Float32, Float64}
+const BigFloatConstant = Union{BigFloat, AbstractArray{BigFloat}}
+
+# Whether widening `T1` to accommodate an untouched `T2` can be exact and keep the structure.
+_is_exact_float_promotion(::Type, ::Type) = false
+_is_exact_float_promotion(::Type{<:HardwareFloat}, ::Type{<:HardwareFloat}) = true
+_is_exact_float_promotion(::Type{<:Union{Integer, HardwareFloat}}, ::Type{BigFloat}) = true
+function _is_exact_float_promotion(
+        ::Type{Array{T1, N}}, ::Type{Array{T2, N}}
+    ) where {T1 <: Number, T2 <: Number, N}
+    return _is_exact_float_promotion(T1, T2)
+end
+
+# If `keep_untouched`, widen the narrowed type with the type of each untouched old value where exact, so
+# that none of them is converted (and possibly rounded) into a narrower type. This is for the
+# constants buffer, whose entries are whole parameters. `tunable`, `initials` and `discrete` are
+# flat numeric vectors consumed as one array by solvers and keep the narrowed type.
 function narrow_buffer_type_and_fallback_undefs(
-        oldbuf::AbstractVector, newbuf::AbstractVector
+        oldbuf::AbstractVector, newbuf::AbstractVector; keep_untouched = false
     )
     type = Union{}
     for i in eachindex(newbuf)
@@ -642,16 +659,44 @@ function narrow_buffer_type_and_fallback_undefs(
     end
     if type == Union{}
         type = eltype(oldbuf)
-    end
-    newerbuf = similar(newbuf, type)
-    for i in eachindex(newbuf)
-        if isassigned(newbuf, i)
-            newerbuf[i] = newbuf[i]
-        else
-            newerbuf[i] = oldbuf[i]
+    elseif keep_untouched
+        for i in eachindex(newbuf)
+            isassigned(newbuf, i) && continue
+            typeof(oldbuf[i]) <: type && continue
+            _is_exact_float_promotion(type, typeof(oldbuf[i])) || continue
+            promoted = promote_type(type, typeof(oldbuf[i]))
+            isconcretetype(promoted) && (type = promoted)
         end
     end
+    newerbuf = similar(newbuf, type)
+    exact_bigfloat = keep_untouched && type <: BigFloatConstant
+    for i in eachindex(newbuf)
+        val = isassigned(newbuf, i) ? newbuf[i] : oldbuf[i]
+        newerbuf[i] = exact_bigfloat ? _exact_bigfloat_constant(val) : val
+    end
     return newerbuf
+end
+
+# The active BigFloat precision can be smaller than the source significand.
+_exact_bigfloat_constant(val) = val
+function _exact_bigfloat_constant(val::HardwareFloat)
+    return BigFloat(val; precision = max(precision(BigFloat), precision(typeof(val))))
+end
+function _exact_bigfloat_constant(val::Integer)
+    return BigFloat(val; precision = max(precision(BigFloat), ndigits(val; base = 2)))
+end
+function _exact_bigfloat_constant(val::AbstractArray{<:Union{Integer, HardwareFloat}})
+    return map(_exact_bigfloat_constant, val)
+end
+
+set_remade_parameter!(p, val, idx) = setindex!(p, val, idx)
+@inline function set_remade_parameter!(
+        p::MTKParameters, val, idx::ParameterIndex{SciMLStructures.Constants}
+    )
+    if eltype(p.constant[first(idx.idx)]) <: BigFloatConstant
+        return setindex!(p, _exact_bigfloat_constant(val), idx)
+    end
+    return setindex!(p, val, idx)
 end
 
 function validate_parameter_type(ic::IndexCache, p, idx::ParameterIndex, val)
@@ -852,7 +897,7 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
         oldbuf.discrete, newbuf.discrete
     )
     @set! newbuf.constant = narrow_buffer_type_and_fallback_undefs.(
-        oldbuf.constant, newbuf.constant
+        oldbuf.constant, newbuf.constant; keep_untouched = true
     )
     for (oldv, newv) in zip(oldbuf.nonnumeric, newbuf.nonnumeric)
         for i in eachindex(oldv)
@@ -1005,17 +1050,18 @@ end
             tunables, initials, discretes, constants, nonnumerics, caches
         )
     end
+    set_value! = any(T -> T <: BigFloatConstant, constantsT) ? set_remade_parameter! : setindex!
     if idxs <: AbstractArray
         push!(
             expr.args, :(
                 for (idx, val) in zip(idxs, vals)
-                    $setindex!(newbuf, val, idx)
+                    $set_value!(newbuf, val, idx)
                 end
             )
         )
     else
         for i in 1:fieldcount(idxs)
-            push!(expr.args, :($setindex!(newbuf, vals[$i], idxs[$i])))
+            push!(expr.args, :($set_value!(newbuf, vals[$i], idxs[$i])))
         end
     end
     if !ArrayInterface.ismutable(oldbuf)
