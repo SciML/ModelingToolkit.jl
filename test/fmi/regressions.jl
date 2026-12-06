@@ -164,6 +164,21 @@ end
                         @test sol(finish; idxs = output, continuity = :right) ≈ last(samples)
                     end
                 end
+
+                @testset "Restarted communication grid" begin
+                    empty!(calls)
+                    empty!(requests)
+                    prob = ODEProblem(sys, variables, (0.0, 0.035))
+                    integrator = init(prob, Tsit5(); save_everystep = false)
+                    start = 0.005
+                    reinit!(integrator; t0 = start)
+                    solve!(integrator)
+                    @test SciMLBase.successful_retcode(integrator.sol)
+                    @test last(calls) == (start, true, 0.035)
+                    @test abs(first(requests)[1] - start) <= eps(start)
+                    @test first(requests)[2] == 0.01
+                    @test first(filter(>(start), integrator.sol.t)) == start + 0.01
+                end
             end
         end
     end

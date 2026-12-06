@@ -932,7 +932,7 @@ function initialize_cs_times!(ctx, o, integrator)
     if ctx.stop_time < start
         throw(ArgumentError("The FMU experiment stop_time must be at or after the solve start time."))
     end
-    ctx.grid_start[] = start
+    ctx.grid_start[] = isnan(ctx.stop_time) ? o.t : start
     ctx.step_index[] = 0
     ctx.communication_end[] = min(Float64(finish), cs_stop_time(ctx, integrator))
     ctx.t_last[] = o.t
