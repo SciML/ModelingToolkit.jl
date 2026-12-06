@@ -26,7 +26,7 @@ struct Shift <: Operator
     steps::Int
     Shift(t, steps = 1) = new(unwrap(t), steps)
 end
-Shift(steps::Int) = new(nothing, steps)
+Shift(steps::Int) = Shift(nothing, steps)
 normalize_to_differential(s::Shift) = Differential(s.t)^s.steps
 Base.nameof(::Shift) = :Shift
 SymbolicUtils.isbinop(::Shift) = false
@@ -59,7 +59,7 @@ SymbolicUtils.promote_shape(::Shift, @nospecialize(x::SU.ShapeT)) = x
 Base.show(io::IO, D::Shift) = print(io, "Shift(", D.t, ", ", D.steps, ")")
 
 Base.:(==)(D1::Shift, D2::Shift) = isequal(D1.t, D2.t) && isequal(D1.steps, D2.steps)
-Base.hash(D::Shift, u::UInt) = hash(D.steps, hash(D.t, xor(u, 0x055640d6d952f101)))
+Base.hash(D::Shift, u::UInt) = hash(D.steps, hash(D.t, xor(u, 0x055640d6d952f101 % UInt)))
 
 Base.:^(D::Shift, n::Integer) = Shift(D.t, D.steps * n)
 Base.literal_pow(f::typeof(^), D::Shift, ::Val{n}) where {n} = Shift(D.t, D.steps * n)
@@ -115,26 +115,36 @@ struct ShiftIndex
     ShiftIndex(::Num, steps::Int) = new(IntegerSequence(), steps)
 end
 
-function (xn::Num)(k::ShiftIndex)
+(xn::Num)(k::ShiftIndex) = Num(unwrap(xn)(k))
+function (xn::Symbolics.SymStruct{T})(k::ShiftIndex) where {T}
+    return Symbolics.SymStruct{T}(unwrap(xn)(k))
+end
+
+function (xn::SymbolicT)(k::ShiftIndex)
+    # A function-valued symbolic, such as the `f` of `@variables f(..)`, is applied to `k`
+    # as to any other argument
+    if SU.symtype(xn) <: SU.FnType
+        return invoke(xn, Tuple{Vararg{Any}}, k)::SymbolicT
+    end
     @unpack clock, steps = k
-    x = unwrap(xn)
+    x = xn
     # Verify that the independent variables of k and x match and that the expression doesn't have multiple variables
     vars = Set{SymbolicT}()
     SU.search_variables!(vars, x)
     if length(vars) != 1
         error(lazy"Cannot shift a multivariate expression $x. Either create a new unknown and shift this, or shift the individual variables in the expression.")
     end
-    var = only(vars)
-    if operation(var) === getindex
-        var = arguments(var)[1]
-    end
+    # The independent variable lives on the root, so peel any projection off `var`:
+    # `u[1]` and `rec.x` are both shifted at their parent's `t`.
+    var = split_field_access(only(vars))[1]
     if !iscall(var)
         throw(ArgumentError(lazy"Cannot shift time-independent variable $var"))
     end
     if length(arguments(var)) != 1
         error(lazy"Cannot shift an expression with multiple independent variables $x.")
     end
-    t = only(arguments(var))
+    # `var` is a `Shift` term when `x` is already shifted: its `t` is that of the signal
+    t = iv_from_nested_derivative(var, Shift)
 
     # d, _ = propagate_time_domain(xn)
     # if d != clock # this is only required if the variable has another clock
@@ -145,7 +155,8 @@ function (xn::Num)(k::ShiftIndex)
     if steps == 0
         return xn # x(k) needs no shift operator if the step of k is 0
     end
-    return Shift(t, steps)(xn) # a shift of k steps
+    # a shift of k steps, added to any shift `xn` already carries
+    return simplify_shifts(Shift(t, steps)(xn))
 end
 
 function (xn::Symbolics.Arr)(k::ShiftIndex)
@@ -157,14 +168,14 @@ function (xn::Symbolics.Arr)(k::ShiftIndex)
     if length(vars) != 1
         error(lazy"Cannot shift a multivariate expression $x. Either create a new unknown and shift this, or shift the individual variables in the expression.")
     end
-    var = only(vars)
+    var = split_field_access(only(vars))[1]
     if !iscall(var)
         throw(ArgumentError(lazy"Cannot shift time-independent variable $var"))
     end
     if length(arguments(var)) != 1
         error(lazy"Cannot shift an expression with multiple independent variables $x.")
     end
-    t = only(arguments(var))
+    t = iv_from_nested_derivative(var, Shift)
 
     # d, _ = propagate_time_domain(xn)
     # if d != clock # this is only required if the variable has another clock
@@ -190,10 +201,11 @@ $(TYPEDEF)
 at the inferred clock for that equation.
 """
 struct SampleTime <: Operator
+    k::ShiftIndex
     init::Union{Nothing, Real}
 end
 
-SampleTime(; init::Union{Nothing, Real} = nothing) = SampleTime(init)()
+SampleTime(k::ShiftIndex = ShiftIndex(); init::Union{Nothing, Real} = nothing) = SampleTime(k, init)()
 (D::SampleTime)() = STerm(D, SArgsT(()); type = Real, shape = SU.ShapeVecT())
 SymbolicUtils.promote_symtype(::SampleTime) = Real
 SymbolicUtils.promote_shape(::SampleTime) = SU.ShapeVecT()
@@ -245,7 +257,7 @@ SymbolicUtils.isbinop(::Sample) = false
 Base.show(io::IO, D::Sample) = print(io, "Sample(", D.clock, ")")
 
 Base.:(==)(D1::Sample, D2::Sample) = isequal(D1.clock, D2.clock)
-Base.hash(D::Sample, u::UInt) = hash(D.clock, xor(u, 0x055640d6d952f101))
+Base.hash(D::Sample, u::UInt) = hash(D.clock, xor(u, 0x055640d6d952f101 % UInt))
 
 function validate_operator(op::Sample, args, iv; context = nothing)
     arg = unwrap(only(args))
@@ -305,6 +317,50 @@ Returns true if the expression or equation `O` contains [`Hold`](@ref) terms.
 """
 hashold(O) = recursive_hasoperator(Hold, unwrap(O))
 
+"""
+    ZeroCrossing(expr; name = gensym(), up = true, down = true, kwargs...)
+
+Construct a [`SymbolicContinuousCallback`](@ref) that detects when `expr` crosses zero.
+Include the callback in the `continuous_events` vector of a [`System`](@ref).
+By default, a crossing leaves the model state unchanged.
+
+!!! warning "Internal API"
+
+    `ZeroCrossing` is an internal helper and is not part of the public API.
+
+# Arguments
+
+- `expr` is the scalar symbolic expression whose sign determines the crossing direction.
+
+# Keyword Arguments
+
+- `name::Symbol` identifies the callback for `SciMLBase.Clocks.EventClock(callback)`.
+  It defaults to a freshly generated symbol and overrides any `zero_crossing_id`
+  supplied in `kwargs...`.
+- `up::Bool = true` installs the affect for crossings from negative to positive.
+- `down::Bool = true` sets the default affect for crossings from positive to negative.
+  An explicit `affect_neg` in `kwargs...` overrides this default, even when `down = false`.
+- `kwargs...` are forwarded to [`SymbolicContinuousCallback`](@ref).
+
+The solver can still save a time point at a crossing with its affect disabled.
+
+# Examples
+
+```jldoctest
+julia> using ModelingToolkitBase
+
+julia> using ModelingToolkitBase: ZeroCrossing, t_nounits as t, D_nounits as D
+
+julia> @variables x(t);
+
+julia> crossing = ZeroCrossing(x - 1; name = :threshold, down = false);
+
+julia> @named sys = System([D(x) ~ 1], t; continuous_events = [crossing]);
+
+julia> length(continuous_events(sys))
+1
+```
+"""
 function ZeroCrossing(expr; name = gensym(), up = true, down = true, kwargs...)
     return SymbolicContinuousCallback(
         [expr ~ 0], up ? ImperativeAffect(Returns(nothing)) : nothing;
@@ -317,5 +373,11 @@ function SciMLBase.Clocks.EventClock(cb::SymbolicContinuousCallback)
     return SciMLBase.Clocks.EventClock(cb.zero_crossing_id)
 end
 
+# An operator term such as `Sample(x)`, `Hold(x)` or a clock change defined by another
+# package denotes the value at the current tick and is a symbol of its own, so shifts are
+# not distributed into operators. `Shift` and `Differential` are the exceptions.
+distribute_shift_into_operator(::Operator) = false
+distribute_shift_into_operator(::Shift) = true
+distribute_shift_into_operator(::Differential) = true
 distribute_shift_into_operator(::Sample) = false
 distribute_shift_into_operator(::Hold) = false

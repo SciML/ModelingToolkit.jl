@@ -18,7 +18,7 @@ using Reexport: Reexport, @reexport
     using ImplicitDiscreteSolve: IDSolve
     import JumpProcesses
     using JumpProcesses: ConstantRateJump, JumpProblem, JumpSet, MassActionJump,
-        VariableRateJump, get_num_majumps, needs_depgraph, needs_vartojumps_map,
+        VariableRateJump, needs_depgraph, needs_vartojumps_map,
         reset_aggregated_jumps!
     # ONLY here for the invalidations
     import REPL
@@ -27,12 +27,14 @@ using Reexport: Reexport, @reexport
     import BandedMatrices: BandedMatrices, BandedMatrix, bandwidths
 end
 
+import ADTypes
 import SciMLBase
 using SciMLBase: BVPFunction, BVProblem, CallbackSet, ContinuousCallback, DAEFunction,
     DAEProblem, DDEFunction, DDEProblem, DiscreteCallback, DiscreteFunction,
     DiscreteProblem, HomotopyNonlinearFunction, ImplicitDiscreteFunction,
     ImplicitDiscreteProblem, IntervalNonlinearFunction, IntervalNonlinearProblem,
-    LinearProblem, NonlinearFunction, NonlinearLeastSquaresProblem, NonlinearProblem,
+    LinearProblem, MultiObjectiveOptimizationFunction, NonlinearFunction,
+    NonlinearLeastSquaresProblem, NonlinearProblem,
     ODEFunction, ODEInputFunction, ODEProblem, ODESolution, OptimizationFunction,
     OptimizationProblem, ReturnCode, SCCNonlinearProblem, SDDEFunction, SDDEProblem,
     SDEFunction, SDEProblem, SteadyStateProblem, VectorContinuousCallback, check_error,
@@ -74,7 +76,7 @@ using SymbolicIndexingInterface: ArraySymbolic, ContinuousTimeseries, NotSymboli
     all_symbols, all_variable_symbols, current_time, getname, getsym, getu, hasname,
     independent_variable_symbols, is_independent_variable, is_markovian, is_parameter,
     is_time_dependent, is_timeseries_parameter, is_variable, parameter_index,
-    parameter_symbols, parameter_values, set_parameter!, setp, setp_oop, setsym, setu,
+    parameter_symbols, parameter_values, set_parameter!, set_state!, setp, setp_oop, setsym, setu,
     state_values, symbolic_container, symbolic_type, timeseries_parameter_index,
     variable_index, variable_symbols
 import LinearAlgebra
@@ -101,6 +103,11 @@ import AbstractTrees
 using AbstractTrees: TreeIterator, print_tree
 using SciMLBase: StandardODEProblem, StandardNonlinearProblem, TimeDomain,
     Clock, SolverStepClock, AbstractNonlinearProblem
+using SciMLLogging: SciMLLogging, @verbosity_specifier, @SciMLMessage,
+    AbstractVerbositySpecifier, AbstractVerbosityPreset, MessageLevel,
+    Silent, InfoLevel, WarnLevel,
+    None, Minimal, Standard, Detailed, All,
+    verbosity_to_bool
 import Moshi
 import RecursiveArrayTools
 using RecursiveArrayTools: ArrayPartition, DiffEqArray
@@ -108,6 +115,7 @@ import Graphs: SimpleDiGraph, add_edge!
 import CommonSolve
 using CommonSolve: init, solve
 import EnumX
+import ReadOnlyArrays: ReadOnlyVector
 import ReadOnlyDicts: ReadOnlyDict
 
 import RuntimeGeneratedFunctions
@@ -132,9 +140,9 @@ import SciMLBase: @add_kwonly
 export independent_variables, unknowns, observables, parameters, bound_parameters,
     continuous_events, discrete_events, analytically_integrated
 @reexport using Symbolics
-@reexport using UnPack
 import UnPack
-using UnPack: @unpack
+@reexport using UnPack
+import UnPack: @unpack
 RuntimeGeneratedFunctions.init(@__MODULE__)
 
 import DifferentiationInterface as DI
@@ -150,9 +158,10 @@ import Random: AbstractRNG
 import DomainSets
 # `DomainSets` re-exports IntervalSets' `endpoints`; reach it through its owner.
 import IntervalSets
+import NonlinearSolveBase
 # For `LinearInitializationProblem`
 import SCCNonlinearSolve
-using TaskLocalValues: TaskLocalValue
+import Serialization
 
 export @derivatives
 
@@ -272,6 +281,7 @@ include("independent_variables.jl")
 include("constants.jl")
 include("derivative_dict.jl")
 include("atomic_array_dict.jl")
+include("per_task_value.jl")
 include("parameter_bindings_graph.jl")
 
 const SymmapT = AtomicArrayDict{SymbolicT, Dict{SymbolicT, SymbolicT}}
@@ -287,6 +297,7 @@ const COMMON_FALSE = SU.Const{VartypeT}(false)
 const COMMON_INF = SU.Const{VartypeT}(Inf)
 
 include("utils.jl")
+include("verbosity.jl")
 
 include("systems/index_cache.jl")
 include("systems/parameter_buffer.jl")
@@ -310,6 +321,9 @@ include("systems/problem_utils.jl")
 # Operator + lowering layer; must load before the problem constructors that
 # consume it (problems/nonlinearproblem.jl selector + problems/homotopyproblem.jl).
 include("systems/homotopy_operator.jl")
+# The `limited` operator: symbolic SPICE-style iterate limiting (PCNR), lowered during
+# `mtkcompile` (`apply_limited_lowering`) and consumed by `problems/nonlinearproblem.jl`.
+include("systems/limited_operator.jl")
 
 include("problems/compatibility.jl")
 include("problems/odeproblem.jl")
@@ -400,7 +414,7 @@ export NonlinearProblem
 export AbstractNonlinearProblem
 export IntervalNonlinearFunction
 export IntervalNonlinearProblem
-export OptimizationProblem, constraints
+export OptimizationProblem, constraints, constraints_to_penalties
 export SteadyStateProblem
 export JumpProblem, SymbolicMassActionJump
 export flatten
@@ -422,22 +436,29 @@ export Differential, expand_derivatives, @derivatives
 export Equation
 export Term
 export SymScope, LocalScope, ParentScope, GlobalScope
-export independent_variable, equations, observed, full_equations, jumps, cost,
-    brownians
+export independent_variable, equations, observed, full_equations, jumps, cost, costs,
+    brownians, poissonians
 export initialization_equations, guesses, bindings, initial_conditions, hierarchy
 export set_defaults
 export state_priorities, irreducibles, maybe_zeros
 export mtkcompile, expand_connections, structural_simplify
+export MTKVerbosity
+# The toggle levels and presets of `MTKVerbosity` (e.g. `SciMLLogging.Silent`)
+export SciMLLogging
 export solve
 export Pre
 
 export calculate_jacobian, generate_jacobian, generate_rhs, generate_custom_function,
     generate_W, calculate_hessian
 export calculate_control_jacobian, generate_control_jacobian
+export calculate_paramjac, generate_paramjac
 export calculate_tgrad, generate_tgrad
 export generate_cost, calculate_cost_gradient, generate_cost_gradient
 export generate_trajectory
 export calculate_cost_hessian, generate_cost_hessian
+export generate_multiobjective_cost, calculate_multiobjective_jacobian,
+    generate_multiobjective_jacobian, calculate_multiobjective_hessian,
+    generate_multiobjective_hessian
 export calculate_massmatrix, generate_diffusion_function
 export generate_control_function, build_explicit_observed_function
 export stochastic_integral_transform
@@ -456,6 +477,7 @@ export alg_equations, diff_equations, has_alg_equations, has_diff_equations
 export get_alg_eqs, get_diff_eqs, has_alg_eqs, has_diff_eqs
 
 export homotopy
+export limited, limitnew, limitold
 
 export @variables, @parameters, @independent_variables, @constants, @brownians, @brownian,
     @poissonians, @discretes
@@ -473,7 +495,7 @@ export MTKParameters, reorder_dimension_by_tunables!, reorder_dimension_by_tunab
 
 export HomotopyContinuationProblem
 
-export AnalysisPoint, open_loop
+export AnalysisPoint, open_loop, ap_var
 
 include("systems/optimal_control_interface.jl")
 
@@ -493,6 +515,7 @@ const set_scalar_metadata = setmetadata
 @public apply_to_variables, equations_toplevel, unknowns_toplevel, parameters_toplevel
 @public continuous_events_toplevel, discrete_events_toplevel, assertions, is_alg_equation
 @public is_diff_equation, Equality
+@public FunctionalAffect, without_parameter_hooks, functional_affect_parts, EMPTY_AFFECT
 @public inputs, outputs, bound_inputs, unbound_inputs, bound_outputs
 @public unbound_outputs, is_bound
 @public AbstractSystem, CheckAll, CheckNone, CheckComponents, CheckUnits
@@ -509,8 +532,13 @@ const set_scalar_metadata = setmetadata
 @public convert_bindings_for_time_independent_system, get_w
 @public Both
 @public SymbolicADDisallowed, check_symbolic_ad_allowed
-@public tobrownian, toparam
+@public getpoissonianrate, topoissonian
+@public canonical_constraints, constraint_residual
+@public tobrownian, toparam, tovar
 @public ProblemTypeCtx
+@public HomotopyCtx, homotopy_enabled, strip_homotopy
+@public MTKVerbosityCtx
+@public expand_record_equations
 
 for prop in [SYS_PROPS; [:continuous_events, :discrete_events]]
     getter = Symbol(:get_, prop)
@@ -533,6 +561,18 @@ end
 # (which transitively carries the symbolic `System`) trips a
 # `MethodError MixedDuplicated(::System, ::System)` in `create_activity_wrapper`.
 EnzymeCore.EnzymeRules.inactive_type(::Type{<:AbstractSystem}) = true
+# `InitializationMetadata` is rebuild-only data: the operating point, guesses and
+# extra initialization equations captured at problem construction, plus the
+# index-template reconstructors `remake` uses to rebuild the initialization
+# problem. Nothing in it is read by the generated RHS and none of it carries
+# derivative information (derivatives w.r.t. `u0`/`p`/`Initial`s flow through the
+# reconstructors' arguments, not their fields). Enzyme cannot prove that on its
+# own because of the `Dict{SymbolicT, SymbolicT}` maps, so without this rule every
+# `Duplicated` use of an `ODEFunction` (e.g. SciMLSensitivity's `EnzymeVJP`,
+# once per adjoint RHS evaluation) allocates and re-zeroes a shadow of the whole
+# metadata: ~100 µs per call against a ~5 ns RHS for a 32-state linear ODE,
+# an 8x slowdown of `GaussAdjoint(EnzymeVJP)` gradients.
+EnzymeCore.EnzymeRules.inactive_type(::Type{<:InitializationMetadata}) = true
 
 function __init__()
     SU.hashcons(unwrap(t_nounits), true)
@@ -554,5 +594,6 @@ function __init__()
     return nothing
 end
 
+include("despecialize.jl")
 include("precompile.jl")
 end # module
