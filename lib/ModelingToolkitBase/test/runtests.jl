@@ -41,6 +41,8 @@ end
     if GROUP == "All" || GROUP == "InterfaceI"
         @testset "InterfaceI" begin
             @safetestset "AbstractSystem Test" include("abstractsystem.jl")
+            @safetestset "AbstractSystem Interface Contract" include("abstractsystem_interface.jl")
+            @safetestset "AbstractCollocation Public Boundary" include("abstractcollocation.jl")
             @safetestset "Variable Scope Tests" include("variable_scope.jl")
             @safetestset "Parsing Test" include("variable_parsing.jl")
             @safetestset "System Linearity Test" include("linearity.jl")
@@ -48,13 +50,17 @@ end
             @safetestset "Input Output Test" include("input_output_handling.jl")
             @safetestset "System Building Tests" include("system_building.jl")
             @safetestset "Simple `mtkcompile`" include("simple_mtkcompile.jl")
+            @safetestset "SciMLLogging verbosity" include("verbosity.jl")
             @safetestset "`@mtkcomplete`" include("mtkcomplete.jl")
             @safetestset "ODESystem Test" include("odesystem.jl")
+            @safetestset "System `tspan`" include("system_tspan.jl")
             @safetestset "Dynamic Quantities Test" include("dq_units.jl")
             @safetestset "Mass Matrix Test" include("mass_matrix.jl")
             @safetestset "Split Parameters Test" include("split_parameters.jl")
             @safetestset "StaticArrays Test" include("static_arrays.jl")
             @safetestset "Components Test" include("components.jl")
+            @safetestset "Struct Variables Test" include("struct_variables.jl")
+            @safetestset "Record Arguments Test" include("record_arguments.jl")
             @safetestset "Error Handling" include("error_handling.jl")
             @safetestset "Basic transformations" include("basic_transformations.jl")
             @safetestset "Change of variables" include("changeofvariables.jl")
@@ -65,6 +71,8 @@ end
             @safetestset "Function Registration Test" include("function_registration.jl")
             @safetestset "Precompiled Modules Test" include("precompile_test.jl")
             @safetestset "DAE Jacobians Test" include("dae_jacobian.jl")
+            @safetestset "Array equations reach `DAEProblem`" include("array_equation_dae.jl")
+            @safetestset "Array unknowns resolve from varmaps" include("array_varmap_resolve.jl")
             @safetestset "Jacobian Sparsity" include("jacobiansparsity.jl")
             @safetestset "Modelingtoolkitize Test" include("modelingtoolkitize.jl")
             @safetestset "Constants Test" include("constants.jl")
@@ -79,10 +87,13 @@ end
         @safetestset "Guess Propagation" include("guess_propagation.jl")
         @safetestset "InitializationSystem Test" include("initializationsystem.jl")
         @safetestset "Initial Values Test" include("initial_values.jl")
+        @safetestset "Nonnumeric parameter reconstruction" include("nonnumeric_reconstruction.jl")
     end
 
     if GROUP == "All" || GROUP == "InterfaceII"
         @safetestset "Code Generation Test" include("code_generation.jl")
+        @safetestset "Function Chunking Test" include("function_chunking.jl")
+        @safetestset "Array Equation ODEProblem Test" include("array_equation_ode.jl")
         @safetestset "IndexCache Test" include("index_cache.jl")
         @safetestset "Variable Utils Test" include("variable_utils.jl")
         @safetestset "Variable Metadata Test" include("test_variable_metadata.jl")
@@ -92,10 +103,13 @@ end
         @safetestset "SDESystem Test" include("sdesystem.jl")
         @safetestset "DDESystem Test" include("dde.jl")
         @safetestset "NonlinearSystem Test" include("nonlinearsystem.jl")
+        @safetestset "Limited operator (PCNR iterate limiting)" include("limited_operator.jl")
+        @safetestset "Array-equation Nonlinear" include("array_equation_nl.jl")
         @safetestset "Homotopy lowering" include("homotopy_lowering.jl")
         @safetestset "Homotopy problem construction & sweep" include("homotopy_problem.jl")
         @safetestset "Homotopy OMC parity" include("homotopy_omc_parity.jl")
         @safetestset "Homotopy initialization routing" include("homotopy_initialization.jl")
+        @safetestset "Homotopy disabled in mtkcompile" include("homotopy_disabled.jl")
         @safetestset "PDE Construction Test" include("pdesystem.jl")
         @safetestset "JumpSystem Test" include("jumpsystem.jl")
         @safetestset "Poissonians Test" include("poissonians.jl")
@@ -113,6 +127,7 @@ end
         @safetestset "SymbolicIndexingInterface test" include("symbolic_indexing_interface.jl")
         @safetestset "SciML Problem Input Test" include("sciml_problem_inputs.jl")
         @safetestset "MTKParameters Test" include("mtkparameters.jl")
+        @safetestset "Despecialized MTKParameters Test" include("despecialized_parameters.jl")
     end
 
     if GROUP == "All" || GROUP == "Extended"
@@ -120,6 +135,7 @@ end
         println("C compilation test requires gcc available in the path!")
         @safetestset "C Compilation Test" include("ccompile.jl")
         @safetestset "Multithreading test" include("multithreading.jl")
+        @safetestset "PerTaskValue test" include("per_task_value.jl")
         @testset "Distributed Test" include("distributed.jl")
         @testset "Serialization" include("serialization.jl")
     end
@@ -133,12 +149,15 @@ end
         @safetestset "HomotopyContinuation Extension Test" include("extensions/homotopy_continuation.jl")
         @safetestset "LabelledArrays Test" include("extensions/labelledarrays.jl")
         @safetestset "BifurcationKit Extension Test" include("extensions/bifurcationkit.jl")
-        # @safetestset "Auto Differentiation Test" include("extensions/ad.jl")
+        @safetestset "Despecialized MTKParameters AD Test" include("extensions/despecialized_parameters_ad.jl")
+        @safetestset "Initialization maps AD" include("extensions/initialization_maps_ad.jl")
+        @safetestset "Auto Differentiation Test" include("extensions/ad.jl")
     end
 
     if GROUP == "All" || GROUP == "Optimization"
         activate_optimization_env()
         @safetestset "OptimizationSystem Test" include("optimization/optimizationsystem.jl")
+        @safetestset "MultiObjective Optimization" include("optimization/multiobjective.jl")
         @safetestset "InfiniteOpt Extension Test" include("optimization/test_infiniteopt.jl")
         @safetestset "Dynamic Optimization Collocation Solvers" include("optimization/dynamic_optimization.jl")
     end

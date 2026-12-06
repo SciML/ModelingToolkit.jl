@@ -49,8 +49,10 @@ end
 
 A function which returns `NaN` if `condition` fails, and `0.0` otherwise.
 """
-function _nan_condition(condition::Bool)
-    return condition ? 0.0 : NaN
+function _nan_condition(condition)
+    # Sparsity tracers represent comparisons without a Boolean value. Their `ifelse`
+    # overloads can combine the constant branches without introducing dependencies.
+    return ifelse(condition, 0.0, NaN)
 end
 
 @register_symbolic _nan_condition(condition::Bool)
@@ -100,13 +102,32 @@ function get_assertions_expr(sys::AbstractSystem)
     return term
 end
 
+# `u` is the flat state vector, while an array unknown occupies `length` consecutive entries of it.
+function unknowns_substitution_map(unks, u)
+    u = collect(Iterators.Stateful(u)) # `u` may be indexed from any origin; read it in iteration order
+    map = Dict{SymbolicT, SymbolicT}()
+    offset = 0
+    for unk in unks
+        if SymbolicUtils.symtype(unk) <: AbstractArray
+            n = length(unk)
+            slice = reshape(u[(offset + 1):(offset + n)], size(unk))
+            map[unk] = SymbolicUtils.Const{SymReal}(offset_array(first.(axes(unk)), slice))
+            offset += n
+        else
+            offset += 1
+            map[unk] = u[offset]
+        end
+    end
+    return map
+end
+
 function SciMLBase.diagnose_symbolic_instability(sys::AbstractSystem, u, uprev)
     diagnosis = String[]
 
     #check for assertion failures
     unks = unknowns(sys)
-    curr_substitution_map = Dict{SymbolicT, SymbolicT}(zip(unks, u))
-    prev_substitution_map = Dict{SymbolicT, SymbolicT}(zip(unknowns(sys), uprev))
+    curr_substitution_map = unknowns_substitution_map(unks, u)
+    prev_substitution_map = unknowns_substitution_map(unks, uprev)
 
     for (cond, msg) in assertions(sys)
         subclauses = String[]
@@ -140,11 +161,15 @@ function SciMLBase.diagnose_symbolic_instability(sys::AbstractSystem, u, uprev)
         lo_v, hi_v = unwrap(lo), unwrap(hi)
         (lo_v isa Number && hi_v isa Number) || continue
         if val > hi_v
-            push!(bound_violations,
-                "   $v exceeded its upper bound $hi_v by $(@sprintf("%.4g", val - hi_v))")
+            push!(
+                bound_violations,
+                "   $v exceeded its upper bound $hi_v by $(@sprintf("%.4g", val - hi_v))"
+            )
         elseif val < lo_v
-            push!(bound_violations,
-                "   $v fell below its lower bound $lo_v by $(@sprintf("%.4g", lo_v - val))")
+            push!(
+                bound_violations,
+                "   $v fell below its lower bound $lo_v by $(@sprintf("%.4g", lo_v - val))"
+            )
         end
     end
     if !isempty(bound_violations)
@@ -160,29 +185,29 @@ function find_singular_subterms(eq, expr, sub_map, diagnosis, visited)
     !SymbolicUtils.iscall(expr) && return diagnosis
     op = SymbolicUtils.operation(expr)
     args = SymbolicUtils.arguments(expr)
-    haskey(visited, expr) && return diagnosis  
+    haskey(visited, expr) && return diagnosis
     visited[expr] = nothing
 
     if op === (/) #division, singular if we divide by small thing
         d = Symbolics.value(sub_map(args[2]))
-        if d isa Number && abs(d) < 1e-10
+        if d isa Number && abs(d) < 1.0e-10
             push!(diagnosis, "in equation $eq: division by very small value $(args[2]) ≈ $(@sprintf("%.4g", d)) leads to singularity.")
         end
     elseif op === log #singular if we log small thing
         x = Symbolics.value(sub_map(args[1]))
-        if x isa Number && x <= 1e-10
+        if x isa Number && x <= 1.0e-10
             push!(diagnosis, "in equation $eq: log of $(args[1]) = $(@sprintf("%.4g", x)) near/at singularity (derivative blows up).")
         end
-    elseif op === sqrt 
+    elseif op === sqrt
         x = Symbolics.value(sub_map(args[1]))
-        if x isa Number && x < 1e-10
+        if x isa Number && x < 1.0e-10
             push!(diagnosis, "in equation $eq: sqrt of $(args[1]) = $(@sprintf("%.4g", x)) near/at singularity (derivative blows up).")
         end
     elseif op === (^)
         e = Symbolics.value(sub_map(args[2]))
         b = Symbolics.value(sub_map(args[1]))
         if e isa Number && b isa Number #two cases
-            if e < 0 && abs(b) < 1e-10
+            if e < 0 && abs(b) < 1.0e-10
                 push!(diagnosis, "in equation $eq: ($(args[1])) raised to power $e with base ≈ $(@sprintf("%.4g", b)) going to 0; result diverges.")
             elseif e > 0 && abs(b) > 1
                 push!(diagnosis, "in equation $eq: ($(args[1]) ≈ $(@sprintf("%.4g", b))) raised to power $e - base magnitude is large and being amplified.")
@@ -209,20 +234,20 @@ function find_failing_subterms(cond, prev_map, curr_map, diagnosis)
         if lhs isa Number && rhs isa Number
             # small margin -> violated
             margin = (op === (<) || op === (<=)) ? rhs - lhs : lhs - rhs
-            if margin <= 1e-6
+            if margin <= 1.0e-6
                 push!(diagnosis, "   subclause `$c` violated: $(clause_values(c, curr_map))")
             end
         end
     elseif op === (!=) && length(args) == 2
         lhs = Symbolics.value(Symbolics.substitute(args[1], prev_map))
         rhs = Symbolics.value(Symbolics.substitute(args[2], prev_map))
-        if lhs isa Number && rhs isa Number && abs(lhs - rhs) <= 1e-6
+        if lhs isa Number && rhs isa Number && abs(lhs - rhs) <= 1.0e-6
             push!(diagnosis, "   subclause `$c` violated: $(clause_values(c, curr_map))")
         end
     elseif op === (==) && length(args) == 2
         lhs = Symbolics.value(Symbolics.substitute(args[1], prev_map))
         rhs = Symbolics.value(Symbolics.substitute(args[2], prev_map))
-        if lhs isa Number && rhs isa Number && abs(lhs - rhs) > 1e-6
+        if lhs isa Number && rhs isa Number && abs(lhs - rhs) > 1.0e-6
             push!(diagnosis, "   subclause `$c` violated: $(clause_values(c, curr_map))")
         end
     else #recurse

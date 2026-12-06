@@ -1,10 +1,37 @@
 using SymbolicUtils: Rewriters
-using Graphs.Experimental.Traversals
+import Graphs.Experimental.Traversals
 
 """
-    $TYPEDSIGNATURES
+    alias_elimination(sys)
 
-Return a system with perfect aliases eliminated.
+Run the alias-elimination pass on `sys`.
+
+This is a lower-level structural simplification pass used by [`ModelingToolkitBase.mtkcompile`](@ref).
+End-user code should usually call `mtkcompile` instead.
+
+# Developer Interface
+
+Downstream packages may call `alias_elimination` on `System` values, but must not add methods
+to it. Its `TearingState` implementation is not an extension point.
+
+# Arguments
+
+- `sys`: system to transform.
+
+# Returns
+
+The alias-eliminated system.
+
+# Examples
+
+```julia
+using ModelingToolkit
+
+@independent_variables t
+@variables x(t)
+@named sys = System([Differential(t)(x) ~ x / x], t)
+equations(alias_elimination(sys))
+```
 """
 alias_elimination(sys) = alias_elimination!(TearingState(sys))[1]
 
@@ -34,11 +61,13 @@ end
 
 Convenience wrapper for `find_perfect_aliases!`.
 """
-function eliminate_perfect_aliases!(state::TearingState)
+function eliminate_perfect_aliases!(
+        state::TearingState; verbose::MTKVerbosity = MTKVerbosity()
+    )
     StateSelection.complete!(state.structure)
     eqs_to_rm = Int[]
     vars_to_rm = Int[]
-    aliases = find_perfect_aliases!(state, eqs_to_rm, vars_to_rm)
+    aliases = find_perfect_aliases!(state, eqs_to_rm, vars_to_rm, verbose)
     old_to_new_eq, old_to_new_var = StateSelection.rm_eqs_vars!(
         state, eqs_to_rm, vars_to_rm; eqs_sorted_and_uniqued = true
     )
@@ -115,7 +144,8 @@ equation, while physics variables appear in many dynamics equations); if that is
 tied, one of the tied variables is chosen arbitrarily.
 """
 function pick_alias_target(
-        state::TearingState, group_vars::Vector{Int}, irreducibles::AtomicSetT
+        state::TearingState, group_vars::Vector{Int}, irreducibles::AtomicSetT,
+        verbose::MTKVerbosity
     )
     (; fullvars, structure) = state
     (; graph, canonical_ranks, state_priorities) = structure
@@ -128,9 +158,11 @@ function pick_alias_target(
     candidates = filter(v -> state_priorities[v] == max_priority, group_vars)
     if length(candidates) > 1 && max_priority > 0
         if max_priority >= 100
-            tied_names = getindex.(Ref(fullvars), candidates)
-            @warn "Multiple variables in an alias group share the highest state_priority \
-            ($max_priority); choosing alias target by equation count. Tied variables: $tied_names"
+            @SciMLMessage(verbose, :state_priority_tie) do
+                tied_names = getindex.(Ref(fullvars), candidates)
+                "Multiple variables in an alias group share the highest state_priority \
+                ($max_priority); choosing alias target by equation count. Tied variables: $tied_names"
+            end
         end
         max_degree = maximum(v -> length(𝑑neighbors(graph, v)), candidates)
         filter!(v -> length(𝑑neighbors(graph, v)) == max_degree, candidates)
@@ -225,7 +257,8 @@ which variables are aliased to some other variables. Keys of `aliases` are prese
 `vars_to_rm`.
 """
 function find_perfect_aliases!(
-        state::TearingState, eqs_to_rm::Vector{Int}, vars_to_rm::Vector{Int}
+        state::TearingState, eqs_to_rm::Vector{Int}, vars_to_rm::Vector{Int},
+        verbose::MTKVerbosity = MTKVerbosity()
     )
     (; sys, fullvars, structure) = state
     (; graph, solvable_graph, var_to_diff, state_priorities) = structure
@@ -336,7 +369,7 @@ function find_perfect_aliases!(
         end
         # For consistent groups pick a target (survives as unknown) and rebase
         # parities relative to it via `target_p`.
-        target = pick_alias_target(state, group_vars, irreducibles)
+        target = pick_alias_target(state, group_vars, irreducibles, verbose)
         group_target[root] = target
         target_p = parity[target]
         for v in group_vars
@@ -706,7 +739,9 @@ function eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixCLI
         all_int_vars, resid = StateSelection.find_eq_solvables!(state, e, to_rm, coeffs; allow_symbolic, allow_parameter)
         if all_int_vars && SU._iszero(resid)
             push!(mm.nzrows, e)
-            push!(mm.row_cols, copy(𝑠neighbors(state.structure.solvable_graph, e)))
+            # `find_eq_solvables!` writes into `solvable_graph`, so it is populated here.
+            solvable_graph = state.structure.solvable_graph::BipartiteGraph
+            push!(mm.row_cols, copy(𝑠neighbors(solvable_graph, e)))
             push!(mm.row_vals, copy(coeffs))
         end
     end
@@ -845,9 +880,63 @@ function __eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixC
     return zero_vars, zero_eqs, eqs_to_substitute, protected_vars, protected_eqs
 end
 
+"""
+    $TYPEDSIGNATURES
+
+Run `StateSelection.structural_singularity_removal!` on `state`. The linear subsystem is
+factorized with checked `Int` arithmetic, whose Bareiss intermediates grow like the minors of
+the matrix and overflow for e.g. 2D stencils. On `OverflowError`, redo the factorization on
+the same subsystem with `BigInt` coefficients, and rethrow if the reduced rows do not fit in `Int`.
+"""
+function structural_singularity_removal_bigint_fallback!(
+        state::TearingState; variable_underconstrained!, kwargs...
+    )
+    local overflow
+    try
+        return StateSelection.structural_singularity_removal!(state; variable_underconstrained!, kwargs...)
+    catch err
+        err isa OverflowError || rethrow()
+        overflow = err
+    end
+    mm = StateSelection.linear_subsys_adjmat!(state; kwargs...)
+    mm = CLIL.SparseMatrixCLIL{BigInt, Int}(
+        mm.nparentrows, mm.ncols, mm.nzrows, mm.row_cols, [BigInt.(vals) for vals in mm.row_vals]
+    )
+    mm, _ = StateSelection.structural_singularity_removal!(state, mm, Val{true}(); variable_underconstrained!)
+    # Rounding a coefficient would change the solution set, so give up if one does not fit.
+    narrowed = narrow_to_int_exactly(mm)
+    narrowed === nothing && throw(overflow)
+    mm = narrowed
+    (; graph, solvable_graph) = state.structure
+    for (ei, e) in enumerate(mm.nzrows)
+        BipartiteGraphs.set_neighbors!(graph, e, mm.row_cols[ei])
+        solvable_graph isa BipartiteGraph{Int, Nothing} && BipartiteGraphs.set_neighbors!(solvable_graph, e, mm.row_cols[ei])
+    end
+    return mm
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Divide every row of the homogeneous system `mm` by the gcd of its entries, which keeps the
+system equivalent, and return it as an `Int` matrix. Return `nothing` if an entry still does
+not fit in `Int`.
+"""
+function narrow_to_int_exactly(mm::CLIL.SparseMatrixCLIL{BigInt, Int})
+    row_vals = Vector{Int}[]
+    for vals in mm.row_vals
+        g = isempty(vals) ? one(BigInt) : gcd(vals)
+        reduced = div.(vals, g)
+        all(v -> typemin(Int) <= v <= typemax(Int), reduced) || return nothing
+        push!(row_vals, Int.(reduced))
+    end
+    return CLIL.SparseMatrixCLIL{Int, Int}(mm.nparentrows, mm.ncols, mm.nzrows, mm.row_cols, row_vals)
+end
+
 function alias_elimination!(
         state::TearingState;
-        print_underconstrained_variables = false, kwargs...
+        verbose::MTKVerbosity = MTKVerbosity(),
+        report_underconstrained::Bool = true, kwargs...
     )
     StateSelection.complete!(state.structure)
     eqs_to_rm = Int[]
@@ -863,11 +952,13 @@ function alias_elimination!(
     # continues to remove redundant equations, since it is essential for adding analysis points
     # to existing connections.
     variable_underconstrained! = IgnoreUnderconstrainedVariable()
-    mm = StateSelection.structural_singularity_removal!(state; variable_underconstrained!, kwargs...)
+    mm = structural_singularity_removal_bigint_fallback!(state; variable_underconstrained!, kwargs...)
 
-    if print_underconstrained_variables
-        underconstrained_vars = state.fullvars[variable_underconstrained!.underconstrained]
-        @info "Found underconstrained variables in the system" underconstrained_vars
+    if report_underconstrained && !isempty(variable_underconstrained!.underconstrained)
+        @SciMLMessage(verbose, :underconstrained_variables) do
+            underconstrained_vars = state.fullvars[variable_underconstrained!.underconstrained]
+            "Found underconstrained variables in the system: $underconstrained_vars"
+        end
     end
 
     eqs = collect(equations(state))

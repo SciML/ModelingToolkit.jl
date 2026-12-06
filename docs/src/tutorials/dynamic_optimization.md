@@ -20,9 +20,11 @@ end
 drag(h, v) = D_c * v^2 * exp(-h_c * (h - h₀) / h₀)
 gravity(h) = g₀ * (h₀ / h)
 
-eqs = [D(h(t)) ~ v(t),
+eqs = [
+    D(h(t)) ~ v(t),
     D(v(t)) ~ (T(t) - drag(h(t), v(t))) / m(t) - gravity(h(t)),
-    D(m(t)) ~ -T(t) / c]
+    D(m(t)) ~ -T(t) / c,
+]
 
 (ts, te) = (0.0, 0.2)
 costs = [-h(te)]
@@ -34,7 +36,8 @@ rocket = mtkcompile(rocket, inputs = [T(t)])
 u0map = [h(t) => h₀, m(t) => m₀, v(t) => 0]
 pmap = [
     g₀ => 1, m₀ => 1.0, h_c => 500, c => 0.5 * √(g₀ * h₀), D_c => 0.5 * 620 * m₀ / g₀,
-    Tₘ => 3.5 * g₀ * m₀, T(t) => 0.0, h₀ => 1, m_c => 0.6]
+    Tₘ => 3.5 * g₀ * m₀, T(t) => 0.0, h₀ => 1, m_c => 0.6,
+]
 ```
 
 What we would like to optimize here is the final height of the rocket. We do this by providing a vector of expressions corresponding to the costs. By default, the sense of the optimization is to minimize the provided cost. So to maximize the rocket height at the final time, we write `-h(te)` as the cost.
@@ -44,7 +47,7 @@ Now we can construct a problem and solve it. Let us use JuMP as our backend here
 The collocation solver uses a default ODE tableau. A custom tableau can still be supplied when needed.
 
 ```@example dynamic_opt
-using InfiniteOpt, Ipopt
+import InfiniteOpt, Ipopt
 jprob = JuMPDynamicOptProblem(rocket, [u0map; pmap], (ts, te); dt = 0.001)
 jsol = solve(jprob, JuMPCollocation(Ipopt.Optimizer));
 ```
@@ -68,6 +71,119 @@ axislegend(ax2)
 fig
 ```
 
+### Providing an initial trajectory
+
+By default every state variable is seeded with its constant value from `u0map` at
+each collocation point. When that starting point is a poor one, the solver can be
+given a guess of the whole trajectory instead. The `initial_trajectory` keyword
+takes a map from states to symbolic expressions in the independent variable:
+
+```@example dynamic_opt
+jprob_guess = JuMPDynamicOptProblem(
+    rocket, [u0map; pmap], (ts, te); dt = 0.001,
+    initial_trajectory = Dict(h(t) => 1 + t, v(t) => 1.0)
+)
+jsol_guess = solve(jprob_guess, JuMPCollocation(Ipopt.Optimizer));
+```
+
+Each expression is compiled to a function and evaluated at the collocation points to
+produce the start values handed to the optimizer. Only the states listed are affected
+— the rest keep their constant seed. This changes where the solve starts from, not the
+optimum it converges to.
+
+Expressions may reference parameters, which are resolved from the operating point, so
+the guess can be written in terms of the same quantities as the model:
+
+```@example dynamic_opt
+jprob_guess2 = JuMPDynamicOptProblem(
+    rocket, [u0map; pmap], (ts, te); dt = 0.001,
+    initial_trajectory = Dict(h(t) => h₀ + t, v(t) => t)
+)
+jsol_guess2 = solve(jprob_guess2, JuMPCollocation(Ipopt.Optimizer));
+```
+
+Only parameters of the compiled system can be referenced this way; anything else —
+another state, or a quantity `mtkcompile` has eliminated that does not reduce to time
+and parameters — raises an `ArgumentError` naming the unresolved quantity.
+
+`initial_trajectory` is supported by the JuMP, InfiniteOpt, and CasADi backends.
+Passing a non-empty map to Pyomo raises an `ArgumentError`.
+
+!!! note
+
+    For free final time problems (see below) the collocation grid is normalized to
+    `[0, 1]`, so the trajectory expressions are evaluated at normalized time rather
+    than physical time.
+
+### Scaling the dynamics constraints
+
+When the states of a system span very different magnitudes, the residuals of the
+dynamics constraints do too, which can make the optimizer favor the large states and
+converge poorly. The `nominal_values` keyword takes a map from states to their typical
+magnitudes, and each dynamics constraint is divided by the corresponding value so that
+all residuals are comparable in size:
+
+```@example dynamic_opt
+iprob_scaled = InfiniteOptDynamicOptProblem(
+    rocket, [u0map; pmap], (ts, te); dt = 0.001,
+    nominal_values = Dict(h(t) => 1.25, m(t) => 0.6)
+)
+isol_scaled = solve(iprob_scaled, InfiniteOptCollocation(Ipopt.Optimizer));
+```
+
+States not listed default to their [`nominal` metadata](@ref getnominal) if set, and to
+`1.0` otherwise, in which case the constraint is unchanged. Scaling a residual does not
+move the optimum, only how the solver converges towards it.
+
+`nominal_values` affects the InfiniteOpt and Pyomo backends, which emit the dynamics
+directly as derivative constraints. The JuMP and CasADi backends discretize through an
+ODE solver tableau instead and currently ignore it.
+
+### Bounds on observed variables
+
+Bounds declared on an observed variable are enforced too, not just bounds on states and
+inputs. Here the observed `power` is capped, which limits how hard the input may drive
+the state:
+
+```@example dynamic_opt
+@variables begin
+    z(..)
+    power(..), [bounds = (0.0, 1.0)]
+    w(..), [input = true, bounds = (-1.0, 1.0)]
+end
+
+@named limited = System(
+    [D(z(t)) ~ w(t), power(t) ~ 2z(t)], t; costs = [-z(1.0)]
+)
+limited = mtkcompile(limited; inputs = [w(t)])
+
+lprob = JuMPDynamicOptProblem(
+    limited, [[z(t) => 0.0]; [w(t) => 0.0]], (0.0, 1.0); dt = 0.01
+)
+lsol = solve(lprob, JuMPCollocation(Ipopt.Optimizer));
+lsol.sol[z(t)][end]  # 0.5, not 1.0: power = 2z ≤ 1 binds
+```
+
+There are two ways to impose such a bound, selected with `observed_bounds_method`:
+
+  - `:lift` introduces an auxiliary decision variable bounded by `[lo, hi]` and ties it to
+    the observed expression with an equality constraint. Interior-point solvers such as
+    Ipopt handle variable bounds considerably better than the equivalent nonlinear
+    inequalities, so this is usually faster. Not every backend can do it.
+  - `:constraint` emits the bound directly as a nonlinear inequality. Every backend
+    supports this.
+  - `:auto`, the default, uses `:lift` where the backend supports it and `:constraint`
+    everywhere else.
+
+Currently only the JuMP and InfiniteOpt backends can lift; CasADi and Pyomo use
+`:constraint`. Asking a backend for `:lift` when it cannot raises an `ArgumentError`
+rather than silently doing something else.
+
+`:constraint` is worth choosing explicitly when the solver is not interior-point (active
+set and SQP methods handle inequalities natively), when there are many bounded observed
+variables and the extra equality constraints make finding an initial feasible point
+harder, or when comparing against a reference formulation.
+
 ### Free final time problems
 
 There are additionally a class of dynamic optimization problems where we would like to know how to control our system to achieve something in the least time. Such problems are called free final time problems, since the final time is unknown. To model these problems in ModelingToolkit, we declare the final time as a parameter.
@@ -87,7 +203,8 @@ constr = [v(tf) ~ 0, x(tf) ~ 0]
 cost = [tf] # Minimize time
 
 @named block = System(
-    [D(x(t)) ~ v(t), D(v(t)) ~ u(t)], t; costs = cost, constraints = constr)
+    [D(x(t)) ~ v(t), D(v(t)) ~ u(t)], t; costs = cost, constraints = constr
+)
 
 block = mtkcompile(block; inputs = [u(t)])
 
@@ -134,11 +251,13 @@ The dynamic optimization framework can also be used for parameter estimation. In
 Let's demonstrate this with the Lotka-Volterra equations. First, we'll generate some synthetic data by solving the system with known parameter values:
 
 ```@example dynamic_opt
-@parameters α = 1.5 β = 1.0 [tunable=false] γ = 3.0 δ = 1.0
+@parameters α = 1.5 β = 1.0 [tunable = false] γ = 3.0 δ = 1.0
 @variables x_pe(t) y_pe(t)
 
-eqs_pe = [D(x_pe) ~ α * x_pe - β * x_pe * y_pe,
-    D(y_pe) ~ -γ * y_pe + δ * x_pe * y_pe]
+eqs_pe = [
+    D(x_pe) ~ α * x_pe - β * x_pe * y_pe,
+    D(y_pe) ~ -γ * y_pe + δ * x_pe * y_pe,
+]
 
 @mtkcompile sys0_pe = System(eqs_pe, t)
 tspan_pe = (0.0, 1.0)
@@ -151,8 +270,8 @@ oprob_pe = ODEProblem(sys0_pe, [u0map_pe; parammap_pe], tspan_pe)
 osol_pe = solve(oprob_pe, Tsit5())
 
 # Generate synthetic data at 51 time points
-ts_pe = range(tspan_pe..., length=51)
-data_pe = osol_pe(ts_pe, idxs=x_pe).u
+ts_pe = range(tspan_pe..., length = 51)
+data_pe = osol_pe(ts_pe, idxs = x_pe).u
 ```
 
 Now we'll set up the parameter estimation problem. We use `EvalAt` to evaluate the state at specific time points and construct a least-squares cost function:
@@ -174,7 +293,7 @@ sys_pe′ = subset_tunables(sys_pe, [α, δ])
 Now we can solve the parameter estimation problem. Note the `tune_parameters=true` flag:
 
 ```@example dynamic_opt
-iprob_pe = InfiniteOptDynamicOptProblem(sys_pe′, u0map_pe, tspan_pe; dt=1/50, tune_parameters=true)
+iprob_pe = InfiniteOptDynamicOptProblem(sys_pe′, u0map_pe, tspan_pe; dt = 1 / 50, tune_parameters = true)
 isol_pe = solve(iprob_pe, InfiniteOptCollocation(Ipopt.Optimizer, InfiniteOpt.OrthogonalCollocation(3)))
 
 println("Estimated α = ", isol_pe.sol.ps[α], " (true value: 2.5)")

@@ -12,12 +12,26 @@ Options controlling the Julia compiler for generated functions.
 
 Note that this feature is considered experimental.
 
-# Fields
-- `optlevel::Int`: LLVM optimization level (0-3), or -1 (default) to inherit from the module.
-- `compile::Int`: Compilation mode as an integer (0=off, 1=on, 2=all, 3=min), or -1 (default)
-  to inherit. Can also be specified as a symbol: `:off`, `:on`, `:all`, `:min`, or `:default`.
-- `infer::Int`: Type inference (0=off, 1=on), or -1 (default) to inherit. Can also be specified
-  as a Bool or `:default`.
+# Keywords
+
+- `optlevel::Int = -1`: LLVM optimization level (0-3), or -1 to inherit from the module.
+- `compile::Union{Int, Symbol} = :default`: Compilation mode as an integer (0=off, 1=on,
+  2=all, 3=min), or -1 to inherit. It also accepts `:off`, `:on`, `:all`, `:min`, and
+  `:default`.
+- `infer::Union{Int, Bool, Symbol} = :default`: Type inference mode as 0 (off), 1 (on), or
+  -1 (inherit). It also accepts `Bool` and `:default`.
+
+# Returns
+
+- `CompilerOptions`: Compiler options suitable for a generated-function constructor.
+
+# Examples
+
+```julia
+using ModelingToolkitBase
+
+CompilerOptions(optlevel = 3, compile = :all, infer = true)
+```
 """
 struct CompilerOptions
     optlevel::Int
@@ -59,7 +73,7 @@ _gfo_bool(b::Bool) = b
     GeneratedFunctionOptions{expression, wrap_gfw}(; kwargs...)
 
 Options for the code-generation entry points (`generate_rhs`, `generate_jacobian`, ...):
-the "output/compile" layer sitting one level above [`BuildFunctionWrapperOptions`](@ref).
+the "output/compile" layer sitting one level above `BuildFunctionWrapperOptions`.
 It controls how the generated code is realized (returned as an `Expr` vs compiled to a
 callable, and whether wrapped in a `GeneratedFunctionWrapper`) and holds a nested
 `Symbolics.CodegenFunctionOptions` (`codegen`) with the low-level code-generation options
@@ -188,6 +202,8 @@ don't consume it.
   `iip`/`spec` specialization.
 - `jac`, `tgrad`, `sparsity`: whether to generate a Jacobian / time-gradient, and
   whether to report Jacobian sparsity.
+- `paramjac`: whether to generate the jacobian of the right-hand side with respect
+  to the parameters.
 - `sparse`: whether generated Jacobians/mass matrices should be sparse.
 - `analytic`: an optional analytic solution function.
 - `simplify`: whether to run `SymbolicUtils.simplify` on the symbolic
@@ -218,6 +234,7 @@ struct SciMLFunctionOptions{expression}
     t::Any
     jac::Bool
     tgrad::Bool
+    paramjac::Bool
     sparse::Bool
     sparsity::Bool
     analytic::Any
@@ -228,7 +245,8 @@ end
 
 function SciMLFunctionOptions(;
         u0 = nothing, p = nothing, t = nothing,
-        jac::Bool = false, tgrad::Bool = false, sparse::Bool = false,
+        jac::Bool = false, tgrad::Bool = false, paramjac::Bool = false,
+        sparse::Bool = false,
         sparsity::Bool = false, analytic = nothing, simplify::Bool = false,
         initialization_data = nothing, expression = Val{false},
         check_compatibility::Bool = true,
@@ -257,7 +275,7 @@ function SciMLFunctionOptions(;
         )
     )
     return SciMLFunctionOptions{E}(
-        codegen, u0, p, t, jac, tgrad, sparse, sparsity, analytic, simplify,
+        codegen, u0, p, t, jac, tgrad, paramjac, sparse, sparsity, analytic, simplify,
         initialization_data, check_compatibility,
     )
 end
@@ -278,21 +296,21 @@ const _COMPILER_OPTIONS_SUPPORTED = isdefined(Base.Experimental, :set_compile!)
 module _EvalModuleOpt0
     @static if !isdefined(Base.Experimental, :set_compile!)
         Base.Experimental.@compiler_options optimize = 0
-        using RuntimeGeneratedFunctions
+        import RuntimeGeneratedFunctions
         RuntimeGeneratedFunctions.init(@__MODULE__)
     end
 end
 module _EvalModuleOpt1
     @static if !isdefined(Base.Experimental, :set_compile!)
         Base.Experimental.@compiler_options optimize = 1
-        using RuntimeGeneratedFunctions
+        import RuntimeGeneratedFunctions
         RuntimeGeneratedFunctions.init(@__MODULE__)
     end
 end
 module _EvalModuleOpt0NoInfer
     @static if !isdefined(Base.Experimental, :set_compile!)
         Base.Experimental.@compiler_options optimize = 0 infer = false
-        using RuntimeGeneratedFunctions
+        import RuntimeGeneratedFunctions
         RuntimeGeneratedFunctions.init(@__MODULE__)
     end
 end
@@ -410,7 +428,7 @@ function _compute_array_variable_buffer_idxs(args::Vector, ignore_vars, ignore_a
         # any element of args which is not an array is assumed to not contain a
         # scalarized array symbolic. This works because the only non-array element
         # is the independent variable
-        arg isa Vector{SymbolicT} || continue
+        arg isa AbstractVector{SymbolicT} || continue
         # entire arg-vectors whose decomposition is already accounted for (e.g. the
         # parameter slice, handled via the cached `param_var_to_arridxs`) are skipped
         # here so we never re-run `split_indexed_var`/`get_stable_index` on them.
@@ -517,6 +535,71 @@ function array_variable_assignments(
     return array_variable_buffer_idxs_to_assignments(var_to_arridxs; argument_name, buffer_offset, filter_vars)
 end
 
+function find_recordvars_is_atomic(ex::SymbolicT)
+    return SU.default_is_atomic(ex) && Symbolics.issymstruct(ex)
+end
+
+function find_recordvars_recurse(ex::SymbolicT)
+    return iscall(ex) && !is_symstruct_field(ex) && find_arrvars_recurse(ex)
+end
+
+function search_record_arguments!(buffer, expr)
+    SU.search_variables!(
+        buffer, expr; is_atomic = find_recordvars_is_atomic, recurse = find_recordvars_recurse
+    )
+    return nothing
+end
+
+function substitute_record_arguments(ir, expr, rules)
+    isempty(rules) && return expr
+    return SU.IRSubstituter{false}(ir, rules; filterer = find_recordvars_recurse)(expr)
+end
+
+function expand_codegen_record!(rules, active, ir, record, supplied, obs_subber)
+    root, _ = record_key_root(record)
+    (haskey(rules, record) || record in supplied || root in supplied) && return
+    record in active && throw(ArgumentError(lazy"Cyclic dependencies in the leaves of $record."))
+    push!(active, record)
+
+    value = obs_subber(record_as_literal(record))
+    dependencies = Set{SymbolicT}()
+    search_record_arguments!(SU.IRStructureSearchBuffer(ir, dependencies), value)
+    for dependency in dependencies
+        expand_codegen_record!(rules, active, ir, dependency, supplied, obs_subber)
+    end
+    rules[record] = substitute_record_arguments(ir, value, rules)
+    delete!(active, record)
+    return nothing
+end
+
+function lower_codegen_record_arguments(ir, expr, args::Vector{Any}, extra_assignments, pref, obs_subber)
+    records = Set{SymbolicT}()
+    search = SU.IRStructureSearchBuffer(ir, records)
+    search_record_arguments!(search, expr)
+    isempty(records) && return expr
+
+    supplied = Set{SymbolicT}()
+    for arg in args
+        if arg isa SymbolicT
+            push!(supplied, arg)
+        elseif arg isa AbstractArray{SymbolicT}
+            union!(supplied, arg)
+        end
+    end
+    for assignment in Iterators.flatten((extra_assignments, something(pref, ())))
+        assignment isa Assignment || continue
+        lhs = assignment.lhs
+        lhs isa SymbolicT && push!(supplied, lhs)
+    end
+
+    rules = Dict{SymbolicT, SymbolicT}()
+    active = Set{SymbolicT}()
+    for record in records
+        expand_codegen_record!(rules, active, ir, record, supplied, obs_subber)
+    end
+    return substitute_record_arguments(ir, expr, rules)
+end
+
 """
     $(TYPEDSIGNATURES)
 
@@ -530,7 +613,7 @@ function isdelay(var, iv)
     end
     isvariable(var) || return false
     isparameter(var) && return false
-    if iscall(var) && !ModelingToolkitBase.isoperator(var, Symbolics.Operator)
+    if iscall(var) && !ModelingToolkitBase.isoperator(var, SU.Operator)
         args = arguments(var)
         length(args) == 1 || return false
         arg = args[1]
@@ -546,7 +629,7 @@ end
 The argument of generated functions corresponding to the history function.
 """
 const DDE_HISTORY_FUN = SSym(:___history___; type = SU.FnType{Tuple{Any, <:Real}, Vector{Real}, Nothing}, shape = SU.Unknown(1))
-const BVP_SOLUTION = SSym(:__sol__; type = Symbolics.FnType{Tuple{<:Real}, Vector{Real}, Nothing}, shape = SU.Unknown(1))
+const BVP_SOLUTION = SSym(:__sol__; type = SU.FnType{Tuple{<:Real}, Vector{Real}, Nothing}, shape = SU.Unknown(1))
 const DDE_AT_IDX_SYM = SSym(:__delayvar_idxₘₜₖ; type = Int, shape = UnitRange{Int}[])
 const DDE_DELAY_SYM = SSym(:__delayxₘₜₖ; type = Real, shape = UnitRange{Int}[])
 
@@ -621,6 +704,20 @@ function find_arrvars_is_atomic(ex::SymbolicT)
     return SU.default_is_atomic(ex) && Symbolics.isarraysymbolic(ex)
 end
 
+# Chunking of very large in-place functions, see the `chunk_size` option of
+# `BuildFunctionWrapperOptions`. Sizes are counted in reachable `IRStructure` statements.
+const DEFAULT_CHUNK_THRESHOLD = 20000
+const DEFAULT_CHUNK_SIZE = 500
+# Automatic chunking is skipped if the helpers' sub-IRs together are larger than this multiple
+# of the whole function's IR, i.e. if they would recompute too many shared subexpressions.
+const DEFAULT_MAX_CHUNK_DUPLICATION = 1.25
+
+# An atomic term can hold a non-constant index (`x[k]`, `Pre(x[k])`, `y(t - τ[k])`),
+# and codegen needs the indexed array, so only elements with constant indices stop the search
+function find_arrvars_recurse(ex::SymbolicT)
+    return !SU.default_is_atomic(ex) || !has_const_int_indices(ex)
+end
+
 """
     BuildFunctionWrapperOptions(; kwargs...)
 
@@ -682,6 +779,18 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   argument.
 - `extra_assignments`: Extra `Assignment` statements to prefix to `expr`, after all other
   assignments.
+- `chunk_size`: Off (`0`) by default. Very large generated functions take superlinear time to
+  compile, so when the right-hand side is a vector whose reachable `IRStructure` statements
+  number more than $DEFAULT_CHUNK_THRESHOLD, it is split into helper functions that each build a slice
+  of the output, and the generated in-place function calls them in turn while the out-of-place
+  function `vcat`s their results. `-1` does this automatically, into helpers reaching about
+  $DEFAULT_CHUNK_SIZE statements each, unless the helpers would recompute too many shared
+  subexpressions; `0` (the default) never splits; a positive value splits any function with more
+  reachable statements than `chunk_size` into helpers of about `chunk_size` statements. The
+  statements of each slice are counted by a traversal of the IR from its elements.
+  A chunked in-place function writes each helper's slice directly into `out`, so enabling this
+  requires that `out` does not alias any input (an unchunked function happens to tolerate this
+  only incidentally).
 - `codegen_function_options`: A [`Symbolics.CodegenFunctionOptions`](@ref) holding the
   code-generation options forwarded to `codegen_function`. `build_function_wrapper` reads
   `wrap_code` and `optimize` from it and writes the transformed values back (the composed
@@ -707,6 +816,7 @@ struct BuildFunctionWrapperOptions
     wrap_mtkparameters::Bool
     extra_assignments::Vector{Assignment}
     n_param_buffers::Union{Nothing, Int}
+    chunk_size::Int
     codegen::Symbolics.CodegenFunctionOptions
 end
 
@@ -716,7 +826,7 @@ function BuildFunctionWrapperOptions(;
         histfn = DDE_HISTORY_FUN, histfn_symbolic = histfn,
         create_bindings = false, output_type = nothing, mkarray = nothing,
         wrap_mtkparameters = true, extra_assignments = Assignment[],
-        n_param_buffers = nothing,
+        n_param_buffers = nothing, chunk_size::Integer = 0,
         codegen_function_options::Symbolics.CodegenFunctionOptions = Symbolics.CodegenFunctionOptions()
     )
     # The constructor only accepts valid `build_function_wrapper` options; there is no
@@ -728,7 +838,8 @@ function BuildFunctionWrapperOptions(;
     return BuildFunctionWrapperOptions(
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn, histfn_symbolic, create_bindings, output_type, mkarray,
-        wrap_mtkparameters, extra_assignments, n_param_buffers, codegen_function_options
+        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_size,
+        codegen_function_options
     )
 end
 
@@ -736,7 +847,7 @@ end
     build_function_wrapper(sys::AbstractSystem, expr, args...; kwargs...)
 
 Backwards-compatibility keyword-argument form of `build_function_wrapper`. The keyword
-arguments (documented on [`BuildFunctionWrapperOptions`](@ref)) are bundled into a
+arguments (documented on `BuildFunctionWrapperOptions`) are bundled into a
 `BuildFunctionWrapperOptions` and forwarded to the primary method,
 [`build_function_wrapper(sys, expr, args, opts::BuildFunctionWrapperOptions)`](@ref). This
 method exists only for backwards compatibility; new code should construct a
@@ -769,6 +880,118 @@ Base.@nospecializeinfer function build_function_wrapper(
     return build_function_wrapper(sys, expr, collect(Any, args), opts)
 end
 
+# An explicitly requested container is chunked only if it is a plain `Array` (`nothing`, the
+# container of the runtime arguments, is handled in `_build_chunked`): the `vcat` of the slices
+# would lose or duplicate the metadata of labelled and static containers.
+_is_plain_array_type(::Nothing) = true
+_is_plain_array_type(T) = T isa Type && T <: Array
+
+# Contiguous slices of the output vector `expr`, each reaching about `target` statements of
+# `ir`, or `nothing` if the function should not be chunked. Only the statements reachable from
+# the elements of `expr` are counted (a graph traversal, `ir` is typically shared with much
+# unrelated work), and each slice is grown element by element until its own reachable
+# statements, which are exactly what its helper has to compile, reach `target`.
+function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
+    chunk_size == 0 && return nothing
+    expr isa AbstractVector{SymbolicT} || return nothing
+    auto = chunk_size < 0
+    target = auto ? DEFAULT_CHUNK_SIZE : chunk_size
+    idxs = map(Base.Fix1(getindex, ir), expr)
+    nverts = length(ir)
+    visited = falses(nverts)
+    reachable = Int32[]
+    for idx in idxs
+        visited[idx] && continue
+        SU.get_reachability!(reachable, ir, idx; visited)
+        visited[idx] = true
+        push!(reachable, idx)
+    end
+    total = length(reachable)
+    total > (auto ? DEFAULT_CHUNK_THRESHOLD : target) || return nothing
+
+    ranges = UnitRange{Int}[]
+    chunked = 0
+    start = 1
+    empty!(reachable)
+    fill!(visited, false)
+    for (i, idx) in enumerate(idxs)
+        if !visited[idx]
+            SU.get_reachability!(reachable, ir, idx; visited)
+            visited[idx] = true
+            push!(reachable, idx)
+        end
+        if length(reachable) >= target || i == length(idxs)
+            push!(ranges, start:i)
+            chunked += length(reachable)
+            start = i + 1
+            empty!(reachable)
+            fill!(visited, false)
+        end
+    end
+    length(ranges) > 1 || return nothing
+    # Helpers recompute the statements shared between slices.
+    auto && chunked > DEFAULT_MAX_CHUNK_DUPLICATION * total && return nothing
+    return ranges
+end
+
+# Combine the helper functions `helpers` (generated anonymous `:function` expressions with the
+# same signature) into one function with that signature. The in-place version calls each
+# helper in turn and returns `out`, the out-of-place version `vcat`s the results of the helpers.
+function _call_chunks(helpers::Vector{Expr}, iip::Bool)
+    signature = helpers[1].args[1]
+    all(arg -> arg isa Symbol, signature.args) || return nothing
+    body = Expr(:block)
+    results = Expr(:call, :vcat)
+    for helper in helpers
+        call = Expr(:call, helper)
+        append!(call.args, signature.args)
+        push!(iip ? body.args : results.args, call)
+    end
+    push!(body.args, iip ? signature.args[1] : results)
+    return Expr(:function, signature, body)
+end
+
+# Build `expr` as the `chunk_ranges` slices, each by a recursive call of
+# `build_function_wrapper` that makes its own minimal IR, and combine the helpers. Returns
+# `nothing` if the helpers cannot be combined. The out-of-place function is the `vcat` of the
+# slices only if the container type is given explicitly as a plain `Array`; otherwise it is the
+# ordinary whole-function one, since its container is decided by the runtime arguments and
+# `vcat` of the slices would not preserve it (it is only compiled if called).
+function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chunk_ranges)
+    vcat_oop = opts.output_type !== nothing || opts.codegen.similarto !== nothing
+    helper_iip_config = (vcat_oop, true)
+    oop_helpers = Expr[]
+    iip_helpers = Expr[]
+    for range in chunk_ranges
+        helper_opts = setproperties(
+            opts, (;
+                chunk_size = 0,
+                codegen = setproperties(
+                    opts.codegen, (; outputidxs = collect(range), iip_config = helper_iip_config)
+                ),
+            )
+        )
+        oop, iip = build_function_wrapper(sys, expr[range], args, helper_opts)
+        vcat_oop && push!(oop_helpers, oop)
+        push!(iip_helpers, iip)
+    end
+    iip = _call_chunks(iip_helpers, true)
+    iip === nothing && return nothing
+    if vcat_oop
+        oop = _call_chunks(oop_helpers, false)
+    else
+        whole_opts = setproperties(
+            opts, (;
+                chunk_size = 0,
+                codegen = setproperties(opts.codegen, (; iip_config = (true, false))),
+            )
+        )
+        oop = build_function_wrapper(sys, expr, args, whole_opts)[1]
+    end
+    oop === nothing && return nothing
+    return oop, iip
+end
+
 """
     build_function_wrapper(sys::AbstractSystem, expr, args, opts::BuildFunctionWrapperOptions)
 
@@ -776,7 +999,7 @@ A wrapper around `build_function` which performs the necessary transformations f
 code generation of all types of systems. `expr` is the expression returned from the
 generated functions, and `args` is the `Vector{Any}` of arguments.
 
-Options are supplied as a [`BuildFunctionWrapperOptions`](@ref); see its docstring for the
+Options are supplied as a `BuildFunctionWrapperOptions`; see its docstring for the
 available options. This is the primary method — the keyword-argument form of
 `build_function_wrapper` is a backwards-compatibility shim that bundles its keywords into a
 `BuildFunctionWrapperOptions` and calls this method.
@@ -788,8 +1011,9 @@ Base.@nospecializeinfer function build_function_wrapper(
     (;
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn_symbolic, create_bindings, output_type, mkarray, wrap_mtkparameters,
-        extra_assignments, n_param_buffers,
+        extra_assignments, n_param_buffers, chunk_size,
     ) = opts
+    orig_args = args
     # Resolve the `sys`/`args`-dependent defaults (left as `nothing` when constructing the
     # options without a `sys` in scope). `length(args)` here is the original argument count,
     # before `wrap_delays` may insert the history-function argument below.
@@ -843,16 +1067,35 @@ Base.@nospecializeinfer function build_function_wrapper(
 
     ir_info = get_ir_info(sys)
     ir = get_irstructure(sys)
+    pref = has_preface(sys) ? preface(sys) : nothing
     expr = ir_info.obs_subber(expr)
+    expr = lower_codegen_record_arguments(ir, expr, args, extra_assignments, pref, ir_info.obs_subber)
     stmts = SU.IRStructureSearchBuffer(ir, Set{SymbolicT}())
     SU.search_variables!(stmts, expr; is_atomic = Returns(true))
     for subexpr in stmts
         SU.populate_ir!(ir, subexpr)
     end
 
+    # A very large function is split into helpers that each fill a slice of the output, decided
+    # here from the reachable statements, before any of the work below is done on the whole
+    # function. The chunked in-place function requires that `out` does not alias any input.
+    if chunk_size != 0 && opts.codegen.iip_config == (true, true) && !wrap_delays &&
+            !create_bindings && isempty(compress_args) && isempty(extra_assignments) &&
+            pref === nothing &&
+            all(==(identity), opts.codegen.wrap_code) && opts.codegen.outputidxs === nothing &&
+            mkarray === nothing && _is_plain_array_type(output_type) &&
+            _is_plain_array_type(opts.codegen.similarto)
+        chunk_ranges = _chunk_ranges(ir, expr, chunk_size)
+        if chunk_ranges !== nothing
+            chunked = _build_chunked(sys, expr, orig_args, opts, chunk_ranges)
+            chunked === nothing || return chunked
+        end
+    end
+
     # Subset the `IRStructure` so that optimization passes run on the minimal set of
     # expressions
     ir = SU.subset_ir(ir, stmts)
+
     # We don't use `replace_node!` here to insert the observed, and instead prefer to
     # substitute as done above. The issue arises due to array variables passed scalarized
     # to the function. Consider a case where `p1` and `p2` are array parameters, `p1 => p2`
@@ -871,7 +1114,7 @@ Base.@nospecializeinfer function build_function_wrapper(
 
     required_arrvars = Set{SymbolicT}()
     search_buffer = SU.IRStructureSearchBuffer(ir, required_arrvars)
-    SU.search_variables!(search_buffer, expr; is_atomic = find_arrvars_is_atomic, recurse = !SU.default_is_atomic)
+    SU.search_variables!(search_buffer, expr; is_atomic = find_arrvars_is_atomic, recurse = find_arrvars_recurse)
 
     # assignments for reconstructing scalarized array symbolics
     if non_standard_param_layout
@@ -913,6 +1156,7 @@ Base.@nospecializeinfer function build_function_wrapper(
         other_assigns = array_variable_assignments(args...; ignore_vars = keys(param_var_to_arridxs), filter_vars = required_arrvars, argument_name = u_argument_name, ignore_arg_idxs = p_start:p_end)
         append!(assignments, other_assigns)
     end
+
     append!(assignments, extra_assignments)
 
     for (i, arg) in enumerate(args)
@@ -946,7 +1190,7 @@ Base.@nospecializeinfer function build_function_wrapper(
     end
 
     # add preface assignments
-    if has_preface(sys) && (pref = preface(sys)) !== nothing
+    if pref !== nothing
         append!(assignments, pref)
     end
 
@@ -1027,6 +1271,11 @@ function GeneratedFunctionWrapper{P}(
 end
 
 function (gfw::GeneratedFunctionWrapper{Tuple{PIdx, NArgs, Split}})(args::Vararg{Any, NArgs}) where {PIdx, NArgs, Split}
+    if args[PIdx] isa SciMLBase.DespecializedParameters
+        return SciMLBase.invoke_with_despecialized_parameters(
+            gfw.f_oop, args, args[PIdx], Val(PIdx)
+        )
+    end
     # non-split systems just call it as-is
     Split || return gfw.f_oop(args...)
     if args[PIdx] isa Union{Tuple, MTKParameters} && !(args[PIdx] isa Tuple{Vararg{Number}})
@@ -1044,6 +1293,11 @@ function (gfw::GeneratedFunctionWrapper{Tuple{PIdx, NArgs, Split}})(args::Vararg
     # IIP case has one more argument
     if NArgs + 1 != N
         throw(MethodError(gfw, args))
+    end
+    if args[PIdx + 1] isa SciMLBase.DespecializedParameters
+        return SciMLBase.invoke_with_despecialized_parameters(
+            gfw.f_iip, args, args[PIdx + 1], Val(PIdx + 1)
+        )
     end
     Split || return gfw.f_iip(args...)
     if args[PIdx + 1] isa Union{Tuple, MTKParameters} && !(args[PIdx + 1] isa Tuple{Vararg{Number}})
