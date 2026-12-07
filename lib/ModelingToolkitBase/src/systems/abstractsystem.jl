@@ -547,9 +547,10 @@ function add_initialization_parameters(sys::AbstractSystem; split = true, _unhac
     supports_initialization(sys) || return sys
     is_initializesystem(sys) && return sys
 
-    # Ordered, so that the initials buffer lists the unknowns' `Initial`s in the order of
-    # `unknowns(sys)`, then those of the observed variables, the derivatives, the discretes
-    # and the parameters bound to `missing`.
+    # Ordered, so that the initials buffer follows the order in which variables are first
+    # seen: the unknowns in the order of `unknowns(sys)`, then the observed variables, the
+    # derivatives, the discretes and the parameters bound to `missing`. With `split = true`,
+    # the elements of an array share one block, placed where its first element is seen.
     all_initialvars = OrderedSet{SymbolicT}()
     # time-independent systems don't initialize unknowns
     # but may initialize parameters using guesses for unknowns
