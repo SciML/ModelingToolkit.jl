@@ -790,6 +790,13 @@ const AADSubWrapper{D} = AtomicArrayDictSubstitutionWrapper{D}
 # use this to skip the scan.
 is_numeric_const_array(v::SymbolicT) = SU.isconst(v) && eltype(unwrap_const(v)) <: Number
 
+function is_opaque_array_call(v::SymbolicT)
+    return Moshi.Match.@match v begin
+        BSImpl.Term(; f) => f isa Function && f !== SU.array_literal
+        _ => false
+    end
+end
+
 Base.get(def::Base.Callable, dd::AADSubWrapper, k) = def()
 function Base.get(def::Base.Callable, dd::AADSubWrapper, k::SymbolicT)
     res = get_possibly_indexed(dd.dict, k, dd.default; allow_symbolic_indices = true)
@@ -799,7 +806,7 @@ function Base.get(def::Base.Callable, dd::AADSubWrapper, k::SymbolicT)
         nearest_present_ancestor(dd.dict, k) === nothing || return k
         return def()
     end
-    if SU.is_array_shape(SU.shape(k)) && !is_numeric_const_array(res) && any(
+    if SU.is_array_shape(SU.shape(k)) && !is_numeric_const_array(res) && !is_opaque_array_call(res) && any(
             Base.Fix2(===, dd.default) ∘ Base.Fix1(getindex, res),
             SU.stable_eachindex(res)
         )
