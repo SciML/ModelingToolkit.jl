@@ -830,6 +830,8 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   only incidentally).
 - `chunk_sharing`: `:recompute` (default) recomputes shared work in each helper.
   `:scratch` computes shared real scalar values once and passes them through scratch.
+  Scratch sharing pays off when the argument number types are uniform. With mixed
+  number types, union-typed helpers compile and run slower, so `:recompute` may be better.
   The in-place callable also accepts `(out, scratch, args...)` to reuse storage; use
   [`scratch_length`](@ref) for its required size. With `wrap_gfw = true`, call
   `f.f_iip(out, scratch, args...)` directly: the extra scratch argument is not accepted

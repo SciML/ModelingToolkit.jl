@@ -322,10 +322,14 @@ end
         @test f isa MTKB._ScratchJacobian
         @test length(f.f.helpers) > 1
         @test bitwise_equal(nonzeros(actual), nonzeros(expected))
-        storage_type = MTKB._scratch_eltype(f.f, u, case_params, 0.0)
+        storage_type = @inferred MTKB._scratch_eltype(f.f, u, case_params, 0.0)
+        @test storage_type !== Any
+        @test (@inferred f(actual, u, case_params, 0.0)) === actual
         scratch = Vector{storage_type}(undef, MTKB.scratch_length(f))
         f(actual, scratch, u, case_params, 0.0)
         @test bitwise_equal(nonzeros(actual), nonzeros(expected))
+        scratch_allocations(f, actual, scratch, u, case_params)
+        @test scratch_allocations(f, actual, scratch, u, case_params) == 0
     end
     oop, iip = MTKB.generate_jacobian(model; sparse = true, chunk_size = 2,
         chunk_sharing = :scratch, expression = Val{false}, iip_config = (false, true))

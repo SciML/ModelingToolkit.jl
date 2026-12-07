@@ -36,15 +36,26 @@ output element type; the allocating call `f(out, args...)` selects it automatica
 """
 scratch_length(f::_ScratchChunkedFunction) = f.scratch_length
 
+Base.@assume_effects :foldable function _scratch_union_members(T)
+    if T isa Union
+        n = _scratch_union_members(T.a)
+        n > 4 && return n
+        return n + _scratch_union_members(T.b)
+    end
+    return isconcretetype(T) && isbitstype(T) && T <: Real ? 1 : 5
+end
+
+Base.@assume_effects :foldable function _scratch_storage_type(T)
+    isconcretetype(T) && T <: Real && return T
+    return _scratch_union_members(T) <= 4 ? T : Any
+end
+
 function _scratch_eltype(f::_ScratchChunkedFunction, args::Vararg{Any, N}) where {N}
     # Infer the exported value types without executing the arithmetic a second time.
     # The selector merges their exact types without promotion.
     T = Base.promote_op(f.type_probe, Int, map(typeof, args)...)
-    isconcretetype(T) && T <: Real && return T
-    # Keep heterogeneous storage small enough for union splitting.
-    types = Base.uniontypes(T)
-    return 1 <= length(types) <= 4 &&
-        all(t -> isconcretetype(t) && isbitstype(t) && t <: Real, types) ? T : Any
+    # Fold this decision without allocating a vector of union members at runtime.
+    return _scratch_storage_type(T)
 end
 
 @generated function _run_scratch_chunks(helpers::F, out, scratch, args...) where {F <: Tuple}
@@ -152,8 +163,8 @@ end
 
 function _scratch_chunk_storable(node)
     type = SU.symtype(node)
-    # Reload indexed inputs in each consumer instead of allocating scratch slots for
-    # inexpensive loads. Their dependencies still participate in last-use propagation.
+    # Argument loads count as atomic, so they are reloaded instead of stored in scratch.
+    # Their dependencies still participate in last-use propagation.
     return iscall(node) && !SU.default_is_atomic(node) &&
         !SU.is_array_shape(SU.shape(node)) && type <: Real && !(type <: Integer)
 end
@@ -165,6 +176,13 @@ function _scratch_chunk_assigns_argument(expr)
         return true
     end
     return any(_scratch_chunk_assigns_argument, expr.args)
+end
+
+function _scratch_signature_valid(fn, nargs)
+    Meta.isexpr(fn, :function) || return false
+    signature = fn.args[1]
+    return Meta.isexpr(signature, :tuple) && length(signature.args) == nargs &&
+        all(arg -> arg isa Symbol, signature.args)
 end
 
 """
@@ -189,7 +207,6 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
     # Sparse callers pass their stored-value vector. Symbolic arrays and nested outputs
     # need allocator-aware codegen and are deliberately left to the ordinary path.
     expr isa Array || return nothing
-    expr = Symbolics._recursive_unwrap(expr)
     any(x -> x isa AbstractArray || x isa Tuple, expr) && return nothing
 
     # The caller optimizes the complete DAG before choosing helper boundaries.
@@ -269,11 +286,7 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
     insert!(probe_args, 1, _SCRATCH_PROBE_ARGUMENT)
     probe_fn = Func(probe_args, probe_fn.kwargs, probe_fn.body, probe_fn.pre)
     type_probe = SU.Code.fast_toexpr(probe_fn, ir, copy(live_rewrites))
-    Meta.isexpr(type_probe, :function) || return nothing
-    probe_signature = type_probe.args[1]
-    Meta.isexpr(probe_signature, :tuple) || return nothing
-    length(probe_signature.args) == length(args) + 1 || return nothing
-    all(arg -> arg isa Symbol, probe_signature.args) || return nothing
+    _scratch_signature_valid(type_probe, length(args) + 1) || return nothing
     if !codegen_options.checkbounds
         type_probe.args[2] = Expr(
             :macrocall, GlobalRef(Base, nameof(var"@inbounds")), LineNumberNode(0),
@@ -298,11 +311,8 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
         insert!(helper_args, 2, _SCRATCH_CHUNK_ARGUMENT)
         fn = Func(helper_args, fn.kwargs, fn.body, fn.pre)
         helper = SU.Code.fast_toexpr(fn, ir, copy(live_rewrites))
-        Meta.isexpr(helper, :function) || return nothing
+        _scratch_signature_valid(helper, length(args) + 2) || return nothing
         signature = helper.args[1]
-        Meta.isexpr(signature, :tuple) || return nothing
-        length(signature.args) == length(args) + 2 || return nothing
-        all(arg -> arg isa Symbol, signature.args) || return nothing
         count(==(_SCRATCH_CHUNK_ARGUMENT), signature.args) == 1 || return nothing
         _scratch_chunk_assigns_argument(helper.args[2]) && return nothing
         if !codegen_options.checkbounds
