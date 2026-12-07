@@ -1936,6 +1936,64 @@ end
 """
     $TYPEDSIGNATURES
 
+Check if `x` is an element of an array indexed by at least one non-constant index, such
+as `x[k]` for a parameter `k`.
+"""
+function is_symbolically_indexed(x::SymbolicT)
+    return Moshi.Match.@match x begin
+        BSImpl.Term(; f, args) && if f === getindex end => any(!SU.isconst, Iterators.drop(args, 1))
+        _ => false
+    end
+end
+
+"""
+    $TYPEDSIGNATURES
+
+`A[I...]`, checked against the bounds of `A` even inside `@inbounds`. Generated functions
+run under `@inbounds`, so `x[k]` with a non-constant `k` is read through this.
+"""
+function getindex_checked(A, I...)
+    checkbounds(A, I...)
+    return @inbounds A[I...]
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Replace every `x[k]` with a non-constant index in `expr` by `getindex_checked(x, k)`.
+"""
+function check_symbolic_indices(expr)
+    indexed = Set{SymbolicT}()
+    search_symbolically_indexed!(indexed, expr)
+    filter!(is_symbolically_indexed, indexed)
+    isempty(indexed) && return expr
+    rules = Dict{SymbolicT, SymbolicT}()
+    for v in indexed
+        rules[v] = STerm(
+            getindex_checked, SArgsT(arguments(v)); type = SU.symtype(v), shape = SU.shape(v)
+        )
+    end
+    return SU.substitute(expr, rules; fold = Val(false))
+end
+
+function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::SymbolicT)
+    return SU.search_variables!(buf, expr; is_atomic = is_symbolically_indexed)
+end
+function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::Union{AbstractArray, Tuple})
+    return foreach(Base.Fix1(search_symbolically_indexed!, buf), expr)
+end
+function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::SparseArrays.AbstractSparseArray)
+    return search_symbolically_indexed!(buf, SparseArrays.nonzeros(expr))
+end
+function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::Equation)
+    search_symbolically_indexed!(buf, expr.lhs)
+    return search_symbolically_indexed!(buf, expr.rhs)
+end
+search_symbolically_indexed!(buf::Set{SymbolicT}, expr) = nothing
+
+"""
+    $TYPEDSIGNATURES
+
 One step of an access path into a composite symbolic: a field name, or the index of an
 element. See [`get_struct_access`](@ref).
 """

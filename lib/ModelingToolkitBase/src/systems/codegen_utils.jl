@@ -1069,6 +1069,7 @@ Base.@nospecializeinfer function build_function_wrapper(
     ir = get_irstructure(sys)
     pref = has_preface(sys) ? preface(sys) : nothing
     expr = ir_info.obs_subber(expr)
+    expr = check_symbolic_indices(expr)
     expr = lower_codegen_record_arguments(ir, expr, args, extra_assignments, pref, ir_info.obs_subber)
     stmts = SU.IRStructureSearchBuffer(ir, Set{SymbolicT}())
     SU.search_variables!(stmts, expr; is_atomic = Returns(true))
