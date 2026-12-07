@@ -267,8 +267,10 @@ end
     parameter = only(parameters(model))
     params = MTKB.MTKParameters(model, [parameter => 0.7])
     state = [0.1, 0.3, 0.7, 1.1]
-    reference_expr = MTKB.generate_jacobian(model; sparse = true, chunk_size = 2,
-        chunk_sharing = :recompute)[2]
+    reference_expr = MTKB.generate_jacobian(
+        model; sparse = true, chunk_size = 2,
+        chunk_sharing = :recompute
+    )[2]
     chunked = MTKB.generate_jacobian(model; sparse = true, chunk_size = 2, chunk_sharing = :scratch)[2]
     @test chunked.args[1] === MTKB._ScratchJacobian
     @test length(chunked.args[2].args[2].args) > 1
@@ -281,8 +283,10 @@ end
 
     # Generation and the first call occur in the same world, without eval.
     function generate_and_call(model, out, state, params)
-        f = MTKB.generate_jacobian(model; sparse = true, chunk_size = 2,
-            chunk_sharing = :scratch, expression = Val{false})[2]
+        f = MTKB.generate_jacobian(
+            model; sparse = true, chunk_size = 2,
+            chunk_sharing = :scratch, expression = Val{false}
+        )[2]
         f(out, state, params, 0.0)
         return f
     end
@@ -312,8 +316,10 @@ end
     end
     dual_state = [MTKB.ForwardDiff.Dual(v, 1.0) for v in state]
     dual_parameter = MTKB.ForwardDiff.Dual(0.7, 0.0)
-    for (u, value, T) in ((dual_state, 0.7, dualtype),
-            (Float32.(state), 0.7, Float32), (state, dual_parameter, dualtype))
+    for (u, value, T) in (
+            (dual_state, 0.7, dualtype),
+            (Float32.(state), 0.7, Float32), (state, dual_parameter, dualtype),
+        )
         case_params = MTKB.MTKParameters(model, [parameter => value])
         expected = similar(MTKB.W_sparsity(model), T)
         actual = copy(expected)
@@ -331,8 +337,10 @@ end
         scratch_allocations(f, actual, scratch, u, case_params)
         @test scratch_allocations(f, actual, scratch, u, case_params) == 0
     end
-    oop, iip = MTKB.generate_jacobian(model; sparse = true, chunk_size = 2,
-        chunk_sharing = :scratch, expression = Val{false}, iip_config = (false, true))
+    oop, iip = MTKB.generate_jacobian(
+        model; sparse = true, chunk_size = 2,
+        chunk_sharing = :scratch, expression = Val{false}, iip_config = (false, true)
+    )
     @test_throws MTKB.Symbolics.FunctionUnimplementedError oop(state, params, 0.0)
     @test iip isa MTKB._ScratchJacobian
     wrapped = (; nzval = zeros(nnz(MTKB.W_sparsity(model))))
@@ -340,21 +348,31 @@ end
     reference(wrapped_reference, state, params, 0.0)
     @test iip(wrapped, state, params, 0.0) === wrapped
     @test bitwise_equal(wrapped.nzval, wrapped_reference.nzval)
-    for (sparse, chunk_size) in ((false, 0), (false, 2), (false, -1),
-            (true, 0), (true, 2), (true, -1))
-        @test_throws ArgumentError MTKB.generate_jacobian(model;
-            sparse, chunk_size, chunk_sharing = :invalid)
+    for (sparse, chunk_size) in (
+            (false, 0), (false, 2), (false, -1),
+            (true, 0), (true, 2), (true, -1),
+        )
+        @test_throws ArgumentError MTKB.generate_jacobian(
+            model;
+            sparse, chunk_size, chunk_sharing = :invalid
+        )
     end
     @test_throws ArgumentError MTKB.BuildFunctionWrapperOptions(; chunk_sharing = :invalid)
-    @test_throws ArgumentError MTKB.eval_or_rgf(chunked; eval_expression = true,
-        compiler_options = MTKB.CompilerOptions(; optlevel = 0))
+    @test_throws ArgumentError MTKB.eval_or_rgf(
+        chunked; eval_expression = true,
+        compiler_options = MTKB.CompilerOptions(; optlevel = 0)
+    )
     p = MTKB.reorder_parameters(model)
     args = (MTKB.flat_unknowns(model), p..., t)
     rhss = [eq.rhs for eq in equations(model)]
-    keyword_chunks = MTKB.build_function_wrapper(model, rhss, args...;
-        u_arg = 1, chunk_size = 2, require_chunking = true)
+    keyword_chunks = MTKB.build_function_wrapper(
+        model, rhss, args...;
+        u_arg = 1, chunk_size = 2, require_chunking = true
+    )
     @test expect_chunked(keyword_chunks[2])
-    @test MTKB.build_function_wrapper(model, rhss, args...;
-        u_arg = 1, chunk_size = typemax(Int), require_chunking = true) === nothing
+    @test MTKB.build_function_wrapper(
+        model, rhss, args...;
+        u_arg = 1, chunk_size = typemax(Int), require_chunking = true
+    ) === nothing
     @test names(MTKB; all = true, imported = true) == bindings
 end

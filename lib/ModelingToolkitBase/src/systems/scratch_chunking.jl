@@ -77,12 +77,16 @@ function (f::_ScratchChunkedFunction{N})(out, args::Vararg{Any, N}) where {N}
 end
 
 function (f::_ScratchChunkedFunction{N})(out, scratch, args::Vararg{Any, N}) where {N}
-    length(scratch) >= scratch_length(f) || throw(DimensionMismatch(
-        "scratch must have at least $(scratch_length(f)) elements"
-    ))
-    eltype(scratch) === _scratch_eltype(f, args...) || throw(ArgumentError(
-        "scratch element type must preserve the inferred computation types"
-    ))
+    length(scratch) >= scratch_length(f) || throw(
+        DimensionMismatch(
+            "scratch must have at least $(scratch_length(f)) elements"
+        )
+    )
+    eltype(scratch) === _scratch_eltype(f, args...) || throw(
+        ArgumentError(
+            "scratch element type must preserve the inferred computation types"
+        )
+    )
     return _run_scratch_chunks(f.helpers, out, scratch, args...)
 end
 
@@ -125,9 +129,14 @@ function (cs::SU.Code.CodegenState)(body::_ScratchTypeProbeBody)
     for (slot, idx) in enumerate(body.values)
         value = SU.Code.codegen_ir!(cs, idx)
         slot == length(body.values) && return value
-        push!(cs.block.args, Expr(:if,
-            Expr(:call, GlobalRef(Core, :(===)), selector, slot), Expr(:return, value)))
+        push!(
+            cs.block.args, Expr(
+                :if,
+                Expr(:call, GlobalRef(Core, :(===)), selector, slot), Expr(:return, value)
+            )
+        )
     end
+    return
 end
 
 # Mirrors the rewrite block in Symbolics src/codegen_fn.jl:
@@ -149,13 +158,13 @@ end
 function _scratch_chunk_node_supported(node)
     return Moshi.Match.@match node begin
         BSImpl.Const(; val) => !(val isa SU.Code.CodegenPrimitive)
-        BSImpl.Sym(;) => nameof(node) ∉ (_SCRATCH_CHUNK_ARGUMENT, _SCRATCH_PROBE_ARGUMENT)
-        BSImpl.AddMul(;) => true
-        BSImpl.Div(;) => true
+        BSImpl.Sym() => nameof(node) ∉ (_SCRATCH_CHUNK_ARGUMENT, _SCRATCH_PROBE_ARGUMENT)
+        BSImpl.AddMul() => true
+        BSImpl.Div() => true
         BSImpl.Term(; f) => !(
             f === ifelse || f === SU.ifelse_branching ||
-            f === SU.Code.Let || f === SU.Code.Func ||
-            f === SU.Code.Assignment || f === SU.Code.ForLoop
+                f === SU.Code.Let || f === SU.Code.Func ||
+                f === SU.Code.Assignment || f === SU.Code.ForLoop
         )
         _ => false
     end
@@ -322,9 +331,11 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
             )
         end
         helper.args[2] = Expr(:block, helper.args[2])
-        push!(helpers.args, Expr(
-            :macrocall, GlobalRef(Base, nameof(var"@noinline")), LineNumberNode(0), helper
-        ))
+        push!(
+            helpers.args, Expr(
+                :macrocall, GlobalRef(Base, nameof(var"@noinline")), LineNumberNode(0), helper
+            )
+        )
         for idx in exports[chunk]
             live_rewrites[ir[idx]] = Expr(:ref, _SCRATCH_CHUNK_ARGUMENT, slots[idx])
         end
