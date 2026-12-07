@@ -560,7 +560,6 @@ function generate_jacobian(
         simplify::Bool = false, sparse::Bool = false, chunk_size::Integer = -1,
         chunk_sharing::Symbol = :recompute
     )
-    chunk_sharing in (:recompute, :scratch) || throw(ArgumentError("invalid chunk_sharing: $chunk_sharing"))
     (; eval_expression, eval_module, compiler_options) = opts
     expression = expression_val(opts)
     wrap_gfw = wrap_gfw_val(opts)
@@ -608,38 +607,53 @@ The out-of-place and in-place functions of the sparse Jacobian `jac`, with the i
 chunked, or `nothing` if it is not to be chunked (see the `chunk_size` option of
 [`BuildFunctionWrapperOptions`](@ref)).
 
-Chunking splits a vector of expressions, so what is generated in chunks is the function
-that fills the stored values of the Jacobian, in the order they are stored. The in-place
-function of the Jacobian calls it on the stored values of its output. The out-of-place
-function is the ordinary one: it is only compiled if it is called.
+Both chunking modes generate helpers that fill the stored values of the Jacobian in
+storage order. `:recompute` partitions output slices and recomputes their shared work;
+`:scratch` partitions the optimized IR and shares real intermediates through scratch.
+The scratch callable also accepts `(out, scratch, args...)`. The out-of-place function
+is the ordinary whole function and is only compiled if called.
 """
 function chunked_sparse_jacobian(
         sys::System, jac::SparseMatrixCSC, args::Vector{Any},
         opts::GeneratedFunctionOptions, chunk_size::Integer, chunk_sharing::Symbol
     )
     chunk_size == 0 && return nothing
-    # Optimization rules given by the caller are written for the sparse matrix.
+    # Recompute helpers cannot apply rules written for the whole sparse matrix.
+    # Scratch mode optimizes the complete nonzero IR before partitioning.
     chunk_sharing === :scratch || opts.codegen.optimize === nothing || return nothing
-    # Only one of the two functions was asked for.
-    opts.codegen.iip_config == (true, true) || return nothing
+    if chunk_sharing === :scratch
+        opts.codegen.iip_config[2] || return nothing
+    else
+        # Recompute mode preserves the existing two-function chunking contract.
+        opts.codegen.iip_config == (true, true) || return nothing
+    end
     vals = SymbolicT[unwrap(val) for val in nonzeros(jac)]
     chunked = build_function_wrapper(
         sys, vals, copy(args), BuildFunctionWrapperOptions(;
             u_arg = 1, chunk_size, chunk_sharing, require_chunking = true,
-            codegen_function_options = opts.codegen
+            codegen_function_options = chunk_sharing === :scratch ?
+                setproperties(opts.codegen, (; iip_config = (false, true))) : opts.codegen
         )
     )
     chunked === nothing && return nothing
     if chunk_sharing === :scratch
-        oop = build_function_wrapper(
-            sys, jac, copy(args), BuildFunctionWrapperOptions(;
-                u_arg = 1,
-                codegen_function_options = setproperties(opts.codegen, (; iip_config = (true, false)))
-            )
-        )[1]
+        oop = if opts.codegen.iip_config[1]
+            build_function_wrapper(
+                sys, jac, copy(args), BuildFunctionWrapperOptions(;
+                    u_arg = 1,
+                    codegen_function_options = setproperties(opts.codegen, (; iip_config = (true, false)))
+                )
+            )[1]
+        else
+            chunked[1]
+        end
         # Keep the scratch-taking method available on the sparse-matrix adapter.
-        I, J, _ = findnz(W_sparsity(sys))
-        return oop, :($(ScratchJacobian)($(chunked[2]), $(opts.codegen.checkbounds), $I, $J))
+        checked = get_iv(sys) !== nothing && opts.codegen.checkbounds
+        I, J = Int[], Int[]
+        if checked
+            I, J, _ = findnz(W_sparsity(sys))
+        end
+        return oop, :($(_ScratchJacobian)($(chunked[2]), $checked, $I, $J))
     end
     fill_vals = chunked[2]
     signature = fill_vals.args[1]
@@ -2718,15 +2732,23 @@ function generate_custom_function(
     end
 end
 
-# Adapter preserves both signatures of a scratch-backed nonzero evaluator.
-struct ScratchJacobian{F}
+"""
+    _ScratchJacobian(f, checkbounds, rows, cols)
+
+Sparse-matrix adapter for a scratch-backed nonzero evaluator. Both `(out, args...)`
+and `(out, scratch, args...)` return `out`; the latter reuses caller-owned scratch.
+See [`scratch_length`](@ref) for buffer sizing and wrapper limitations.
+"""
+struct _ScratchJacobian{F}
     f::F
     checkbounds::Bool
     rows::Vector{Int}
     cols::Vector{Int}
 end
-function (f::ScratchJacobian)(out::SparseMatrixCSC, args::Vararg{Any, N}) where {N}
+function (f::_ScratchJacobian)(out::SparseMatrixCSC, args::Vararg{Any, N}) where {N}
     f.checkbounds && assert_jac_length(out, f.rows, f.cols)
     f.f(nonzeros(out), args...)
     return out
 end
+
+scratch_length(f::_ScratchJacobian) = scratch_length(f.f)

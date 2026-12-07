@@ -366,6 +366,9 @@ function eval_or_rgf(
         expr::Expr; eval_expression = false, eval_module = @__MODULE__,
         compiler_options::CompilerOptions = CompilerOptions()
     )
+    if !eval_expression && _is_scratch_constructor(expr)
+        return _compile_scratch_constructor(expr; eval_module, compiler_options)
+    end
     if _has_options(compiler_options)
         if _COMPILER_OPTIONS_SUPPORTED
             expr = _inject_compiler_options_meta(expr, compiler_options)
@@ -381,7 +384,7 @@ function eval_or_rgf(
             eval_module = _resolve_fallback_eval_module(compiler_options)
         end
     end
-    if eval_expression || _is_scratch_constructor(expr)
+    if eval_expression
         return eval_module.eval(expr)
     else
         return drop_expr(RuntimeGeneratedFunction(eval_module, eval_module, expr))
@@ -389,6 +392,35 @@ function eval_or_rgf(
 end
 
 eval_or_rgf(::Nothing; kws...) = nothing
+
+# Realize the generated constructor without eval: only function leaves become RGFs.
+# All other fields are literal constructor data, so this also works in the caller's world.
+function _compile_scratch_component(expr; eval_module, compiler_options)
+    expr isa Expr || return expr
+    if _is_scratch_constructor(expr)
+        return _compile_scratch_constructor(expr; eval_module, compiler_options)
+    elseif Meta.isexpr(expr, :tuple)
+        return Tuple(map(x -> _compile_scratch_component(x; eval_module, compiler_options), expr.args))
+    elseif Meta.isexpr(expr, :macrocall) && expr.args[1] == GlobalRef(Base, Symbol("@noinline"))
+        helper = deepcopy(expr.args[end])
+        insert!(helper.args[2].args, 1, Expr(:meta, :noinline))
+        return eval_or_rgf(helper; eval_module, compiler_options)
+    elseif Meta.isexpr(expr, :function) || Meta.isexpr(expr, :->)
+        return eval_or_rgf(expr; eval_module, compiler_options)
+    end
+    throw(ArgumentError("unsupported scratch constructor component: $(expr.head)"))
+end
+
+function _compile_scratch_constructor(expr; eval_module, compiler_options)
+    callee = expr.args[1]
+    constructor = if Meta.isexpr(callee, :curly)
+        Core.apply_type(_ScratchChunkedFunction, callee.args[2])
+    else
+        _ScratchJacobian
+    end
+    fields = map(x -> _compile_scratch_component(x; eval_module, compiler_options), expr.args[2:end])
+    return constructor(fields...)
+end
 
 function _inject_compiler_options_meta(expr::Expr, co::CompilerOptions)
     if expr.head === :function || expr.head === :->
@@ -793,7 +825,10 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   only incidentally).
 - `chunk_sharing`: `:recompute` (default) recomputes shared work in each helper.
   `:scratch` computes shared real scalar values once and passes them through scratch.
-  The in-place callable also accepts `(out, scratch, args...)` to reuse storage.
+  The in-place callable also accepts `(out, scratch, args...)` to reuse storage; use
+  [`scratch_length`](@ref) for its required size. With `wrap_gfw = true`, call
+  `f.f_iip(out, scratch, args...)` directly: the extra scratch argument is not accepted
+  by `GeneratedFunctionWrapper` itself.
 - `require_chunking`: Return `nothing` instead of the functions if `chunk_size` does not lead
   to a split. For callers that only want to generate `expr` in this form if it is chunked.
 - `codegen_function_options`: A [`Symbolics.CodegenFunctionOptions`](@ref) holding the
@@ -869,8 +904,8 @@ Base.@nospecializeinfer function build_function_wrapper(
         wrap_code = (identity, identity),
         create_bindings = false, @nospecialize(output_type::Union{Nothing, Type} = nothing), mkarray = nothing,
         wrap_mtkparameters = true, extra_assignments = Assignment[],
-        n_param_buffers::Int = -1, chunk_size::Integer = 0, chunk_sharing::Symbol = :recompute,
-        require_chunking::Bool = false, optimize = nothing, @nospecialize(kwargs...)
+        n_param_buffers::Int = -1, chunk_sharing::Symbol = :recompute,
+        optimize = nothing, @nospecialize(kwargs...)
     )
     # Thin, backwards-compatible keyword entry point: bundle the options into a single
     # `BuildFunctionWrapperOptions` (computing the `sys`-dependent defaults here, where
@@ -883,7 +918,7 @@ Base.@nospecializeinfer function build_function_wrapper(
     opts = BuildFunctionWrapperOptions(;
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn, histfn_symbolic, create_bindings, output_type, mkarray,
-        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_size, chunk_sharing, require_chunking,
+        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_sharing,
         codegen_function_options = Symbolics.CodegenFunctionOptions(; wrap_code, optimize, kwargs...)
     )
     return build_function_wrapper(sys, expr, collect(Any, args), opts)

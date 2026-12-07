@@ -267,15 +267,47 @@ end
     state = [0.1, 0.3, 0.7, 1.1]
     plain = MTKB.generate_jacobian(model; sparse = true, chunk_size = 0)[2]
     chunked = MTKB.generate_jacobian(model; sparse = true, chunk_size = 2, chunk_sharing = :scratch)[2]
-    expected = similar(MTKB.W_sparsity(model), Float64)
-    actual = copy(expected)
-    run_expr(plain, expected, state, params, 0.0)
-    run_expr(chunked, actual, state, params, 0.0)
-    @test isequal(nonzeros(actual), nonzeros(expected))
+    @test chunked.args[1] === MTKB._ScratchJacobian
+    @test length(chunked.args[2].args[2].args) > 1
     # The derivative's shared cosine appears in exactly one helper.
     count_cos(x) = x isa Expr ? count_cos(x.args) : 0
     count_cos(xs::Vector) = sum(count_cos, xs; init = 0)
     count_cos(x::GlobalRef) = Int(x.name === :cos)
     count_cos(x::typeof(cos)) = 1
-    @test count_cos(chunked) == 1
+    @test count_cos(chunked.args[2].args[2]) == 1
+
+    # Generation and the first call occur in the same world, without eval.
+    function generate_and_call(model, out, state, params)
+        f = MTKB.generate_jacobian(model; sparse = true, chunk_size = 2,
+            chunk_sharing = :scratch, expression = Val{false})[2]
+        f(out, state, params, 0.0)
+        return f
+    end
+    scratch_allocations(f, out, scratch, state, params) = @allocated f(out, scratch, state, params, 0.0)
+    bindings = names(MTKB; all = true, imported = true)
+    reference = MTKB.eval_or_rgf(plain)
+    dualtype = typeof(MTKB.ForwardDiff.Dual(0.0, 1.0))
+    for T in (Float64, Float32, BigFloat, dualtype)
+        expected = similar(MTKB.W_sparsity(model), T)
+        actual = copy(expected)
+        reference(expected, state, params, 0.0)
+        f = generate_and_call(model, actual, state, params)
+        @test f isa MTKB._ScratchJacobian
+        @test length(f.f.helpers) > 1
+        @test isequal(nonzeros(actual), nonzeros(expected))
+        @test MTKB.scratch_length(f) == MTKB.scratch_length(f.f) > 0
+        # Intermediate arithmetic follows the Float64 inputs, independent of output type.
+        scratch = Vector{Float64}(undef, MTKB.scratch_length(f))
+        @test f(actual, scratch, state, params, 0.0) === actual
+        @test isequal(nonzeros(actual), nonzeros(expected))
+        if T === Float64
+            scratch_allocations(f, actual, scratch, state, params)
+            @test scratch_allocations(f, actual, scratch, state, params) == 0
+        end
+    end
+    oop, iip = MTKB.generate_jacobian(model; sparse = true, chunk_size = 2,
+        chunk_sharing = :scratch, expression = Val{false}, iip_config = (false, true))
+    @test_throws MTKB.Symbolics.FunctionUnimplementedError oop(state, params, 0.0)
+    @test iip isa MTKB._ScratchJacobian
+    @test names(MTKB; all = true, imported = true) == bindings
 end

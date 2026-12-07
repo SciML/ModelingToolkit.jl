@@ -1,12 +1,44 @@
-# The helpers are ordinary anonymous functions in the returned source expression. Keeping
-# them in a tuple gives each call a concrete callee without capturing a scratch buffer.
-struct _ScratchChunkedFunction{N, F}
+"""
+    _ScratchChunkedFunction{N}(helpers, type_probe, scratch_length)
+
+In-place generated function with `N` input arguments and shared scalar scratch storage.
+Call as `f(out, args...)` to allocate scratch, or `f(out, scratch, args...)` to reuse it.
+The output, scratch, and inputs must not alias. Scratch must have at least
+`scratch_length(f)` elements and the element type inferred from the inputs and generated
+computation, independently of `eltype(out)`. The inference-only `type_probe` is never called.
+If inference cannot determine the promoted type, scratch uses `Any` to preserve values.
+
+Explicit scratch arguments are supported on this callable directly; they are not supported
+through `GeneratedFunctionWrapper`.
+"""
+struct _ScratchChunkedFunction{N, F, P}
     helpers::F
+    type_probe::P
     scratch_length::Int
 end
 
-function _ScratchChunkedFunction{N}(helpers::F, scratch_length::Int) where {N, F}
-    return _ScratchChunkedFunction{N, F}(helpers, scratch_length)
+function _ScratchChunkedFunction{N}(
+        helpers::F, type_probe::P, scratch_length::Int
+    ) where {N, F, P}
+    return _ScratchChunkedFunction{N, F, P}(helpers, type_probe, scratch_length)
+end
+
+"""
+    scratch_length(f)
+
+Return the minimum number of elements required by a generated scratch callable or its
+sparse-Jacobian adapter. For a `GeneratedFunctionWrapper`, use `scratch_length(f.f_iip)`
+and call `f.f_iip(out, scratch, args...)` directly; its wrapper accepts no scratch argument.
+The scratch element type depends on the input arguments and computation, rather than the
+output element type; the allocating call `f(out, args...)` selects it automatically.
+"""
+scratch_length(f::_ScratchChunkedFunction) = f.scratch_length
+
+function _scratch_eltype(f::_ScratchChunkedFunction, args::Vararg{Any, N}) where {N}
+    # Infer the whole computation without executing its arithmetic a second time. The
+    # probe returns a scalar, avoiding widening of type-valued returns to DataType.
+    T = Base.promote_op(f.type_probe, map(typeof, args)...)
+    return isconcretetype(T) && T <: Real ? T : Any
 end
 
 @generated function _run_scratch_chunks(helpers::F, out, scratch, args...) where {F <: Tuple}
@@ -23,16 +55,16 @@ end
 end
 
 function (f::_ScratchChunkedFunction{N})(out, args::Vararg{Any, N}) where {N}
-    scratch = Vector{eltype(out)}(undef, f.scratch_length)
+    scratch = Vector{_scratch_eltype(f, args...)}(undef, scratch_length(f))
     return _run_scratch_chunks(f.helpers, out, scratch, args...)
 end
 
 function (f::_ScratchChunkedFunction{N})(out, scratch, args::Vararg{Any, N}) where {N}
-    length(scratch) >= f.scratch_length || throw(DimensionMismatch(
-        "scratch must have at least $(f.scratch_length) elements"
+    length(scratch) >= scratch_length(f) || throw(DimensionMismatch(
+        "scratch must have at least $(scratch_length(f)) elements"
     ))
-    eltype(scratch) === eltype(out) || throw(ArgumentError(
-        "scratch and output must have the same element type"
+    eltype(scratch) === _scratch_eltype(f, args...) || throw(ArgumentError(
+        "scratch element type must match the promoted input and computation type"
     ))
     return _run_scratch_chunks(f.helpers, out, scratch, args...)
 end
@@ -63,6 +95,28 @@ function (cs::SU.Code.CodegenState)(body::_ScratchChunkBody)
     return SU.Code.declare!(cs, SU.Code.get_misc_identifier(cs), out)
 end
 
+# Probe the unpartitioned IR so inference sees both the input loads and the arithmetic
+# before scratch conversion. No output argument or output allocator participates.
+struct _ScratchTypeProbeBody <: SU.Code.CodegenPrimitive
+    values::Vector{Int32}
+end
+
+function (cs::SU.Code.CodegenState)(body::_ScratchTypeProbeBody)
+    promoted = SU.Code.declare!(cs, SU.Code.get_misc_identifier(cs), Expr(:curly, GlobalRef(Core, :Union)))
+    for idx in body.values
+        value = SU.Code.codegen_ir!(cs, idx)
+        promoted = SU.Code.declare!(
+            cs, SU.Code.get_misc_identifier(cs),
+            Expr(:call, GlobalRef(Base, :promote_type), promoted,
+                Expr(:call, GlobalRef(Core, :typeof), value))
+        )
+    end
+    return SU.Code.declare!(cs, SU.Code.get_misc_identifier(cs),
+        Expr(:call, GlobalRef(Base, :zero), promoted))
+end
+
+# Mirrors the rewrite block in Symbolics src/codegen_fn.jl:
+# codegen_function(::IRStructure, ::AbstractArray, ::Vector, ::CodegenFunctionOptions).
 function _scratch_chunk_rewrites(opts)
     rewrites = Dict{Any, Any}()
     opts.nanmath && (rewrites[:nanmath] = true)
@@ -80,7 +134,7 @@ end
 function _scratch_chunk_node_supported(node)
     return Moshi.Match.@match node begin
         BSImpl.Const(; val) => !(val isa SU.Code.CodegenPrimitive)
-        BSImpl.Sym(;) => string(node) != string(_SCRATCH_CHUNK_ARGUMENT)
+        BSImpl.Sym(;) => nameof(node) !== _SCRATCH_CHUNK_ARGUMENT
         BSImpl.AddMul(;) => true
         BSImpl.Div(;) => true
         BSImpl.Term(; f) => !(
@@ -94,8 +148,10 @@ end
 
 function _scratch_chunk_storable(node)
     type = SU.symtype(node)
-    return iscall(node) && !SU.is_array_shape(SU.shape(node)) &&
-        type <: Real && !(type <: Integer)
+    # Reload indexed inputs in each consumer instead of allocating scratch slots for
+    # inexpensive loads. Their dependencies still participate in last-use propagation.
+    return iscall(node) && !SU.default_is_atomic(node) && operation(node) !== getindex &&
+        !SU.is_array_shape(SU.shape(node)) && type <: Real && !(type <: Integer)
 end
 
 function _scratch_chunk_assigns_argument(expr)
@@ -113,13 +169,14 @@ end
 Return ordinary out-of-place source and a constructor expression for an in-place
 `_ScratchChunkedFunction`, or `nothing` when chunking is inapplicable. Its two call
 signatures are `(out, args...)` and `(out, scratch, args...)`; the former allocates a
-`Vector{eltype(out)}`. The caller must ensure that the output and scratch do not alias
-the inputs or each other.
+vector whose element type is inferred from the inputs and computation. The caller must
+ensure that the output and scratch do not alias the inputs or each other.
 
 Only real, non-integer scalar intermediates cross helper boundaries through scratch.
 Other intermediates are recomputed, preserving integer indices, booleans, and objects.
-The constructor expression contains ordinary, noncapturing `@noinline` functions and
-must be evaluated as source rather than passed to `RuntimeGeneratedFunction`.
+The constructor expression contains ordinary, noncapturing `@noinline` functions and a
+separate inference-only type probe. Its function expressions can be compiled individually
+with `RuntimeGeneratedFunction` before constructing the callable.
 """
 function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
     chunk_size == 0 && return nothing
@@ -135,10 +192,8 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
 
     # The caller optimizes the complete DAG before choosing helper boundaries.
     # Helpers consume the optimized indices directly, without rebuilding terms.
-    expr isa Array || return nothing
     roots = Int32[]
     for x in expr
-        x isa AbstractArray && return nothing
         node = x isa BasicSymbolic ? x : Symbolics.SConst(x)
         push!(roots, SU.populate_ir!(ir, node))
     end
@@ -199,6 +254,31 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
     args = Symbolics.canonicalize_args(args, !codegen_options.checkbounds)
     helpers = Expr(:tuple)
     live_rewrites = _scratch_chunk_rewrites(codegen_options)
+    probe_values = Int32[]
+    for idx in order
+        slots[idx] > 0 && push!(probe_values, idx)
+    end
+    probe_fn = codegen_options.wrap_code[1](
+        Func(args, Assignment[], _ScratchTypeProbeBody(probe_values))
+    )
+    probe_fn isa Func || return nothing
+    isempty(probe_fn.kwargs) || return nothing
+    type_probe = SU.Code.fast_toexpr(probe_fn, ir, copy(live_rewrites))
+    Meta.isexpr(type_probe, :function) || return nothing
+    probe_signature = type_probe.args[1]
+    Meta.isexpr(probe_signature, :tuple) || return nothing
+    length(probe_signature.args) == length(args) || return nothing
+    all(arg -> arg isa Symbol, probe_signature.args) || return nothing
+    if !codegen_options.checkbounds
+        type_probe.args[2] = Expr(
+            :macrocall, GlobalRef(Base, nameof(var"@inbounds")), LineNumberNode(0),
+            Expr(:block, type_probe.args[2])
+        )
+    end
+    type_probe.args[2] = Expr(:block, type_probe.args[2])
+    type_probe = Expr(
+        :macrocall, GlobalRef(Base, nameof(var"@noinline")), LineNumberNode(0), type_probe
+    )
     for chunk in 1:nchunks
         isempty(exports[chunk]) && isempty(outputs[chunk]) && continue
         body = _ScratchChunkBody(
@@ -222,13 +302,13 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
         _scratch_chunk_assigns_argument(helper.args[2]) && return nothing
         if !codegen_options.checkbounds
             helper.args[2] = Expr(
-                :macrocall, GlobalRef(Base, Symbol("@inbounds")), LineNumberNode(0),
+                :macrocall, GlobalRef(Base, nameof(var"@inbounds")), LineNumberNode(0),
                 helper.args[2]
             )
         end
         helper.args[2] = Expr(:block, helper.args[2])
         push!(helpers.args, Expr(
-            :macrocall, GlobalRef(Base, Symbol("@noinline")), LineNumberNode(0), helper
+            :macrocall, GlobalRef(Base, nameof(var"@noinline")), LineNumberNode(0), helper
         ))
         for idx in exports[chunk]
             live_rewrites[ir[idx]] = Expr(:ref, _SCRATCH_CHUNK_ARGUMENT, slots[idx])
@@ -236,13 +316,16 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
     end
     length(helpers.args) > 1 || return nothing
 
-    options = setproperties(
-        codegen_options,
-        (; optimize = nothing, iip_config = (codegen_options.iip_config[1], false))
-    )
-    oop = Symbolics.codegen_function(ir, expr, args, options)[1]
+    oop = if codegen_options.iip_config[1]
+        options = setproperties(
+            codegen_options, (; optimize = nothing, iip_config = (true, false))
+        )
+        Symbolics.codegen_function(ir, expr, args, options)[1]
+    else
+        Symbolics.get_unimplemented_fn(length(args), "out-of-place")
+    end
     constructor = Expr(:curly, GlobalRef(@__MODULE__, :_ScratchChunkedFunction), length(args))
-    iip = Expr(:call, constructor, helpers, nslots)
+    iip = Expr(:call, constructor, helpers, type_probe, nslots)
     return oop, iip
 end
 
@@ -250,7 +333,7 @@ end
 function _is_scratch_constructor(expr::Expr)
     Meta.isexpr(expr, :call) || return false
     callee = expr.args[1]
-    callee === ScratchJacobian && return true
+    callee === _ScratchJacobian && return true
     return Meta.isexpr(callee, :curly) &&
         callee.args[1] == GlobalRef(@__MODULE__, :_ScratchChunkedFunction)
 end
