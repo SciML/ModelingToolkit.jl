@@ -122,3 +122,22 @@ end
         @test prob[sys.z] == 2.0
     end
 end
+
+@testset "CopyParamsByTemplate returns a single observed batch without copying it" begin
+    @parameters c = 2.0
+    @variables x(t) = 1.0 y(t)[1:64]
+    sys = mtkcompile(System([D(x) ~ -c * x; [y[i] ~ i * c * x + i for i in 1:64]], t; name = :one_batch))
+    syms = ModelingToolkitBase.SymbolicT[ModelingToolkitBase.unwrap(y[i]) for i in 1:64]
+    prob = ODEProblem(sys, [], (0.0, 1.0))
+    # Measured inside a function so only the call is counted
+    allocs(getter, prob) = @allocated getter(prob)
+    for despecialize in (true, false)
+        getter = ModelingToolkitBase.CopyParamsByTemplate(
+            sys, syms; despecialize, eval_expression = false, eval_module = ModelingToolkitBase
+        )
+        @test getter(prob) == [3.0i for i in 1:64]
+        allocs(getter, prob)
+        allocs(getter.fallback_getter, prob)
+        @test allocs(getter, prob) < allocs(getter.fallback_getter, prob) + sizeof(getter(prob))
+    end
+end

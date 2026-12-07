@@ -1023,6 +1023,8 @@ function (cp::CopyParamsByTemplate{IsRoot})(src) where {IsRoot}
             )
         else
             fb = cp.fallback_getter(src)
+            # A single batch that covers the whole output needs no copy
+            length(cp.template) == 1 && return reshape(__as_root_vector(fb), cp.size)
             reshape(
                 __as_root_vector(mapreduce(t -> __apply_root_template(src, t, fb), vcat, cp.template)),
                 cp.size
