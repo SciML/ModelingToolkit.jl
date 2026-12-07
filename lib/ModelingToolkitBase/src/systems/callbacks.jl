@@ -857,6 +857,7 @@ optionally resets aggregated jumps. Created by [`compile_explicit_affect`](@ref)
 - `reset_jumps`: if `true`, call `reset_aggregated_jumps!` after the update
 - `u_up!`: compiled in-place function that writes updated state into the integrator
 - `p_up!`: compiled in-place function that writes updated parameters into the integrator
+- `u_idxs`: indices of the state entries written by `u_up!`
 """
 struct ExplicitAffect{DVS, PS, UF, PF}
     dvs_to_update::DVS
@@ -864,6 +865,7 @@ struct ExplicitAffect{DVS, PS, UF, PF}
     reset_jumps::Bool
     u_up!::UF
     p_up!::PF
+    u_idxs::Vector{Int}
 end
 
 function (ea::ExplicitAffect)(integ)
@@ -871,9 +873,13 @@ function (ea::ExplicitAffect)(integ)
         isempty(ea.dvs_to_update) || ea.u_up!(integ)
         isempty(ea.ps_to_update) || ea.p_up!(integ)
     else
-        u = copy(integ.u)
+        # `p_up!` reads the pre-event state, so restore the written entries around it
+        u_pre = integ.u[ea.u_idxs]
         ea.u_up!(integ)
-        ea.p_up!((; u, p = integ.p, t = integ.t))
+        u_post = integ.u[ea.u_idxs]
+        integ.u[ea.u_idxs] = u_pre
+        ea.p_up!(integ)
+        integ.u[ea.u_idxs] = u_post
     end
     return ea.reset_jumps && reset_aggregated_jumps!(integ)
 end
@@ -1653,7 +1659,9 @@ Base.@nospecializeinfer function compile_explicit_affect(
     u_up! = eval_or_rgf(u_up!; eval_expression, eval_module)
     p_up! = eval_or_rgf(p_up!; eval_expression, eval_module)
 
-    return ExplicitAffect(dvs_to_update, ps_to_update, reset_jumps, u_up!, p_up!)
+    return ExplicitAffect(
+        dvs_to_update, ps_to_update, reset_jumps, u_up!, p_up!, Vector{Int}(u_idxs)
+    )
 end
 
 """
