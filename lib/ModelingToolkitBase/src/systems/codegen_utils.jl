@@ -895,6 +895,8 @@ arguments (documented on `BuildFunctionWrapperOptions`) are bundled into a
 [`build_function_wrapper(sys, expr, args, opts::BuildFunctionWrapperOptions)`](@ref). This
 method exists only for backwards compatibility; new code should construct a
 `BuildFunctionWrapperOptions` and call that method directly.
+`chunk_size` and `require_chunking` are wrapper options and are forwarded to that
+constructor, rather than being collected into the Symbolics code-generation options.
 """
 Base.@nospecializeinfer function build_function_wrapper(
         sys::AbstractSystem, @nospecialize(expr), @nospecialize(args...); p_start = 2,
@@ -905,6 +907,7 @@ Base.@nospecializeinfer function build_function_wrapper(
         create_bindings = false, @nospecialize(output_type::Union{Nothing, Type} = nothing), mkarray = nothing,
         wrap_mtkparameters = true, extra_assignments = Assignment[],
         n_param_buffers::Int = -1, chunk_sharing::Symbol = :recompute,
+        chunk_size::Integer = 0, require_chunking::Bool = false,
         optimize = nothing, @nospecialize(kwargs...)
     )
     # Thin, backwards-compatible keyword entry point: bundle the options into a single
@@ -919,6 +922,7 @@ Base.@nospecializeinfer function build_function_wrapper(
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn, histfn_symbolic, create_bindings, output_type, mkarray,
         wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_sharing,
+        chunk_size, require_chunking,
         codegen_function_options = Symbolics.CodegenFunctionOptions(; wrap_code, optimize, kwargs...)
     )
     return build_function_wrapper(sys, expr, collect(Any, args), opts)

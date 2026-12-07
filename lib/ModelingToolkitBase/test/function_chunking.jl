@@ -309,5 +309,13 @@ end
         chunk_sharing = :scratch, expression = Val{false}, iip_config = (false, true))
     @test_throws MTKB.Symbolics.FunctionUnimplementedError oop(state, params, 0.0)
     @test iip isa MTKB._ScratchJacobian
+    p = MTKB.reorder_parameters(model)
+    args = (MTKB.flat_unknowns(model), p..., t)
+    rhss = [eq.rhs for eq in equations(model)]
+    keyword_chunks = MTKB.build_function_wrapper(model, rhss, args...;
+        u_arg = 1, chunk_size = 2, require_chunking = true)
+    @test expect_chunked(keyword_chunks[2])
+    @test MTKB.build_function_wrapper(model, rhss, args...;
+        u_arg = 1, chunk_size = typemax(Int), require_chunking = true) === nothing
     @test names(MTKB; all = true, imported = true) == bindings
 end
