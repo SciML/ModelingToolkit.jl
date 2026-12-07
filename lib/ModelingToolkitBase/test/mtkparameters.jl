@@ -702,3 +702,58 @@ end
         @test getp(dsys, D1)(newps) == Matrix(1.0I, 2, 2)
     end
 end
+
+@testset "`remake_buffer` keeps dyadic rationals exact next to `BigFloat` constants" begin
+    @parameters a::BigFloat [tunable = false] b::BigFloat [tunable = false] c::BigFloat [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ a + b + c], t)
+    sys = complete(sys)
+    old = BigFloat("1.234567890123456789")
+    ps = MTKParameters(sys, [a => old, b => big(2.0), c => big(3.0), x => 1.0])
+    # each needs more significand bits than the 24-bit working precision below
+    for r in (16777217 // 16777216, -(2^40 + 1) // 2^40, (big(2)^300 + 1) // big(2)^300),
+            vals in ((r, 1.5), Any[r, 1.5])
+
+        newps = setprecision(() -> remake_buffer(sys, ps, [b, c], vals), BigFloat, 24)
+        @test getp(sys, a)(newps) == old
+        # comparing a `BigFloat` to a rational rounds at the working precision
+        @test setprecision(() -> getp(sys, b)(newps) == r, BigFloat, 400)
+        @test getp(sys, c)(newps) == 1.5
+    end
+
+    r = 16777217 // 16777216
+    for idxs in ([b], (parameter_index(sys, b),))
+        newps = setprecision(() -> remake_buffer(sys, ps, idxs, (r,)), BigFloat, 24)
+        @test getp(sys, a)(newps) == old
+        @test getp(sys, b)(newps) == r
+        @test getp(sys, c)(newps) == 3
+    end
+
+    # a non-dyadic rational is rounded to the working precision
+    for (idxs, vals) in (([b], (1 // 3,)), ([b, c], (1 // 3, 1.5)))
+        newps = remake_buffer(sys, ps, idxs, vals)
+        @test getp(sys, a)(newps) == old
+        @test getp(sys, b)(newps) == BigFloat(1 // 3)
+    end
+    # an irrational replacement does not widen the buffer to `BigFloat`
+    newps = setprecision(() -> remake_buffer(sys, ps, [b, c], (pi, 1.5)), BigFloat, 24)
+    @test getp(sys, b)(newps) === Float64(pi)
+
+    @parameters M1[1:2, 1:2]::BigFloat [tunable = false] M2[1:2, 1:2]::BigFloat [tunable = false]
+    @parameters M3[1:2, 1:2]::BigFloat [tunable = false]
+    @named msys = System([D(x) ~ sum(M1) + sum(M2) + sum(M3)], t)
+    msys = complete(msys)
+    old = BigFloat("1.234567890123456789") .* [1 2; 3 4]
+    ps = MTKParameters(msys, [M1 => old, M2 => ones(BigFloat, 2, 2), M3 => ones(BigFloat, 2, 2), x => 1.0])
+    R = fill((2^40 + 1) // 2^40, 2, 2)
+    F = [1.1 1.2; 1.3 1.4]
+    newps = setprecision(() -> remake_buffer(msys, ps, [M2, M3], (R, F)), BigFloat, 24)
+    @test getp(msys, M1)(newps) == old
+    @test getp(msys, M2)(newps) == R
+    @test getp(msys, M3)(newps) == F
+    for idxs in ([M2], (parameter_index(msys, M2),))
+        newps = setprecision(() -> remake_buffer(msys, ps, idxs, (R,)), BigFloat, 24)
+        @test getp(msys, M1)(newps) == old
+        @test getp(msys, M2)(newps) == R
+    end
+end

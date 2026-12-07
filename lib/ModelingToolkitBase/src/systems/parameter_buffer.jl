@@ -634,11 +634,14 @@ end
 
 const HardwareFloat = Union{Float16, Float32, Float64}
 const BigFloatConstant = Union{BigFloat, AbstractArray{BigFloat}}
+# Replacements that `_exact_bigfloat_constant` or `convert` can store without avoidable rounding
+const BigFloatSourceScalar = Union{Integer, Rational, HardwareFloat, BigFloat}
+const BigFloatSource = Union{BigFloatSourceScalar, AbstractArray{<:BigFloatSourceScalar}}
 
 # Whether widening `T1` to accommodate an untouched `T2` can be exact and keep the structure.
 _is_exact_float_promotion(::Type, ::Type) = false
 _is_exact_float_promotion(::Type{<:HardwareFloat}, ::Type{<:HardwareFloat}) = true
-_is_exact_float_promotion(::Type{<:Union{Integer, HardwareFloat}}, ::Type{BigFloat}) = true
+_is_exact_float_promotion(::Type{<:Union{Integer, Rational, HardwareFloat}}, ::Type{BigFloat}) = true
 function _is_exact_float_promotion(
         ::Type{Array{T1, N}}, ::Type{Array{T2, N}}
     ) where {T1 <: Number, T2 <: Number, N}
@@ -665,7 +668,10 @@ function narrow_buffer_type_and_fallback_undefs(
             typeof(oldbuf[i]) <: type && continue
             _is_exact_float_promotion(type, typeof(oldbuf[i])) || continue
             promoted = promote_type(type, typeof(oldbuf[i]))
-            isconcretetype(promoted) && (type = promoted)
+            isconcretetype(promoted) || continue
+            # `type` hides the replacement types: `Rational` and `Float64` promote to `Float64`
+            promoted <: BigFloatConstant && !_all_bigfloat_sources(newbuf) && continue
+            type = promoted
         end
     end
     newerbuf = similar(newbuf, type)
@@ -677,6 +683,10 @@ function narrow_buffer_type_and_fallback_undefs(
     return newerbuf
 end
 
+function _all_bigfloat_sources(buf::AbstractVector)
+    return all(i -> !isassigned(buf, i) || buf[i] isa BigFloatSource, eachindex(buf))
+end
+
 # The active BigFloat precision can be smaller than the source significand.
 _exact_bigfloat_constant(val) = val
 function _exact_bigfloat_constant(val::HardwareFloat)
@@ -685,7 +695,13 @@ end
 function _exact_bigfloat_constant(val::Integer)
     return BigFloat(val; precision = max(precision(BigFloat), ndigits(val; base = 2)))
 end
-function _exact_bigfloat_constant(val::AbstractArray{<:Union{Integer, HardwareFloat}})
+function _exact_bigfloat_constant(val::Rational)
+    # a non-dyadic rational has no exact binary representation
+    ispow2(denominator(val)) || return val
+    bits = ndigits(numerator(val); base = 2)
+    return BigFloat(val; precision = max(precision(BigFloat), bits))
+end
+function _exact_bigfloat_constant(val::AbstractArray{<:Union{Integer, Rational, HardwareFloat}})
     return map(_exact_bigfloat_constant, val)
 end
 
