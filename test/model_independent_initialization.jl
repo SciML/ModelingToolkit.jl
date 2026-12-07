@@ -115,7 +115,7 @@ end
         )
         for template in templates
             T = eltype(template)
-            @test !(template isa AbstractVector && T isa Union && any(S -> S <: mixed, Base.uniontypes(T)))
+            @test !(template isa AbstractVector && T isa Union && typeintersect(T, mixed) !== Union{})
         end
         @test prob[sys.x] == 1.0
         @test prob[sys.y] == 4.0
