@@ -58,6 +58,8 @@ end
     @test g([1.0], [2.0], p, 3.0) ≈ [7.0]
 end
 
+include("pdesystem_analytic_api.jl")
+
 # The exact set of externally-owned bindings ModelingToolkit deliberately exposes as part
 # of its own public API. ModelingToolkit is a facade: `@reexport using ModelingToolkitBase`
 # pulls up the modelling layer, which in turn `@reexport`s Symbolics (and, through it,
