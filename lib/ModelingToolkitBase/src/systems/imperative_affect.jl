@@ -10,9 +10,10 @@ the signature
 ```
 
 The function `f` will be called with `observed` and `modified` `NamedTuple`s that are derived from their respective `NamedTuple` definitions.
-Each  declaration`NamedTuple` should map an expression to a symbol; for example if we pass `observed=(; x = a + b)` this will alias the result of executing `a+b` in the system as `x`
-so the value of `a + b` will be accessible as `observed.x` in `f`. `modified` currently restricts symbolic expressions to only bare variables, so only tuples of the form
-`(; x = y)` or `(; x)` (which aliases `x` as itself) are allowed.
+For example, `observed = (; x = a + b)` makes the value of `a + b` available as `observed.x`.
+Declarations can nest named tuples, tuples, and arrays. Each symbolic leaf of `modified` must be
+an assignable variable or parameter. With `modified = (; group = (; x, y))`, returning
+`(; group = (; x = 10.0))` sets `x` to 10 and leaves its omitted sibling `y` at its current value.
 
 The argument NamedTuples (for instance `(;x=y)`) will be populated with the declared values on function entry; if we require `(;x=y)` in `observed` and `y=2`, for example,
 then the NamedTuple `(;x=2)` will be passed as `observed` to the affect function `f`.
@@ -79,8 +80,9 @@ end
 
 function (s::SymbolicUtils.Substituter)(aff::ImperativeAffect)
     return ImperativeAffect(
-        aff.f, s(aff.obs), aff.obs_syms,
-        s(aff.modified), aff.mod_syms, aff.ctx, aff.skip_checks
+        aff.f, map(expr -> map_affect_fields(s, expr), aff.obs), aff.obs_syms,
+        map(expr -> map_affect_fields(s, expr), aff.modified), aff.mod_syms,
+        aff.ctx, aff.skip_checks
     )
 
 end
@@ -98,15 +100,23 @@ func(f::ImperativeAffect) = f.f
 context(a::ImperativeAffect) = a.ctx
 observed(a::ImperativeAffect) = a.obs
 observed_syms(a::ImperativeAffect) = a.obs_syms
+
+function foreach_modified_leaf(f, expr)
+    value = unwrap(expr)
+    if value isa Union{NamedTuple, Tuple, AbstractArray}
+        for child in value
+            foreach_modified_leaf(f, child)
+        end
+    else
+        f(value)
+    end
+    return
+end
+
 function discretes(a::ImperativeAffect)
     discs = SymbolicT[]
-    for val in a.modified
-        val = unwrap(val)
-        if val isa SymbolicT
-            isparameter(val) && push!(discs, val)
-        elseif val isa AbstractArray
-            append!(discs, filter(isparameter, map(unwrap, val)))
-        end
+    foreach_modified_leaf(modified(a)) do sym
+        sym isa SymbolicT && isparameter(sym) && push!(discs, sym)
     end
     return discs
 end
@@ -129,32 +139,40 @@ function Base.hash(a::ImperativeAffect, s::UInt)
 end
 
 namespace_affects(af::ImperativeAffect, s) = namespace_affect(af, s)
-function namespace_affect(affect::ImperativeAffect, s)
-    rmn = []
-    for modded in modified(affect)
-        if symbolic_type(modded) == NotSymbolic() && modded isa AbstractArray
-            res = []
-            for m in modded
-                push!(res, renamespace(s, m))
-            end
-            push!(rmn, res)
-        else
-            push!(rmn, renamespace(s, modded))
-        end
+
+function is_affect_container(expr)
+    return expr isa Union{NamedTuple, Tuple, AbstractArray} && symbolic_type(expr) == NotSymbolic()
+end
+
+function map_affect_fields(f, expr, combine = identity)
+    if is_affect_container(expr)
+        return combine(map(value -> map_affect_fields(f, value, combine), expr))
     end
+    return f(expr)
+end
+
+function namespace_affect(affect::ImperativeAffect, s)
     return ImperativeAffect(
         func(affect),
-        namespace_expr.(observed(affect), (s,)),
+        map_affect_fields(x -> namespace_expr(x, s), observed(affect)),
         observed_syms(affect),
-        rmn,
+        map_affect_fields(x -> renamespace(s, x), modified(affect)),
         modified_syms(affect),
         context(affect),
         affect.skip_checks
     )
 end
 
+function search_affect_variables!(vars, expr; kwargs...)
+    map_affect_fields(expr) do leaf
+        SU.search_variables!(vars, unwrap(leaf); kwargs...)
+    end
+    return vars
+end
+
 function invalid_variables(sys, expr)
-    return setdiff!(SU.search_variables(expr), all_symbols(sys))
+    vars = search_affect_variables!(Set{SymbolicT}(), expr)
+    return setdiff!(vars, all_symbols(sys))
 end
 
 function unassignable_variables(sys, expr)
@@ -169,8 +187,7 @@ function unassignable_variables(sys, expr)
             push!(assignable_syms, p)
         end
     end
-    vars = Set{SymbolicT}()
-    SU.search_variables!(vars, expr)
+    vars = search_affect_variables!(Set{SymbolicT}(), expr)
     unassignable = SymbolicT[]
     for var in vars
         if Symbolics.isarraysymbolic(var)
@@ -212,7 +229,7 @@ function check_assignable(sys, sym)
     elseif symbolic_type(sym) == ArraySymbolic()
         is_variable(sys, sym) || is_parameter(sys, sym) ||
             all(x -> check_assignable(sys, x), collect(sym))
-    elseif sym isa Union{AbstractArray, Tuple}
+    elseif sym isa Union{AbstractArray, NamedTuple, Tuple}
         all(x -> check_assignable(sys, x), sym)
     else
         false
@@ -335,22 +352,22 @@ function functional_affect_parts(fa::FunctionalAffect)
 end
 
 function compile_hook_free_setter(sys, sym)
-    symtype = symbolic_type(sym)
-    if symtype != NotSymbolic()
-        if is_variable(sys, sym)
-            index = variable_index(sys, sym)
-            index isa AbstractArray && return group_affect_setters(map(state_affect_setter, Tuple(index)))
-            return state_affect_setter(index)
-        elseif is_parameter(sys, sym)
-            param_index = parameter_index(sys, sym)
-            return (provider, val) -> set_parameter!(provider, val, param_index)
-        elseif symtype == ArraySymbolic()
-            return group_affect_setters(map(s -> compile_hook_free_setter(sys, s), Tuple(collect(sym))))
+    return map_affect_fields(sym, group_affect_setters) do leaf
+        symtype = symbolic_type(leaf)
+        if symtype != NotSymbolic()
+            if is_variable(sys, leaf)
+                index = variable_index(sys, leaf)
+                index isa AbstractArray && return group_affect_setters(map(state_affect_setter, Tuple(index)))
+                return state_affect_setter(index)
+            elseif is_parameter(sys, leaf)
+                param_index = parameter_index(sys, leaf)
+                return (provider, val) -> set_parameter!(provider, val, param_index)
+            elseif symtype == ArraySymbolic()
+                return compile_hook_free_setter(sys, collect(leaf))
+            end
         end
-    elseif sym isa Union{AbstractArray, Tuple}
-        return group_affect_setters(map(s -> compile_hook_free_setter(sys, s), Tuple(sym)))
+        return setu(sys, leaf)
     end
-    return setu(sys, sym)
 end
 
 state_affect_setter(index) = (provider, val) -> set_state!(provider, val, index)
@@ -362,6 +379,45 @@ function group_affect_setters(setters::Tuple)
             setter(provider, val)
         end
         return
+    end
+end
+
+group_affect_setters(setters::AbstractArray) = group_affect_setters(Tuple(setters))
+
+function group_affect_setters(setters::NamedTuple)
+    return (provider, values) -> _generated_writeback(provider, setters, values)
+end
+
+compile_affect_setter(sys, expr) = setu(sys, expr)
+
+function compile_affect_setter(sys, expr::NamedTuple)
+    return group_affect_setters(map(value -> compile_affect_setter(sys, value), expr))
+end
+
+function has_named_affect_fields(expr)
+    return is_affect_container(expr) && (expr isa NamedTuple || any(has_named_affect_fields, expr))
+end
+
+function compile_affect_reader(sys, exprs, opts)
+    if !has_named_affect_fields(exprs)
+        return build_explicit_observed_function(
+            sys, Symbolics.scalarize.(exprs), opts; output_type = Tuple
+        )
+    end
+
+    leaves = Any[]
+    shape = map(Tuple(exprs)) do expr
+        map_affect_fields(expr) do leaf
+            push!(leaves, leaf)
+            return length(leaves)
+        end
+    end
+    reader = build_explicit_observed_function(
+        sys, Symbolics.scalarize.(leaves), opts; output_type = Tuple
+    )
+    return function (args...)
+        values = reader(args...)
+        return map_affect_fields(i -> values[i], shape)
     end
 end
 
@@ -463,20 +519,18 @@ function compile_functional_affect(
         expression = Val{false},
         codegen_function_options = Symbolics.CodegenFunctionOptions(; kwargs...)
     )
-    obs_fun = build_explicit_observed_function(
-        sys, Symbolics.scalarize.(obs_exprs), opts; output_type = Tuple
-    )
+    obs_fun = compile_affect_reader(sys, obs_exprs, opts)
     obs_sym_tuple = (obs_syms...,)
 
     # okay so now to generate the stuff to assign it back into the system
     mod_names = (mod_syms...,)
-    mod_og_val_fun = build_explicit_observed_function(
-        sys, Symbolics.scalarize.(mod_exprs), opts; output_type = Tuple
-    )
+    mod_og_val_fun = compile_affect_reader(sys, mod_exprs, opts)
 
-    upd_funs = NamedTuple{mod_names}(Tuple(setu(sys, sym) for sym in mod_exprs))
+    upd_funs = NamedTuple{mod_names}(
+        Tuple(compile_affect_setter(sys, expr) for expr in mod_exprs)
+    )
     hook_free_upd_funs = NamedTuple{mod_names}(
-        Tuple(compile_hook_free_setter(sys, sym) for sym in mod_exprs)
+        Tuple(compile_hook_free_setter(sys, expr) for expr in mod_exprs)
     )
 
     return FunctionalAffect(
@@ -488,10 +542,6 @@ end
 scalarize_affects(affects::ImperativeAffect) = affects
 
 function SU.search_variables!(vars, aff::ImperativeAffect; kwargs...)
-    for var in Iterators.flatten((observed(aff), modified(aff)))
-        if symbolic_type(var) == NotSymbolic()
-            SU.search_variables!(vars, var; kwargs...)
-        end
-    end
+    search_affect_variables!(vars, (observed(aff), modified(aff)); kwargs...)
     return
 end
