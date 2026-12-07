@@ -6,7 +6,9 @@ Call as `f(out, args...)` to allocate scratch, or `f(out, scratch, args...)` to 
 The output, scratch, and inputs must not alias. Scratch must have at least
 `scratch_length(f)` elements and the element type inferred from the inputs and generated
 computation, independently of `eltype(out)`. The inference-only `type_probe` is never called.
-If inference cannot determine the promoted type, scratch uses `Any` to preserve values.
+Homogeneous computations use their concrete scalar type. Mixed computations use a small
+union of isbits scalar types, or `Any` when inference cannot provide such a union. Values
+retain their exact types across helpers, including the signs of Dual partials.
 
 Explicit scratch arguments are supported on this callable directly; they are not supported
 through `GeneratedFunctionWrapper`.
@@ -35,10 +37,14 @@ output element type; the allocating call `f(out, args...)` selects it automatica
 scratch_length(f::_ScratchChunkedFunction) = f.scratch_length
 
 function _scratch_eltype(f::_ScratchChunkedFunction, args::Vararg{Any, N}) where {N}
-    # Infer the whole computation without executing its arithmetic a second time. The
-    # probe returns a scalar, avoiding widening of type-valued returns to DataType.
-    T = Base.promote_op(f.type_probe, map(typeof, args)...)
-    return isconcretetype(T) && T <: Real ? T : Any
+    # Infer the exported value types without executing the arithmetic a second time.
+    # The selector merges their exact types without promotion.
+    T = Base.promote_op(f.type_probe, Int, map(typeof, args)...)
+    isconcretetype(T) && T <: Real && return T
+    # Keep heterogeneous storage small enough for union splitting.
+    types = Base.uniontypes(T)
+    return 1 <= length(types) <= 4 &&
+        all(t -> isconcretetype(t) && isbitstype(t) && t <: Real, types) ? T : Any
 end
 
 @generated function _run_scratch_chunks(helpers::F, out, scratch, args...) where {F <: Tuple}
@@ -64,12 +70,13 @@ function (f::_ScratchChunkedFunction{N})(out, scratch, args::Vararg{Any, N}) whe
         "scratch must have at least $(scratch_length(f)) elements"
     ))
     eltype(scratch) === _scratch_eltype(f, args...) || throw(ArgumentError(
-        "scratch element type must match the promoted input and computation type"
+        "scratch element type must preserve the inferred computation types"
     ))
     return _run_scratch_chunks(f.helpers, out, scratch, args...)
 end
 
 const _SCRATCH_CHUNK_ARGUMENT = :__mtk_scratch
+const _SCRATCH_PROBE_ARGUMENT = :__mtk_scratch_slot
 
 # This primitive is only a codegen-side plan: none of its fields enters generated code.
 # In particular, use IR indices rather than rebuilding terms, since optimized IR need
@@ -102,17 +109,14 @@ struct _ScratchTypeProbeBody <: SU.Code.CodegenPrimitive
 end
 
 function (cs::SU.Code.CodegenState)(body::_ScratchTypeProbeBody)
-    promoted = SU.Code.declare!(cs, SU.Code.get_misc_identifier(cs), Expr(:curly, GlobalRef(Core, :Union)))
-    for idx in body.values
+    isempty(body.values) && return cs(nothing)
+    selector = cs(_SCRATCH_PROBE_ARGUMENT)
+    for (slot, idx) in enumerate(body.values)
         value = SU.Code.codegen_ir!(cs, idx)
-        promoted = SU.Code.declare!(
-            cs, SU.Code.get_misc_identifier(cs),
-            Expr(:call, GlobalRef(Base, :promote_type), promoted,
-                Expr(:call, GlobalRef(Core, :typeof), value))
-        )
+        slot == length(body.values) && return value
+        push!(cs.block.args, Expr(:if,
+            Expr(:call, GlobalRef(Core, :(===)), selector, slot), Expr(:return, value)))
     end
-    return SU.Code.declare!(cs, SU.Code.get_misc_identifier(cs),
-        Expr(:call, GlobalRef(Base, :zero), promoted))
 end
 
 # Mirrors the rewrite block in Symbolics src/codegen_fn.jl:
@@ -134,7 +138,7 @@ end
 function _scratch_chunk_node_supported(node)
     return Moshi.Match.@match node begin
         BSImpl.Const(; val) => !(val isa SU.Code.CodegenPrimitive)
-        BSImpl.Sym(;) => nameof(node) !== _SCRATCH_CHUNK_ARGUMENT
+        BSImpl.Sym(;) => nameof(node) ∉ (_SCRATCH_CHUNK_ARGUMENT, _SCRATCH_PROBE_ARGUMENT)
         BSImpl.AddMul(;) => true
         BSImpl.Div(;) => true
         BSImpl.Term(; f) => !(
@@ -150,7 +154,7 @@ function _scratch_chunk_storable(node)
     type = SU.symtype(node)
     # Reload indexed inputs in each consumer instead of allocating scratch slots for
     # inexpensive loads. Their dependencies still participate in last-use propagation.
-    return iscall(node) && !SU.default_is_atomic(node) && operation(node) !== getindex &&
+    return iscall(node) && !SU.default_is_atomic(node) &&
         !SU.is_array_shape(SU.shape(node)) && type <: Real && !(type <: Integer)
 end
 
@@ -179,14 +183,12 @@ separate inference-only type probe. Its function expressions can be compiled ind
 with `RuntimeGeneratedFunction` before constructing the callable.
 """
 function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
-    chunk_size == 0 && return nothing
     automatic = chunk_size < 0
     chunk_size = automatic ? DEFAULT_CHUNK_SIZE : chunk_size
     codegen_options.iip_config[2] || return nothing
     # Sparse callers pass their stored-value vector. Symbolic arrays and nested outputs
     # need allocator-aware codegen and are deliberately left to the ordinary path.
     expr isa Array || return nothing
-    isempty(expr) && return nothing
     expr = Symbolics._recursive_unwrap(expr)
     any(x -> x isa AbstractArray || x isa Tuple, expr) && return nothing
 
@@ -263,11 +265,14 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
     )
     probe_fn isa Func || return nothing
     isempty(probe_fn.kwargs) || return nothing
+    probe_args = copy(probe_fn.args)
+    insert!(probe_args, 1, _SCRATCH_PROBE_ARGUMENT)
+    probe_fn = Func(probe_args, probe_fn.kwargs, probe_fn.body, probe_fn.pre)
     type_probe = SU.Code.fast_toexpr(probe_fn, ir, copy(live_rewrites))
     Meta.isexpr(type_probe, :function) || return nothing
     probe_signature = type_probe.args[1]
     Meta.isexpr(probe_signature, :tuple) || return nothing
-    length(probe_signature.args) == length(args) || return nothing
+    length(probe_signature.args) == length(args) + 1 || return nothing
     all(arg -> arg isa Symbol, probe_signature.args) || return nothing
     if !codegen_options.checkbounds
         type_probe.args[2] = Expr(

@@ -560,6 +560,7 @@ function generate_jacobian(
         simplify::Bool = false, sparse::Bool = false, chunk_size::Integer = -1,
         chunk_sharing::Symbol = :recompute
     )
+    _validate_chunk_sharing(chunk_sharing)
     (; eval_expression, eval_module, compiler_options) = opts
     expression = expression_val(opts)
     wrap_gfw = wrap_gfw_val(opts)
@@ -610,18 +611,20 @@ chunked, or `nothing` if it is not to be chunked (see the `chunk_size` option of
 Both chunking modes generate helpers that fill the stored values of the Jacobian in
 storage order. `:recompute` partitions output slices and recomputes their shared work;
 `:scratch` partitions the optimized IR and shares real intermediates through scratch.
-The scratch callable also accepts `(out, scratch, args...)`. The out-of-place function
-is the ordinary whole function and is only compiled if called.
+The scratch callable also accepts `(out, scratch, args...)`. When enabled by
+`iip_config[1]`, the out-of-place function is the ordinary whole function and is only
+compiled if called; otherwise it is an unimplemented stub.
 """
 function chunked_sparse_jacobian(
         sys::System, jac::SparseMatrixCSC, args::Vector{Any},
         opts::GeneratedFunctionOptions, chunk_size::Integer, chunk_sharing::Symbol
     )
     chunk_size == 0 && return nothing
+    scratch = chunk_sharing === :scratch
     # Recompute helpers cannot apply rules written for the whole sparse matrix.
     # Scratch mode optimizes the complete nonzero IR before partitioning.
-    chunk_sharing === :scratch || opts.codegen.optimize === nothing || return nothing
-    if chunk_sharing === :scratch
+    scratch || opts.codegen.optimize === nothing || return nothing
+    if scratch
         opts.codegen.iip_config[2] || return nothing
     else
         # Recompute mode preserves the existing two-function chunking contract.
@@ -631,12 +634,12 @@ function chunked_sparse_jacobian(
     chunked = build_function_wrapper(
         sys, vals, copy(args), BuildFunctionWrapperOptions(;
             u_arg = 1, chunk_size, chunk_sharing, require_chunking = true,
-            codegen_function_options = chunk_sharing === :scratch ?
+            codegen_function_options = scratch ?
                 setproperties(opts.codegen, (; iip_config = (false, true))) : opts.codegen
         )
     )
     chunked === nothing && return nothing
-    if chunk_sharing === :scratch
+    if scratch
         oop = if opts.codegen.iip_config[1]
             build_function_wrapper(
                 sys, jac, copy(args), BuildFunctionWrapperOptions(;
@@ -2745,9 +2748,9 @@ struct _ScratchJacobian{F}
     rows::Vector{Int}
     cols::Vector{Int}
 end
-function (f::_ScratchJacobian)(out::SparseMatrixCSC, args::Vararg{Any, N}) where {N}
+function (f::_ScratchJacobian)(out, args::Vararg{Any, N}) where {N}
     f.checkbounds && assert_jac_length(out, f.rows, f.cols)
-    f.f(nonzeros(out), args...)
+    f.f(out.nzval, args...)
     return out
 end
 

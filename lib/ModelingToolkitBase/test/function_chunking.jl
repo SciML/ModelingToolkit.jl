@@ -261,11 +261,14 @@ end
 
 @testset "scratch sharing in a sparse Jacobian" begin
     @variables z(t)[1:4]
+    @parameters gain
     shared = sin(sum(z[i] for i in 1:4))
-    model = mtkcompile(System([D(z[i]) ~ z[i] * shared for i in 1:4], t; name = :scratch_shared))
-    params = MTKB.MTKParameters(model, [])
+    model = mtkcompile(System([D(z[i]) ~ gain * z[i] * shared for i in 1:4], t; name = :scratch_shared))
+    parameter = only(parameters(model))
+    params = MTKB.MTKParameters(model, [parameter => 0.7])
     state = [0.1, 0.3, 0.7, 1.1]
-    plain = MTKB.generate_jacobian(model; sparse = true, chunk_size = 0)[2]
+    reference_expr = MTKB.generate_jacobian(model; sparse = true, chunk_size = 2,
+        chunk_sharing = :recompute)[2]
     chunked = MTKB.generate_jacobian(model; sparse = true, chunk_size = 2, chunk_sharing = :scratch)[2]
     @test chunked.args[1] === MTKB._ScratchJacobian
     @test length(chunked.args[2].args[2].args) > 1
@@ -284,8 +287,10 @@ end
         return f
     end
     scratch_allocations(f, out, scratch, state, params) = @allocated f(out, scratch, state, params, 0.0)
+    bitwise_equal(a, b) = isbitstype(eltype(a)) ?
+        reinterpret(UInt8, a) == reinterpret(UInt8, b) : isequal(a, b)
     bindings = names(MTKB; all = true, imported = true)
-    reference = MTKB.eval_or_rgf(plain)
+    reference = MTKB.eval_or_rgf(reference_expr)
     dualtype = typeof(MTKB.ForwardDiff.Dual(0.0, 1.0))
     for T in (Float64, Float32, BigFloat, dualtype)
         expected = similar(MTKB.W_sparsity(model), T)
@@ -294,21 +299,51 @@ end
         f = generate_and_call(model, actual, state, params)
         @test f isa MTKB._ScratchJacobian
         @test length(f.f.helpers) > 1
-        @test isequal(nonzeros(actual), nonzeros(expected))
+        @test bitwise_equal(nonzeros(actual), nonzeros(expected))
         @test MTKB.scratch_length(f) == MTKB.scratch_length(f.f) > 0
         # Intermediate arithmetic follows the Float64 inputs, independent of output type.
         scratch = Vector{Float64}(undef, MTKB.scratch_length(f))
         @test f(actual, scratch, state, params, 0.0) === actual
-        @test isequal(nonzeros(actual), nonzeros(expected))
+        @test bitwise_equal(nonzeros(actual), nonzeros(expected))
         if T === Float64
             scratch_allocations(f, actual, scratch, state, params)
             @test scratch_allocations(f, actual, scratch, state, params) == 0
         end
     end
+    dual_state = [MTKB.ForwardDiff.Dual(v, 1.0) for v in state]
+    dual_parameter = MTKB.ForwardDiff.Dual(0.7, 0.0)
+    for (u, value, T) in ((dual_state, 0.7, dualtype),
+            (Float32.(state), 0.7, Float32), (state, dual_parameter, dualtype))
+        case_params = MTKB.MTKParameters(model, [parameter => value])
+        expected = similar(MTKB.W_sparsity(model), T)
+        actual = copy(expected)
+        reference(expected, u, case_params, 0.0)
+        f = generate_and_call(model, actual, u, case_params)
+        @test f isa MTKB._ScratchJacobian
+        @test length(f.f.helpers) > 1
+        @test bitwise_equal(nonzeros(actual), nonzeros(expected))
+        storage_type = MTKB._scratch_eltype(f.f, u, case_params, 0.0)
+        scratch = Vector{storage_type}(undef, MTKB.scratch_length(f))
+        f(actual, scratch, u, case_params, 0.0)
+        @test bitwise_equal(nonzeros(actual), nonzeros(expected))
+    end
     oop, iip = MTKB.generate_jacobian(model; sparse = true, chunk_size = 2,
         chunk_sharing = :scratch, expression = Val{false}, iip_config = (false, true))
     @test_throws MTKB.Symbolics.FunctionUnimplementedError oop(state, params, 0.0)
     @test iip isa MTKB._ScratchJacobian
+    wrapped = (; nzval = zeros(nnz(MTKB.W_sparsity(model))))
+    wrapped_reference = (; nzval = similar(wrapped.nzval))
+    reference(wrapped_reference, state, params, 0.0)
+    @test iip(wrapped, state, params, 0.0) === wrapped
+    @test bitwise_equal(wrapped.nzval, wrapped_reference.nzval)
+    for (sparse, chunk_size) in ((false, 0), (false, 2), (false, -1),
+            (true, 0), (true, 2), (true, -1))
+        @test_throws ArgumentError MTKB.generate_jacobian(model;
+            sparse, chunk_size, chunk_sharing = :invalid)
+    end
+    @test_throws ArgumentError MTKB.BuildFunctionWrapperOptions(; chunk_sharing = :invalid)
+    @test_throws ArgumentError MTKB.eval_or_rgf(chunked; eval_expression = true,
+        compiler_options = MTKB.CompilerOptions(; optlevel = 0))
     p = MTKB.reorder_parameters(model)
     args = (MTKB.flat_unknowns(model), p..., t)
     rhss = [eq.rhs for eq in equations(model)]

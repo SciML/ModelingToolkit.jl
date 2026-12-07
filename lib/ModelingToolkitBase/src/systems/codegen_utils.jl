@@ -361,13 +361,18 @@ Given a function expression `expr`, return a callable version of it.
   this is the cache and context module for the `RuntimeGeneratedFunction`.
 - `compiler_options`: A [`CompilerOptions`](@ref) controlling LLVM optimization level,
   compilation mode, and type inference for the generated function.
+  Non-default options are unsupported for scratch constructors when `eval_expression = true`.
 """
 function eval_or_rgf(
         expr::Expr; eval_expression = false, eval_module = @__MODULE__,
         compiler_options::CompilerOptions = CompilerOptions()
     )
-    if !eval_expression && _is_scratch_constructor(expr)
-        return _compile_scratch_constructor(expr; eval_module, compiler_options)
+    if _is_scratch_constructor(expr)
+        if !eval_expression
+            return _compile_scratch_constructor(expr; eval_module, compiler_options)
+        elseif _has_options(compiler_options)
+            throw(ArgumentError("non-default compiler_options are unsupported for scratch constructors with eval_expression = true"))
+        end
     end
     if _has_options(compiler_options)
         if _COMPILER_OPTIONS_SUPPORTED
@@ -862,6 +867,11 @@ struct BuildFunctionWrapperOptions
     codegen::Symbolics.CodegenFunctionOptions
 end
 
+function _validate_chunk_sharing(chunk_sharing::Symbol)
+    chunk_sharing in (:recompute, :scratch) || throw(ArgumentError("invalid chunk_sharing: $chunk_sharing"))
+    return nothing
+end
+
 function BuildFunctionWrapperOptions(;
         p_start::Integer = 2, p_end = nothing, compress_args = UnitRange{Int}[],
         non_standard_param_layout = false, u_arg::Integer = -1, wrap_delays = nothing,
@@ -877,7 +887,7 @@ function BuildFunctionWrapperOptions(;
     # `wrap_code`/`optimize` from it and writes the transformed values back before calling
     # `codegen_function`). The backwards-compatible keyword form of `build_function_wrapper`
     # is responsible for assembling that `CodegenFunctionOptions` from loose keywords.
-    chunk_sharing in (:recompute, :scratch) || throw(ArgumentError("invalid chunk_sharing: $chunk_sharing"))
+    _validate_chunk_sharing(chunk_sharing)
     return BuildFunctionWrapperOptions(
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn, histfn_symbolic, create_bindings, output_type, mkarray,
