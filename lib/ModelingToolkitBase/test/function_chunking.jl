@@ -258,3 +258,24 @@ count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(co
     dense(; kwargs...) = MTKB.generate_jacobian(sys; expression = Val{true}, kwargs...)
     @test dense(; chunk_size = 300) == dense(; chunk_size = 0)
 end
+
+@testset "scratch sharing in a sparse Jacobian" begin
+    @variables z(t)[1:4]
+    shared = sin(sum(z[i] for i in 1:4))
+    model = mtkcompile(System([D(z[i]) ~ z[i] * shared for i in 1:4], t; name = :scratch_shared))
+    params = MTKB.MTKParameters(model, [])
+    state = [0.1, 0.3, 0.7, 1.1]
+    plain = MTKB.generate_jacobian(model; sparse = true, chunk_size = 0)[2]
+    chunked = MTKB.generate_jacobian(model; sparse = true, chunk_size = 2, chunk_sharing = :scratch)[2]
+    expected = similar(MTKB.W_sparsity(model), Float64)
+    actual = copy(expected)
+    run_expr(plain, expected, state, params, 0.0)
+    run_expr(chunked, actual, state, params, 0.0)
+    @test isequal(nonzeros(actual), nonzeros(expected))
+    # The derivative's shared cosine appears in exactly one helper.
+    count_cos(x) = x isa Expr ? count_cos(x.args) : 0
+    count_cos(xs::Vector) = sum(count_cos, xs; init = 0)
+    count_cos(x::GlobalRef) = Int(x.name === :cos)
+    count_cos(x::typeof(cos)) = 1
+    @test count_cos(chunked) == 1
+end

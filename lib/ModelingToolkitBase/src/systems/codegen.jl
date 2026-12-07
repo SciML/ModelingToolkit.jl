@@ -549,6 +549,7 @@ $GENERATE_X_KWARGS
   automatically. `0` never splits. A positive value is the number of symbolic statements
   to aim for in each helper. A split function requires that the Jacobian it writes to does
   not share memory with any of its other arguments.
+- `chunk_sharing`: `:recompute` (default) or `:scratch`; see [`BuildFunctionWrapperOptions`](@ref).
 - `checkbounds`: Whether to check correctness of indices at runtime if `sparse`.
   Also forwarded to `build_function_wrapper`.
 
@@ -556,8 +557,10 @@ All other keyword arguments are forwarded to [`build_function_wrapper`](@ref).
 """
 function generate_jacobian(
         sys::System, opts::GeneratedFunctionOptions;
-        simplify::Bool = false, sparse::Bool = false, chunk_size::Integer = -1
+        simplify::Bool = false, sparse::Bool = false, chunk_size::Integer = -1,
+        chunk_sharing::Symbol = :recompute
     )
+    chunk_sharing in (:recompute, :scratch) || throw(ArgumentError("invalid chunk_sharing: $chunk_sharing"))
     (; eval_expression, eval_module, compiler_options) = opts
     expression = expression_val(opts)
     wrap_gfw = wrap_gfw_val(opts)
@@ -577,7 +580,7 @@ function generate_jacobian(
     end
     res = nothing
     if jac isa SparseMatrixCSC
-        res = chunked_sparse_jacobian(sys, jac, collect(Any, args), opts, chunk_size)
+        res = chunked_sparse_jacobian(sys, jac, collect(Any, args), opts, chunk_size, chunk_sharing)
     end
     if res === nothing
         if t !== nothing && sparse && opts.codegen.checkbounds
@@ -612,21 +615,32 @@ function is the ordinary one: it is only compiled if it is called.
 """
 function chunked_sparse_jacobian(
         sys::System, jac::SparseMatrixCSC, args::Vector{Any},
-        opts::GeneratedFunctionOptions, chunk_size::Integer
+        opts::GeneratedFunctionOptions, chunk_size::Integer, chunk_sharing::Symbol
     )
     chunk_size == 0 && return nothing
     # Optimization rules given by the caller are written for the sparse matrix.
-    opts.codegen.optimize === nothing || return nothing
+    chunk_sharing === :scratch || opts.codegen.optimize === nothing || return nothing
     # Only one of the two functions was asked for.
     opts.codegen.iip_config == (true, true) || return nothing
     vals = SymbolicT[unwrap(val) for val in nonzeros(jac)]
     chunked = build_function_wrapper(
         sys, vals, copy(args), BuildFunctionWrapperOptions(;
-            u_arg = 1, chunk_size, require_chunking = true,
+            u_arg = 1, chunk_size, chunk_sharing, require_chunking = true,
             codegen_function_options = opts.codegen
         )
     )
     chunked === nothing && return nothing
+    if chunk_sharing === :scratch
+        oop = build_function_wrapper(
+            sys, jac, copy(args), BuildFunctionWrapperOptions(;
+                u_arg = 1,
+                codegen_function_options = setproperties(opts.codegen, (; iip_config = (true, false)))
+            )
+        )[1]
+        # Keep the scratch-taking method available on the sparse-matrix adapter.
+        I, J, _ = findnz(W_sparsity(sys))
+        return oop, :($(ScratchJacobian)($(chunked[2]), $(opts.codegen.checkbounds), $I, $J))
+    end
     fill_vals = chunked[2]
     signature = fill_vals.args[1]
     all(arg -> arg isa Symbol, signature.args) || return nothing
@@ -2702,4 +2716,17 @@ function generate_custom_function(
     else
         return eval_or_rgf(fnexpr[1]; eval_expression, eval_module)
     end
+end
+
+# Adapter preserves both signatures of a scratch-backed nonzero evaluator.
+struct ScratchJacobian{F}
+    f::F
+    checkbounds::Bool
+    rows::Vector{Int}
+    cols::Vector{Int}
+end
+function (f::ScratchJacobian)(out::SparseMatrixCSC, args::Vararg{Any, N}) where {N}
+    f.checkbounds && assert_jac_length(out, f.rows, f.cols)
+    f.f(nonzeros(out), args...)
+    return out
 end
