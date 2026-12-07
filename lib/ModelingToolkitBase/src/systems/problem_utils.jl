@@ -3017,6 +3017,52 @@ function SciMLBase.detect_cycles(sys::AbstractSystem, varmap::Dict{Any, Any}, va
     return !isempty(cycles)
 end
 
+"""
+    build_bounds_isoutofdomain(sys)
+
+Compile the `bounds` metadata of `sys`'s unknowns into an `isoutofdomain`-style
+predicate `(u, p, t) -> Bool` that returns `true` when any bounded unknown leaves
+its `[lo, hi]` range in the proposed state `u`. Returns `nothing` if no enforceable
+bounds are found.
+
+The predicate checks real state entries with concrete real endpoints. Bounds on
+eliminated (observed) variables and non-concrete or non-real endpoints emit a warning.
+"""
+function build_bounds_isoutofdomain(sys)
+    idxs = Int[]
+    los = Real[]
+    his = Real[]
+    for (idx, v) in enumerate(flat_unknowns(sys))
+        lo, hi = map(Symbolics.value, getbounds(v))
+        if !(lo isa Real && hi isa Real)
+            @warn "Variable $v has symbolic bounds or non-real endpoints ($lo, $hi). Only concrete real bounds can be enforced."
+            continue
+        end
+        (isfinite(lo) || isfinite(hi)) || continue
+        push!(idxs, idx)
+        push!(los, lo)
+        push!(his, hi)
+    end
+    for eq in unique(eq -> eq.lhs, observed(sys))
+        v = eq.lhs
+        hasbounds(v) || continue
+        is_variable(sys, v) && continue
+        @warn "Variable $v declares `bounds` but was eliminated during simplification. Its bounds cannot be enforced via isoutofdomain."
+    end
+    isempty(idxs) && return nothing
+    idxs_t = Tuple(idxs)
+    los_t = Tuple(los)
+    his_t = Tuple(his)
+    return function (u, p, t)
+        for k in eachindex(idxs_t)
+            val = u[firstindex(u) + idxs_t[k] - 1]
+            val isa Real || continue
+            (val < los_t[k] || val > his_t[k]) && return true
+        end
+        return false
+    end
+end
+
 # The `Symbolics.CodegenFunctionOptions` passed to a problem that also apply to the code of
 # its events. The others describe the signature, output or memory of one function.
 const EVENT_CODEGEN_OPTIONS = Tuple(
@@ -3032,7 +3078,7 @@ function process_kwargs(
         sys::System, problem_type = nothing; expression = Val{false}, callback = nothing,
         eval_expression = false, eval_module = @__MODULE__,
         _skip_events = false, _skip_tstops = false, tspan = nothing,
-        affect_transform = nothing, kwargs...
+        affect_transform = nothing, enforce_bounds = false, kwargs...
     )
     # Read before `filter_kwargs`, which removes an `MTKVerbosity` value.
     mtk_verbosity = _problem_verbosity(kwargs)
@@ -3063,6 +3109,19 @@ function process_kwargs(
             )
             if tstops !== nothing
                 kwargs1 = merge(kwargs1, (; tstops))
+            end
+        end
+
+        if enforce_bounds && expression == Val{false}
+            bounds_isoutofdomain = build_bounds_isoutofdomain(sys)
+            if bounds_isoutofdomain !== nothing
+                caller_isoutofdomain = get(kwargs, :isoutofdomain, nothing)
+                isoutofdomain = if caller_isoutofdomain === nothing
+                    bounds_isoutofdomain
+                else
+                    (u, p, t) -> caller_isoutofdomain(u, p, t) || bounds_isoutofdomain(u, p, t)
+                end
+                kwargs = (; kwargs..., isoutofdomain)
             end
         end
     end
