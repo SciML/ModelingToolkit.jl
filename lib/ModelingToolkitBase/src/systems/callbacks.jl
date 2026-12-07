@@ -1664,7 +1664,7 @@ Called from [`compile_equational_affect`](@ref) when `!isempty(equations(system(
 Base.@nospecializeinfer function compile_implicit_affect(
         @nospecialize(aff::AffectSystem), sys;
         reset_jumps = false, eval_expression = false, eval_module = @__MODULE__,
-        @nospecialize(op = nothing), kwargs...
+        @nospecialize(op = nothing), saveat = nothing, kwargs...
     )
     affsys = system(aff)
     ps_to_update = discretes(aff)
