@@ -49,8 +49,10 @@ end
 
 A function which returns `NaN` if `condition` fails, and `0.0` otherwise.
 """
-function _nan_condition(condition::Bool)
-    return condition ? 0.0 : NaN
+function _nan_condition(condition)
+    # Sparsity tracers represent comparisons without a Boolean value. Their `ifelse`
+    # overloads can combine the constant branches without introducing dependencies.
+    return ifelse(condition, 0.0, NaN)
 end
 
 @register_symbolic _nan_condition(condition::Bool)
@@ -100,13 +102,32 @@ function get_assertions_expr(sys::AbstractSystem)
     return term
 end
 
+# `u` is the flat state vector, while an array unknown occupies `length` consecutive entries of it.
+function unknowns_substitution_map(unks, u)
+    u = collect(Iterators.Stateful(u)) # `u` may be indexed from any origin; read it in iteration order
+    map = Dict{SymbolicT, SymbolicT}()
+    offset = 0
+    for unk in unks
+        if SymbolicUtils.symtype(unk) <: AbstractArray
+            n = length(unk)
+            slice = reshape(u[(offset + 1):(offset + n)], size(unk))
+            map[unk] = SymbolicUtils.Const{SymReal}(offset_array(first.(axes(unk)), slice))
+            offset += n
+        else
+            offset += 1
+            map[unk] = u[offset]
+        end
+    end
+    return map
+end
+
 function SciMLBase.diagnose_symbolic_instability(sys::AbstractSystem, u, uprev)
     diagnosis = String[]
 
     #check for assertion failures
     unks = unknowns(sys)
-    curr_substitution_map = Dict{SymbolicT, SymbolicT}(zip(unks, u))
-    prev_substitution_map = Dict{SymbolicT, SymbolicT}(zip(unknowns(sys), uprev))
+    curr_substitution_map = unknowns_substitution_map(unks, u)
+    prev_substitution_map = unknowns_substitution_map(unks, uprev)
 
     for (cond, msg) in assertions(sys)
         subclauses = String[]

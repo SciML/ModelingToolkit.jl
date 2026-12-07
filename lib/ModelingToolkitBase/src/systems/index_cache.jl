@@ -116,6 +116,41 @@ function IndexCache(sys::AbstractSystem)
             unk_idxs[arrsym] = idxs
             unk_idxs[rsym] = idxs
         end
+        # record whose leaves are all unknowns maps to their indices, so
+        # `is_variable` resolves it. Every ancestor is registered, so nested fields work.
+        found_record_syms = Set{SymbolicT}()
+        for sym in unks
+            is_symstruct_field(sym) || continue
+            node = sym
+            while true
+                base = Moshi.Match.@match node begin
+                    BSImpl.Term(; f, args) && if f isa Symbolics.SymbolicGetproperty ||
+                            f === getindex
+                    end => args[1]::SymbolicT
+                    _ => nothing
+                end
+                base === nothing && break
+                node = base
+                Symbolics.issymstruct(node) || continue
+                node in found_record_syms && continue
+                push!(found_record_syms, node)
+
+                leaves = record_leaves(node)
+                idxs = Vector{Int}(undef, length(leaves))
+                valid_record = true
+                for (i, leaf) in enumerate(leaves)
+                    leafidx = get(unk_idxs, leaf, nothing)
+                    if !(leafidx isa Int)
+                        valid_record = false
+                        break
+                    end
+                    idxs[i] = leafidx
+                end
+                valid_record || continue
+                unk_idxs[node] = idxs
+                unk_idxs[renamespace(sys, node)] = idxs
+            end
+        end
     end
 
     tunable_pars = SymbolicT[]
@@ -445,6 +480,12 @@ end
 Check if a variable `sym` is of the form `foo(iv)`.
 """
 function is_variable_like_symbolic(sym::SymbolicT, iv::SymbolicT)
+    # A struct projection is variable-like exactly when the record it projects out of is.
+    # Array elements are collapsed to their parent before reaching here, so this only
+    # needs to handle field accesses (and indices interleaved with them).
+    if is_symstruct_field(sym)
+        return is_variable_like_symbolic(split_field_access(sym)[1], iv)
+    end
     return Moshi.Match.@match sym begin
         BSImpl.Term(; f, args) => begin
             return f isa SymbolicT && !SU.is_function_symbolic(f) &&
@@ -595,18 +636,19 @@ function SymbolicIndexingInterface.parameter_index(ic::IndexCache, sym::Symbolic
         ParameterIndex(NONNUMERIC_PORTION, idx, validate_size)
     elseif (idx = check_index_map(ic.caches_idx, sym)) !== nothing
         ParameterIndex(SciMLStructures.Caches(), idx, validate_size)
-    elseif iscall(sym) && operation(sym) == getindex
-        args = arguments(sym)
-        pidx = parameter_index(ic, args[1])
+    elseif (elem = split_indexed_var_indices(sym)) !== nothing
+        # `p[i]` or an operator-wrapped element such as `Sample(clk)(x[i])`
+        arr, idxs = elem
+        pidx = parameter_index(ic, arr)
         pidx === nothing && return nothing
         if pidx.portion == SciMLStructures.Tunable()
             ParameterIndex(
                 pidx.portion,
-                Origin(first.(axes((args[1]))))(reshape(pidx.idx, size(args[1])))[value.(args[2:end])...],
+                Origin(first.(axes(arr)))(reshape(pidx.idx, size(arr)))[value.(idxs)...],
                 pidx.validate_size
             )
         else
-            ParameterIndex(pidx.portion, (pidx.idx..., value.(args[2:end])...), pidx.validate_size)
+            ParameterIndex(pidx.portion, (pidx.idx..., value.(idxs)...), pidx.validate_size)
         end
     end
 end
@@ -627,12 +669,14 @@ function SymbolicIndexingInterface.timeseries_parameter_index(ic::IndexCache, sy
     idx = check_index_map(ic.discrete_idx, sym)
     idx === nothing ||
         return ParameterTimeseriesIndex(idx.clock_idx, (idx.buffer_idx, idx.idx_in_clock))
-    iscall(sym) && operation(sym) == getindex || return nothing
-    args = arguments(sym)
-    idx = timeseries_parameter_index(ic, args[1])
+    sym isa SymbolicT || return nothing
+    elem = split_indexed_var_indices(sym)
+    elem === nothing && return nothing
+    arr, idxs = elem
+    idx = timeseries_parameter_index(ic, arr)
     idx === nothing && return nothing
     return ParameterTimeseriesIndex(
-        idx.timeseries_idx, (idx.parameter_idx..., value.(args[2:end])...)
+        idx.timeseries_idx, (idx.parameter_idx..., value.(idxs)...)
     )
 end
 

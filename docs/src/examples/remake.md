@@ -12,8 +12,10 @@ using ModelingToolkit: t_nounits as t, D_nounits as D
 
 @parameters α β γ δ
 @variables x(t) y(t)
-eqs = [D(x) ~ (α - β * y) * x
-       D(y) ~ (δ * x - γ) * y]
+eqs = [
+    D(x) ~ (α - β * y) * x
+    D(y) ~ (δ * x - γ) * y
+]
 @mtkcompile odesys = System(eqs, t)
 ```
 
@@ -24,7 +26,8 @@ parameters.
 using OrdinaryDiffEq
 
 odeprob = ODEProblem(
-    odesys, [x => 1.0, y => 1.0, α => 1.5, β => 1.0, γ => 3.0, δ => 1.0], (0.0, 10.0))
+    odesys, [x => 1.0, y => 1.0, α => 1.5, β => 1.0, γ => 3.0, δ => 1.0], (0.0, 10.0)
+)
 timesteps = 0.0:0.1:10.0
 sol = solve(odeprob, Tsit5(); saveat = timesteps)
 data = Array(sol)
@@ -71,6 +74,11 @@ function loss(x, p)
 end
 ```
 
+The new values are set through the parameter object returned by `replace`, not by writing
+to `buffer`. `replace` may store a copy of the buffer: it does so for the reinterpreted
+array that `get_tmp` returns for dual numbers. Values written to `buffer` after the call
+to `replace` are therefore not guaranteed to reach the parameter object.
+
 Note how the problem, timesteps and true data are stored as model parameters. This helps
 avoid referencing global variables in the function, which would slow it down significantly.
 
@@ -105,7 +113,8 @@ diffcache = DiffCache(copy(canonicalize(Tunable(), parameter_values(odeprob))[1]
 # parameter object is a tuple, to store differently typed objects together
 optprob = OptimizationProblem(
     optfn, rand(4), (odeprob, timesteps, data, setter, diffcache),
-    lb = 0.1zeros(4), ub = 3ones(4))
+    lb = 0.1zeros(4), ub = 3ones(4)
+)
 sol = solve(optprob, Optim.BFGS())
 ```
 
@@ -141,3 +150,35 @@ problem with updated state/unknown values.
 parameter values must be of the same types. This is useful for cases where bulk parameter
 replacement is required without needing to change types. For example, optimization methods
 where the gradient is not computed using dual numbers (as demonstrated above).
+
+## Querying the positions of parameters
+
+In the above examples, the order of parameters in the queried parameter object is not known.
+This makes it difficult to provide reasonable initial values for each parameter.
+In the following code snippet the positions of parameters can be matched:
+
+```@example Remake
+x_template = canonicalize(Tunable(), odeprob.p)[1]
+positions = collect(eachindex(x_template))
+prob_ind = remake(
+    odeprob; p = replace(Tunable(), parameter_values(odeprob), positions)
+)
+par_opt = [δ, α, γ, β]
+pos_opt = Int.(prob_ind.ps[par_opt])
+pos_par = zeros(Int, length(x_template))
+for (i, pos) in pairs(pos_opt)
+    pos_par[pos] = i
+end
+
+candidate = [0.5, 1.0, 1.5, 2.0]
+candidate_prob = remake(
+    odeprob; p = replace(Tunable(), parameter_values(odeprob), view(candidate, pos_par))
+)
+@assert candidate_prob.ps[par_opt] == candidate
+```
+
+The temporary problem stores the position of each scalar tunable parameter as its value.
+Querying it in `par_opt` order yields the positions to invert. Include each scalar tunable
+exactly once in `par_opt`. Write the optimizer's initial guess in that order, then pass
+`view(x, pos_par)` as the last argument to `replace` in `loss`.
+For this variant, omit the `DiffCache` and `setter` steps in `loss`.
