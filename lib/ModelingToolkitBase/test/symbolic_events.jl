@@ -6,7 +6,7 @@ using ModelingToolkitBase: SymbolicContinuousCallback,
     SymbolicDiscreteCallback,
     t_nounits as t,
     D_nounits as D,
-    affects, affect_negs, system, observed, AffectSystem
+    affects, affect_negs, system, observed, discrete_events, AffectSystem
 import DiffEqNoiseProcess
 using Symbolics
 using Symbolics: unwrap
@@ -1971,6 +1971,17 @@ if !@isdefined(ModelingToolkit)
         sol = solve(prob, Tsit5())
         @test sol.discretes[1].t[1] > 0.0
         @test sol.discretes[2].t[1] > 0.0
+
+        @testset "Subsystem periodic callback" begin
+            @named inner = System([D(x) ~ -x + d2], t; discrete_events = [devt])
+            @named outer = System(Equation[], t; systems = [inner])
+            sys = mtkcompile(outer)
+            prob = ODEProblem(sys, [sys.inner.x => 0.0, sys.inner.d2 => 1.0], (0.0, 0.35))
+            sol = solve(prob, Tsit5())
+            @test SciMLBase.successful_retcode(sol)
+            @test first(sol.discretes[1].t) == 0.1
+            @test first(sol[sys.inner.d2]) ≈ 1.1
+        end
     end
 
     @testset "`SciMLBase.Clock(dt; phase)` as `SymbolicDiscreteCallback` condition" begin
@@ -2637,4 +2648,116 @@ end
         @test SciMLBase.successful_retcode(solve(eprob, Tsit5()))
         @test ran == Dict(slot => 1 for slot in lifecycle_slots)
     end
+end
+
+@testset "`save_positions` of discrete events" begin
+    @variables x(t) = 1.0
+    @discretes c(t) = 0.0
+    tick = [c ~ Pre(c) + 1]
+    for (name, cond) in (
+            ("period", 0.1), ("clock", SciMLBase.Clock(0.1)),
+            ("preset times", [0.3, 0.7, 1.1]), ("condition", t > 0.45),
+        )
+        events = map(((true, true), (false, false))) do save_positions
+            SymbolicDiscreteCallback(cond, tick; discrete_parameters = [c], save_positions)
+        end
+        sols = map(events) do ev
+            @named inner = System([D(x) ~ -c * x], t, [x], [c]; discrete_events = [ev])
+            # namespaced from a subsystem, so `save_positions` has to survive that too
+            @named outer = System(Equation[], t; systems = [inner])
+            sys = mtkcompile(outer)
+            prob = ODEProblem(sys, [], (0.0, 2.0))
+            solve(prob, Tsit5(); saveat = 0.5, abstol = 1.0e-10, reltol = 1.0e-10), sys
+        end
+        (sol_default, sys), (sol_nosave, _) = sols
+        @test sol_nosave.t == collect(0.0:0.5:2.0)
+        @test length(sol_default.t) > length(sol_nosave.t)
+        @test sol_nosave[sys.inner.x] ≈ [sol_default(ti; idxs = sys.inner.x) for ti in sol_nosave.t]
+        if name == "preset times"
+            @test sol_nosave(1.0; idxs = sys.inner.x) ≈ exp(-1.0)
+        end
+        cbs = sol_nosave.prob.kwargs[:callback]
+        cb = cbs isa SciMLBase.CallbackSet ? only(cbs.discrete_callbacks) : cbs
+        @test cb.save_positions == [false, false]
+    end
+    # saving only after the event keeps the timeseries of the discrete
+    ev = SymbolicDiscreteCallback(0.25, tick; discrete_parameters = [c], save_positions = (false, true))
+    @mtkcompile sys = System([D(x) ~ -c * x], t, [x], [c]; discrete_events = [ev])
+    sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5(); saveat = 0.5)
+    ev_default = SymbolicDiscreteCallback(0.25, tick; discrete_parameters = [c])
+    @mtkcompile sys_default = System([D(x) ~ -c * x], t, [x], [c]; discrete_events = [ev_default])
+    sol_default = solve(ODEProblem(sys_default, [], (0.0, 1.0)), Tsit5(); saveat = 0.5)
+    @test sol.ps[c] == sol_default.ps[c]
+    @test length(sol.ps[c]) > 1
+    @test count(==(0.25), sol.t) == 1
+    @test count(==(0.25), sol_default.t) == 2
+
+    @variables z(t)
+    increment = ModelingToolkitBase.ImperativeAffect(modified = (; c)) do m, o, ctx, integ
+        (; c = m.c + 1)
+    end
+    sol_saved, sol_nosave = map((true, false)) do save_after
+        ev = SymbolicDiscreteCallback(
+            0.25, increment; discrete_parameters = [c], reinitializealg = SciMLBase.NoInit(),
+            save_positions = (false, save_after)
+        )
+        @mtkcompile sys = System([D(x) ~ -c * x, z ~ x + c], t, [x, z], [c]; discrete_events = [ev])
+        solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5(); saveat = [0.6], abstol = 1.0e-10, reltol = 1.0e-10)
+    end
+    @test SciMLBase.successful_retcode(sol_saved)
+    @test sol_saved(0.6; idxs = c) == 2
+    # c is 0 until 0.25, 1 until 0.5, and 2 until the sample at 0.6.
+    @test sol_saved(0.6; idxs = z) ≈ 2 + exp(-0.45)
+
+    # without the save after the event the discrete has no saved values: its timeseries is
+    # empty, and reading it (or an observed that depends on it) at some time throws
+    @test SciMLBase.successful_retcode(sol_nosave)
+    @test isempty(sol_nosave.ps[c])
+    @test isempty(sol_nosave[c])
+    @test_throws BoundsError sol_nosave(0.6; idxs = c)
+    @test_throws BoundsError sol_nosave(0.6; idxs = z)
+    # Whole-series indexing can also report mixed timeseries indexes with saved history.
+    @test_throws r"0-element|variables having mixed timeseries indexes" sol_nosave[z]
+
+    @testset "Two callbacks updating the same discrete variable" begin
+        pre_only = SymbolicDiscreteCallback(
+            [0.25], [x ~ Pre(x) + 10, c ~ Pre(c) + 1];
+            discrete_parameters = [c], initialize_save_discretes = false, save_positions = (true, false)
+        )
+        post_only = SymbolicDiscreteCallback(
+            [0.75], tick; discrete_parameters = [c],
+            initialize_save_discretes = false, save_positions = (false, true)
+        )
+        @mtkcompile sys = System([D(x) ~ 1], t, [x], [c]; discrete_events = [pre_only, post_only])
+        sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5(); saveat = [0.5])
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x][only(findall(==(0.25), sol.t))] ≈ 1.25
+        @test sol(0.5; idxs = x) ≈ 11.5
+        @test sol.discretes[1].t == [0.75]
+        @test sol.ps[c] == [2.0]
+        @test sol(0.75; idxs = c) == 2
+    end
+
+    @test_throws ArgumentError SymbolicDiscreteCallback(0.1, tick; save_positions = (true,))
+    cb_default = SymbolicDiscreteCallback(0.1)
+    cb_explicit = SymbolicDiscreteCallback(0.1; save_positions = (true, true))
+    cb_nosave = SymbolicDiscreteCallback(0.1; save_positions = (false, false))
+    @test cb_default == cb_explicit
+    @test hash(cb_default) == hash(cb_explicit)
+    @test cb_default != cb_nosave
+    modes = Dict(cb_default => :default, cb_nosave => :nosave)
+    @test modes[cb_explicit] === :default
+    @test modes[cb_nosave] === :nosave
+
+    cb_positional = SymbolicDiscreteCallback(0.1, nothing, nothing, nothing, SciMLBase.NoInit(), false)
+    @test cb_positional.initialize_save_discretes === false
+    @test cb_positional.save_positions == (true, true)
+
+    clock = SciMLBase.Clock(0.25; phase = 0.125)
+    cb_clock = SymbolicDiscreteCallback(clock; initialize_save_discretes = false, save_positions = (false, true))
+    @named clock_sys = System([D(x) ~ -x], t; discrete_events = [cb_clock])
+    rebuilt = only(discrete_events(respecialize(complete(clock_sys))))
+    @test rebuilt.conditions === clock
+    @test rebuilt.initialize_save_discretes === false
+    @test rebuilt.save_positions == (false, true)
 end
