@@ -2653,3 +2653,35 @@ end
         @test ran == Dict(slot => 1 for slot in lifecycle_slots)
     end
 end
+
+@testset "Problem saveat with implicit event affect" begin
+    @variables x(t) = 0.0 y(t) [guess = 1.0]
+    @discretes q(t) = 0.0
+    event = SymbolicContinuousCallback(
+        [t ~ 0.5], [q ~ Pre(y), x ~ Pre(x)]; discrete_parameters = [q], iv = t
+    )
+    @named model = System([D(x) ~ q + 1, y^2 ~ x + 1], t; continuous_events = [event])
+    sys = mtkcompile(model)
+    prob = ODEProblem(sys, [], (0.0, 1.0); saveat = 0.1)
+    sol = solve(prob, Rodas5P(); reltol = 1.0e-9, abstol = 1.0e-11)
+    expected_q = sqrt(1.5)
+    expected_x = 0.5 + 0.5 * (1 + expected_q)
+    @test SciMLBase.successful_retcode(sol)
+    grid = collect(0.0:0.1:1.0)
+    @test all(any(isapprox(time; atol = 1.0e-12), sol.t) for time in grid)
+    @test all(any(isapprox(time; atol = 1.0e-12), grid) for time in sol.t)
+    @test sol(0.5; idxs = sys.x) ≈ 0.5 atol = 1.0e-8
+    @test sol(0.5; idxs = sys.q) ≈ expected_q atol = 1.0e-8
+    @test sol(1.0; idxs = sys.q) ≈ expected_q atol = 1.0e-8
+    @test sol(1.0; idxs = sys.x) ≈ expected_x atol = 1.0e-8
+    @test sol(1.0; idxs = sys.y) ≈ sqrt(expected_x + 1) atol = 1.0e-8
+
+    solve_sol = solve(
+        ODEProblem(sys, [], (0.0, 1.0)), Rodas5P();
+        saveat = 0.1, reltol = 1.0e-9, abstol = 1.0e-11
+    )
+    @test SciMLBase.successful_retcode(solve_sol)
+    @test solve_sol(1.0; idxs = sys.q) ≈ expected_q atol = 1.0e-8
+    @test solve_sol(1.0; idxs = sys.x) ≈ expected_x atol = 1.0e-8
+    @test solve_sol(1.0; idxs = sys.y) ≈ sqrt(expected_x + 1) atol = 1.0e-8
+end
