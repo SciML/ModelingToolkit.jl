@@ -549,7 +549,7 @@ $GENERATE_X_KWARGS
   automatically. `0` never splits. A positive value is the number of symbolic statements
   to aim for in each helper. A split function requires that the Jacobian it writes to does
   not share memory with any of its other arguments.
-- `chunk_sharing`: `:recompute` (default) or `:scratch`; see [`BuildFunctionWrapperOptions`](@ref).
+- `chunk_sharing`: `:recompute` (default) or `:scratch`; see `BuildFunctionWrapperOptions`.
 - `checkbounds`: Whether to check correctness of indices at runtime if `sparse`.
   Also forwarded to `build_function_wrapper`.
 
