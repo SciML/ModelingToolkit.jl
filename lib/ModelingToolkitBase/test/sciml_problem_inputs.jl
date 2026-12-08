@@ -245,3 +245,58 @@ end
         end
     end
 end
+
+@testset "Deprecated constructors keep the behavior of their arguments" begin
+    @variables x(t) z
+    @parameters a b = 3.0
+    @mtkcompile odesys = System([D(x) ~ a * x], t)
+    @mtkcompile defaultsys = System([D(x) ~ b * x], t)
+    @mtkcompile nlsys = System([0 ~ z^3 - a])
+    @mtkcompile optsys = OptimizationSystem((z - a)^2)
+    tspan = (0.0, 1.0)
+
+    @testset "$ctor" for ctor in [OptimizationProblem, OptimizationProblem{false}]
+        prob = @test_warn ["deprecated"] ctor(optsys, [z => 2.0], [a => 3.0])
+        @test prob.f(prob.u0, prob.p) == 1.0
+    end
+
+    if @isdefined(ModelingToolkit)
+        @testset "$ctor" for ctor in [SCCNonlinearProblem, SCCNonlinearProblem{true}]
+            prob = @test_warn ["deprecated"] ctor(nlsys, [z => 1.0], [a => 8.0])
+            @test solve(prob, NewtonRaphson())[z] ≈ 2.0
+        end
+    end
+
+    @testset "$(typeof(p)) parameters" for p in [nothing, SciMLBase.NullParameters()]
+        @testset "$ctor keeps a tuple operating point" for (ctor, sys, var, args) in [
+                (ODEProblem, odesys, x, (tspan,)), (NonlinearProblem, nlsys, z, ()),
+            ]
+            prob = @test_warn ["deprecated"] ctor(sys, (var => 2.0, a => 3.0), args..., p)
+            @test prob[var] == 2.0
+            @test prob.ps[a] == 3.0
+        end
+
+        @testset "StaticArray operating point stays out-of-place" begin
+            prob = @test_warn ["deprecated"] ODEProblem(defaultsys, SA[x => 2.0], tspan, p)
+            @test !SciMLBase.isinplace(prob)
+            @test prob.u0 isa SVector
+        end
+    end
+
+    @testset "Separate parameter map defaults to in-place" begin
+        prob = @test_warn ["deprecated"] ODEProblem(odesys, SA[x => 2.0], tspan, [a => 3.0])
+        @test SciMLBase.isinplace(prob)
+        @test prob.u0 isa Vector
+    end
+
+    @testset "Warning names the constructor that was called" begin
+        replacement = r"ODEProblem\{false, (SciMLBase\.)?FullSpecialize\}\(sys, op, tspan\)"
+        prob = @test_warn replacement ODEProblem{false, SciMLBase.FullSpecialize}(
+            odesys, [x => 2.0], tspan, [a => 3.0]
+        )
+        @test !SciMLBase.isinplace(prob)
+
+        replacement = r"NonlinearProblem\{false\}\(sys, op\)"
+        @test_warn replacement NonlinearProblem{false}(nlsys, [z => 2.0], [a => 3.0])
+    end
+end

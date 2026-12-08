@@ -101,65 +101,73 @@ function ImplicitDiscreteSystem(args...; kwargs...)
     return System(args...; kwargs...)
 end
 
+function _deprecated_varmap(vals, symbols, sys)
+    vals === nothing && return Dict()
+    vals isa AbstractDict && return vals
+    vals isa AbstractArray{<:Pair} && return Dict(vals)
+    vals isa AbstractArray && return isempty(vals) ? Dict() : Dict(symbols(sys) .=> vals)
+    return vals
+end
+
+# `ctor` is the constructor exactly as called, so its type parameters are preserved.
+function _deprecated_problem(ctor, sys, u0, p, tspan...; kw...)
+    old = isempty(tspan) ? "sys, u0, p" : "sys, u0, tspan, p"
+    new = isempty(tspan) ? "sys, op" : "sys, op, tspan"
+    @warn """
+    `$ctor($old)` is deprecated. Use `$ctor($new)` instead and provide
+    both unknown and parameter values in the operating point `op`.
+    """
+    if p === nothing || p isa SciMLBase.NullParameters
+        return ctor(sys, u0, tspan...; kw...)
+    end
+    op = merge(
+        _deprecated_varmap(u0, unknowns, sys), _deprecated_varmap(p, parameters, sys)
+    )
+    return ctor(sys, op, tspan...; kw...)
+end
+
 for T in [
         :ODEProblem, :DDEProblem, :SDEProblem, :SDDEProblem, :DAEProblem,
         :BVProblem, :DiscreteProblem, :ImplicitDiscreteProblem,
     ]
-    @eval @fallback_iip_specialize function SciMLBase.$T{iip, spec}(sys::System, u0, tspan, p; kw...) where {iip, spec}
-        @warn """
-        `$($T)(sys, u0, tspan, p)` is deprecated. Use `$($T)(sys, op, tspan)` instead and provide
-        both unknown and parameter values in the operating point `op`.
-        """
-        if u0 === nothing
-            u0 = Dict()
-        elseif u0 isa AbstractDict
-            u0 = u0
-        elseif u0 isa AbstractArray{<:Pair}
-            u0 = Dict(u0)
-        elseif u0 isa AbstractArray
-            u0 = isempty(u0) ? Dict() : Dict(unknowns(sys) .=> u0)
+    @eval begin
+        function SciMLBase.$T(sys::System, u0, tspan, p; kw...)
+            return _deprecated_problem(SciMLBase.$T, sys, u0, p, tspan; kw...)
         end
-        if p === nothing || p isa SciMLBase.NullParameters
-            p = Dict()
-        elseif p isa AbstractDict
-            p = p
-        elseif p isa AbstractArray{<:Pair}
-            p = Dict(p)
-        elseif p isa AbstractArray
-            p = isempty(p) ? Dict() : Dict(parameters(sys) .=> p)
+        function SciMLBase.$T{iip}(sys::System, u0, tspan, p; kw...) where {iip}
+            return _deprecated_problem(SciMLBase.$T{iip}, sys, u0, p, tspan; kw...)
         end
-        return SciMLBase.$T{iip, spec}(sys, merge(u0, p), tspan; kw...)
+        function SciMLBase.$T{iip, spec}(
+                sys::System, u0, tspan, p; kw...
+            ) where {iip, spec}
+            return _deprecated_problem(SciMLBase.$T{iip, spec}, sys, u0, p, tspan; kw...)
+        end
     end
+end
+
+# SciMLBase also defines this fixed-specialization constructor for arbitrary functions.
+function SciMLBase.ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize}(
+        sys::System, u0, tspan, p; kw...
+    ) where {iip}
+    return _deprecated_problem(
+        ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize}, sys, u0, p, tspan; kw...
+    )
 end
 
 for T in [
         :NonlinearProblem, :NonlinearLeastSquaresProblem,
         :SCCNonlinearProblem, :OptimizationProblem, :SteadyStateProblem,
     ]
-    @eval @fallback_iip_specialize function SciMLBase.$T{iip, spec}(sys::System, u0, p; kw...) where {iip, spec}
-        @warn """
-        `$($T)(sys, u0, p)` is deprecated. Use `$($T)(sys, op)` instead and provide
-        both unknown and parameter values in the operating point `op`.
-        """
-        if u0 === nothing
-            u0 = Dict()
-        elseif u0 isa AbstractDict
-            u0 = u0
-        elseif u0 isa AbstractArray{<:Pair}
-            u0 = Dict(u0)
-        elseif u0 isa AbstractArray
-            u0 = isempty(u0) ? Dict() : Dict(unknowns(sys) .=> u0)
+    @eval begin
+        function SciMLBase.$T(sys::System, u0, p; kw...)
+            return _deprecated_problem(SciMLBase.$T, sys, u0, p; kw...)
         end
-        if p === nothing || p isa SciMLBase.NullParameters
-            p = Dict()
-        elseif p isa AbstractDict
-            p = p
-        elseif p isa AbstractArray{<:Pair}
-            p = Dict(p)
-        elseif p isa AbstractArray
-            p = isempty(p) ? Dict() : Dict(parameters(sys) .=> p)
+        function SciMLBase.$T{iip}(sys::System, u0, p; kw...) where {iip}
+            return _deprecated_problem(SciMLBase.$T{iip}, sys, u0, p; kw...)
         end
-        return SciMLBase.$T{iip, spec}(sys, merge(u0, p); kw...)
+        function SciMLBase.$T{iip, spec}(sys::System, u0, p; kw...) where {iip, spec}
+            return _deprecated_problem(SciMLBase.$T{iip, spec}, sys, u0, p; kw...)
+        end
     end
 end
 
