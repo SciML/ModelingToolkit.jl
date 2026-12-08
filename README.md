@@ -3,7 +3,7 @@
 [![Join the chat at https://julialang.zulipchat.com #sciml-bridged](https://img.shields.io/static/v1?label=Zulip&message=chat&color=9558b2&labelColor=389826)](https://julialang.zulipchat.com/#narrow/stream/279055-sciml-bridged)
 [![Global Docs](https://img.shields.io/badge/docs-SciML-blue.svg)](https://docs.sciml.ai/ModelingToolkit/stable/)
 
-[![codecov](https://codecov.io/gh/SciML/ModelingToolkit.jl/branch/master/graph/badge.svg)](https://codecov.io/gh/SciML/ModelingToolkit.jl)
+[![codecov](https://codecov.io/gh/SciML/ModelingToolkit.jl/branch/master/graph/badge.svg)](https://app.codecov.io/gh/SciML/ModelingToolkit.jl)
 [![Coverage Status](https://coveralls.io/repos/github/SciML/ModelingToolkit.jl/badge.svg?branch=master)](https://coveralls.io/github/SciML/ModelingToolkit.jl?branch=master)
 [![Build Status](https://github.com/SciML/ModelingToolkit.jl/workflows/CI/badge.svg)](https://github.com/SciML/ModelingToolkit.jl/actions?query=workflow%3ACI)
 
@@ -45,7 +45,7 @@ using ModelingToolkit: t_nounits as t, D_nounits as D
 eqs = [
     D(D(x)) ~ σ * (y - x),
     D(y) ~ x * (ρ - z) - y,
-    D(z) ~ x * y - β * z
+    D(z) ~ x * y - β * z,
 ]
 @mtkcompile sys = System(eqs, t)
 
@@ -58,7 +58,7 @@ sim_cond = [
     z => 0.0,
     σ => 28.0,
     ρ => 10.0,
-    β => 8 / 3
+    β => 8 / 3,
 ]
 tend = 100.0
 prob = ODEProblem(sys, sim_cond, tend; jac = true)
@@ -85,7 +85,7 @@ using ModelingToolkit: t_nounits as t, D_nounits as D
 eqs = [
     D(x) ~ σ * (y - x),
     D(y) ~ x * (ρ - z) - y,
-    D(z) ~ x * y - β * z
+    D(z) ~ x * y - β * z,
 ]
 @named lorenz1 = System(eqs, t)
 @named lorenz2 = System(eqs, t)
@@ -111,7 +111,7 @@ sim_cond = [
     lorenz2.σ => 10.0,
     lorenz2.ρ => 28.0,
     lorenz2.β => 8 / 3,
-    γ => 2.0
+    γ => 2.0,
 ]
 tend = 100.0
 prob = ODEProblem(connected_lorenz, sim_cond, tend)

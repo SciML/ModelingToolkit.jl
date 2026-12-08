@@ -63,14 +63,17 @@ struct PDESystem <: AbstractSystem
     """
     A vector of explicit symbolic expressions for the analytic solutions of each
     dependent variable. e.g. `analytic = [u(t, x) ~ a*sin(c*t) * cos(k*x)]`.
+    Use [`get_analytic`](@ref) to access it.
     """
     analytic::Any
     """
-    A vector of functions for the analytic solutions of each dependent
-    variable. Will be generated from `analytic` if not provided. Should have the same
-    argument signature as the variable, and a `ps` argument as the last argument,
-    which takes an indexable of parameter values in the order you specified them in `ps`.
+    Functions for the analytic solutions of each dependent variable, given as
+    `variable => function` pairs and stored as a `Dict`. Will be generated from `analytic`
+    if not provided. Each function takes a `ps` argument first, an indexable of parameter
+    values in the order you specified them in `ps`, followed by the arguments of the
+    variable.
     e.g. `analytic_func = [u(t, x) => (ps, t, x) -> ps[1]*sin(ps[2]*t) * cos(ps[3]*x)]`.
+    Use [`get_analytic_func`](@ref) to access it.
     """
     analytic_func::Any
     """
@@ -89,6 +92,10 @@ struct PDESystem <: AbstractSystem
     Metadata for MTK GUI.
     """
     gui_metadata::Union{Nothing, GUIMetadata}
+    """
+    Mapping from variable names to symbolic variables, enabling the `sys.x` accessor pattern.
+    """
+    var_to_name::Dict{Symbol, SymbolicT}
     @add_kwonly function PDESystem(
             eqs, bcs, domain, ivs, dvs,
             ps = SciMLBase.NullParameters();
@@ -120,7 +127,8 @@ struct PDESystem <: AbstractSystem
             if isnothing(analytic_func)
                 analytic_func = map(analytic) do eq
                     args = arguments(eq.lhs)
-                    p = ps isa SciMLBase.NullParameters ? [] : ps
+                    p = ps isa SciMLBase.NullParameters ? [] :
+                        map(p -> p isa Pair ? first(p) : p, ps)
                     args = vcat(DestructuredArgs(p), args)
                     ex = Func(args, [], eq.rhs) |> toexpr
                     eq.lhs => drop_expr(
@@ -136,30 +144,89 @@ struct PDESystem <: AbstractSystem
             analytic_func = analytic_func isa Dict ? analytic_func : analytic_func |> Dict
         end
 
+        var_to_name = Dict{Symbol, SymbolicT}()
+        dvs_vec = SymbolicT[unwrap(v) for v in dvs]
+        collect_var_to_name!(var_to_name, dvs_vec)
+        if !(ps isa SciMLBase.NullParameters)
+            ps_vec = SymbolicT[unwrap(p) for p in ps]
+            collect_var_to_name!(var_to_name, ps_vec)
+        end
+
         new(
             eqs, bcs, domain, ivs, dvs, ps, initial_conditions, connector_type, systems, analytic,
-            analytic_func, name, description, metadata, gui_metadata
+            analytic_func, name, description, metadata, gui_metadata, var_to_name
         )
     end
 end
 
-function Base.getproperty(x::PDESystem, sym::Symbol)
+function Base.getproperty(
+        x::PDESystem, sym::Symbol; namespace = does_namespacing(x)
+    )
     if sym == :indvars
-        return getfield(x, :ivs)
         Base.depwarn(
             "`sys.indvars` is deprecated, please use `get_ivs(sys)`", :getproperty,
             force = true
         )
-
+        return getfield(x, :ivs)
     elseif sym == :depvars
-        return getfield(x, :dvs)
         Base.depwarn(
             "`sys.depvars` is deprecated, please use `get_dvs(sys)`", :getproperty,
             force = true
         )
-
-    else
+        return getfield(x, :dvs)
+    elseif hasfield(PDESystem, sym)
         return getfield(x, sym)
+    end
+    # Check independent variables first (IVs are not namespaced, matching System behavior)
+    for iv in getfield(x, :ivs)
+        if getname(unwrap(iv)) == sym
+            return iv
+        end
+    end
+    # Fall through to AbstractSystem's getvar for variable lookup (sys.x pattern)
+    return wrap(getvar(x, sym; namespace = namespace))
+end
+
+# Accessor bridges: PDESystem stores dependent variables as `dvs` and independent
+# variables as `ivs` (plural), whereas the AbstractSystem API expects `unknowns` and `iv`.
+get_unknowns(sys::PDESystem) = getfield(sys, :dvs)
+has_unknowns(::PDESystem) = true
+
+# PDESystem stores field roles as variable metadata instead of dedicated fields.
+# Return unwrapped variables to match the AbstractSystem input/output interface.
+function get_inputs(sys::PDESystem)
+    return filter(isinput, unwrap.(get_dvs(sys)))
+end
+
+function get_outputs(sys::PDESystem)
+    return filter(x -> !isinput(x) && isoutput(x), unwrap.(get_dvs(sys)))
+end
+
+has_inputs(::PDESystem) = true
+has_outputs(::PDESystem) = true
+
+function Base.propertynames(sys::PDESystem; private = false)
+    if private
+        return fieldnames(PDESystem)
+    else
+        names = Symbol[]
+        for s in get_systems(sys)
+            push!(names, getname(s))
+        end
+        for s in get_dvs(sys)
+            push!(names, getname(s))
+        end
+        ps = get_ps(sys)
+        if !(ps isa SciMLBase.NullParameters)
+            for s in ps
+                hasname(s) || continue
+                push!(names, getname(s))
+            end
+        end
+        for s in get_ivs(sys)
+            push!(names, getname(s))
+        end
+        return names
     end
 end
 

@@ -1,8 +1,10 @@
 using ModelingToolkit, FMI, FMIZoo, OrdinaryDiffEq, NonlinearSolve, SciMLBase
 using ModelingToolkit: t_nounits as t, D_nounits as D
+using DiffEqBase: BrownFullBasicInit
 import ModelingToolkit as MTK
 
 const FMU_DIR = joinpath(@__DIR__, "fmus")
+const STATE_SPACE_FMU_STEP = 1.0e-3 # FIXED_SOLVER_STEP in the FMU's sources/config.h
 
 @testset "Standalone pendulum model" begin
     fmu = loadFMU("SpringPendulum1D", "Dymola", "2022x"; type = :ME)
@@ -171,7 +173,7 @@ end
         @test !MTK.isinput(adder.c) && !MTK.isoutput(adder.c)
 
         sys, prob = build_simple_adder(adder)
-        sol = solve(prob, Rodas5P(autodiff = false), abstol = 1.0e-8, reltol = 1.0e-8)
+        sol = solve(prob, Rodas5P(autodiff = AutoFiniteDiff()), abstol = 1.0e-8, reltol = 1.0e-8)
         @test SciMLBase.successful_retcode(sol)
 
         @test truesol(
@@ -196,7 +198,7 @@ end
         @test !MTK.isinput(adder.c) && !MTK.isoutput(adder.c)
 
         sys, prob = build_simple_adder(adder)
-        sol = solve(prob, Rodas5P(autodiff = false), abstol = 1.0e-8, reltol = 1.0e-8)
+        sol = solve(prob, Rodas5P(autodiff = AutoFiniteDiff()), abstol = 1.0e-8, reltol = 1.0e-8)
         @test SciMLBase.successful_retcode(sol)
 
         @test truesol(
@@ -233,7 +235,7 @@ end
         @test !MTK.isinput(sspace.x) && !MTK.isoutput(sspace.x)
 
         sys, prob = build_sspace_model(sspace)
-        sol = solve(prob, Rodas5P(autodiff = false); abstol = 1.0e-8, reltol = 1.0e-8)
+        sol = solve(prob, Rodas5P(autodiff = AutoFiniteDiff()); abstol = 1.0e-8, reltol = 1.0e-8)
         @test SciMLBase.successful_retcode(sol)
 
         @test truesol(
@@ -249,7 +251,7 @@ end
     @testset "v3, CS" begin
         fmu = loadFMU(joinpath(FMU_DIR, "StateSpace.fmu"); type = :CS)
         @named sspace = MTK.FMIComponent(
-            Val(3); fmu, communication_step_size = 1.0e-6, type = :CS,
+            Val(3); fmu, communication_step_size = STATE_SPACE_FMU_STEP, type = :CS,
             reinitializealg = BrownFullBasicInit(abstol = 1.0e-7)
         )
         @test MTK.isinput(sspace.u)
@@ -257,7 +259,7 @@ end
         @test !MTK.isinput(sspace.x) && !MTK.isoutput(sspace.x)
 
         sys, prob = build_sspace_model(sspace)
-        sol = solve(prob, Rodas5P(autodiff = false); abstol = 1.0e-8, reltol = 1.0e-8)
+        sol = solve(prob, Rodas5P(autodiff = AutoFiniteDiff()); abstol = 1.0e-8, reltol = 1.0e-8)
         @test SciMLBase.successful_retcode(sol)
 
         @test truesol(
@@ -295,7 +297,7 @@ end
         @named adder1 = MTK.FMIComponent(Val(2); fmu, type = :ME)
         @named adder2 = MTK.FMIComponent(Val(2); fmu, type = :ME)
         sys, prob = build_looped_adders(adder1, adder2)
-        sol = solve(prob, Rodas5P(autodiff = false); reltol = 1.0e-8)
+        sol = solve(prob, Rodas5P(autodiff = AutoFiniteDiff()); reltol = 1.0e-8)
         @test SciMLBase.successful_retcode(sol)
         @test truesol(
             sol.t;
@@ -327,6 +329,12 @@ end
         ).u rtol = 1.0e-3
     end
 
+    @testset "multiDimArray Support" begin
+        path_to_FMU = joinpath(FMU_DIR, "SimpleArrayModel.fmu")
+        fmu = loadFMU(path_to_FMU)
+        @named model = MTK.FMIComponent(Val(2); fmu, type = :ME)
+        @test model !== nothing
+    end
     function build_looped_sspace(sspace1, sspace2)
         @variables x(t) = 1
         @mtkcompile sys = System(
@@ -347,7 +355,7 @@ end
         @named sspace1 = MTK.FMIComponent(Val(3); fmu, type = :ME)
         @named sspace2 = MTK.FMIComponent(Val(3); fmu, type = :ME)
         sys, prob = build_looped_sspace(sspace1, sspace2)
-        sol = solve(prob, Rodas5P(autodiff = false); reltol = 1.0e-8)
+        sol = solve(prob, Rodas5P(autodiff = AutoFiniteDiff()); reltol = 1.0e-8)
         @test SciMLBase.successful_retcode(sol)
         @test truesol(
             sol.t;
@@ -360,13 +368,13 @@ end
     @testset "v3, CS" begin
         fmu = loadFMU(joinpath(FMU_DIR, "StateSpace.fmu"); type = :CS)
         @named sspace1 = MTK.FMIComponent(
-            Val(3); fmu, type = :CS, communication_step_size = 1.0e-5
+            Val(3); fmu, type = :CS, communication_step_size = STATE_SPACE_FMU_STEP
         )
         @named sspace2 = MTK.FMIComponent(
-            Val(3); fmu, type = :CS, communication_step_size = 1.0e-5
+            Val(3); fmu, type = :CS, communication_step_size = STATE_SPACE_FMU_STEP
         )
         sys, prob = build_looped_sspace(sspace1, sspace2)
-        sol = solve(prob, Rodas5P(autodiff = false); reltol = 1.0e-8)
+        sol = solve(prob, Rodas5P(autodiff = AutoFiniteDiff()); reltol = 1.0e-8)
         @test SciMLBase.successful_retcode(sol)
         @test truesol(
             sol.t;

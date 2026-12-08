@@ -1,3 +1,7 @@
+```@meta
+Draft = true
+```
+
 # Importing FMUs
 
 ModelingToolkit is able to import FMUs following the [FMI Standard](https://fmi-standard.org/) versions 2 and 3.
@@ -7,7 +11,7 @@ Events, non-floating-point variables and array variables are not supported. Addi
 time derivatives of FMU states/outputs is not supported.
 
 !!! danger "Experimental"
-    
+
     This functionality is currently experimental and subject to change without a breaking release of
     ModelingToolkit.jl.
 
@@ -31,7 +35,7 @@ Following are the variables in the FMU (both states and parameters):
 fmu.modelDescription.modelVariables
 ```
 
-Next, [`FMIComponent`](@ref) is used to import the FMU as an MTK component. We provide the FMI
+Next, [`FMIComponent`](@ref ModelingToolkit.FMIComponent) is used to import the FMU as an MTK component. We provide the FMI
 major version as a `Val` to the constructor, along with the loaded FMU and the type as keyword
 arguments.
 
@@ -43,7 +47,7 @@ Note how hierarchical names in the FMU (e.g. `mass.m` or `spring.f`) are turned 
 names, with `__` being the namespace separator (`mass__m` and `spring__f`).
 
 !!! note
-    
+
     Eventually we plan to reconstruct a hierarchical system structure mirroring the one indicated
     by the variables in the FMU. This would allow accessing the above mentioned variables as
     `model.mass.m` and `model.spring.f` instead of `model.mass__m` and `model.spring__f` respectively.
@@ -61,7 +65,7 @@ same reference, and hence refer to the same quantity. Correspondingly, there is 
 `mass__vˍt(t) ~ mass__a(t)` in the system.
 
 !!! note
-    
+
     Any variables and/or parameters that are not part of the FMU should be ignored, as ModelingToolkit
     creates them to manage the FMU. Unexpected usage of these variables/parameters can lead to errors.
 
@@ -95,7 +99,8 @@ we will create a model from a CoSimulation FMU.
 fmu = loadFMU("SpringPendulum1D", "Dymola", "2023x", "3.0"; type = :CS)
 @named inner = ModelingToolkit.FMIComponent(
     Val(3); fmu, communication_step_size = 0.001, type = :CS,
-    reinitializealg = BrownFullBasicInit())
+    reinitializealg = BrownFullBasicInit()
+)
 nothing # hide
 ```
 
@@ -105,6 +110,23 @@ a callback steps the FMU at periodic intervals in time and obtains the updated s
 constant until the next time the callback triggers. The periodic interval must be specified through the
 `communication_step_size` keyword argument. A smaller step size typically leads to less error but is
 more computationally expensive.
+
+The communication period uses `Float64` precision. The host schedules communication
+through the solve endpoint or an earlier explicit `stop_time`. An explicit `stop_time`
+is passed to the FMU as a hard experiment limit. The FMU's native experiment stop time
+is undefined when `stop_time` is omitted or `NaN`.
+
+Variable-step FMUs can take a shorter final step to the communication endpoint. If
+rounding would carry the native request past the endpoint, the native step is rounded
+down and the host publishes the sample at the scheduled time. Fixed-step FMUs take
+full steps on the communication grid as long as the native request stays within any
+explicit experiment limit. The host continues to its solve endpoint, holding the last
+FMU sample through any remaining interval. The FMU schedules host stops only while
+communication steps are due.
+
+A successful FMI 3 step without early return completes the requested communication
+point even if `lastSuccessfulTime` reports a different internal time. Early return is
+unsupported.
 
 This model alone does not have any differential variables, and calling `mtkcompile` will lead
 to an `System` with no unknowns.
@@ -143,7 +165,8 @@ in the test suite of ModelingToolkit.jl.
 ```@example fmi
 fmu = loadFMU(
     joinpath(@__DIR__, "..", "..", "..", "test", "fmi", "fmus", "SimpleAdder.fmu");
-    type = :ME)
+    type = :ME
+)
 fmu.modelDescription.modelVariables
 ```
 
@@ -173,7 +196,8 @@ end
 
 ```@repl fmi
 @named adder = ModelingToolkit.FMIComponent(
-    Val(2); fmu, type = :ME, reinitializealg = BrownFullBasicInit());
+    Val(2); fmu, type = :ME, reinitializealg = BrownFullBasicInit()
+);
 isinput(adder.a)
 isinput(adder.b)
 isoutput(adder.out)
@@ -186,10 +210,13 @@ metadata. We can now use this component as a subcomponent of a larger system.
 ```@repl fmi
 @variables a(t) b(t) c(t) [guess = 1.0];
 @mtkcompile sys = System(
-    [adder.a ~ a, adder.b ~ b, D(a) ~ t,
-        D(b) ~ adder.out + adder.c, c^2 ~ adder.out + adder.value],
+    [
+        adder.a ~ a, adder.b ~ b, D(a) ~ t,
+        D(b) ~ adder.out + adder.c, c^2 ~ adder.out + adder.value,
+    ],
     t;
-    systems = [adder])
+    systems = [adder]
+)
 equations(sys)
 ```
 
@@ -201,7 +228,8 @@ through an FMU. Thus, automatic differentiation has to be disabled for the solve
 ```@example fmi
 prob = ODEProblem(
     sys, [sys.adder.c => 2.0, sys.a => 1.0, sys.b => 1.0, sys.adder.value => 2.0],
-    (0.0, 1.0))
+    (0.0, 1.0)
+)
 solve(prob, Rodas5P(autodiff = false))
 ```
 
@@ -215,17 +243,23 @@ callbacks - we can use a solver with automatic differentiation.
 ```@example fmi
 fmu = loadFMU(
     joinpath(@__DIR__, "..", "..", "..", "test", "fmi", "fmus", "SimpleAdder.fmu");
-    type = :CS)
+    type = :CS
+)
 @named adder = ModelingToolkit.FMIComponent(
-    Val(2); fmu, type = :CS, communication_step_size = 1e-3,
-    reinitializealg = BrownFullBasicInit())
+    Val(2); fmu, type = :CS, communication_step_size = 1.0e-3,
+    reinitializealg = BrownFullBasicInit()
+)
 @mtkcompile sys = System(
-    [adder.a ~ a, adder.b ~ b, D(a) ~ t,
-        D(b) ~ adder.out + adder.c, c^2 ~ adder.out + adder.value],
+    [
+        adder.a ~ a, adder.b ~ b, D(a) ~ t,
+        D(b) ~ adder.out + adder.c, c^2 ~ adder.out + adder.value,
+    ],
     t;
-    systems = [adder])
+    systems = [adder]
+)
 prob = ODEProblem(
     sys, [sys.adder.c => 2.0, sys.a => 1.0, sys.b => 1.0, sys.adder.value => 2.0],
-    (0.0, 1.0))
+    (0.0, 1.0)
+)
 solve(prob, Rodas5P())
 ```

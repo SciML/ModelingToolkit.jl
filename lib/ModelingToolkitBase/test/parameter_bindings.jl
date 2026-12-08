@@ -10,6 +10,7 @@ using SciMLStructures: canonicalize, Tunable, replace, replace!
 using SymbolicIndexingInterface
 using NonlinearSolve
 import DiffEqNoiseProcess
+import SymbolicUtils as SU
 
 @testset "ODESystem with callbacks" begin
     @discretes p1(t) = 1.0
@@ -206,7 +207,7 @@ struct CallableFoo
     p::Any
 end
 
-@register_symbolic CallableFoo(x)
+@register_symbolic CallableFoo(x)::SU.FnType{Tuple{Real}, Real, CallableFoo}
 
 (f::CallableFoo)(x) = f.p + x
 
@@ -276,11 +277,11 @@ end
     parammap = [γ => 0.01]
     jprob = JumpProblem(
         js2, [u₀map; parammap], tspan; aggregator = Direct(),
-        save_positions = (false, false), rng = rng
+        save_positions = (false, false)
     )
     @test jprob.ps[γ] == 0.01
     @test jprob.ps[β] == 0.0001
-    @test_nowarn solve(jprob, SSAStepper())
+    @test_nowarn solve(jprob, SSAStepper(); rng)
 end
 
 @testset "NonlinearSystem" begin
