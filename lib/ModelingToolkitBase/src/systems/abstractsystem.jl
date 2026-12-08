@@ -3111,7 +3111,7 @@ function component_post_processing(__source__, expr, isconnector)
         function $fname($(args...))
             # we need to create a closure to escape explicit return in `body`.
             res = $closure_call
-            if $isdefined(res, :gui_metadata) && $getfield(res, :gui_metadata) === nothing
+            return if $isdefined(res, :gui_metadata) && $getfield(res, :gui_metadata) === nothing
                 __mtk_gui_name = $(Meta.quot(fname))
                 if $isconnector
                     $Setfield.@set!(res.connector_type = $connector_type(res))
