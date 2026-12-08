@@ -2,6 +2,7 @@ using ModelingToolkit, Test
 using ModelingToolkit: t_nounits as t, D_nounits as D
 using Symbolics
 using StaticArrays
+using Symbolics.DomainSets: ClosedInterval
 
 # Evaluate the expressions `exprs` at the values `vals` of the variables.
 function evaluate(exprs, vals)
@@ -199,6 +200,43 @@ end
         vref(xv, uv) = first([2 + yref(xv)^2 xv + 1; xv + 1 xv + 3] \ [uv, uv + xv])
         @test fn(0.5) ≈ vref(0.5, 0.0)
         @test fn(0.5) + gn(0.5) * 0.7 ≈ vref(0.5, 0.7)
+    end
+
+    @testset "References to the array of an input element" begin
+        @variables x(t) U(t)[1:3] s
+        @parameters i::Int
+        array_total(a) = sum(a)
+        # `sum(a)` is not traced, since the registered function receives the array.
+        total = Symbolics.wrap(Symbolics.term(array_total, Symbolics.unwrap(U); type = Real))
+        @test_throws ArgumentError input_affine_form([D(x) ~ ifelse(total > 0, U[1], 0)], [U[1]])
+        @test_throws ArgumentError input_affine_form([D(x) ~ ifelse(U[i] > 0, U[1], 0)], [U[1]])
+        f, g = input_affine_form([D(x) ~ U[2] + U[1]], [U[1]])
+        @test isequal(f, Num[U[2]])
+        @test isequal(g, Num[1;;])
+    end
+
+    @testset "Derivatives and integrals in the right-hand side" begin
+        @variables x(t) y(t) u(t) s
+        @test_throws ArgumentError input_affine_form([D(x) ~ D(y) + u], [u])
+        @test_throws ArgumentError input_affine_form(
+            [D(x) ~ Integral(s in ClosedInterval(0, D(y)))(s)], [u]
+        )
+        @test_throws ArgumentError input_affine_form(
+            [D(x) ~ Integral(s in ClosedInterval(0, u^2))(s)], [u]
+        )
+        integral = Integral(s in ClosedInterval(0, x))(s)
+        f, g = input_affine_form([D(x) ~ integral + u], [u])
+        @test isequal(f, Num[integral])
+        @test isequal(g, Num[1;;])
+    end
+
+    @testset "Higher-order equations and inputs that are not variables" begin
+        @variables x(t) y(t) u(t)
+        f, g = input_affine_form([D(D(x)) ~ -x + u], [u])
+        @test isequal(f, Num[-x])
+        @test isequal(g, Num[1;;])
+        @test_throws ArgumentError input_affine_form([D(x + y) ~ u], [u])
+        @test_throws ArgumentError input_affine_form([D(x) ~ 2], [2])
     end
 
     @testset "Segway dynamics" begin

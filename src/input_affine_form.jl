@@ -32,8 +32,12 @@ The right-hand sides may contain
     and `b` is affine in the inputs. The solution is decomposed as
     `A \\ b₀ + (A \\ B) u`, where `b = b₀ + B u`.
 
-An `ArgumentError` is thrown if an equation is not of the form `D(x) ~ F(x, u)` or if a
-right-hand side is not affine in the inputs.
+An `ArgumentError` is thrown if an equation is not of the form `D(x) ~ F(x, u)`, if a
+right-hand side contains a derivative, if an input is not a variable, or if a right-hand
+side is not affine in the inputs. The test is conservative: an expression that is affine
+in the inputs is rejected if `Symbolics.semilinear_form` does not separate it, and a
+reference to the array of an input element, such as `sum(U)` in an argument of a
+registered function or `U[i]` with a symbolic index, counts as a dependence on the input.
 
 # Example
 
@@ -58,9 +62,16 @@ function input_affine_form(eqs, inputs)
                 "The left-hand side of every equation must be a derivative of a variable, `D(x) ~ F(x, u)`; got `$(eq)`."
             )
         )
-        unwrap(Symbolics.scalarize(eq.rhs))
+        rhs = unwrap(Symbolics.scalarize(eq.rhs))
+        _any_subexpression(_is_derivative_or_nothing, rhs) && throw(
+            ArgumentError(
+                "The right-hand side of every equation must not contain derivatives; got `$(eq)`."
+            )
+        )
+        rhs
     end
     u = SymbolicT[unwrap(e) for v in inputs for e in _scalarized(v)]
+    all(isvariable, u) || throw(ArgumentError("The inputs must be variables; got $(inputs)."))
     g, f, affine = _affine_expansion(rhss, u, Dict{Any, Any}())
     affine || throw(ArgumentError("The equations are not affine in the inputs."))
     return wrap.(f), wrap.(g)
@@ -74,27 +85,55 @@ end
 function _is_derivative_term(ex)
     iscall(ex) && operation(ex) isa Differential || return false
     arg = only(arguments(ex))
-    return _is_derivative_term(arg) || MTKBase.isvariable(arg)
+    return _is_derivative_term(arg) || isvariable(arg)
 end
 
-# Whether `ex` depends on a variable in `uset`. The arguments of an inlined linear system of
-# equations are arrays wrapped in an allocator, which are searched element by element.
-function _depends_on(ex, uset)
+_is_derivative_or_nothing(ex) = _is_derivative_term(ex) ? true : nothing
+
+# Whether `pred` holds for `ex` or one of its subexpressions. `pred` returns `true` or
+# `false` to decide for a subexpression, or `nothing` to continue with its arguments. The
+# search includes the arrays of inlined linear systems of equations and the bounds of
+# integrals.
+function _any_subexpression(pred, ex)
     ex = unwrap(ex)
-    ex isa AbstractArray && return any(e -> _depends_on(e, uset), ex)
+    ex isa AbstractArray && return any(e -> _any_subexpression(pred, e), ex)
     ex isa SymbolicT || return false
-    ex in uset && return true
-    if _is_linear_solve(ex)
-        return any(a -> _depends_on(_linear_solve_argument(a), uset), arguments(ex))
-    end
-    SU.isconst(ex) && return _depends_on(SU.unwrap_const(ex), uset)
+    result = pred(ex)
+    result === nothing || return result
+    SU.isconst(ex) && return _any_subexpression(pred, SU.unwrap_const(ex))
     iscall(ex) || return false
-    return any(a -> _depends_on(a, uset), arguments(ex))
+    args = arguments(ex)
+    if _is_linear_solve(ex)
+        return any(a -> _any_subexpression(pred, _linear_solve_argument(a)), args)
+    end
+    op = operation(ex)
+    if op isa Integral
+        # The bounds of an interval are fields of the domain.
+        domain = op.domain.domain
+        bounds = Any[op.domain.variables]
+        append!(bounds, (getfield(domain, f) for f in fieldnames(typeof(domain))))
+        _any_subexpression(pred, bounds) && return true
+    end
+    op isa SymbolicT && _any_subexpression(pred, op) && return true
+    return any(a -> _any_subexpression(pred, a), args)
 end
 
-function _is_linear_solve(ex)
-    return iscall(ex) && operation(ex) === MTKTearing.INLINE_LINEAR_SCC_OP
+# Whether `ex` depends on a variable in `uset`. For an input that is an element of an array,
+# a reference to the array, a slice of it or an element with a symbolic index counts as a
+# dependence.
+function _depends_on(ex, uset)
+    parents = SymbolicT[arguments(v)[1] for v in uset if iscall(v) && operation(v) === getindex]
+    return _any_subexpression(ex) do e
+        e in uset && return true
+        if iscall(e) && operation(e) === getindex && any(isequal(arguments(e)[1]), parents)
+            return !all(i -> SU.unwrap_const(i) isa Integer, arguments(e)[2:end])
+        end
+        any(isequal(e), parents) && return true
+        return nothing
+    end
 end
+
+_is_linear_solve(ex) = iscall(ex) && operation(ex) === MTKTearing.safe_ldiv
 
 # The matrix or the vector of an inlined linear system of equations; the allocator provides
 # storage only.
