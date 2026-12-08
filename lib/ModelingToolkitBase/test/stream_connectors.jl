@@ -1,6 +1,13 @@
 using Test
+using LinearAlgebra
+using NonlinearSolve
 using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
+using Symbolics
+using OrdinaryDiffEq
+using SciMLBase
+using SymbolicIndexingInterface: ProblemState, getu
+import SymbolicUtils as SU
 
 @connector function TwoPhaseFluidPort(; name, P = 0.0, m_flow = 0.0, h_outflow = 0.0)
     pars = @parameters begin
@@ -167,8 +174,8 @@ ssort(eqs) = sort(eqs, by = string)
         0 ~ port_a.m_flow
         0 ~ port_b.m_flow
         port_a.P ~ port_b.P
-        port_a.h_outflow ~ instream(port_b.h_outflow)
-        port_b.h_outflow ~ instream(port_a.h_outflow)
+        port_a.h_outflow ~ port_b.h_outflow
+        port_b.h_outflow ~ port_a.h_outflow
     ]
 )
 @test equations(expand_connections(sys)) ⊇
@@ -298,8 +305,8 @@ sys_exp = expand_connections(compose(sys, [sp1, sp2]))
         0 ~ sp1.m_flow
         0 ~ sp2.m_flow
         sp1.P ~ sp2.P
-        sp1.h_outflow ~ ModelingToolkitBase.instream(sp2.h_outflow)
-        sp2.h_outflow ~ ModelingToolkitBase.instream(sp1.h_outflow)
+        sp1.h_outflow ~ sp2.h_outflow
+        sp2.h_outflow ~ sp1.h_outflow
     ]
 )
 
@@ -320,8 +327,8 @@ sys = expand_connections(compose(simple, [vp1, vp2, vp3]))
         0 .~ collect(vp1.i)
         0 .~ collect(vp2.i)
         0 .~ collect(vp3.i)
-        vp1.v ~ vp2.v
-        vp1.v ~ vp3.v
+        collect(vp1.v) .~ collect(vp2.v)
+        collect(vp1.v) .~ collect(vp3.v)
         0 ~ -vp1.i[1] - vp2.i[1] - vp3.i[1]
         0 ~ -vp1.i[2] - vp2.i[2] - vp3.i[2]
     ]
@@ -550,6 +557,7 @@ function OneFluidSystem(; name)
         connect(pipe_a.HB, volume_a.H)
         connect(source_b.H, pipe_b.HA)
         connect(pipe_b.HB, volume_b.H)
+        source_a.H.dm ~ 0
     ]
 
     return System(eqs, t, vars, pars; name, systems)
@@ -566,4 +574,271 @@ csys = complete(one_fluid_system)
 
 if @isdefined(ModelingToolkit)
     @test_nowarn mtkcompile(one_fluid_system)
+end
+
+@testset "Issue#4219: `instream` of array variables handled with `instream_rt`" begin
+    @connector function FluidPort(; name, Ns = 1)
+        vars = @variables begin
+            p(t), [guess = 0.0, description = "Pressure, Pa"]
+            md(t), [connect = Flow, guess = 0.0, description = "Mass flow, kg/s"]
+            x(t)[1:Ns], [connect = Stream, guess = ones(Ns) / Ns, description = "Mass fractions, -"]
+        end
+        System(Equation[], t, vars, []; name = name)
+    end
+
+    @component function PressureBoundary(; name, Ns = 1, p_set = 101325.0)
+        @named a = FluidPort(Ns = Ns)
+        x_p = ones(Ns) ./ Ns
+        pars = @parameters begin
+            p = p_set
+            x[1:Ns] = x_p
+        end
+        eqs = [
+            a.p ~ p
+            a.x ~ x
+        ]
+        compose(System(eqs, t, [], pars; name = name), a)
+    end
+
+    @component function PressureReference(; name, Ns = 1, p_set = 101325.0)
+        @named a = FluidPort(Ns = Ns)
+        x_p = ones(Ns) ./ Ns
+        pars = @parameters begin
+            p = p_set
+            x[1:Ns] = x_p
+        end
+        eqs = [
+            a.p ~ p
+            a.md ~ 0.0
+            a.x ~ x
+        ]
+        compose(System(eqs, t, [], pars; name = name), a)
+    end
+
+    @component function PumpFixed(; name, md_set = 1.0, x_set = [1])
+        Ns = length(x_set)
+        @named a = FluidPort(Ns = Ns)
+        pars = @parameters begin
+            md = md_set, [description = "Specified mass flow rate"]
+            x[1:Ns] = x_set, [description = "Specified mass fractions"]
+        end
+        eqs = [
+            # Inflow to system means outflow from component (negative md)
+            a.md ~ -md,
+            # Define the stream variables for the port
+            a.x ~ x,
+        ]
+        compose(System(eqs, t, [], pars; name = name), a)
+    end
+
+    @component function Valve(; name, Ns = 1, Kv = 1.0)
+        @named a = FluidPort(Ns = Ns)
+        @named b = FluidPort(Ns = Ns)
+        pars = @parameters begin
+            # Units must be (mass flow) / (pressure^0.5)
+            K = Kv, [description = "Flow coefficient"]
+            eps = 1.0e-4, [description = "Regularization factor"]
+        end
+        vars = @variables begin
+            Dp(t), [description = "Pressure drop a-b"]
+        end
+        eqs = [
+            # 1. Pressure drop
+            Dp ~ a.p - b.p
+            # 2. Valve quasi-turbulent flow
+            a.md ~ K * Dp / (Dp^2 + eps)^(1 / 4)
+            # 3. Continuity: No storage
+            a.md + b.md ~ 0
+            # 4. Stream Propagation: Same composition on both sides
+            a.x ~ instream(b.x)
+            b.x ~ instream(a.x)
+        ]
+        compose(System(eqs, t, vars, pars; name = name), a, b)
+    end
+
+    @component function Tank(; name, Ap = 1.0, rho_p = 1000.0, m0 = [1])
+        Ns = length(m0)
+        m0 = abs.(m0) .+ 1.0e-9 # Prevent zero initial mass
+        @named a = FluidPort(Ns = Ns) # Top Port (Headspace)
+        @named b = FluidPort(Ns = Ns) # Bottom Port (Drain)
+        gp = 9.81
+        pars = @parameters begin
+            A = Ap
+            rho = rho_p
+            g = gp
+        end
+        # Symbolic variables
+        vars = @variables begin
+            m(t)[1:Ns] = m0
+            h(t)
+            x(t)[1:Ns]
+        end
+        xa = [ifelse(a.md > 0, instream(a.x[i]), x[i]) for i in 1:Ns]
+        xb = [ifelse(b.md > 0, instream(b.x[i]), x[i]) for i in 1:Ns]
+        eqs = [
+            # --- Geometry ---
+            h ~ sum(m) / (rho * A)
+            # --- Pressure
+            b.p ~ a.p + rho * g * h
+            # --- Mass fractions ---
+            x ~ m ./ sum(m)
+            # --- Streams ---
+            a.x ~ x
+            b.x ~ x
+            # --- Dynamics ---
+            D(m) ~ a.md * xa + b.md * xb
+        ]
+        compose(System(eqs, t, vars, pars; name = name), a, b)
+    end
+    m0_1 = [2, 1]
+    Ns = length(m0_1)
+    md_in_1 = 2.0
+    x_in_1 = [0.8, 0.2]
+    p_a = 101325.0
+    A_1 = 0.3
+    rho = 1000.0
+    K_12 = 0.1
+    @named mp_1 = PumpFixed(; md_set = md_in_1, x_set = x_in_1)
+    @named pr_1 = PressureReference(; Ns = Ns, p_set = p_a)
+    @named pb_1 = PressureBoundary(; Ns = Ns, p_set = p_a)
+    @named va_1e = Valve(; Ns = Ns, Kv = K_12)
+    @named tnk_1 = Tank(; Ap = A_1, rho_p = rho, m0 = m0_1)
+
+    eqs = [
+        connect(mp_1.a, pr_1.a, tnk_1.a)
+        connect(tnk_1.b, va_1e.a)
+        connect(va_1e.b, pb_1.a)
+    ]
+
+    @named __sys = System(eqs, t)
+    @named _sys = compose(__sys, [mp_1, pr_1, pb_1, va_1e, tnk_1])
+    @test_nowarn expand_connections(_sys)
+
+    if @isdefined(ModelingToolkit)
+        sys = mtkcompile(_sys)
+        prob = ODEProblem(sys, nothing, (0.0, 30.0))
+        sol = solve(prob, Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+    end
+end
+
+@testset "`instream_rt` can go through `scalarize`" begin
+    @variables x(t) y(t) a(t) b(t)
+    term = Symbolics.STerm(ModelingToolkitBase.instream_rt, [Val(1), Val(1), x, y, a, b]; type = Real, shape = UnitRange{Int}[])
+    @test isequal(term, SU.scalarize(term))
+end
+
+@testset "Issue#5217: `instream_rt` outer weights use Modelica §15.2 sign" begin
+    @connector function SPort5217(; name)
+        @variables p(t) m(t) [connect = Flow] h(t) [connect = Stream]
+        System(Equation[], t, [p, m, h], []; name)
+    end
+
+    function Src5217(; name, q0, x0)
+        @named port = SPort5217()
+        @variables x(t) = x0 q(t) = q0
+        System([port.m ~ -q, port.h ~ x, D(x) ~ -x, D(q) ~ -q], t; name, systems = [port])
+    end
+
+    function Recv5217(; name, flow = nothing)
+        @named port = SPort5217()
+        @variables z(t) = 3.0
+        eqs = [port.h ~ z, D(z) ~ instream(port.h) - z]
+        push!(eqs, isnothing(flow) ? port.p ~ 1.0 : port.m ~ flow)
+        System(eqs, t; name, systems = [port])
+    end
+
+    function Group5217(; name, inner_flow = 0.5, receiver_flow = nothing, two_inlets = false)
+        @named gp = SPort5217()
+        @named gp2 = SPort5217()
+        @named s1 = Src5217(q0 = inner_flow, x0 = 2.0)
+        @named r = Recv5217(flow = receiver_flow)
+        ports = two_inlets ? [gp, gp2, s1.port, r.port] : [gp, s1.port, r.port]
+        systems = two_inlets ? [gp, gp2, s1, r] : [gp, s1, r]
+        System([connect(ports...)], t; name, systems)
+    end
+
+    function check_stream_derivative(model, receiver, expected; zero_flow = nothing)
+        sys = mtkcompile(model)
+        prob = ODEProblem(sys, [], (0.0, 1.0); jac = false)
+        u = copy(prob.u0)
+        mass_matrix = prob.f.mass_matrix
+        algebraic = mass_matrix === I ? Int[] : findall(iszero, diag(mass_matrix))
+        if !isempty(algebraic)
+            residual(x, _) = begin
+                state = u .+ zero(eltype(x))
+                state[algebraic] .= x
+                prob.f(state, prob.p, 0.0)[algebraic]
+            end
+            nlsol = solve(NonlinearProblem(residual, u[algebraic]), NewtonRaphson(); abstol = 1.0e-14)
+            @test SciMLBase.successful_retcode(nlsol)
+            u[algebraic] .= nlsol.u
+        end
+        rhs = prob.f(u, prob.p, 0.0)
+        if !isempty(algebraic)
+            @test maximum(abs, rhs[algebraic]) <= 1.0e-12
+        end
+        if !isnothing(zero_flow)
+            state = ProblemState(; u, p = prob.p, t = 0.0)
+            @test getu(prob, zero_flow(sys))(state) ≈ 0.0 atol = 1.0e-12
+        end
+        idx = findfirst(isequal(receiver(sys)), unknowns(sys))
+        @test rhs[idx] ≈ expected atol = 1.0e-12
+    end
+
+    for (label, inner_flow, receiver_flow, outer_flows, outer_values, expected) in (
+            ("One connected inlet", -1.0, 0.9, (1.5, 0.4), (4.0, 3.0), 15 / 19),
+            ("Two connected inlets", 0.5, nothing, (0.375, 0.125), (1.0, 5.0), -1.0),
+        )
+        @testset "$label" begin
+            two_inlets = isnothing(receiver_flow)
+            @named group = Group5217(; inner_flow, receiver_flow, two_inlets)
+            @named supply = Src5217(q0 = outer_flows[1], x0 = outer_values[1])
+            other = if two_inlets
+                Src5217(name = :other, q0 = outer_flows[2], x0 = outer_values[2])
+            else
+                Recv5217(name = :other)
+            end
+            eqs = two_inlets ? [
+                    connect(group.gp, supply.port),
+                    connect(group.gp2, other.port),
+                ] : [
+                    connect(group.gp, supply.port, other.port),
+                ]
+            @named model = System(eqs, t; systems = [group, supply, other])
+            check_stream_derivative(model, sys -> sys.group.r.z, expected)
+        end
+    end
+
+    @testset "Standalone unconnected boundary" begin
+        @named group = Group5217()
+        check_stream_derivative(group, sys -> sys.r.z, -1.0; zero_flow = sys -> sys.gp.m)
+    end
+
+    @testset "Wrapped unconnected boundary" begin
+        @named group = Group5217()
+        @named model = System(Equation[], t; systems = [group])
+        check_stream_derivative(model, sys -> sys.group.r.z, -1.0; zero_flow = sys -> sys.group.gp.m)
+    end
+
+    for (label, other_flow, expected) in (
+            ("Zero net flow", -0.25, -1.0),
+            ("Two incoming flows", 0.125, 3 / 7),
+        )
+        @testset "Intermediate junction: $label" begin
+            @named group = Group5217()
+            @named inlet1 = SPort5217()
+            @named inlet2 = SPort5217()
+            @named junction = System(
+                [connect(group.gp, inlet1, inlet2)], t; systems = [group, inlet1, inlet2]
+            )
+            @named supply = Src5217(q0 = 0.25, x0 = 4.0)
+            @named other = Src5217(q0 = other_flow, x0 = 8.0)
+            @named model = System(
+                [connect(junction.inlet1, supply.port), connect(junction.inlet2, other.port)],
+                t; systems = [junction, supply, other]
+            )
+            check_stream_derivative(model, sys -> sys.junction.group.r.z, expected)
+        end
+    end
 end

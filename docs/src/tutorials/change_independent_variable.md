@@ -21,7 +21,7 @@ Consider a projectile shot with some initial velocity in a vertical gravitationa
 using ModelingToolkit
 using ModelingToolkit: t_nounits as t, D_nounits as D
 @variables x(t) y(t)
-@parameters g=9.81 v # gravitational acceleration and horizontal velocity
+@parameters g = 9.81 v # gravitational acceleration and horizontal velocity
 eqs = [D(D(y)) ~ -g, D(x) ~ v]
 initialization_eqs = [D(x) ~ D(y)] # 45° initial angle
 M1 = System(eqs, t; initialization_eqs, name = :M)
@@ -57,7 +57,7 @@ M2s # display this # hide
 The derivatives are now with respect to the new independent variable $x$, which can be accessed with `M2.x`.
 
 !!! info
-    
+
     At this point `x`, `M1.x`, `M1s.x`, `M2.x`, `M2s.x` are *three* different variables.
     Meanwhile `y`, `M1.y`, `M1s.y`, `M2.y` and `M2s.y` are *four* different variables.
     It can be instructive to inspect these yourself to see their subtle differences.
@@ -73,9 +73,9 @@ plot(sol; idxs = M2.y) # must index by M2.y = y(x); not M1.y = y(t)!
 ```
 
 !!! tip "Usage tips"
-    
+
     Look up the documentation of [`change_independent_variable`](@ref) for tips on how to use it.
-    
+
     For example, if you also need $t(x)$, you can tell it to add a differential equation for the old independent variable in terms of the new one using the [inverse function rule](https://en.wikipedia.org/wiki/Inverse_function_rule) (here $\mathrm{d}t/\mathrm{d}x = 1 / (\mathrm{d}x/\mathrm{d}t)$). If you know an analytical expression between the independent variables (here $t = x/v$), you can also pass it directly to the function to avoid the extra differential equation.
 
 ## 2. Alleviating stiffness by changing to logarithmic time
@@ -103,10 +103,10 @@ M1s = mtkcompile(M1)
 Of course, we can solve this ODE as it is:
 
 ```@example changeivar
-prob = ODEProblem(M1s, [M1s.a => 1.0, M1s.r.Ω => 5e-5, M1s.m.Ω => 0.3], (0.0, -3.3), [])
-sol = solve(prob, Tsit5(); reltol = 1e-5)
+prob = ODEProblem(M1s, [M1s.a => 1.0, M1s.r.Ω => 5.0e-5, M1s.m.Ω => 0.3], (0.0, -3.3))
+sol = solve(prob, Tsit5(); reltol = 1.0e-5)
 @assert Symbol(sol.retcode) == :Unstable # surrounding text assumes this was unstable # hide
-plot(sol, idxs = [M1.a, M1.r.Ω / M1.Ω, M1.m.Ω / M1.Ω, M1.Λ.Ω / M1.Ω])
+plot(sol, idxs = [M1s.a, M1s.r.Ω / M1s.Ω, M1s.m.Ω / M1s.Ω, M1s.Λ.Ω / M1s.Ω])
 ```
 
 But the solver becomes unstable due to stiffness.
@@ -138,10 +138,10 @@ We can now solve and plot the ODE in terms of $b$:
 
 ```@example changeivar
 M3s = mtkcompile(M3; allow_symbolic = true)
-prob = ODEProblem(M3s, [M3s.r.Ω => 5e-5, M3s.m.Ω => 0.3], (0, -15), [])
+prob = ODEProblem(M3s, [M3s.r.Ω => 5.0e-5, M3s.m.Ω => 0.3], (0, -15))
 sol = solve(prob, Tsit5())
 @assert Symbol(sol.retcode) == :Success # surrounding text assumes the solution was successful # hide
-plot(sol, idxs = [M3.r.Ω / M3.Ω, M3.m.Ω / M3.Ω, M3.Λ.Ω / M3.Ω])
+plot(sol, idxs = [M3s.r.Ω / M3s.Ω, M3s.m.Ω / M3s.Ω, M3s.Λ.Ω / M3s.Ω])
 ```
 
 Notice that the variables vary "more nicely" with respect to $b$ than $t$, making the solver happier and avoiding numerical problems.

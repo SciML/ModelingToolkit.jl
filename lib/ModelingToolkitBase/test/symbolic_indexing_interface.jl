@@ -1,7 +1,8 @@
 using ModelingToolkitBase, SymbolicIndexingInterface, SciMLBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D, ParameterIndex,
-    SymbolicContinuousCallback
+    SymbolicContinuousCallback, SymbolicDiscreteCallback
 using SciMLStructures: Tunable
+using OrdinaryDiffEq
 using Test
 
 @testset "System" begin
@@ -258,4 +259,68 @@ end
     @test timeseries_parameter_index(sys, p) === ParameterTimeseriesIndex(1, (1, 1))
     @test timeseries_parameter_index(sys, p[1, 1]) ===
         ParameterTimeseriesIndex(1, (1, 1, 1, 1))
+end
+
+@testset "Indexing with symbols work for discrete parameters" begin
+    @variables x(t) = 1.0
+    @discretes p(t) = 1.0
+    ev = SymbolicDiscreteCallback((t == 1) => [p ~ Pre(p) * 2], discrete_parameters = p)
+    @mtkcompile sys = System([D(x) ~ p], t; discrete_events = ev)
+    prob = ODEProblem(sys, [], (0.0, 2.0))
+    sol = solve(prob, Tsit5())
+    @test sol[p] == sol[:p] == sol.ps[p] == sol.ps[:p]
+end
+
+@testset "Array observed element dependencies" begin
+    SII = SymbolicIndexingInterface
+    t = ModelingToolkitBase.t_nounits
+    D = Differential(t)
+    for dims in ((6,), (2, 3))
+        ranges = map(n -> 1:n, dims)
+        @variables x(t)[ranges...] y(t)[ranges...]
+        @parameters gain = 2.0
+        sy = complete(
+            System(
+                [D(x) ~ -x], t, vec(collect(Symbolics.scalarize(x))), [gain];
+                observed = [y ~ gain .* x], name = :array_observed
+            )
+        )
+        initial = reshape(collect(1.0:prod(dims)), dims)
+        pr = DAEProblem(sy, [x => initial, D(x) => -initial], (0.0, 1.0); build_initializeprob = false)
+        @test SII.get_all_timeseries_indexes(sy, first(y)) == Set([SII.ContinuousTimeseries()])
+        @test SII.getu(pr, y)(pr) == 2initial
+        @test SII.getu(pr, first(y))(pr) == 2first(initial)
+        @test SII.getu(pr, (first(y), y[dims...]))(pr) == (2first(initial), 2last(initial))
+        @test SII.observed(pr, y)(pr.u0, pr.p, 0.0) == SII.getu(pr, y)(pr)
+    end
+end
+
+@testset "Issue#5508: elements of operator-term array parameters" begin
+    @variables w(t) x(t)[1:2]
+    p = ModelingToolkitBase.toparam(ModelingToolkitBase.unwrap(Sample(Clock(0.1))(x)))
+    @discretes q(t)[1:2]
+    cb = SymbolicDiscreteCallback(
+        1.0, ModelingToolkitBase.ImperativeAffect(Returns(nothing); modified = (; p, q))
+    )
+    @named sys = System([D(w) ~ 1.0], t, [w], [p, q]; discrete_events = [cb])
+    sys = complete(sys)
+
+    pidx = parameter_index(sys, p)
+    @test pidx !== nothing
+    for i in 1:2
+        @test is_parameter(sys, p[i])
+        @test parameter_index(sys, p[i]) ==
+            ParameterIndex(pidx.portion, (pidx.idx..., i), pidx.validate_size)
+    end
+    # the plain `getindex` path is unchanged
+    @test parameter_index(sys, q[1]) !== nothing
+
+    # initialization with operator-term array parameters fails independently of this fix
+    prob = ODEProblem(
+        sys, [w => 0.0, p => [1.0, 2.0], q => [3.0, 4.0]], (0.0, 1.0);
+        build_initializeprob = false
+    )
+    @test getp(prob, p[2])(prob) == 2.0
+    setp(prob, p[1])(prob, 5.0)
+    @test getp(prob, p)(prob) == [5.0, 2.0]
 end

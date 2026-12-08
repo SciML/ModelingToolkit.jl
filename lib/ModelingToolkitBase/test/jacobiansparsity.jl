@@ -124,7 +124,7 @@ if @isdefined(ModelingToolkit)
             D(D(y)) ~ λ * y - g
             x^2 + y^2 ~ 1
         ]
-        @mtkcompile pend = System(eqs, t)
+        @mtkcompile pend = System(eqs, t) reassemble_alg = StructuralTransformations.DefaultReassembleAlgorithm(; inline_linear_sccs = false)
 
         u0 = [x => 1, y => 0]
         prob = ODEProblem(
@@ -161,7 +161,7 @@ if @isdefined(ModelingToolkit)
             D(D(y)) ~ λ * y - g
             x^2 + y^2 ~ 1
         ]
-        @mtkcompile pend = System(eqs, t)
+        @mtkcompile pend = System(eqs, t) reassemble_alg = StructuralTransformations.DefaultReassembleAlgorithm(; inline_linear_sccs = false)
         prob = ODEProblem(
             pend, [x => 0.0, D(x) => 1.0, g => 1.0], (0.0, 1.0);
             guesses = [y => 1.0, λ => 1.0], jac = true, sparse = true
@@ -174,12 +174,29 @@ if @isdefined(ModelingToolkit)
         @test J ≈ prob.f.jac(prob.u0, prob.p, 1.0)
     end
 
+    @testset "Sparse Jacobian of array unknowns fits the prototype" begin
+        t = ModelingToolkitBase.t_nounits
+        D = ModelingToolkitBase.D_nounits
+        N = 25
+        @variables x(t)[1:N]
+        eqs = [D(x[i]) ~ prod(x[j] for j in 1:N if (i + j) % 3 == 0) for i in 1:N]
+        @mtkcompile sys = System(eqs, t)
+        prob = ODEProblem(sys, collect(x .=> 1.0), (0.0, 1.0); jac = true, sparse = true)
+        # the in-place Jacobian writes one value per stored entry of its own pattern
+        # into `jac_prototype`, out of bounds if that pattern is larger
+        @test findnz(calculate_jacobian(sys; sparse = true))[1:2] ==
+            findnz(prob.f.jac_prototype)[1:2]
+        J = similar(prob.f.jac_prototype)
+        prob.f.jac(J, prob.u0, prob.p, 0.0)
+        @test J == prob.f.jac(prob.u0, prob.p, 0.0)
+    end
+
     # https://github.com/SciML/ModelingToolkit.jl/issues/3871
     @testset "Issue#3871: Sparsity with observed derivatives" begin
         t = ModelingToolkitBase.t_nounits
         D = ModelingToolkitBase.D_nounits
         @variables x(t) y(t)
-        @mtkcompile sys = System([D(x) ~ x * D(y), D(y) ~ x - y], t)
+        @mtkcompile sys = System([D(x) ~ x * D(y), D(y) ~ x - y], t) reassemble_alg = StructuralTransformations.DefaultReassembleAlgorithm(; inline_linear_sccs = false)
         @test ModelingToolkitBase.jacobian_sparsity(sys) == [1 1; 1 1] # all nonzero
         J1 = calculate_jacobian(sys)
         J2 = isequal(unknowns(sys)[1], x) ? [2x - y -x; 1 -1] : [-1 1; -x 2x - y] # analytical result
