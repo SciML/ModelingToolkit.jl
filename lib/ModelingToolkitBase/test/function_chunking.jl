@@ -24,6 +24,12 @@ end
 
 run_expr(ex, args...) = Base.invokelatest(eval(ex), args...)
 
+expr_isequal(a, b) = a isa Expr ?
+    (
+        b isa Expr && a.head === b.head && length(a.args) == length(b.args) &&
+        all(expr_isequal(x, y) for (x, y) in zip(a.args, b.args))
+    ) : isequal(a, b)
+
 # The helper calls of a combined function: the statements of an in-place one, the arguments of
 # the `vcat` of an out-of-place one.
 is_helper_call(a) = Meta.isexpr(a, :call) && Meta.isexpr(a.args[1], :function)
@@ -218,8 +224,9 @@ count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(co
     @test J == Jref
     @test rowvals(J) == rowvals(Jref) && J.colptr == Jref.colptr
     # The out-of-place function is not chunked.
-    # Expr equality compares embedded sparse prototypes by identity, so separately
-    # generated expressions need not compare equal even with identical values.
+    # On Julia ≥ 1.13, Expr == compares leaves with ===. SymbolicUtils weak
+    # hash-consing makes sharing of embedded sparse prototypes depend on GC.
+    @test expr_isequal(oop, oop_ref)
     @test count_helpers_nested(oop) == 0
     @test run_expr(oop, u, p, 0.0) == run_expr(oop_ref, u, p, 0.0)
     @test run_expr(oop, u, p, 0.0) == Jref
@@ -254,7 +261,9 @@ count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(co
 
     # Asked for only one of the two functions, nothing is split and the other one stays off.
     for config in ((true, false), (false, true))
-        @test jac_exprs(; chunk_size = 300, iip_config = config) == jac_exprs(; chunk_size = 0, iip_config = config)
+        chunked = jac_exprs(; chunk_size = 300, iip_config = config)
+        unchunked = jac_exprs(; chunk_size = 0, iip_config = config)
+        @test all(expr_isequal(a, b) for (a, b) in zip(chunked, unchunked))
     end
 
     # A dense Jacobian is generated as before.
