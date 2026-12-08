@@ -247,6 +247,27 @@ end
     @test isempty(clock_boundary(hl, 1, islow).outputs)
 end
 
+@testset "SampleTime is the sample interval of its partition" begin
+    @variables x(t) r(t) yd1(t) yd2(t) ud1(t) ud2(t)
+    @parameters kp
+    eqs = [
+        D(x) ~ -x + r
+        yd1 ~ Sample(1)(x)
+        ud1 ~ kp * (Sample(1)(r) - yd1) * SampleTime()
+        yd2 ~ Sample(3)(x)
+        ud2 ~ kp * (Sample(3)(r) - yd2) * SampleTime()
+    ]
+    @named sys = System(eqs, t)
+    hl = linearize_hybrid(sys, [r], [ud1, ud2]; op = Dict(kp => 1.0, x => 0.0, r => 0.0))
+    for (ud, Ts) in ((ud1, 1.0), (ud2, 3.0))
+        part = only(filter(q -> isequal(q.outputs, [unwrap(ud)]), hl.partitions))
+        @test part.Ts == Ts
+        @test isequal(part.inputs, unwrap.([Sample(Ts)(r), Sample(Ts)(x)]))
+        # unit gain: a unit error `r - x` gives an output of `Ts`
+        @test part.D == [Ts -Ts]
+    end
+end
+
 @testset "Operating point" begin
     @variables x(t) y(t) u(t) yd(t) ud(t)
     @parameters kp = 2.0
