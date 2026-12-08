@@ -8,11 +8,11 @@ using ModelingToolkit: t_nounits as t
 A sampled-data system contains both continuous-time and discrete-time components, such as a continuous-time plant model and a discrete-time control system. ModelingToolkit supports the modeling and simulation of sampled-data systems by means of *clocks*.
 
 !!! danger "Experimental"
-    
+
     The sampled-data interface is currently experimental and at any time subject to breaking changes **not** respecting semantic versioning.
 
 !!! note "Negative shifts"
-    
+
     The initial release of the sampled-data interface **only supports negative shifts**.
 
 A clock can be seen as an *event source*, i.e., when the clock ticks, an event is generated. In response to the event the discrete-time logic is executed, for example, a control signal is computed. For basic modeling of sampled-data systems, the user does not have to interact with clocks explicitly, instead, the modeling is performed using the operators
@@ -22,7 +22,7 @@ A clock can be seen as an *event source*, i.e., when the clock ticks, an event i
   - [`ShiftIndex`](@ref)
   - [`SampleTime`](@ref)
 
-When a continuous-time variable `x` is sampled using `xd = Sample(x, dt)`, the result is a discrete-time variable `xd` that is defined and updated whenever the clock ticks. `xd` is *only defined when the clock ticks*, which it does with an interval of `dt`. If `dt` is unspecified, the tick rate of the clock associated with `xd` is inferred from the context in which `xd` appears. Any variable taking part in the same equation as `xd` is inferred to belong to the same *discrete partition* as `xd`, i.e., belonging to the same clock. A system may contain multiple different discrete-time partitions, each with a unique clock. This allows for modeling of multi-rate systems and discrete-time processes located on different computers etc.
+When a continuous-time variable `x` is sampled using `xd = Sample(dt)(x)`, the result is a discrete-time variable `xd` that is defined and updated whenever the clock ticks. `xd` is *only defined when the clock ticks*, which it does with an interval of `dt`. If `dt` is unspecified, the tick rate of the clock associated with `xd` is inferred from the context in which `xd` appears. Any variable taking part in the same equation as `xd` is inferred to belong to the same *discrete partition* as `xd`, i.e., belonging to the same clock. A system may contain multiple different discrete-time partitions, each with a unique clock. This allows for modeling of multi-rate systems and discrete-time processes located on different computers etc.
 
 To make a discrete-time variable available to the continuous partition, the [`Hold`](@ref) operator is used. `xc = Hold(xd)` creates a continuous-time variable `xc` that is updated whenever the clock associated with `xd` ticks, and holds its value constant between ticks.
 
@@ -31,8 +31,10 @@ The operators [`Sample`](@ref) and [`Hold`](@ref) are thus providing the interfa
 The [`ShiftIndex`](@ref) operator is used to refer to past and future values of discrete-time variables. The example below illustrates its use, implementing the discrete-time system
 
 ```math
-x(k+1) = 0.5x(k) + u(k)
-y(k) = x(k)
+\begin{align}
+    x(k+1) &= 0.5x(k) + u(k) \\
+    y(k) &= x(k)
+\end{align}
 ```
 
 ```@example clocks
@@ -40,12 +42,12 @@ using ModelingToolkit
 using ModelingToolkit: t_nounits as t
 @variables x(t) y(t) u(t)
 dt = 0.1                # Sample interval
-clock = Clock(t, dt)    # A periodic clock with tick rate dt
-k = ShiftIndex(clock)   # If the clock is not specified, clock inference will be used to try to infer the correct block from the equation context
+clock = Clock(dt)    # A periodic clock with tick rate dt
+k = ShiftIndex(clock)   # If the clock is not specified, clock inference will be used to try to infer the correct clock from the equation context
 
 eqs = [
     x(k) ~ 0.5x(k - 1) + u(k - 1),
-    y ~ x
+    y ~ x,
 ]
 ```
 
@@ -71,7 +73,7 @@ An alternative and *equivalent* way of writing the same system is
 ```@example clocks
 eqs = [
     x(k + 1) ~ 0.5x(k) + u(k),
-    y(k) ~ x(k)
+    y(k) ~ x(k),
 ]
 ```
 
@@ -80,7 +82,7 @@ but the use of positive time shifts is not yet supported. Instead, we *shifted a
 ```@example clocks
 eqs = [
     x(k) ~ 0.5x(k - 1) + u(k),
-    y ~ x
+    y ~ x,
 ]
 ```
 
@@ -106,9 +108,9 @@ may thus be modeled as
 ```@example clocks
 @parameters a0 a1 a2 b0 b1 b2
 @variables y(t) [description = "Output"] u(t) [description = "Input"]
-k = ShiftIndex(Clock(t, dt))
+k = ShiftIndex(Clock(dt))
 eqs = [
-    a2 * y(k) + a1 * y(k - 1) + a0 * y(k - 2) ~ b2 * u(k) + b1 * u(k - 1) + b0 * u(k - 2)
+    a2 * y(k) + a1 * y(k - 1) + a0 * y(k - 2) ~ b2 * u(k) + b1 * u(k - 1) + b0 * u(k - 2),
 ]
 nothing # hide
 ```
@@ -135,15 +137,16 @@ requires specification of the initial condition for both `x(k-1)` and `x(k-2)`.
 
 Multi-rate systems are easy to model using multiple different clocks. The following set of equations is valid, and defines *two different discrete-time partitions*, each with its own clock:
 
-```julia
-@variables r y yd1 yd2 ud1 ud2
+```@example clocks
+@variables r(t) y(t) yd1(t) yd2(t) ud1(t) ud2(t)
 @parameters kp
 dt1, dt2 = 1, 3
-yd1 ~ Sample(t, dt1)(y) # This automatically creates a `Clock(t, dt1)`
-ud1 ~ kp * (Sample(t, dt1)(r) - yd1)
-yd2 ~ Sample(t, dt2)(y)
-ud2 ~ kp * (Sample(t, dt2)(r) - yd2)
-nothing # hide
+eqs = [
+    yd1 ~ Sample(dt1)(y), # This automatically creates a `Clock(dt1)`
+    ud1 ~ kp * (Sample(dt1)(r) - yd1),
+    yd2 ~ Sample(dt2)(y),
+    ud2 ~ kp * (Sample(dt2)(r) - yd2),
+]
 ```
 
 `yd1` and `ud1` belong to the same clock which ticks with an interval of `dt1`, while `yd2` and `ud2` belong to a different clock which ticks with an interval of `dt2`. The two clocks are *not synchronized*, i.e., they are not *guaranteed* to tick at the same point in time, even if one tick interval is a rational multiple of the other. Mechanisms for synchronization of clocks are not yet implemented.
@@ -152,7 +155,7 @@ In the example above, the clocks were implicitly created by the constructor to t
 
 ```@example clocks
 @variables y(t)
-clock = Clock(t, 0.1)
+clock = Clock(0.1)
 Sample(clock)(y)
 ```
 
@@ -162,15 +165,17 @@ Not yet available, work in progress.
 
 ## Referring to the sample interval in equations
 
-It is common to want to refer to the sample interval when defining discrete-time equivalents of continuous-time components, such as integrators and derivatives etc. To facilitate this, the operator [`SampleTime`](@ref) is available, see the docstring for an example, as well as the definitions of discrete-time components in [ModelingToolkitStandardLibrary.Blocks](https://docs.sciml.ai/ModelingToolkitStandardLibrary/stable/API/blocks/) for typical usage.
+It is common to want to refer to the sample interval when defining discrete-time equivalents of continuous-time components, such as integrators and derivatives etc. To facilitate this, the operator [`SampleTime`](@ref) is available.
 
 In the presence of multiple different sample rates, the value of the operator is given by the clock associated with the equation in which it appears. In the example below, the first appearance of `SampleTime()` returns `dt1` while the second returns `dt2`.
 
 ```@example clocks
-yd1 ~ Sample(t, dt1)(y)
-ud1 ~ kp * (Sample(t, dt1)(r) - yd1) * SampleTime()
-yd2 ~ Sample(t, dt2)(y)
-ud2 ~ kp * (Sample(t, dt2)(r) - yd2) * SampleTime()
+eqs = [
+    yd1 ~ Sample(dt1)(y),
+    ud1 ~ kp * (Sample(dt1)(r) - yd1) * SampleTime(),
+    yd2 ~ Sample(dt2)(y),
+    ud2 ~ kp * (Sample(dt2)(r) - yd2) * SampleTime(),
+]
 ```
 
 ## A complete example
@@ -178,92 +183,70 @@ ud2 ~ kp * (Sample(t, dt2)(r) - yd2) * SampleTime()
 Below, we model a simple continuous first-order system called `plant` that is controlled using a discrete-time controller `controller`. The reference signal is filtered using a discrete-time filter `filt` before being fed to the controller.
 
 ```@example clocks
-using ModelingToolkit, Plots, OrdinaryDiffEq
+using ModelingToolkit
 using ModelingToolkit: t_nounits as t
 using ModelingToolkit: D_nounits as D
 dt = 0.5 # Sample interval
-clock = Clock(t, dt)
+clock = Clock(dt)
 k = ShiftIndex(clock)
 
-@mtkmodel Plant begin
-    @variables begin
-        x(t) = 1
-        u(t) = 0
-        y(t) = 0
-    end
-    @equations begin
+function plant(; name)
+    @variables x(t) = 1 u(t) = 0 y(t) = 0
+    eqs = [
         D(x) ~ -x + u
         y ~ x
-    end
+    ]
+    return System(eqs, t; name)
 end
 
-@mtkmodel Filt begin # Reference filter
-    @variables begin
-        x(t) = 0
-        u(t) = 0
-        y(t) = 0
-    end
-    begin
-        a = 1 / exp(SampleTime()) # SampleTime() returns the sample interval of the clock
-    end
-    @equations begin
+function filt(; name) # Reference filter
+    @variables x(t) = 0 u(t) = 0 y(t) = 0
+    a = 1 / exp(SampleTime()) # SampleTime() returns the sample interval of the clock
+    eqs = [
         x(k) ~ a * x(k - 1) + (1 - a) * u(k)
         y ~ x
-    end
+    ]
+    return System(eqs, t; name)
 end
 
-@mtkmodel Controller begin
-    @parameters begin
-        kp, [description = "Proportional gain"]
-        ki, [description = "Integral gain"]
-    end
-    @variables begin
-        y(t)
-        r(t)
-        ud(t)
-        yd(t)
-        e(t)
-        I(t) = 0
-    end
-    @equations begin
+function controller(kp, ki; name)
+    @variables y(t) r(t) ud(t) yd(t) e(t) I(t) = 0
+    @parameters kp = kp [description = "Proportional gain"]
+    @parameters ki = ki [description = "Integral gain"]
+    eqs = [
         yd ~ Sample(y)
-        e ~ (r - yd)
+        e ~ r - yd
         I(k) ~ I(k - 1) + ki * e(k)
         ud ~ kp * e + I
-    end
+    ]
+    return System(eqs, t; name)
 end
 
-@mtkmodel ClosedLoop begin
-    @components begin
-        f = Filt()
-        c = Controller(kp = 1, ki = 0.5)
-        p = Plant()
-    end
-    @variables begin
-        r(t)
-    end
-    @equations begin
-        r ~ (t >= 5) - (t >= 15)  # reference signal
-        f.u ~ r             # reference to filter input
-        f.y ~ c.r           # filtered reference to controller reference
-        Hold(c.ud) ~ p.u    # controller output to plant input (zero-order-hold)
-        p.y ~ c.y           # plant output to controller feedback
-    end
-end
+@named f = filt()
+@named c = controller(1, 0.5)
+@named p = plant()
+@variables r(t)
 
-@mtkbuild model = ClosedLoop()
-prob = ODEProblem(model, [], (0, 30))
-sol = solve(prob, Tsit5(), kwargshandle = KeywordArgSilent) # Silence keywords required for now, to be removed in the future
-plot(sol, title = "Continuous-time plant with discrete-time control system",
-    titlefontsize = 10)
+connections = [
+    r ~ (t >= 5) - (t >= 15)  # reference signal
+    f.u ~ r             # reference to filter input
+    f.y ~ c.r           # filtered reference to controller reference
+    Hold(c.ud) ~ p.u    # controller output to plant input (zero-order-hold)
+    p.y ~ c.y           # plant output to controller feedback
+]
+
+@named cl = System(connections, t, systems = [f, c, p])
 ```
-
-See [ModelingToolkitStandardLibrary.Blocks](https://docs.sciml.ai/ModelingToolkitStandardLibrary/stable/API/blocks/) for discrete-time components with several additional features compared to the primitive example components above.
 
 ## Current limitations
 
-As mentioned above, this funcitonality is still work in progress. The following known limitations are currently effective
+As mentioned above, this functionality is still work in progress. The following known limitations are currently effective
 
-  - Discrete-time variables cannot be accessed in the solution object.
-  - Systems including clocked partitions cannot be linearized.
+  - The standard ModelingToolkit compiler cannot simulate systems with both continuous-time and clocked partitions: `mtkcompile(cl)` throws a `HybridSystemNotSupportedException` for the model above.
   - Discrete-time variables can only be indexed causally, i.e., `y(k) ~ y(k-1)` is valid while `y(k+1) ~ y(k)` is not.
+
+```@docs; canonical = false
+Sample
+Hold
+ShiftIndex
+```
