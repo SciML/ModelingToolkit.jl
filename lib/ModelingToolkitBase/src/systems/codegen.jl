@@ -476,23 +476,25 @@ Calculate the gradient of the equations of `sys` with respect to the independent
 """
 function calculate_tgrad(sys::System; simplify = false)
     check_symbolic_ad_allowed(sys)
-    # We need to remove explicit time dependence on the unknowns and time-dependent
-    # parameters because when we have `u(t) * t` we want to have the tgrad to be
-    # `u(t)` instead of `u'(t) * t + u(t)`.
-    rhs = [detime_dvs(eq.rhs) for eq in full_equations(sys)]
     iv = get_iv(sys)
-    # With `split = false`, array parameters can be listed as elements `p(t)[i]`.
+    # With `split = false`, array parameters can be listed as elements `p(t)[i]`. Keep the
+    # ones that `detime_dvs` would otherwise turn into bare names.
     ps = unique!(map(p -> first(split_indexed_var(p)), parameters(sys)))
-    filter!(ps) do p
-        iscall(p) && issym(operation(p)) && isequal(arguments(p), [iv])
-    end
+    filter!(p -> iscall(p) && issym(operation(p)), ps)
     xs = [flat_unknowns(sys); ps]
-    rule = Dict(map((x, xt) -> xt => x, detime_dvs.(xs), xs))
-    rhs = substitute.(rhs, Ref(rule))
+    # Hold the unknowns and time-dependent parameters fixed, so that `u(t) * t` gives
+    # `u(t)` instead of `u'(t) * t + u(t)`. Each is replaced by a fresh symbol, not by its
+    # bare name, which can be the name of `iv`.
+    frozen = map(x -> SSym(gensym(:tgrad); type = symtype(x), shape = SU.shape(x)), xs)
+    rule = Dict{SymbolicT, SymbolicT}(zip(xs, frozen))
+    rhs = [detime_dvs(substitute(eq.rhs, rule)) for eq in full_equations(sys)]
     tgrad = [expand_derivatives(Differential(iv)(r), simplify) for r in rhs]
-    reverse_rule = Dict(map((x, xt) -> x => xt, detime_dvs.(xs), xs))
-    tgrad = Num.(substitute.(tgrad, Ref(reverse_rule)))
-    return tgrad
+    reverse_rule = Dict{SymbolicT, SymbolicT}(zip(frozen, xs))
+    tgrad = substitute.(tgrad, Ref(reverse_rule))
+    # `substitute` does not look inside a derivative that could not be expanded. Give the
+    # fresh symbols left there their bare names, so that none reaches generated code.
+    leftover = Dict{SymbolicT, SymbolicT}(zip(frozen, detime_dvs.(xs)))
+    return Num.(substitute.(tgrad, Ref(leftover); filterer = Returns(true)))
 end
 
 """
