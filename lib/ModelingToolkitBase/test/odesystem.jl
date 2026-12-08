@@ -1834,8 +1834,10 @@ tgrad_buffer_value(b::TgradBuffer, s) = b.v[1] * s
 @register_symbolic tgrad_buffer_value(b::TgradBuffer, s)
 @register_derivative tgrad_buffer_value(b, s) 1 0
 @register_derivative tgrad_buffer_value(b, s) 2 tgrad_buffer_value(b, 1.0)
+tgrad_no_rule(a, s) = a * s^2
+@register_symbolic tgrad_no_rule(a, s)
 
-@testset "`calculate_tgrad` with time-dependent parameters" begin
+@testset "`calculate_tgrad` with time-dependent variables" begin
     function fd_tgrad(prob, s)
         h = 1.0e-6
         return (prob.f(prob.u0, prob.p, s + h) - prob.f(prob.u0, prob.p, s - h)) / 2h
@@ -1879,4 +1881,42 @@ tgrad_buffer_value(b::TgradBuffer, s) = b.v[1] * s
     sys = mtkcompile(sys; split = false)
     prob = ODEProblem(sys, [], (0.0, 1.0); tgrad = true)
     @test prob.f.tgrad(prob.u0, prob.p, 0.4) ≈ [4.4]
+
+    # Initialization rejects a variable named like `iv`, so it is not built below.
+    let iv = t
+        @variables y(iv) = 1.0
+        @discretes t(iv) = 3.0
+        cb = SymbolicDiscreteCallback([0.5], [t ~ 4.0]; discrete_parameters = [t])
+        @named sys = System([D(y) ~ iv^2 + t * iv], iv, [y], [t]; discrete_events = [cb])
+        sys = mtkcompile(sys)
+        @test isequal(calculate_tgrad(sys), [2iv + t])
+        prob = ODEProblem(sys, [], (0.0, 1.0); tgrad = true, build_initializeprob = false)
+        @test prob.f.tgrad(prob.u0, prob.p, 0.25) ≈ [3.5]
+        newp = remake_buffer(sys, prob.p, [t], [5.0])
+        @test prob.f.tgrad(prob.u0, newp, 0.25) ≈ [5.5]
+    end
+
+    let iv = t
+        @variables t(iv) = 1.0
+        @named sys = System([D(t) ~ iv^2 + t], iv, [t], [])
+        sys = mtkcompile(sys)
+        @test isequal(calculate_tgrad(sys), [2iv])
+        prob = ODEProblem(sys, [], (0.0, 1.0); tgrad = true, build_initializeprob = false)
+        @test prob.f.tgrad(prob.u0, prob.p, 0.25) ≈ [0.5]
+    end
+
+    let iv = only(@independent_variables τ)
+        @variables y(iv) = 1.0
+        @discretes q(t) = 2.0
+        @named sys = System([Differential(iv)(y) ~ q * iv^2], iv, [y], [q])
+        sys = mtkcompile(sys)
+        prob = ODEProblem(sys, [t => 0.0], (0.0, 1.0); tgrad = true)
+        @test prob.f.tgrad(prob.u0, prob.p, 0.4) ≈ [1.6]
+    end
+
+    # `tgrad_no_rule` has no derivative rule, so its derivative is left unexpanded. Two calls
+    # are equal only if no fresh symbol is left inside it.
+    @named sys = System([D(x) ~ tgrad_no_rule(x, t) + d * t], t, [x], [d])
+    sys = mtkcompile(sys)
+    @test isequal(calculate_tgrad(sys), calculate_tgrad(sys))
 end
