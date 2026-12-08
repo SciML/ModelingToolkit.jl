@@ -90,7 +90,7 @@ end
     SciMLBase.SDDEProblem{iip, spec}(sys::System, op, tspan, opts::SciMLProblemOptions; callback = nothing, sparsenoise = opts.fn_opts.sparse, kwargs...)
 
 Public entry point that builds an `SDDEProblem` directly from a pre-assembled
-[`SciMLProblemOptions`](@ref), bypassing the `kwargs...` wrapper above.
+`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
 
 `seed`/`constant_lags` (default `missing`, meaning "not explicitly provided by the caller")
 are explicit keywords here — not part of `kwargs` — since they're relevant only to the final

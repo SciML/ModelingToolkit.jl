@@ -113,7 +113,7 @@ end
     SciMLBase.SDEProblem{iip, spec}(sys::System, op, tspan, opts::SciMLProblemOptions; kwargs...)
 
 Public entry point that builds an `SDEProblem` directly from a pre-assembled
-[`SciMLProblemOptions`](@ref), bypassing the `kwargs...` wrapper above.
+`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
 
 `noise`/`noise_rate_prototype`/`seed` (default `missing`, meaning "not explicitly provided
 by the caller") are explicit keywords here — not part of `kwargs` — since they're relevant

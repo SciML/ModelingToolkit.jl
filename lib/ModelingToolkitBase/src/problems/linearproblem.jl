@@ -117,7 +117,7 @@ end
     SciMLBase.LinearProblem{iip}(sys::System, op, opts::SciMLProblemOptions; kwargs...)
 
 Public entry point that builds a `LinearProblem` directly from a pre-assembled
-[`SciMLProblemOptions`](@ref), bypassing the `kwargs...` wrapper above.
+`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
 """
 function SciMLBase.LinearProblem{iip}(
         sys::System, op, opts::SciMLProblemOptions{E}; kwargs...

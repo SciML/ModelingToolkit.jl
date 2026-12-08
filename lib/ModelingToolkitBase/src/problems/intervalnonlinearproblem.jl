@@ -64,7 +64,7 @@ end
     SciMLBase.IntervalNonlinearProblem(sys::System, uspan, parammap, opts::SciMLProblemOptions; kwargs...)
 
 Public entry point that builds an `IntervalNonlinearProblem` directly from a pre-assembled
-[`SciMLProblemOptions`](@ref), bypassing the `kwargs...` wrapper above.
+`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
 """
 function SciMLBase.IntervalNonlinearProblem(
         sys::System, uspan::NTuple{2}, parammap, opts::SciMLProblemOptions{E}; kwargs...

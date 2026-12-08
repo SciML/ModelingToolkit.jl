@@ -39,7 +39,7 @@ end
     SciMLBase.BVProblem{iip, spec}(sys::System, op, tspan, opts::SciMLProblemOptions; guesses = Dict(), callback = nothing, kwargs...)
 
 Public entry point that builds a `BVProblem` directly from a pre-assembled
-[`SciMLProblemOptions`](@ref), bypassing the `kwargs...` wrapper above.
+`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
 
 `opts.fn_opts.check_compatibility` governs the `BVProblem`-level compatibility check. The
 inner `ODEFunction` build always uses `check_compatibility = false` regardless (it must

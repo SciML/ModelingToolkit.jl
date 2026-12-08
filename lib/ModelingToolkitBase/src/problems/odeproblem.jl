@@ -162,7 +162,7 @@ end
 """
     _ode_problem(::Type{ODEProblem{iip, spec}}, sys, op, tspan; kwargs...)
 
-Builds a [`SciMLProblemOptions`](@ref) from `kwargs...` and forwards to the
+Builds a `SciMLProblemOptions` from `kwargs...` and forwards to the
 `opts`-accepting `_ode_problem` method below, which does the actual work of constructing
 the `ODEProblem`. Shared by all of the keyword-based `SciMLBase.ODEProblem{iip, spec}`
 methods, which are themselves unconditional forwards to this function.
@@ -192,7 +192,7 @@ end
 """
     _ode_problem(::Type{ODEProblem{iip, spec}}, sys, op, tspan, opts::SciMLProblemOptions; kwargs...)
 
-Constructs the `ODEProblem` from a pre-assembled [`SciMLProblemOptions`](@ref) and returns
+Constructs the `ODEProblem` from a pre-assembled `SciMLProblemOptions` and returns
 it. Shared by all of the `SciMLBase.ODEProblem{iip, spec}` methods, which are themselves
 unconditional forwards to this function.
 
@@ -238,8 +238,8 @@ end
     SciMLBase.ODEProblem{iip, spec}(sys::System, op, tspan, opts::SciMLProblemOptions; kwargs...)
 
 Public entry point that builds an `ODEProblem` directly from a pre-assembled
-[`SciMLProblemOptions`](@ref), bypassing the `kwargs...` wrapper below. Unconditionally
-forwards to [`_ode_problem`](@ref).
+`SciMLProblemOptions`, bypassing the `kwargs...` wrapper below. Unconditionally
+forwards to `_ode_problem`.
 """
 Base.@nospecializeinfer function SciMLBase.ODEProblem{iip, spec}(
         sys::System, @nospecialize(op), tspan, opts::SciMLProblemOptions;
@@ -287,6 +287,19 @@ Base.@nospecializeinfer function SciMLBase.ODEProblem{
         ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize}, sys, op, tspan;
         callback, check_length, eval_expression, expression, eval_module, check_compatibility,
         _skip_events, kwargs...
+    )
+end
+
+Base.@nospecializeinfer function SciMLBase.ODEProblem{
+        iip, SciMLBase.FunctionWrapperSpecialize,
+    }(
+        sys::System, @nospecialize(op), tspan, opts::SciMLProblemOptions;
+        @nospecialize(callback = nothing), _skip_events = false, _skip_tstops = false,
+        kwargs...
+    ) where {iip}
+    return _ode_problem(
+        ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize}, sys, op, tspan, opts;
+        callback, _skip_events, _skip_tstops, kwargs...
     )
 end
 
@@ -345,7 +358,7 @@ end
     DiffEqBase.SteadyStateProblem{iip, spec}(sys::System, op, opts::SciMLProblemOptions; kwargs...)
 
 Public entry point that builds a `SteadyStateProblem` directly from a pre-assembled
-[`SciMLProblemOptions`](@ref), bypassing the `kwargs...` wrapper above.
+`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
 """
 function DiffEqBase.SteadyStateProblem{iip, spec}(
         sys::System, op, opts::SciMLProblemOptions{E}; kwargs...

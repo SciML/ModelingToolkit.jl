@@ -77,7 +77,7 @@ end
     SciMLBase.DiscreteProblem{iip, spec}(sys::System, op, tspan, opts::SciMLProblemOptions; kwargs...)
 
 Public entry point that builds a `DiscreteProblem` directly from a pre-assembled
-[`SciMLProblemOptions`](@ref), bypassing the `kwargs...` wrapper above.
+`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
 """
 function SciMLBase.DiscreteProblem{iip, spec}(
         sys::System, op, tspan, opts::SciMLProblemOptions{E}; kwargs...

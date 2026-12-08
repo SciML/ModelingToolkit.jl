@@ -86,7 +86,7 @@ end
     SciMLBase.DDEProblem{iip, spec}(sys::System, op, tspan, opts::SciMLProblemOptions; callback = nothing, kwargs...)
 
 Public entry point that builds a `DDEProblem` directly from a pre-assembled
-[`SciMLProblemOptions`](@ref), bypassing the `kwargs...` wrapper above.
+`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
 
 `constant_lags` (default `missing`, meaning "not explicitly provided by the caller") is an
 explicit keyword here — not part of `kwargs` — since it's relevant only to the final

@@ -294,7 +294,7 @@ end
     SciMLBase.OptimizationProblem{iip}(sys::System, op, opts::SciMLProblemOptions; lb = nothing, ub = nothing, multiobjective = false, kwargs...)
 
 Public entry point that builds an `OptimizationProblem` directly from a pre-assembled
-[`SciMLProblemOptions`](@ref), bypassing the `kwargs...` wrapper above.
+`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
 """
 function SciMLBase.OptimizationProblem{iip}(
         sys::System, op, opts::SciMLProblemOptions{E};

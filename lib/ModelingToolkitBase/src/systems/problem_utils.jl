@@ -2377,7 +2377,7 @@ end
 """
     $TYPEDSIGNATURES
 
-Every field name of [`SciMLProblemOptions`](@ref)/[`SciMLFunctionOptions`](@ref)/
+Every field name of `SciMLProblemOptions`/`SciMLFunctionOptions`/
 `GeneratedFunctionOptions`/`Symbolics.CodegenFunctionOptions`, plus `:ddvs`. Used by
 `__process_SciMLProblem` to strip redundant option-struct keywords out of a `*Problem`
 constructor's residual `kwargs` before calling a `*Function`'s opts-accepting method
@@ -2474,7 +2474,7 @@ already-built `p`.
 function resolve_constant_lags(sys::AbstractSystem, constant_lags, p)
     constant_lags === missing && return constant_lags
     return map(constant_lags) do cl
-        symbolic_type(cl) == NotSymbolic() ? cl : getp(sys, cl)(p)
+        symbolic_type(cl) == NotSymbolic() ? cl : SymbolicIndexingInterface.getp(sys, cl)(p)
     end
 end
 
@@ -2627,9 +2627,6 @@ function maybe_build_initialization_problem(
                     floatT
                 )
             )
-            if iip
-                initializeprobmap = __iip_u0_ad_wrapper ∘ initializeprobmap
-            end
         end
     else
         initializeprobmap = nothing
@@ -3027,20 +3024,18 @@ function __process_SciMLProblem(
         # (freshly computed by `maybe_build_initialization_problem` above, if it ran) must be
         # injected the same way, since — unlike the keyword-based wrappers — the
         # opts-accepting methods have no generic `kwargs...` sink to catch it as a loose
-        # keyword. The rest of `kwargs` is stripped of anything matching a known
-        # option-struct field name (see `SCIML_FN_OPTS_KWARG_NAMES`) — `*Problem`
-        # constructors reachable as `InitializationProblem`'s `TProb` receive a `kwargs`
-        # bag that redundantly carries these (legitimate for their own opts construction,
-        # meaningless here now that `opts`/`fn_opts` already reflect them) — keeping only
-        # genuinely bespoke extras (`resid_prototype`, `steady_state`, `nlstep`, ...). It is
-        # also stripped of `SciMLBase.allowedkeywords` — solve-time keywords like `abstol`/
-        # `reltol` that a `*Problem` constructor's caller is entitled to pass through to be
-        # stored in `prob.kwargs` for `solve`, but which the `*Function` opts-accepting
-        # method (with no `kwargs...` sink) would otherwise reject outright.
+        # keyword. The rest of `kwargs` keeps only the bespoke extras (`resid_prototype`,
+        # `steady_state`, `nlstep`, ...) that the opts-accepting method declares.
+        # Option-struct fields (see `SCIML_FN_OPTS_KWARG_NAMES`) are already in `fn_opts`,
+        # `SciMLBase.allowedkeywords` are solve-time keywords stored on the problem, and
+        # any other keyword is ignored, as the keyword-based wrappers ignore it.
         initialization_data = get(kwargs, :initialization_data, fn_opts.initialization_data)
         fn_opts = setproperties(fn_opts; u0, p, t, initialization_data)
-        kwargs = Base.structdiff(
-            kwargs, NamedTuple{(SCIML_FN_OPTS_KWARG_NAMES..., SciMLBase.allowedkeywords...)}
+        fn_sig = Tuple{typeof(sys), typeof(fn_opts)}
+        kwargs = NamedTuple(
+            k => v for (k, v) in pairs(kwargs)
+                if !(k in SCIML_FN_OPTS_KWARG_NAMES || k in SciMLBase.allowedkeywords) &&
+                hasmethod(constructor, fn_sig, (k,))
         )
         f = constructor(sys, fn_opts; kwargs...)
     else

@@ -146,7 +146,7 @@ end
     SciMLBase.DAEProblem{iip, spec}(sys::System, op, tspan, opts::SciMLProblemOptions; callback = nothing, kwargs...)
 
 Public entry point that builds a `DAEProblem` directly from a pre-assembled
-[`SciMLProblemOptions`](@ref), bypassing the `kwargs...` wrapper above.
+`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
 """
 function SciMLBase.DAEProblem{iip, spec}(
         sys::System, op, tspan, opts::SciMLProblemOptions{E};

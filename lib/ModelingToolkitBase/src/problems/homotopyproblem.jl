@@ -58,14 +58,14 @@ be wrong mid-sweep.
         circular_dependency_max_cycle_length = length(all_symbols(sys)),
         kwargs...
     )
-    return HomotopyProblem{iip, spec}(sys, op, opts; λspan, kwargs...)
+    return SciMLBase.HomotopyProblem{iip, spec}(sys, op, opts; λspan, kwargs...)
 end
 
 """
     SciMLBase.HomotopyProblem{iip, spec}(sys::System, op, opts::SciMLProblemOptions; λspan = (0.0, 1.0), kwargs...)
 
 Public entry point that builds a `HomotopyProblem` directly from a pre-assembled
-[`SciMLProblemOptions`](@ref), bypassing the `kwargs...` wrapper above.
+`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
 """
 function SciMLBase.HomotopyProblem{iip, spec}(
         sys::System, op, opts::SciMLProblemOptions{E};

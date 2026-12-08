@@ -188,7 +188,7 @@ end
     SciMLBase.NonlinearProblem{iip, spec}(sys::System, op, opts::SciMLProblemOptions; lb = DeriveBounds(), ub = DeriveBounds(), kwargs...)
 
 Public entry point that builds a `NonlinearProblem` directly from a pre-assembled
-[`SciMLProblemOptions`](@ref), bypassing the `kwargs...` wrapper above.
+`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
 """
 function SciMLBase.NonlinearProblem{iip, spec}(
         sys::System, op, opts::SciMLProblemOptions{E};
@@ -269,7 +269,7 @@ end
     SciMLBase.NonlinearLeastSquaresProblem{iip, spec}(sys::System, op, opts::SciMLProblemOptions; lb = DeriveBounds(), ub = DeriveBounds(), kwargs...)
 
 Public entry point that builds a `NonlinearLeastSquaresProblem` directly from a
-pre-assembled [`SciMLProblemOptions`](@ref), bypassing the `kwargs...` wrapper above.
+pre-assembled `SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
 """
 function SciMLBase.NonlinearLeastSquaresProblem{iip, spec}(
         sys::System, op, opts::SciMLProblemOptions{E};
