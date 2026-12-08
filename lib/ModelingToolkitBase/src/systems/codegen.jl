@@ -1796,9 +1796,8 @@ tunable portion (`tunable = false`, integer-valued, nonnumeric, discrete and `In
 parameters) have no column, and array parameters occupy consecutive column-major columns.
 For `split = false` there is no index cache and `p` is a plain vector, so the columns are
 every parameter in `parameters(sys; initial_parameters = true)` order, including
-non-tunable and `Initial(...)` parameters. Array parameters are scalarized into one column
-each, so that correspondence is exact only for a system whose parameters are all scalars;
-a non-split system with array parameters cannot currently be turned into a problem anyway.
+non-tunable and `Initial(...)` parameters. Each element of a sized array parameter occupies
+one column, in column-major order.
 
 The column order is the parameter-buffer order, which is not the order in which the
 parameters were declared. Use [`reorder_dimension_by_tunables`](@ref) with `dim = 2` to
