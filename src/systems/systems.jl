@@ -3,12 +3,14 @@ function MTKBase.__mtkcompile(
         inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
         outputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
         disturbance_inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
-        sort_eqs = true,
+        sort_eqs = true, verbose::MTKVerbosity = MTKVerbosity(),
         kwargs...
     )
     sys, statemachines = extract_top_level_statemachines(sys)
     sys, source_info = expand_connections(sys, Val(true))
     sys = MTKBase.discover_maybe_zeros(sys)
+    sys, source_info = MTKBase.apply_limited_lowering(sys, source_info)
+    sys, source_info = MTKBase.expand_record_equations(sys, source_info; lower_arguments = true)
     state = TearingState(sys, source_info; sort_eqs, defer_scalarization = true)
     append!(state.statemachines, statemachines)
 
@@ -26,7 +28,7 @@ function MTKBase.__mtkcompile(
     end
     if isempty(brown_vars)
         return mtkcompile!(
-            state; inputs, outputs, disturbance_inputs, kwargs...
+            state; inputs, outputs, disturbance_inputs, verbose, kwargs...
         )
     else
         Is = Int[]
@@ -69,7 +71,8 @@ function MTKBase.__mtkcompile(
         ]
         # Analytically eliminating `D(x) = 0` causes problems for SDEs
         ode_sys = mtkcompile(
-            sys; inputs, outputs, disturbance_inputs, eliminate_mm_zeros = false, kwargs...
+            sys; inputs, outputs, disturbance_inputs, eliminate_mm_zeros = false,
+            verbose, kwargs...
         )
         eqs = equations(ode_sys)
         sorted_g_rows = fill(COMMON_ZERO, length(eqs), size(g, 2))
@@ -111,7 +114,7 @@ function MTKBase.__mtkcompile(
             continuous_events = continuous_events(sys),
             discrete_events = discrete_events(sys),
             gui_metadata = get_gui_metadata(sys),
-            tstops = symbolic_tstops(sys)
+            tstops = symbolic_tstops(sys), tspan = get_tspan(sys)
         )
         diffcache_params = SU.getmetadata(
             ode_sys, DiffCacheParams, Dict{SymbolicT, Int}()
@@ -128,8 +131,10 @@ function MTKBase.__mtkcompile(
     end
 end
 
-function MTKBase.simplify_sde_system(sys::System; kwargs...)
-    return __mtkcompile(sys; kwargs...)
+function MTKBase.simplify_sde_system(
+        sys::System; verbose::MTKVerbosity = MTKVerbosity(), kwargs...
+    )
+    return __mtkcompile(sys; verbose, kwargs...)
 end
 
 """

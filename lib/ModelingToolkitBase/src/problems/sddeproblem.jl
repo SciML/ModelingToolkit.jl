@@ -63,7 +63,7 @@ end
 
 """$(problem_docstring(SciMLBase.SDDEProblem, SDDEFunction, true))"""
 @fallback_iip_specialize function SciMLBase.SDDEProblem{iip, spec}(
-        sys::System, op, tspan;
+        sys::System, op, tspan = default_tspan(sys);
         callback = nothing, check_length = true, checkbounds = false,
         eval_expression = false, eval_module = @__MODULE__, check_compatibility = true,
         u0_constructor = identity, sparse = false, sparsenoise = sparse,
@@ -136,7 +136,9 @@ function SciMLBase.SDDEProblem{iip, spec}(
     end
 
     noise, noise_rate_prototype = calculate_noise_and_rate_prototype(sys, u0; sparsenoise)
-    kwargs = process_kwargs(sys; callback, eval_expression, eval_module, op, tspan, kwargs...)
+    kwargs = process_kwargs(
+        sys; callback, eval_expression, eval_module, op, tspan, checkbounds, kwargs...
+    )
 
     if E
         g = :(f.g)

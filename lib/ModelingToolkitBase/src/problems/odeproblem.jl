@@ -1,5 +1,5 @@
 """
-    generate_ODENLStepData(sys, u0, p, mm, nlstep_compile, nlstep_scc; jac = false)
+    generate_ODENLStepData(sys, u0, p, mm, nlstep_compile, nlstep_scc; jac = false, limit_bounds = true)
 
 Generate the NLStep data for implicit ODE solvers. This is a stub that throws an error
 if called without ModelingToolkit loaded. The actual implementation is provided by
@@ -8,8 +8,16 @@ ModelingToolkit when it is loaded.
 When `jac = true`, the analytic Jacobian of the teared inner nonlinear system is
 generated symbolically and attached to `nlprob.f.jac`, so NonlinearSolve does not
 have to recompute it via AD/FD on every Newton iteration.
+
+`limit_bounds` delivers the `bounds` metadata of the unknowns to the stage solve as a
+clamping corrector on its iterates — see [`attach_stage_limiters`](@ref). It is on by
+default and exists as an escape hatch: a clamp is a projection, so a model whose stage
+solutions legitimately leave the declared box (an advisory range rather than an invariant)
+solves the box-free stage system with `limit_bounds = false`.
 """
-function generate_ODENLStepData(sys, u0, p, mm, nlstep_compile, nlstep_scc; jac = false)
+function generate_ODENLStepData(
+        sys, u0, p, mm, nlstep_compile, nlstep_scc; jac = false, limit_bounds = true
+    )
     error(
         """
         `nlstep=true` requires ModelingToolkit.jl to be loaded.
@@ -18,24 +26,27 @@ function generate_ODENLStepData(sys, u0, p, mm, nlstep_compile, nlstep_scc; jac 
     )
 end
 
-"""$(function_docstring(ODEFunction, true, [:jac, :tgrad]))"""
+"""$(function_docstring(ODEFunction, true, [:jac, :tgrad, :paramjac]))"""
 Base.@nospecializeinfer @fallback_iip_specialize function SciMLBase.ODEFunction{iip, spec}(
         sys::System; @nospecialize(u0 = nothing), @nospecialize(p = nothing), t = nothing,
-        tgrad = false, jac = false,
+        tgrad = false, jac = false, paramjac = false,
         eval_expression = false, eval_module = @__MODULE__, sparse = false,
         steady_state = false, checkbounds = false, sparsity = false,
         @nospecialize(analytic = nothing),
         simplify = false, @nospecialize(initialization_data = nothing), expression = Val{false},
         check_compatibility = true, nlstep = false, nlstep_compile = true,
-        nlstep_scc = false, optimize = nothing,
+        nlstep_scc = false, nlstep_limit_bounds = true, optimize = nothing,
         compiler_options::CompilerOptions = CompilerOptions(), kwargs...
     ) where {iip, spec}
     opts = SciMLFunctionOptions(;
-        u0, p, t, jac, tgrad, sparse, sparsity, analytic, simplify, initialization_data,
+        u0, p, t, jac, tgrad, paramjac, sparse, sparsity, analytic, simplify,
+        initialization_data,
         expression, check_compatibility, eval_expression, eval_module, compiler_options,
         checkbounds, optimize, kwargs...,
     )
-    return ODEFunction{iip, spec}(sys, opts; steady_state, nlstep, nlstep_compile, nlstep_scc)
+    return ODEFunction{iip, spec}(
+        sys, opts; steady_state, nlstep, nlstep_compile, nlstep_scc, nlstep_limit_bounds
+    )
 end
 
 """
@@ -49,12 +60,23 @@ wrapper — this method does not need to re-validate or re-assemble the option s
 function SciMLBase.ODEFunction{iip, spec}(
         sys::System, opts::SciMLFunctionOptions{E};
         steady_state::Bool = false, nlstep::Bool = false, nlstep_compile::Bool = true,
-        nlstep_scc::Bool = false
+        nlstep_scc::Bool = false, nlstep_limit_bounds::Bool = true
     ) where {iip, spec, E}
     check_complete(sys, ODEFunction)
+    if has_any_limited(sys)
+        throw(
+            ArgumentError(
+                "the system contains `limited(...)` nodes that were not stripped; " *
+                    "`limited` requires the system to be compiled with `mtkcompile`."
+            )
+        )
+    end
     opts.check_compatibility && check_compatible_system(ODEFunction, sys)
 
-    (; u0, p, t, jac, tgrad, sparse, sparsity, analytic, simplify, initialization_data) = opts
+    (;
+        u0, p, t, jac, tgrad, paramjac, sparse, sparsity, analytic, simplify,
+        initialization_data,
+    ) = opts
     codegen_opts = opts.codegen
 
     f = generate_rhs(sys, codegen_opts)
@@ -82,25 +104,45 @@ function SciMLBase.ODEFunction{iip, spec}(
         _jac = nothing
     end
 
+    # `sparse` is deliberately not forwarded: `SciMLBase` has no `paramjac_prototype`, so
+    # no consumer can learn the pattern, and a sparse in-place function writes into the
+    # `nzval` of its output and would reject the dense buffer a caller would hand it.
+    if paramjac
+        _paramjac = generate_paramjac(sys, codegen_opts; simplify)
+    else
+        _paramjac = nothing
+    end
+
     M = calculate_massmatrix(sys)
     _M = concrete_massmatrix(M; sparse, u0)
 
     if nlstep
-        ode_nlstep = generate_ODENLStepData(sys, u0, p, M, nlstep_compile, nlstep_scc; jac)
+        ode_nlstep = generate_ODENLStepData(
+            sys, u0, p, M, nlstep_compile, nlstep_scc; jac,
+            limit_bounds = nlstep_limit_bounds
+        )
     else
         ode_nlstep = nothing
     end
 
     observedfun = ObservedFunctionCache(sys, codegen_opts; steady_state)
 
-    _W_sparsity = W_sparsity(sys)
-    W_prototype = calculate_W_prototype(_W_sparsity; u0, sparse)
+    # The W sparsity pattern is a symbolic computation over every scalar equation; only
+    # pay for it when something consumes it.
+    if sparse || sparsity
+        _W_sparsity = W_sparsity(sys)
+        W_prototype = calculate_W_prototype(_W_sparsity; u0, sparse)
+    else
+        _W_sparsity = nothing
+        W_prototype = nothing
+    end
 
     args = (; f)
     kwargs = (;
         sys = sys,
         jac = _jac,
         tgrad = _tgrad,
+        paramjac = _paramjac,
         mass_matrix = _M,
         jac_prototype = W_prototype,
         observed = observedfun,
@@ -183,8 +225,8 @@ Base.@nospecializeinfer function _ode_problem(
 
     (; eval_expression, eval_module) = opts.fn_opts.codegen
     kwargs = process_kwargs(
-        sys; expression = Val{E}, callback, eval_expression, eval_module, op, _skip_events,
-        _skip_tstops, tspan, kwargs...
+        sys, ODEProblem; expression = Val{E}, callback, eval_expression, eval_module, op,
+        _skip_events, _skip_tstops, tspan, kwargs...
     )
 
     ptype = getmetadata(sys, ProblemTypeCtx, StandardODEProblem())
@@ -209,9 +251,18 @@ Base.@nospecializeinfer function SciMLBase.ODEProblem{iip, spec}(
     )
 end
 
-"""$(problem_docstring(SciMLBase.ODEProblem, ODEFunction, true))"""
+const ODE_BOUNDS_KWARGS = """
+- `enforce_bounds`: Defaults to `false`. With `true`, the problem supplies an
+  `isoutofdomain` predicate that rejects proposed states with real entries outside
+  their declared concrete real bounds. If a caller also supplies `isoutofdomain`,
+  either predicate can reject a state. This applies to solvers that use
+  `isoutofdomain` for adaptive step rejection. Expression construction
+  (`expression = Val{true}`) omits the runtime bounds predicate.
+"""
+
+"""$(problem_docstring(SciMLBase.ODEProblem, ODEFunction, true; extra_kwargs = ODE_BOUNDS_KWARGS))"""
 Base.@nospecializeinfer @fallback_iip_specialize function SciMLBase.ODEProblem{iip, spec}(
-        sys::System, @nospecialize(op), tspan;
+        sys::System, @nospecialize(op), tspan = default_tspan(sys);
         @nospecialize(callback = nothing), check_length = true, eval_expression = false,
         expression = Val{false}, eval_module = @__MODULE__, check_compatibility = true,
         _skip_events = false, kwargs...
@@ -227,7 +278,7 @@ end
 Base.@nospecializeinfer function SciMLBase.ODEProblem{
         iip, SciMLBase.FunctionWrapperSpecialize,
     }(
-        sys::System, @nospecialize(op), tspan;
+        sys::System, @nospecialize(op), tspan = default_tspan(sys);
         @nospecialize(callback = nothing), check_length = true, eval_expression = false,
         expression = Val{false}, eval_module = @__MODULE__, check_compatibility = true,
         _skip_events = false, kwargs...
@@ -237,6 +288,40 @@ Base.@nospecializeinfer function SciMLBase.ODEProblem{
         callback, check_length, eval_expression, expression, eval_module, check_compatibility,
         _skip_events, kwargs...
     )
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Return the `lowered_problem` to store on a `SteadyStateProblem` built on `sys`:
+a callable `prob -> problem` producing the problem the steady-state residual
+lowers to (an `SCCNonlinearProblem` when it decomposes into multiple SCCs), or
+`nothing` when no such lowering is available. The callable is evaluated on the
+current problem so that `remake`d `u0`/`p` values are reflected.
+
+This is a stub; the implementation is provided by ModelingToolkit. Retrieving the
+stored value is possible without it via
+`SciMLBase.SCCNonlinearProblem(::SteadyStateProblem)`.
+"""
+steady_state_sccprob(::AbstractSystem, op; kwargs...) = nothing
+
+"""
+    $(TYPEDSIGNATURES)
+
+Return the problem that `prob` lowers to when its steady-state residual is solved
+by SCC decomposition, or `nothing` if the problem does not record such a
+lowering. This is usually an `SCCNonlinearProblem`, but systems whose residual
+reduces to a single SCC lower to a plain `NonlinearProblem`,
+`HomotopyProblem`, or `LinearProblem` instead. Problems constructed through
+ModelingToolkit store a deferred lowering in the `lowered_problem` field; it is
+materialized against the problem's current `u0`/`p` on each access.
+"""
+SciMLBase.SCCNonlinearProblem(::SciMLBase.AbstractSciMLProblem) = nothing
+
+function SciMLBase.SCCNonlinearProblem(prob::SteadyStateProblem)
+    lp = prob.lowered_problem
+    lp === nothing && return nothing
+    return lp isa SciMLBase.AbstractSciMLProblem ? lp : lp(prob)
 end
 
 """$(problem_docstring(DiffEqBase.SteadyStateProblem, ODEFunction, false))"""
@@ -268,21 +353,23 @@ function DiffEqBase.SteadyStateProblem{iip, spec}(
     check_complete(sys, SteadyStateProblem)
     opts.fn_opts.check_compatibility && check_compatible_system(SteadyStateProblem, sys)
 
+    # `build_scimlproblem_expr` embeds keyword values as literals, so a lowering
+    # closure (which captures the system) cannot ride the codegen path.
+    sccprob = E ? nothing : steady_state_sccprob(sys, op; kwargs...)
+
     _iip = resolve_iip(iip, op)
     f, u0,
         p = process_SciMLProblem(
-        # `ODEFunction{_iip}` (bare, no `spec`) would otherwise resolve to `{_iip,
-        # AutoSpecialize}` via its keyword-based fallback method; the opts-accepting
-        # method has no such `{iip}`-only fallback, so `AutoSpecialize` must be named
-        # explicitly here to match.
-        ODEFunction{_iip, SciMLBase.AutoSpecialize}, sys, op, opts;
+        ODEFunction{_iip, spec}, sys, op, opts;
         options_struct = Val(true), steady_state = true, kwargs...
     )
 
     kwargs = process_kwargs(sys; expression = Val{E}, tspan = (0, Inf), kwargs...)
     args = (; f, u0, p)
 
-    return maybe_codegen_scimlproblem(Val{E}, SteadyStateProblem{_iip}, args; kwargs...)
+    return maybe_codegen_scimlproblem(
+        Val{E}, SteadyStateProblem{_iip}, args; lowered_problem = sccprob, kwargs...
+    )
 end
 
 function check_compatible_system(

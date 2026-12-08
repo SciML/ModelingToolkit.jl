@@ -61,7 +61,7 @@ end
 
 """$(problem_docstring(SciMLBase.DDEProblem, DDEFunction, true))"""
 @fallback_iip_specialize function SciMLBase.DDEProblem{iip, spec}(
-        sys::System, op, tspan;
+        sys::System, op, tspan = default_tspan(sys);
         callback = nothing, check_length = true, checkbounds = false,
         eval_expression = false, eval_module = @__MODULE__, check_compatibility = true,
         u0_constructor = identity, expression = Val{false}, constant_lags = missing,
@@ -131,7 +131,8 @@ function SciMLBase.DDEProblem{iip, spec}(
     end
 
     kwargs = process_kwargs(
-        sys; expression = Val{E}, callback, eval_expression, eval_module, op, tspan, kwargs...
+        sys; expression = Val{E}, callback, eval_expression, eval_module, op, tspan, checkbounds,
+        kwargs...
     )
     args = (; f, u0, h, tspan, p)
     constant_lags = resolve_constant_lags(sys, constant_lags, p)
