@@ -153,6 +153,54 @@ end
         @test_throws ArgumentError input_affine_form(full_equations(ssys2), [ssys2.u])
     end
 
+    @testset "Array variables" begin
+        @variables x(t) X(t)[1:2] U(t)[1:2]
+        f, g = input_affine_form([D(x) ~ sum(U)], U)
+        @test isequal(g, Num[1 1])
+        @test_throws ArgumentError input_affine_form([D(x) ~ sum(U)^2], [U[1]])
+        f, g = input_affine_form([D(X) ~ -X + U], U)
+        @test isequal(g, Num[1 0; 0 1])
+        @test isequal(f, Num[-X[1], -X[2]])
+        @test_throws ArgumentError input_affine_form([D(x * X[1]) ~ U[1]], U)
+    end
+
+    @testset "Linear systems of equations" begin
+        @variables x(t) y(t) z(t) v(t) w(t) u(t) [input = true]
+        safe_ldiv = ModelingToolkit.MTKTearing.safe_ldiv
+        # A singular matrix gives the minimum-norm least-squares solution, as in the
+        # inlined linear systems of equations.
+        L = Symbolics.wrap(safe_ldiv(Num[x 1; 1 x], Num[u, u]))
+        f, g = input_affine_form([D(x) ~ L[1]], [u])
+        gn = build_function(g, [x]; expression = Val(false))[1]
+        @test only(gn([1.0])) ≈ first(safe_ldiv(ones(2, 2), ones(2)))
+        @test only(gn([2.0])) ≈ 1 / 3
+        # A linear system of equations that does not depend on the input, alone and in the
+        # matrix of another linear system of equations.
+        reassemble_alg = StructuralTransformations.DefaultReassembleAlgorithm(;
+            analytical_linear_scc_limit = 1, inline_linear_sccs = true
+        )
+        algebraic = [(x + 2) * y + (x + 1) * z ~ x, (x + 1) * y + (x + 3) * z ~ 1]
+        yref(xv) = first([xv + 2 xv + 1; xv + 1 xv + 3] \ [xv, 1])
+        function compiled(rhs, extra = Equation[])
+            @named model = System([D(x) ~ rhs; algebraic; extra], t)
+            ssys = mtkcompile(model; inputs = [u], reassemble_alg)
+            f, g = input_affine_form(full_equations(ssys), [ssys.u])
+            fc = build_function(f, [ssys.x]; expression = Val(false))[1]
+            gc = build_function(g, [ssys.x]; expression = Val(false))[1]
+            return xv -> only(fc([xv])), xv -> only(gc([xv]))
+        end
+        fn, gn = compiled(y + u)
+        @test fn(0.5) ≈ yref(0.5)
+        @test gn(0.5) ≈ 1
+        fn, gn = compiled(y * u)
+        @test fn(0.5) ≈ 0 atol = 1.0e-14
+        @test gn(0.5) ≈ yref(0.5)
+        fn, gn = compiled(v, [(2 + y^2) * v + (x + 1) * w ~ u, (x + 1) * v + (x + 3) * w ~ u + x])
+        vref(xv, uv) = first([2 + yref(xv)^2 xv + 1; xv + 1 xv + 3] \ [uv, uv + xv])
+        @test fn(0.5) ≈ vref(0.5, 0.0)
+        @test fn(0.5) + gn(0.5) * 0.7 ≈ vref(0.5, 0.7)
+    end
+
     @testset "Segway dynamics" begin
         grav = 9.81
         R = 0.195

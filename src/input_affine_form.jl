@@ -49,21 +49,33 @@ f, g = input_affine_form(eqs, [u1, u2])
 ```
 """
 function input_affine_form(eqs, inputs)
+    # Array equations, array inputs and array reductions such as `sum(u)` are expanded into
+    # their elements.
+    eqs = Equation[e for eq in eqs for e in _scalarized(eq)]
     rhss = map(eqs) do eq
         _is_derivative_term(unwrap(eq.lhs)) || throw(
             ArgumentError(
                 "The left-hand side of every equation must be a derivative of a variable, `D(x) ~ F(x, u)`; got `$(eq)`."
             )
         )
-        unwrap(eq.rhs)
+        unwrap(Symbolics.scalarize(eq.rhs))
     end
-    u = SymbolicT[unwrap(v) for v in inputs]
+    u = SymbolicT[unwrap(e) for v in inputs for e in _scalarized(v)]
     g, f, affine = _affine_expansion(rhss, u, Dict{Any, Any}())
     affine || throw(ArgumentError("The equations are not affine in the inputs."))
     return wrap.(f), wrap.(g)
 end
 
-_is_derivative_term(ex) = iscall(ex) && operation(ex) isa Differential
+function _scalarized(x)
+    s = Symbolics.scalarize(x)
+    return s isa AbstractArray ? vec(s) : [s]
+end
+
+function _is_derivative_term(ex)
+    iscall(ex) && operation(ex) isa Differential || return false
+    arg = only(arguments(ex))
+    return _is_derivative_term(arg) || MTKBase.isvariable(arg)
+end
 
 # Whether `ex` depends on a variable in `uset`. The arguments of an inlined linear system of
 # equations are arrays wrapped in an allocator, which are searched element by element.
@@ -129,10 +141,11 @@ function _affine_surrogates(exprs, u, uset, cache)
         args = arguments(ex)
         if op === getindex && _is_linear_solve(args[1])
             sol = get!(() -> _linear_solve_affine(args[1], u, uset, cache), cache, args[1])
-            if sol === nothing
+            i = SU.unwrap_const(args[2])
+            if sol === nothing || !(i isa Integer)
                 affine[] = false
-            elseif sol !== missing
-                subs[ex] = sol[SU.unwrap_const(args[2])]
+            else
+                subs[ex] = sol[i]
             end
             return
         elseif op === ifelse && !_depends_on(args[1], uset) && _depends_on(ex, uset)
@@ -160,11 +173,23 @@ end
 
 _iszero_coefficient(x) = SU._iszero(unwrap(x))
 
+"""
+    affine_form_ldiv(A, b)
+
+The solution of `A x = b`, computed like the linear systems of equations that `mtkcompile`
+inlines (`inline_linear_sccs = true`), including the minimum-norm least-squares solution
+for a singular `A`, but without writing into `b`.
+"""
+function affine_form_ldiv(A::AbstractMatrix, b::AbstractVector)
+    T = promote_type(eltype(A), eltype(b))
+    return MTKTearing.safe_ldiv(copyto!(similar(A, T), A), copyto!(similar(b, T), b))
+end
+
 # The solution of the inlined linear system of equations `L = A \\ b` as a vector of
-# expressions affine in `u`, `A \\ b₀ + Σⱼ (A \\ B[:, j]) uⱼ`. Returns `missing` if the
-# solution does not depend on `u`, and `nothing` if it is not affine in `u`.
+# expressions affine in `u`, `A \\ b₀ + Σⱼ (A \\ B[:, j]) uⱼ`, or `nothing` if it is not
+# affine in `u`. A solution that does not depend on `u` is also replaced, since the
+# allocator of the original expression refers to the compiled system.
 function _linear_solve_affine(L, u, uset, cache)
-    _depends_on(L, uset) || return missing
     Ā, b̄ = map(_linear_solve_argument, arguments(L))
     # The solution of one linear system of equations may enter the matrix or the right-hand
     # side of another.
@@ -173,10 +198,8 @@ function _linear_solve_affine(L, u, uset, cache)
     Ā = reshape(Ā, size(_linear_solve_argument(arguments(L)[1])))
     B, b0, affine_b = _affine_expansion(vec(b̄), u, cache)
     affine_b || return nothing
-    # `\` instead of the operator of `mtkcompile`, which writes the solution into the
-    # storage that the allocator of the compiled system provides for the right-hand side.
     solve(rhs) = Symbolics.STerm(
-        \, Symbolics.SArgsT(
+        affine_form_ldiv, Symbolics.SArgsT(
             (
                 SU.Const{VartypeT}(unwrap.(Ā)),
                 SU.Const{VartypeT}(unwrap.(rhs)),
