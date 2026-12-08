@@ -1,416 +1,382 @@
-module SystemStructures
+export mtkcompile!
 
-using DataStructures
-using Symbolics: linear_expansion, unwrap
-using SymbolicUtils: istree, operation, arguments, Symbolic
-using SymbolicUtils: quick_cancel, similarterm
-using ..ModelingToolkit
-import ..ModelingToolkit: isdiffeq, var_from_nested_derivative, vars!, flatten,
-                          value, InvalidSystemException, isdifferential, _iszero,
-                          isparameter,
-                          independent_variables, SparseMatrixCLIL, AbstractSystem,
-                          equations, isirreducible
-using ..BipartiteGraphs
-import ..BipartiteGraphs: invview, complete
-using Graphs
-using UnPack
-using Setfield
-using SparseArrays
+"""
+    $(TYPEDSIGNATURES)
 
-function quick_cancel_expr(expr)
-    Rewriters.Postwalk(quick_cancel,
-                       similarterm = (x, f, args; kws...) -> similarterm(x, f, args,
-                                                                         SymbolicUtils.symtype(x);
-                                                                         metadata = SymbolicUtils.metadata(x),
-                                                                         kws...))(expr)
-end
-
-export SystemStructure, TransformationState, TearingState
-export initialize_system_structure, find_linear_equations
-export isdiffvar, isdervar, isalgvar, isdiffeq, isalgeq, algeqs
-export dervars_range, diffvars_range, algvars_range
-export DiffGraph, complete!
-
-@enum VariableType::Int8 DIFFERENTIAL_VARIABLE ALGEBRAIC_VARIABLE DERIVATIVE_VARIABLE
-
-struct DiffGraph <: Graphs.AbstractGraph{Int}
-    primal_to_diff::Vector{Union{Int, Nothing}}
-    diff_to_primal::Union{Nothing, Vector{Union{Int, Nothing}}}
-end
-DiffGraph(primal_to_diff::Vector{Union{Int, Nothing}}) = DiffGraph(primal_to_diff, nothing)
-function DiffGraph(n::Integer, with_badj::Bool = false)
-    DiffGraph(Union{Int, Nothing}[nothing for _ in 1:n],
-              with_badj ? Union{Int, Nothing}[nothing for _ in 1:n] : nothing)
-end
-
-@noinline function require_complete(dg::DiffGraph)
-    dg.diff_to_primal === nothing &&
-        error("Not complete. Run `complete` first.")
-end
-
-Graphs.is_directed(dg::DiffGraph) = true
-function Graphs.edges(dg::DiffGraph)
-    (i => v for (i, v) in enumerate(dg.primal_to_diff) if v !== nothing)
-end
-Graphs.nv(dg::DiffGraph) = length(dg.primal_to_diff)
-Graphs.ne(dg::DiffGraph) = count(x -> x !== nothing, dg.primal_to_diff)
-Graphs.vertices(dg::DiffGraph) = Base.OneTo(nv(dg))
-function Graphs.outneighbors(dg::DiffGraph, var::Integer)
-    diff = dg.primal_to_diff[var]
-    return diff === nothing ? () : (diff,)
-end
-function Graphs.inneighbors(dg::DiffGraph, var::Integer)
-    require_complete(dg)
-    diff = dg.diff_to_primal[var]
-    return diff === nothing ? () : (diff,)
-end
-function Graphs.add_vertex!(dg::DiffGraph)
-    push!(dg.primal_to_diff, nothing)
-    if dg.diff_to_primal !== nothing
-        push!(dg.diff_to_primal, nothing)
-    end
-    return length(dg.primal_to_diff)
-end
-
-function Graphs.add_edge!(dg::DiffGraph, var::Integer, diff::Integer)
-    dg[var] = diff
-end
-
-# Also pass through the array interface for ease of use
-Base.:(==)(dg::DiffGraph, v::AbstractVector) = dg.primal_to_diff == v
-Base.:(==)(dg::AbstractVector, v::DiffGraph) = v == dg.primal_to_diff
-Base.eltype(::DiffGraph) = Union{Int, Nothing}
-Base.size(dg::DiffGraph) = size(dg.primal_to_diff)
-Base.length(dg::DiffGraph) = length(dg.primal_to_diff)
-Base.getindex(dg::DiffGraph, var::Integer) = dg.primal_to_diff[var]
-Base.getindex(dg::DiffGraph, a::AbstractArray) = [dg[x] for x in a]
-
-function Base.setindex!(dg::DiffGraph, val::Union{Integer, Nothing}, var::Integer)
-    if dg.diff_to_primal !== nothing
-        old_pd = dg.primal_to_diff[var]
-        if old_pd !== nothing
-            dg.diff_to_primal[old_pd] = nothing
+Descend through the system hierarchy and look for statemachines. Remove equations from
+the inner statemachine systems. Return the new `sys` and an array of top-level
+statemachines.
+"""
+function extract_top_level_statemachines(sys::System)
+    eqs = get_eqs(sys)
+    predicate = Base.Fix2(isa, MTKTearing.StateMachineOperator) ∘ SU.unwrap_const
+    if !isempty(eqs) && all(predicate, eqs)
+        # top-level statemachine
+        with_removed = @set sys.systems = map(remove_child_equations, get_systems(sys))
+        return with_removed, [sys]
+    elseif !isempty(eqs) && any(predicate, eqs)
+        # error: can't mix
+        error("Mixing statemachine equations and standard equations in a top-level statemachine is not allowed.")
+    else
+        # descend
+        subsystems = get_systems(sys)
+        newsubsystems = System[]
+        statemachines = System[]
+        for subsys in subsystems
+            newsubsys, sub_statemachines = extract_top_level_statemachines(subsys)
+            push!(newsubsystems, newsubsys)
+            append!(statemachines, sub_statemachines)
         end
-        if val !== nothing
-            #old_dp = dg.diff_to_primal[val]
-            #old_dp === nothing || error("Variable already assigned.")
-            dg.diff_to_primal[val] = var
-        end
-    end
-    return dg.primal_to_diff[var] = val
-end
-Base.iterate(dg::DiffGraph, state...) = iterate(dg.primal_to_diff, state...)
-
-function complete(dg::DiffGraph)
-    dg.diff_to_primal !== nothing && return dg
-    diff_to_primal = Union{Int, Nothing}[nothing for _ in 1:length(dg.primal_to_diff)]
-    for (var, diff) in edges(dg)
-        diff_to_primal[diff] = var
-    end
-    return DiffGraph(dg.primal_to_diff, diff_to_primal)
-end
-
-function invview(dg::DiffGraph)
-    require_complete(dg)
-    return DiffGraph(dg.diff_to_primal, dg.primal_to_diff)
-end
-
-struct DiffChainIterator{Descend}
-    var_to_diff::DiffGraph
-    v::Int
-end
-
-function Base.iterate(di::DiffChainIterator{Descend}, v = nothing) where {Descend}
-    if v === nothing
-        vv = di.v
-        return (vv, vv)
-    end
-    g = Descend ? invview(di.var_to_diff) : di.var_to_diff
-    v′ = g[v]
-    v′ === nothing ? nothing : (v′, v′)
-end
-
-abstract type TransformationState{T} end
-abstract type AbstractTearingState{T} <: TransformationState{T} end
-
-Base.@kwdef mutable struct SystemStructure
-    # Maps the (index of) a variable to the (index of) the variable describing
-    # its derivative.
-    var_to_diff::DiffGraph
-    eq_to_diff::DiffGraph
-    # Can be access as
-    # `graph` to automatically look at the bipartite graph
-    # or as `torn` to assert that tearing has run.
-    graph::BipartiteGraph{Int, Nothing}
-    solvable_graph::Union{BipartiteGraph{Int, Nothing}, Nothing}
-end
-isdervar(s::SystemStructure, i) = invview(s.var_to_diff)[i] !== nothing
-function isalgvar(s::SystemStructure, i)
-    s.var_to_diff[i] === nothing &&
-        invview(s.var_to_diff)[i] === nothing
-end
-function isdiffvar(s::SystemStructure, i)
-    s.var_to_diff[i] !== nothing && invview(s.var_to_diff)[i] === nothing
-end
-
-function dervars_range(s::SystemStructure)
-    Iterators.filter(Base.Fix1(isdervar, s), Base.OneTo(ndsts(s.graph)))
-end
-function diffvars_range(s::SystemStructure)
-    Iterators.filter(Base.Fix1(isdiffvar, s), Base.OneTo(ndsts(s.graph)))
-end
-function algvars_range(s::SystemStructure)
-    Iterators.filter(Base.Fix1(isalgvar, s), Base.OneTo(ndsts(s.graph)))
-end
-
-function algeqs(s::SystemStructure)
-    BitSet(findall(map(1:nsrcs(s.graph)) do eq
-                       all(v -> !isdervar(s, v), 𝑠neighbors(s.graph, eq))
-                   end))
-end
-
-function complete!(s::SystemStructure)
-    s.var_to_diff = complete(s.var_to_diff)
-    s.eq_to_diff = complete(s.eq_to_diff)
-    s.graph = complete(s.graph)
-    if s.solvable_graph !== nothing
-        s.solvable_graph = complete(s.solvable_graph)
+        @set! sys.systems = newsubsystems
+        return sys, statemachines
     end
 end
 
-mutable struct TearingState{T <: AbstractSystem} <: AbstractTearingState{T}
-    sys::T
-    fullvars::Vector
-    structure::SystemStructure
-    extra_eqs::Vector
+"""
+    $(TYPEDSIGNATURES)
+
+Return `sys` with all equations (including those in subsystems) removed.
+"""
+function remove_child_equations(sys::System)
+    @set! sys.eqs = Equation[]
+    @set! sys.systems = map(remove_child_equations, get_systems(sys))
+    return sys
 end
 
-struct EquationsView{T} <: AbstractVector{Any}
-    ts::TearingState{T}
-end
-equations(ts::TearingState) = EquationsView(ts)
-Base.size(ev::EquationsView) = (length(equations(ev.ts.sys)) + length(ev.ts.extra_eqs),)
-function Base.getindex(ev::EquationsView, i::Integer)
-    eqs = equations(ev.ts.sys)
-    if i > length(eqs)
-        return ev.ts.extra_eqs[i - length(eqs)]
-    end
-    return eqs[i]
-end
-function Base.push!(ev::EquationsView, eq)
-    push!(ev.ts.extra_eqs, eq)
-end
-
-function TearingState(sys; quick_cancel = false, check = true)
-    sys = flatten(sys)
-    ivs = independent_variables(sys)
-    eqs = copy(equations(sys))
-    neqs = length(eqs)
-    dervaridxs = OrderedSet{Int}()
-    var2idx = Dict{Any, Int}()
-    symbolic_incidence = []
-    fullvars = []
-    var_counter = Ref(0)
-    addvar! = let fullvars = fullvars, var_counter = var_counter
-        var -> begin get!(var2idx, var) do
-            push!(fullvars, var)
-            var_counter[] += 1
-        end end
-    end
-
-    vars = OrderedSet()
-    for (i, eq′) in enumerate(eqs)
-        if eq′.lhs isa Connection
-            check ? error("$(nameof(sys)) has unexpanded `connect` statements") :
-            return nothing
-        end
-        if _iszero(eq′.lhs)
-            rhs = quick_cancel ? quick_cancel_expr(eq′.rhs) : eq′.rhs
-            eq = eq′
-        else
-            lhs = quick_cancel ? quick_cancel_expr(eq′.lhs) : eq′.lhs
-            rhs = quick_cancel ? quick_cancel_expr(eq′.rhs) : eq′.rhs
-            eq = 0 ~ rhs - lhs
-        end
-        vars!(vars, eq.rhs)
+function make_eqs_zero_equals!(ts::TearingState)
+    neweqs = map(enumerate(get_eqs(ts.sys))) do kvp
+        i, eq = kvp
         isalgeq = true
-        statevars = []
-        for var in vars
-            _var, _ = var_from_nested_derivative(var)
-            any(isequal(_var), ivs) && continue
-            if isparameter(_var) || (istree(_var) && isparameter(operation(_var)))
-                continue
-            end
-            varidx = addvar!(var)
-            push!(statevars, var)
-
-            dvar = var
-            idx = varidx
-            while isdifferential(dvar)
-                if !(idx in dervaridxs)
-                    push!(dervaridxs, idx)
-                end
-                isalgeq = false
-                dvar = arguments(dvar)[1]
-                idx = addvar!(dvar)
-            end
+        for j in 𝑠neighbors(ts.structure.graph, i)
+            isalgeq &= invview(ts.structure.var_to_diff)[j] === nothing
         end
-        push!(symbolic_incidence, copy(statevars))
-        empty!(statevars)
-        empty!(vars)
         if isalgeq
-            eqs[i] = eq
+            return 0 ~ eq.rhs - eq.lhs
         else
-            eqs[i] = eqs[i].lhs ~ rhs
+            return eq
         end
     end
-
-    # sort `fullvars` such that the mass matrix is as diagonal as possible.
-    dervaridxs = collect(dervaridxs)
-    sorted_fullvars = OrderedSet(fullvars[dervaridxs])
-    for dervaridx in dervaridxs
-        dervar = fullvars[dervaridx]
-        diffvar = arguments(dervar)[1]
-        if !(diffvar in sorted_fullvars)
-            push!(sorted_fullvars, diffvar)
-        end
-    end
-    for v in fullvars
-        if !(v in sorted_fullvars)
-            push!(sorted_fullvars, v)
-        end
-    end
-    fullvars = collect(sorted_fullvars)
-    var2idx = Dict(fullvars .=> eachindex(fullvars))
-    dervaridxs = 1:length(dervaridxs)
-
-    nvars = length(fullvars)
-    diffvars = []
-    var_to_diff = DiffGraph(nvars, true)
-    for dervaridx in dervaridxs
-        dervar = fullvars[dervaridx]
-        diffvar = arguments(dervar)[1]
-        diffvaridx = var2idx[diffvar]
-        push!(diffvars, diffvar)
-        var_to_diff[diffvaridx] = dervaridx
-    end
-
-    #=
-    algvars = setdiff(states(sys), diffvars)
-    for algvar in algvars
-        # it could be that a variable appeared in the states, but never appeared
-        # in the equations.
-        algvaridx = get(var2idx, algvar, 0)
-        #if algvaridx == 0
-        #    check ? throw(InvalidSystemException("The system is missing an equation for $algvar.")) : return nothing
-        #end
-    end
-    =#
-
-    graph = BipartiteGraph(neqs, nvars, Val(false))
-    for (ie, vars) in enumerate(symbolic_incidence), v in vars
-        jv = var2idx[v]
-        add_edge!(graph, ie, jv)
-    end
-
-    @set! sys.eqs = eqs
-
-    eq_to_diff = DiffGraph(nsrcs(graph))
-
-    return TearingState(sys, fullvars,
-                        SystemStructure(complete(var_to_diff), complete(eq_to_diff),
-                                        complete(graph), nothing), Any[])
+    return copyto!(get_eqs(ts.sys), neweqs)
 end
 
-using .BipartiteGraphs: Label, BipartiteAdjacencyList
-struct SystemStructurePrintMatrix <:
-       AbstractMatrix{Union{Label, Int, BipartiteAdjacencyList}}
-    bpg::BipartiteGraph
-    highlight_graph::BipartiteGraph
-    var_to_diff::DiffGraph
-    eq_to_diff::DiffGraph
-    var_eq_matching::Union{Matching, Nothing}
+
+"""
+Turn input variables into parameters of the system.
+"""
+function inputs_to_parameters!(state::TearingState, inputsyms::OrderedSet{SymbolicT}, outputsyms::OrderedSet{SymbolicT})
+    (; sys, fullvars) = state
+
+    if isempty(inputsyms)
+        @set! sys.inputs = inputsyms
+        @set! sys.outputs = outputsyms
+        state.sys = sys
+        return state
+    end
+
+    vars_to_rm = Int[]
+    for (i, v) in enumerate(fullvars)
+        v in inputsyms && push!(vars_to_rm, i)
+    end
+    StateSelection.rm_eqs_vars!(
+        state, Int[], vars_to_rm; eqs_sorted_and_uniqued = true,
+        vars_sorted_and_uniqued = true
+    )
+
+    binds = copy(parent(bindings(sys)))
+    for var in inputsyms
+        # Only floating point parameters can be solved for during initialization. The
+        # value of a non-floating point input (e.g. `Bool` or `Int`) must be provided.
+        MTKBase.is_variable_floatingpoint(var) || continue
+        binds[split_indexed_var(var)[1]] = COMMON_MISSING
+    end
+    @set! sys.unknowns = setdiff(unknowns(sys), inputsyms)
+    ps = copy(parameters(sys))
+    append!(ps, inputsyms)
+    @set! sys.inputs = inputsyms
+    @set! sys.outputs = outputsyms
+    @set! sys.ps = ps
+    @set! sys.bindings = ROSymmapT(binds)
+    state.sys = sys
+    return state
 end
-Base.size(bgpm::SystemStructurePrintMatrix) = (max(nsrcs(bgpm.bpg), ndsts(bgpm.bpg)) + 1, 5)
-function compute_diff_label(diff_graph, i)
-    di = i - 1 <= length(diff_graph) ? diff_graph[i - 1] : nothing
-    ii = i - 1 <= length(invview(diff_graph)) ? invview(diff_graph)[i - 1] : nothing
-    return Label(string(di === nothing ? "" : string(di, '↓'),
-                        di !== nothing && ii !== nothing ? " " : "",
-                        ii === nothing ? "" : string(ii, '↑')))
-end
-function Base.getindex(bgpm::SystemStructurePrintMatrix, i::Integer, j::Integer)
-    checkbounds(bgpm, i, j)
-    if i <= 1
-        return (Label.(("#", "∂ₜ", "eq", "∂ₜ", "v")))[j]
-    elseif j == 2
-        return compute_diff_label(bgpm.eq_to_diff, i)
-    elseif j == 4
-        return compute_diff_label(bgpm.var_to_diff, i)
-    elseif j == 1
-        return i - 1
-    elseif j == 3
-        return BipartiteAdjacencyList(i - 1 <= nsrcs(bgpm.bpg) ?
-                                      𝑠neighbors(bgpm.bpg, i - 1) : nothing,
-                                      bgpm.highlight_graph !== nothing &&
-                                      i - 1 <= nsrcs(bgpm.highlight_graph) ?
-                                      Set(𝑠neighbors(bgpm.highlight_graph, i - 1)) :
-                                      nothing,
-                                      bgpm.var_eq_matching !== nothing &&
-                                      (i - 1 <= length(invview(bgpm.var_eq_matching))) ?
-                                      invview(bgpm.var_eq_matching)[i - 1] : unassigned)
-    elseif j == 5
-        match = unassigned
-        if bgpm.var_eq_matching !== nothing && i - 1 <= length(bgpm.var_eq_matching)
-            match = bgpm.var_eq_matching[i - 1]
-            isa(match, Union{Int, Unassigned}) || (match = true) # Selected State
+
+"""
+    mtkcompile!(state::TearingState; kwargs...)
+
+Mutating structural simplification entry point for an existing tearing state.
+
+This is developer-facing API used by ModelingToolkit internals and extension packages that
+already have a `TearingState`. User code should normally call [`ModelingToolkitBase.mtkcompile`](@ref) on a
+`System` instead.
+
+# Arguments
+
+- `state`: tearing state to simplify in place.
+
+# Keyword Arguments
+
+- `check_consistency`: whether to check the transformed system for structural consistency.
+- `fully_determined`: whether the transformed system is expected to have a square
+  equation/unknown structure.
+- `inputs`: variables to treat as external inputs.
+- `outputs`: variables to treat as requested outputs.
+- `disturbance_inputs`: input variables that should be treated as disturbances.
+- `verbose`: an [`MTKVerbosity`](@ref) specifier controlling diagnostic output during
+  compilation.
+- `kwargs...`: additional simplification options forwarded to the internal compiler.
+
+# Returns
+
+The simplified `System`.
+"""
+function mtkcompile!(
+        state::TearingState;
+        check_consistency = true, fully_determined = true,
+        inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+        outputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+        disturbance_inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+        verbose::MTKVerbosity = MTKVerbosity(),
+        kwargs...
+    )
+    if !is_time_dependent(state.sys)
+        MTKTearing.scalarize_tearing_state_eqs!(state)
+        return _mtkcompile!(
+            state; check_consistency,
+            inputs, outputs, disturbance_inputs,
+            fully_determined, verbose, kwargs...
+        )
+    end
+    # split_system returns one or two systems and the inputs for each
+    # mod clock inference to be binary
+    # if it's continuous keep going, if not then error unless given trait impl in additional passes
+    ci = MTKTearing.ClockInference(state)
+    ci = MTKTearing.infer_clocks!(ci)
+    tss, clocked_inputs, continuous_id, id_to_clock = MTKTearing.split_system(ci)
+    if !isempty(tss) && continuous_id == 0
+        # do a trait check here - handle fully discrete system
+        additional_passes = get(kwargs, :additional_passes, nothing)
+        if !isnothing(additional_passes) && any(discrete_compile_pass, additional_passes)
+            # take the first discrete compilation pass given for now
+            discrete_pass_idx = findfirst(discrete_compile_pass, additional_passes)
+            discrete_compile = additional_passes[discrete_pass_idx]
+            deleteat!(additional_passes, discrete_pass_idx)
+            sys = copy(state.sys)
+            sys = ConstructionBase.setproperties(
+                sys; eqs = Equation[], unknowns = SymbolicT[],
+                observed = Equation[], initialization_eqs = Equation[]
+            )
+            return discrete_compile(sys, tss, clocked_inputs, ci, id_to_clock)
         end
-        return BipartiteAdjacencyList(i - 1 <= ndsts(bgpm.bpg) ?
-                                      𝑑neighbors(bgpm.bpg, i - 1) : nothing,
-                                      bgpm.highlight_graph !== nothing &&
-                                      i - 1 <= ndsts(bgpm.highlight_graph) ?
-                                      Set(𝑑neighbors(bgpm.highlight_graph, i - 1)) :
-                                      nothing, match)
+        throw(
+            HybridSystemNotSupportedException(
+                """
+                Discrete systems with multiple clocks are not supported with the standard \
+                MTK compiler.
+                """
+            )
+        )
+    end
+    if length(tss) > 1
+        MTKTearing.scalarize_tearing_state_eqs!(tss[continuous_id])
+        make_eqs_zero_equals!(tss[continuous_id])
+        # simplify as normal
+        sys = _mtkcompile!(
+            tss[continuous_id]; simplify,
+            inputs, outputs, disturbance_inputs,
+            discrete_inputs = OrderedSet{SymbolicT}(clocked_inputs[continuous_id]),
+            check_consistency, fully_determined, verbose,
+            kwargs...
+        )
+        additional_passes = get(kwargs, :additional_passes, nothing)
+        if !isnothing(additional_passes) && any(discrete_compile_pass, additional_passes)
+            discrete_pass_idx = findfirst(discrete_compile_pass, additional_passes)
+            discrete_compile = additional_passes[discrete_pass_idx]
+            deleteat!(additional_passes, discrete_pass_idx)
+            # in the case of a hybrid system, the discrete_compile pass should take the currents of sys.discrete_subsystems
+            # and modifies discrete_subsystems to bea tuple of the io and anything else, while adding or manipulating the rest of sys as needed
+            return discrete_compile(
+                sys, tss[[i for i in eachindex(tss) if i != continuous_id]],
+                clocked_inputs, ci, id_to_clock
+            )
+        end
+        throw(
+            HybridSystemNotSupportedException(
+                """
+                Hybrid continuous-discrete systems are currently not supported with \
+                the standard MTK compiler.
+                """
+            )
+        )
+    end
+    MTKTearing.scalarize_tearing_state_eqs!(state)
+    if get_is_discrete(state.sys) ||
+            continuous_id == 1 && any(Base.Fix2(isoperator, Shift), state.fullvars)
+        state.structure.only_discrete = true
+        state = MTKTearing.shift_discrete_system(state)
+        sys = state.sys
+        @set! sys.is_discrete = true
+        state.sys = sys
+    end
+
+    sys = _mtkcompile!(
+        state; check_consistency,
+        inputs, outputs, disturbance_inputs,
+        fully_determined, verbose, kwargs...
+    )
+    return sys
+end
+
+function _mtkcompile!(
+        state::TearingState;
+        check_consistency = true, fully_determined = true,
+        dummy_derivative = true,
+        discrete_inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+        inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+        outputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+        disturbance_inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+        input_parameters::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+        eliminate_mm_zeros = true,
+        verbose::MTKVerbosity = MTKVerbosity(),
+        kwargs...
+    )
+    if fully_determined isa Bool
+        check_consistency &= fully_determined
     else
-        @assert false
+        check_consistency = true
     end
+    orig_inputs = Set{SymbolicT}()
+    validate_io!(state, orig_inputs, inputs, discrete_inputs, outputs, disturbance_inputs)
+    # ModelingToolkit.markio!(state, orig_inputs, inputs, outputs, disturbance_inputs)
+    union!(inputs, disturbance_inputs)
+    state = inputs_to_parameters!(state, discrete_inputs, OrderedSet{SymbolicT}())
+    state = inputs_to_parameters!(state, inputs, outputs)
+    # Parameters that already represent inputs of the system are registered as such, so
+    # that later passes treat them like the parameters the inputs above are turned into.
+    if !isempty(input_parameters)
+        sys = state.sys
+        @set! sys.inputs = union(MTKBase.get_inputs(sys), input_parameters)
+        state.sys = sys
+    end
+    eliminate_perfect_aliases!(state; verbose)
+    StateSelection.trivial_tearing!(state)
+    sys, mm = alias_elimination!(state; fully_determined, verbose, kwargs...)
+    old_to_new_eq, old_to_new_var, aliases = eliminate_perfect_aliases!(state; verbose)
+    sys = state.sys
+    mm = StateSelection.get_new_mm(aliases, old_to_new_eq, old_to_new_var, mm)
+    if eliminate_mm_zeros
+        # Do this after the second `eliminate_perfect_aliases!` so if any zeros we eliminate are
+        # aliases, we eliminate the "right" alias.
+        mm = eliminate_zero_variables_fixpoint!(state, mm; kwargs...)
+    end
+    state.mm = mm
+    @assert mm.nparentrows == nsrcs(state.structure.graph) && mm.ncols == ndsts(state.structure.graph) lazy"""
+    Invalid `mm`. Got `nparentrows, ncols` = ($(mm.nparentrows), $(mm.ncols)).
+    Expected ($(nsrcs(state.structure.graph)), $(ndsts(state.structure.graph))).
+    """
+    if check_consistency
+        fully_determined = StateSelection.check_consistency(
+            state, orig_inputs; nothrow = fully_determined === nothing
+        )
+    end
+    sys = _mtkcompile_worker!(
+        state, sys; fully_determined, dummy_derivative, verbose, kwargs...
+    )
+    fullunknowns = [observables(sys); unknowns(sys)]
+    @set! sys.observed = MTKBase.topsort_equations(sys, observed(sys), fullunknowns; verbose)
+    sys = state.sys = MTKBase.invalidate_cache!(sys)
+
+    return sys
 end
 
-function Base.show(io::IO, mime::MIME"text/plain", s::SystemStructure)
-    @unpack graph, solvable_graph, var_to_diff, eq_to_diff = s
-    if !get(io, :limit, true) || !get(io, :mtk_limit, true)
-        print(io, "SystemStructure with ", length(graph.fadjlist), " equations and ",
-              isa(graph.badjlist, Int) ? graph.badjlist : length(graph.badjlist),
-              " variables\n")
-        Base.print_matrix(io,
-                          SystemStructurePrintMatrix(complete(graph),
-                                                     complete(solvable_graph),
-                                                     complete(var_to_diff),
-                                                     complete(eq_to_diff), nothing))
+function _mtkcompile_worker!(
+        state::TearingState, sys::System;
+        fully_determined::Bool, dummy_derivative::Bool,
+        verbose::MTKVerbosity,
+        kwargs...
+    )
+    if fully_determined && dummy_derivative
+        sys = ModelingToolkit.dummy_derivative(
+            sys, state; verbose, kwargs...
+        )
+    elseif fully_determined
+        var_eq_matching = StateSelection.pantelides!(state; finalize = false, kwargs...)
+        sys = pantelides_reassemble(state, var_eq_matching)
+        state = TearingState(sys)
+        sys, mm = alias_elimination!(
+            state; fully_determined, verbose, kwargs...,
+            # `_mtkcompile!` already reported the underconstrained variables
+            report_underconstrained = false,
+        )
+        state.mm = mm
+        sys = ModelingToolkit.dummy_derivative(
+            sys, state; fully_determined, verbose, kwargs...
+        )
     else
-        S = incidence_matrix(graph, Num(Sym{Real}(:×)))
-        print(io, "Incidence matrix:")
-        show(io, mime, S)
+        sys = ModelingToolkit.tearing(
+            sys, state; fully_determined, verbose, kwargs...
+        )
+    end
+    return sys
+end
+
+function validate_io!(
+        state::TearingState, orig_inputs::Set{SymbolicT}, inputs::OrderedSet{SymbolicT},
+        discrete_inputs::OrderedSet{SymbolicT}, outputs::OrderedSet{SymbolicT},
+        disturbance_inputs::OrderedSet{SymbolicT}
+    )
+    for v in state.fullvars
+        isinput(v) && push!(orig_inputs, v)
+    end
+    fullvars_set = OrderedSet{SymbolicT}(state.fullvars)
+    missings = OrderedSet{SymbolicT}()
+    union!(missings, inputs)
+    setdiff!(missings, fullvars_set)
+    isempty(missings) || throw(IONotFoundError("inputs", nameof(state.sys), missings))
+
+    union!(missings, discrete_inputs)
+    setdiff!(missings, fullvars_set)
+    isempty(missings) || throw(IONotFoundError("discrete inputs", nameof(state.sys), missings))
+
+    union!(missings, outputs)
+    setdiff!(missings, fullvars_set)
+    isempty(missings) || throw(IONotFoundError("outputs", nameof(state.sys), missings))
+
+    union!(missings, disturbance_inputs)
+    setdiff!(missings, fullvars_set)
+    isempty(missings) || throw(IONotFoundError("disturbance inputs", nameof(state.sys), missings))
+
+    return nothing
+end
+
+struct DifferentiatedVariableNotUnknownError <: Exception
+    differentiated::Any
+    undifferentiated::Any
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Return how many levels above the current system a variable with the given `scope` becomes
+an unknown. `GlobalScope` returns `-1`, matching the sentinel used by
+[`ModelingToolkitBase.check_scope_depth`](@ref).
+"""
+expected_scope_depth(::LocalScope) = 0
+expected_scope_depth(::GlobalScope) = -1
+expected_scope_depth(scope::ParentScope) = expected_scope_depth(scope.parent)::Int + 1
+
+function Base.showerror(io::IO, err::DifferentiatedVariableNotUnknownError)
+    undiff = err.undifferentiated
+    diff = err.differentiated
+    print(
+        io,
+        "Variable $undiff occurs differentiated as $diff but is not an unknown of the system."
+    )
+    scope = getmetadata(undiff, SymScope, LocalScope())::AllScopes
+    depth = expected_scope_depth(scope)
+    return if depth > 0
+        print(
+            io,
+            "\nVariable $undiff expects $depth more levels in the hierarchy to be an unknown."
+        )
     end
 end
-
-struct MatchedSystemStructure
-    structure::SystemStructure
-    var_eq_matching::Matching
-end
-
-function Base.show(io::IO, mime::MIME"text/plain", ms::MatchedSystemStructure)
-    s = ms.structure
-    @unpack graph, solvable_graph, var_to_diff, eq_to_diff = s
-    print(io, "Matched SystemStructure with ", length(graph.fadjlist), " equations and ",
-          isa(graph.badjlist, Int) ? graph.badjlist : length(graph.badjlist),
-          " variables\n")
-    Base.print_matrix(io,
-                      SystemStructurePrintMatrix(complete(graph),
-                                                 complete(solvable_graph),
-                                                 complete(var_to_diff),
-                                                 complete(eq_to_diff),
-                                                 complete(ms.var_eq_matching, nsrcs(graph))))
-end
-
-end # module

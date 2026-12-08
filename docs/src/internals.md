@@ -1,33 +1,33 @@
 # Internal Details
 
-This is a page for detailing some of the inner workings to help future
-contributors to the library.
+This section documents the internal implementation details of ModelingToolkit. These APIs are not considered stable and may change without notice in non-breaking releases. They are documented here to help future contributors understand the library's inner workings.
 
-## Observables and Variable Elimination
+## Overview
 
-In the variable "elimination" algorithms, what is actually done is that variables
-are removed from being states and equations are moved into the `observed` category
-of the system. The `observed` equations are explicit algebraic equations which
-are then substituted out to completely eliminate these variables from the other
-equations, allowing the system to act as though these variables no longer exist.
+ModelingToolkit's internal architecture consists of several key components:
 
-However, as a user may have wanted to interact with such variables, for example,
-plotting their output, these relationships are stored and are then used to
-generate the `observed` equation found in the `SciMLFunction` interface, so that
-`sol[x]` lazily reconstructs the observed variable when necessary. In this sense,
-there is an equivalence between observables and the variable elimination system.
+- **Structural Transformation**: Algorithms for transforming equation systems, including index reduction, tearing, and algebraic simplification
+- **Bipartite Graphs**: Graph representations used to analyze relationships between equations and variables
+- **System Structure**: Internal representations of system state and transformations
 
-The procedure for variable elimination inside [`structural_simplify`](@ref) is
-1. [`ModelingToolkit.initialize_system_structure`](@ref).
-2. [`ModelingToolkit.alias_elimination`](@ref). This step moves equations into `observed(sys)`.
-3. [`ModelingToolkit.dae_index_lowering`](@ref) by means of [`pantelides!`](@ref) (if the system is an [`ODESystem`](@ref)).
-4. [`ModelingToolkit.tearing`](@ref).
+These components work together to enable ModelingToolkit's symbolic manipulation and code generation capabilities.
 
-## Preparing a system for simulation
-Before a simulation or optimization can be performed, the symbolic equations stored in an [`AbstractSystem`](@ref) must be converted into executable code. This step is typically occurs after the simplification explained above, and is performed when an instance of a [`SciMLBase.SciMLProblem`](@ref), such as a [`ODEProblem`](@ref), is constructed.
-The call chain typically looks like this, with the function names in the case of an `ODESystem` indicated in parenthesis
-1. Problem constructor ([`ODEProblem`](@ref))
-2. Build an `DEFunction` ([`process_DEProblem`](@ref) -> [`ODEFunction`](@ref)
-3. Write actual executable code ([`generate_function`](@ref))
+!!! warning
+    The functions and types documented in this section are internal implementation details. Users should not rely on these APIs as they may change or be removed without deprecation warnings.
 
-Apart from [`generate_function`](@ref), which generates the dynamics function, `ODEFunction` also builds functions for observed equations (`build_explicit_observed_function`) and jacobians (`generate_jacobian`) etc. These are all stored in the `ODEFunction`.
+## Misc
+
+- Bindings, initial conditions and guesses are stored as `AtomicArrayDict`. This is a custom wrapper which only
+  supports symbolic keys, and disallows keys which are indexed array variables.
+- Keys of parameter bindings cannot be present in `get_ps(sys)`.
+
+## Precompile workloads
+
+The precompile workload in ModelingToolkit and the ones in its OrdinaryDiffEq extensions
+build and solve the same two small models, so that `mtkcompile`, `ODEProblem` construction,
+initialization and the solver paths are all cached for one shape of generated problem.
+
+```@docs
+ModelingToolkit.precompile_ode_problem
+ModelingToolkit.precompile_dae_problem
+```
