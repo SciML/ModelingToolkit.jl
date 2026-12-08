@@ -1575,9 +1575,11 @@ function subexpressions_not_involving_vars!(
             # If an `inneighbor` is atomic, it means `ir[i]` is an array variable and
             # the neighbor is a scalarized element. We want to cache specific parts of
             # symbolic arrays that are unbanned, and only ban usages of the full symbolic
-            # array.
+            # array. An element with a non-constant index (`x[k]`) can be any element, so
+            # it uses the full array.
             return Iterators.filter(
-                j -> j in unbanned_subexprs && !SU.default_is_atomic(ir[j]),
+                j -> j in unbanned_subexprs &&
+                    (!SU.default_is_atomic(ir[j]) || is_symbolically_indexed(ir[j])),
                 Graphs.inneighbors(graph, i)
             )
         end

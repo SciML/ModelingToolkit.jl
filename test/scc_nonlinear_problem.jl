@@ -805,5 +805,24 @@ end
 end
 
 include("scc_two_blocks_regression.jl")
+
+@testset "Array unknowns indexed by a parameter" begin
+    @variables x[1:3]
+    @parameters k::Int = 1
+    # `x[2]` and `x[3]` also appear directly, so their blocks come first
+    @mtkcompile sys = System(
+        [
+            0 ~ x[1]^3 + x[1] - x[k] / 2 - (x[2] + x[3]) / 10,
+            0 ~ x[2]^3 + x[2] - 10, 0 ~ x[3]^3 + x[3] - 2,
+        ]
+    )
+    prob = SCCNonlinearProblem(sys, [x => ones(3)])
+    for kval in 1:3
+        sol = solve(remake(prob; p = [k => kval]))
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x[2:3]] ≈ [2.0, 1.0]
+        @test sol[x[1]]^3 + sol[x[1]] ≈ sol[x[kval]] / 2 + 0.3 atol = 1.0e-12
+    end
+end
 include("scc_zero_state_regression.jl")
 include("scc_array_cache_regression.jl")
