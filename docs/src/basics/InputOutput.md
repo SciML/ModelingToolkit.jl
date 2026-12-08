@@ -27,8 +27,8 @@ This documentation page lists utilities that are useful for working with inputs 
 The `inputs` and `disturbance_inputs` keywords of [`mtkcompile`](@ref) specify variables
 supplied externally. These variables are converted to parameters and excluded from the
 equation/unknown balance check. The `outputs` keyword records variables as outputs of the
-compiled system (see [`outputs`](@ref)), for use by tools such as linearization and
-control-function generation. Apart from the connector-flow handling below, it does not
+compiled system (see [`ModelingToolkit.outputs`](@ref)), for use by tools such as linearization.
+Apart from the connector-flow handling below, it does not
 change how the system is simplified; an output may end up as an unknown or as an observed
 variable.
 

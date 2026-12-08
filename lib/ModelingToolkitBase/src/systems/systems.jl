@@ -100,7 +100,7 @@ once — calling `mtkcompile` on an already-compiled system throws
   flow variables (including whole arrays) of its owning connector, even when connected
   inside the model. Explicit connection equations and child connectors' zero-flow
   equations are still generated. Flows of subcomponents' connectors
-  are unaffected. Potential outputs leave the default zero-flow equation unchanged. Flow
+  are unaffected. Potential outputs leave the default zero-flow equations unchanged. Flow
   inputs or outputs on connectors containing stream variables, including in nested
   connectors, throw an error.
 - `disturbance_inputs`: Inputs that represent disturbances. Like `inputs`, they are
