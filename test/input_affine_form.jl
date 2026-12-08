@@ -1,35 +1,159 @@
 using ModelingToolkit, Test
+using ModelingToolkit: t_nounits as t, D_nounits as D
 using Symbolics
 using StaticArrays
 
-rhs(eq) = simplify(eq.rhs)
+# Evaluate the expressions `exprs` at the values `vals` of the variables.
+function evaluate(exprs, vals)
+    return [Symbolics.value(Symbolics.substitute(e, vals; fold = Val(true))) for e in exprs]
+end
+
+# The reconstruction f + g*u agrees with the right-hand sides at random values.
+function test_reconstruction(eqs, f, g, vars, inputs; n = 5)
+    for _ in 1:n
+        vals = Dict(v => randn() for v in [vars; inputs])
+        uvals = [vals[v] for v in inputs]
+        @test evaluate(f, vals) + evaluate(g, vals) * uvals ≈
+            evaluate([eq.rhs for eq in eqs], vals) rtol = 1.0e-10
+    end
+    return
+end
 
 @testset "input_affine_form" begin
-    # Test with simple linear system
-    @testset "Simple linear system" begin
-        @variables x1 x2 u1 u2
-        state = [x1, x2]
+    @testset "Simple system" begin
+        @variables x1(t) x2(t) u1(t) u2(t)
         inputs = [u1, u2]
-
-        eqs = D.(state) .~ [
-            -x1 + 2*x2 + u1,
-            x1*x2 - x2 + u1 + 2*u2
+        eqs = [
+            D(x1) ~ -x1 + 2 * x2 + u1
+            D(x2) ~ x1 * x2 - x2 + u1 + 2 * u2
         ]
-
         f, g = input_affine_form(eqs, inputs)
-
-        # Verify reconstruction
-        eqs_reconstructed = f + g * inputs
-        @test isequal(Symbolics.simplify.(eqs_reconstructed), rhs.(eqs))
-
-        # Check dimensions
-        @test length(f) == length(eqs)
-        @test size(g) == (length(eqs), length(inputs))
+        @test isequal(simplify.(f + g * inputs), simplify.([eq.rhs for eq in eqs]))
+        @test length(f) == 2
+        @test size(g) == (2, 2)
+        @test isequal(g, Num[1 0; 1 2])
+        test_reconstruction(eqs, f, g, [x1, x2], inputs)
     end
 
-    # Test with Segway dynamics example
+    @testset "Multiple inputs" begin
+        @variables x1(t) x2(t) x3(t) u1(t) u2(t)
+        eqs = D.([x1, x2, x3]) .~ [x2, x3, -x1 - 2 * x2 - x3 + u1 + 3 * u2]
+        f, g = input_affine_form(eqs, [u1, u2])
+        @test isequal(simplify.(f), simplify.([x2, x3, -x1 - 2 * x2 - x3]))
+        @test isequal(g, Num[0 0; 0 0; 1 3])
+    end
+
+    @testset "Nonlinear state dynamics" begin
+        @variables x1(t) x2(t) u(t)
+        eqs = D.([x1, x2]) .~ [x2, -sin(x1) - x2 + u]
+        f, g = input_affine_form(eqs, [u])
+        @test isequal(simplify.(f), simplify.([x2, -sin(x1) - x2]))
+        @test isequal(g, reshape(Num[0, 1], 2, 1))
+    end
+
+    @testset "Gain depending on the state variables" begin
+        @variables x(t) y(t) u(t) v(t)
+        eqs = [D(x) ~ sin(x) + (x + 2) * u - 3v, D(y) ~ x * y + 4v]
+        f, g = input_affine_form(eqs, [u, v])
+        test_reconstruction(eqs, f, g, [x, y], [u, v])
+        vals = Dict(x => 0.5, y => -2.0)
+        @test evaluate(g, vals) ≈ [2.5 -3; 0 4]
+        # Terms that cancel
+        eqs = [D(x) ~ u * (u + x) - u^2]
+        f, g = input_affine_form(eqs, [u])
+        @test isequal(simplify.(f), Num[0])
+        @test isequal(simplify.(g), reshape(Num[x], 1, 1))
+    end
+
+    @testset "Conditional expressions" begin
+        @variables x(t) u(t)
+        eqs = [D(x) ~ -x + ifelse(x > 0, u, 0)]
+        f, g = input_affine_form(eqs, [u])
+        test_reconstruction(eqs, f, g, [x], [u])
+        @test evaluate(g, Dict(x => 1.0)) == reshape([1.0], 1, 1)
+        @test evaluate(g, Dict(x => -1.0)) == reshape([0.0], 1, 1)
+        eqs = [D(x) ~ 2 * ifelse(x > 0, x + 3u, -u) + u]
+        f, g = input_affine_form(eqs, [u])
+        test_reconstruction(eqs, f, g, [x], [u])
+        @test evaluate(g, Dict(x => 1.0)) == reshape([7.0], 1, 1)
+        @test evaluate(g, Dict(x => -1.0)) == reshape([-1.0], 1, 1)
+    end
+
+    @testset "Equations that are not affine in the inputs" begin
+        @variables x(t) u(t) v(t)
+        for rhs in [
+                u * v, u^2, sin(u), 1 / (1 + u), ifelse(u > 0, u, 0),
+                ifelse(u > 0, 1, -1), ifelse(x > 0, u^2, u),
+            ]
+            @test_throws ArgumentError input_affine_form([D(x) ~ rhs], [u, v])
+        end
+    end
+
+    @testset "Equations that are not of the form D(x) ~ F(x, u)" begin
+        @variables x(t) u(t)
+        @test_throws ArgumentError input_affine_form([D(x) + u^2 ~ 0], [u])
+        @test_throws ArgumentError input_affine_form([2 * D(x) ~ u], [u])
+        @test_throws ArgumentError input_affine_form([u ~ D(x)], [u])
+        @test_throws ArgumentError input_affine_form([x ~ u], [u])
+    end
+
+    @testset "Empty equations and inputs" begin
+        @variables x(t) u(t)
+        f, g = input_affine_form(Equation[], [u])
+        @test isempty(f)
+        @test size(g) == (0, 1)
+        f, g = input_affine_form([D(x) ~ -x], Num[])
+        @test isequal(f, Num[-x])
+        @test size(g) == (1, 0)
+    end
+
+    @testset "Inlined linear system of equations" begin
+        @variables x(t) = 0.0 y1(t) y2(t) y3(t) u(t) [input = true]
+        @parameters a = 2.0
+        # The coefficients depend on the state variable, so that the linear system of
+        # equations in y is not solved by tearing but inlined by `mtkcompile`.
+        @named sys = System(
+            [
+                D(x) ~ -x + y1 + y2 * x + y3
+                (2 + cos(x)) * y1 + a * y2 ~ u + x
+                y1 + (2 + sin(x)) * y2 + x * y3 ~ sin(x)
+                x^2 * y2 + (3 + cos(x)) * y3 ~ 2u
+            ], t
+        )
+        reassemble_alg = StructuralTransformations.DefaultReassembleAlgorithm(;
+            inline_linear_sccs = true, analytical_linear_scc_limit = 1
+        )
+        ssys = mtkcompile(sys; inputs = [u], reassemble_alg)
+        eqs = full_equations(ssys)
+        @test length(eqs) == 1
+        @test occursin("safe_ldiv", string(eqs[1].rhs))
+        f, g = input_affine_form(eqs, [ssys.u])
+        @test size(g) == (1, 1)
+        function reference(xv, uv, av)
+            Y = [2 + cos(xv) av 0; 1 2 + sin(xv) xv; 0 xv^2 3 + cos(xv)]
+            y = Y \ [uv + xv, sin(xv), 2uv]
+            return -xv + y[1] + y[2] * xv + y[3]
+        end
+        fn = build_function(f, [ssys.x], [ssys.a]; expression = Val(false))[1]
+        gn = build_function(g, [ssys.x], [ssys.a]; expression = Val(false))[1]
+        for (xv, uv, av) in [(0.3, -1.2, 2.0), (-0.7, 0.4, 0.5)]
+            @test only(fn([xv], [av])) ≈ reference(xv, 0.0, av) rtol = 1.0e-10
+            @test only(fn([xv], [av]) + gn([xv], [av]) * [uv]) ≈ reference(xv, uv, av) rtol = 1.0e-10
+        end
+        # A right-hand side that is not affine in the input
+        @named sys2 = System(
+            [
+                D(x) ~ -x + y1 + y2 * x + y3
+                (2 + cos(x)) * y1 + a * y2 ~ u^2 + x
+                y1 + (2 + sin(x)) * y2 + x * y3 ~ sin(x)
+                x^2 * y2 + (3 + cos(x)) * y3 ~ 2u
+            ], t
+        )
+        ssys2 = mtkcompile(sys2; inputs = [u], reassemble_alg)
+        @test_throws ArgumentError input_affine_form(full_equations(ssys2), [ssys2.u])
+    end
+
     @testset "Segway dynamics" begin
-        # Segway parameters
         grav = 9.81
         R = 0.195
         M = 2 * 2.485
@@ -37,22 +161,20 @@ rhs(eq) = simplify(eq.rhs)
         L = 0.169
         m = 44.798
         Jg = 3.836
-        m0 = 52.710
+        m0 = 52.71
         J0 = 5.108
         Km = 2 * 1.262
         bt = 2 * 1.225
 
-        # Dynamics of Segway in Euler-Lagrange form
-        Dq(q) = [m0 m*L*cos(q[2]); m*L*cos(q[2]) J0]
+        # Dynamics of the Segway in Euler-Lagrange form
+        Dq(q) = [m0 m * L * cos(q[2]); m * L * cos(q[2]) J0]
         function H(q, q̇)
             return SA[
                 -m * L * sin(q[2]) * q̇[2] + bt * (q̇[1] - R * q̇[2]) / R,
-                -m * grav * L * sin(q[2]) - bt * (q̇[1] - R * q̇[2])
+                -m * grav * L * sin(q[2]) - bt * (q̇[1] - R * q̇[2]),
             ]
         end
         B(q) = SA[Km / R, -Km]
-
-        # Convert to control affine form
         function f_seg(x)
             q, q̇ = x[SA[1, 2]], x[SA[3, 4]]
             return [q̇; -Dq(q) \ H(q, q̇)]
@@ -62,76 +184,17 @@ rhs(eq) = simplify(eq.rhs)
             return [SA[0, 0]; Dq(q) \ B(q)]
         end
 
-        # Trace dynamics symbolically
         @variables q1 q2 qd1 qd2 u
         x = [q1; q2; qd1; qd2]
-        inputs = [u]
         eqs = D.(x) .~ f_seg(x) + g_seg(x) * u
+        fe, ge = input_affine_form(eqs, [u])
 
-        # Extract control-affine form
-        fe, ge = input_affine_form(eqs, inputs)
-
-        # Test reconstruction
-        eqs2 = fe + ge * inputs
-        diff = Symbolics.simplify.(eqs2 - rhs.(eqs), expand = true)
-
-        # The difference should be zero or very close to zero symbolically
-        # We test numerically since symbolic simplification might not be perfect
         f2, _ = build_function(fe, x, expression = false)
         g2, _ = build_function(ge, x, expression = false)
-
         for i in 1:10
             x_val = rand(length(x))
-            @test f2(x_val) ≈ f_seg(x_val) rtol=1e-10
-            @test g2(x_val) ≈ g_seg(x_val) rtol=1e-10
+            @test f2(x_val) ≈ f_seg(x_val) rtol = 1.0e-10
+            @test g2(x_val) ≈ g_seg(x_val) rtol = 1.0e-10
         end
-    end
-
-    # Test with multiple inputs
-    @testset "Multiple inputs" begin
-        @variables x1 x2 x3 u1 u2
-        state = [x1, x2, x3]
-        inputs = [u1, u2]
-
-        eqs = D.(state) .~ [
-            x2,
-            x3,
-            -x1 - 2*x2 - x3 + u1 + 3*u2
-        ]
-
-        f, g = input_affine_form(eqs, inputs)
-
-        # Expected results
-        f_expected = [x2, x3, -x1 - 2*x2 - x3]
-        g_expected = [0 0; 0 0; 1 3]
-
-        @test isequal(Symbolics.simplify.(f), Symbolics.simplify.(f_expected))
-
-        # Test g matrix elements
-        for i in 1:size(g, 1), j in 1:size(g, 2)
-
-            @test isequal(Symbolics.simplify(g[i, j]), g_expected[i, j])
-        end
-    end
-
-    # Test with nonlinear state dynamics
-    @testset "Nonlinear state dynamics" begin
-        @variables x1 x2 u
-        state = [x1, x2]
-        inputs = [u]
-
-        eqs = D.(state) .~ [
-            x2,
-            -sin(x1) - x2 + u
-        ]
-
-        f, g = input_affine_form(eqs, inputs)
-
-        # Expected results
-        f_expected = [x2, -sin(x1) - x2]
-        g_expected = reshape([0, 1], 2, 1)
-
-        @test isequal(Symbolics.simplify.(f), Symbolics.simplify.(f_expected))
-        @test isequal(g, g_expected)
     end
 end

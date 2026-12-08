@@ -1,50 +1,86 @@
 module MTKFMIExt
 
 using ModelingToolkit
-using SymbolicIndexingInterface
-using ModelingToolkit: t_nounits as t, D_nounits as D
-using DocStringExtensions
+using SymbolicIndexingInterface: NotSymbolic, symbolic_type
+using ModelingToolkitBase: t_nounits, D_nounits
+using DocStringExtensions: TYPEDEF, TYPEDFIELDS, TYPEDSIGNATURES
 import ModelingToolkit as MTK
+import ModelingToolkitBase as MTKBase
 import SciMLBase
-import FMI
+import SymbolicUtils
+import FMIImport as FMI
+
+# Spelled as `const` rather than `t_nounits as t`, because ExplicitImports reports a
+# renaming import as stale (it tracks the pre-rename name, which never appears in use).
+const t = t_nounits
+const D = D_nounits
 
 """
-    $(TYPEDSIGNATURES)
+    fmu_status_is_error(::Val{fmi_version}, status, fnname)
 
-A utility macro for FMI.jl functions that return a status. Will terminate on
-fatal statuses. Must be used as `@statuscheck FMI.fmiXFunction(...)` where
-`X` should be `2` or `3`. Has an edge case for handling tuples for
-`FMI.fmi2CompletedIntegratorStep`.
+Whether `status`, returned by the FMI function `fnname`, is a failure. `Val{2}` and `Val{3}`
+select the status constants of the FMI version in use. A warning status is not a failure: the
+standard allows the computation to continue, so it is only logged.
+"""
+function fmu_status_is_error end
+
+function fmu_status_is_error(::Val{2}, status, fnname)
+    status === nothing && return false
+    status == FMI.fmi2StatusOK && return false
+    if status == FMI.fmi2StatusWarning
+        @warn "FMU function $fnname returned `fmi2StatusWarning`." maxlog = 10
+        return false
+    end
+    return true
+end
+
+function fmu_status_is_error(::Val{3}, status, fnname)
+    status === nothing && return false
+    status == FMI.fmi3StatusOK && return false
+    if status == FMI.fmi3StatusWarning
+        @warn "FMU function $fnname returned `fmi3StatusWarning`." maxlog = 10
+        return false
+    end
+    return true
+end
+
+"""
+    @statuscheck FMI.fmiXFunction(...)
+
+Check the status an FMI.jl function returned, where `X` is `2` or `3`. On a failing status this
+frees the instance and errors, terminating it first unless the status is fatal.
+
+Evaluates to whatever the wrapped call returned, so callers keep the extra outputs of functions
+like `FMI.fmi2CompletedIntegratorStep`. Those return their status as the first element of a
+tuple, which is where this looks for it.
 """
 macro statuscheck(expr)
     @assert Meta.isexpr(expr, :call)
     fn = expr.args[1]
     @assert Meta.isexpr(fn, :.)
     @assert fn.args[1] == :FMI
-    fnname = fn.args[2]
+    # the qualified name is parsed as `Expr(:., :FMI, QuoteNode(:fmiXFunction))`
+    fnname = fn.args[2] isa QuoteNode ? fn.args[2].value : fn.args[2]
 
-    instance = expr.args[2]
-    is_v2 = startswith("fmi2", string(fnname))
+    is_v2 = startswith(string(fnname), "fmi2")
 
-    fmiTrue = is_v2 ? FMI.fmi2True : FMI.fmi3True
-    fmiStatusOK = is_v2 ? FMI.fmi2StatusOK : FMI.fmi3StatusOK
-    fmiStatusWarning = is_v2 ? FMI.fmi2StatusWarning : FMI.fmi3StatusWarning
+    version = Val(is_v2 ? 2 : 3)
     fmiStatusFatal = is_v2 ? FMI.fmi2StatusFatal : FMI.fmi3StatusFatal
     fmiTerminate = is_v2 ? FMI.fmi2Terminate : FMI.fmi3Terminate
     fmiFreeInstance! = is_v2 ? FMI.fmi2FreeInstance! : FMI.fmi3FreeInstance!
     return quote
-        status = $expr
-        fnname = $fnname
-        if status !== nothing && ((status isa Tuple && status[1] == $fmiTrue) ||
-            (!(status isa Tuple) && status != $fmiStatusOK &&
-             status != $fmiStatusWarning))
+        result = $expr
+        status = result isa Tuple ? result[1] : result
+        if fmu_status_is_error($version, status, $(QuoteNode(fnname)))
+            # a fatal status leaves the instance in a state where no further call is allowed
             if status != $fmiStatusFatal
                 $fmiTerminate(wrapper.instance)
             end
             $fmiFreeInstance!(wrapper.instance)
             wrapper.instance = nothing
-            error("FMU Error in $fnname: status $status")
+            error("FMU Error in $($(QuoteNode(fnname))): status $status")
         end
+        result
     end |> esc
 end
 
@@ -56,7 +92,8 @@ end
         `FMI.getStateValueReferencesAndNames` to work.
     """
     function FMI.getValueReferencesAndNames(
-            md::FMI.fmi3ModelDescription; vrs = md.valueReferences)
+            md::FMI.fmi3ModelDescription; vrs = md.valueReferences
+        )
         dict = Dict{FMI.fmi3ValueReference, Array{String}}()
         for vr in vrs
             dict[vr] = FMI.valueReferenceToString(md, vr)
@@ -77,28 +114,47 @@ values in the FMU specification. All other variables will not have a default. Hi
 names in the FMU of the form `namespace.variable` are transformed into symbolic variables
 with the name `namespace__variable`.
 
+For FMI 3 Co-Simulation, a successful step without early return completes the requested
+communication point even if the FMU reports a different internal time. Early return is
+unsupported.
+
 # Keyword Arguments
 
 - `fmu`: The FMU loaded via `FMI.loadFMU`.
 - `tolerance`: The tolerance to provide to the FMU. Not used for v3 FMUs since it is not
   supported by FMI.jl.
 - `communication_step_size`: The periodic interval at which communication with CoSimulation
-  FMUs will occur. Must be provided for CoSimulation FMU components.
+  FMUs will occur, converted to `Float64`. Required for Co-Simulation. Variable-step FMUs
+  can take a shorter final step. Fixed-step FMUs take full steps and hold the last sample
+  through any remaining interval.
 - `reinitializealg`: The DAE initialization algorithm to use for the callback managing the
   FMU. For CoSimulation FMUs whose states/outputs are used in algebraic equations of the
   system, this needs to be an algorithm that will solve for the new algebraic variables.
   For example, `OrdinaryDiffEqCore.BrownFullBasicInit()`.
+- `stop_time`: An optional hard limit passed to the Co-Simulation FMU at initialization.
+  The native experiment stop time is undefined when `stop_time` is omitted or `NaN`.
+  Communication ends at the solve endpoint or an earlier explicit limit. The host solve
+  continues to its endpoint using the last FMU sample.
 - `type`: Either `:ME` or `:CS` depending on whether `fmu` is a Model Exchange or
   CoSimulation FMU respectively.
 - `name`: The name of the system.
 """
-function MTK.FMIComponent(::Val{Ver}; fmu = nothing, tolerance = 1e-6,
-        communication_step_size = nothing, reinitializealg = nothing, type, name) where {Ver}
+function MTK.FMIComponent(
+        ::Val{Ver}; fmu = nothing, tolerance = 1.0e-6,
+        communication_step_size = nothing, reinitializealg = nothing,
+        stop_time = nothing, type, name
+    ) where {Ver}
     if Ver != 2 && Ver != 3
         throw(ArgumentError("FMI Version must be `2` or `3`"))
     end
-    if type == :CS && communication_step_size === nothing
-        throw(ArgumentError("`communication_step_size` must be specified for Co-Simulation FMUs."))
+    if type == :CS
+        if communication_step_size === nothing
+            throw(ArgumentError("`communication_step_size` must be specified for Co-Simulation FMUs."))
+        end
+        communication_step_size = communication_step_size isa Real ? Float64(communication_step_size) : NaN
+        if !(isfinite(communication_step_size) && communication_step_size > 0)
+            throw(ArgumentError("`communication_step_size` must be positive and finite for Co-Simulation FMUs."))
+        end
     end
     # mapping from MTK variable to value reference
     value_references = Dict()
@@ -119,8 +175,10 @@ function MTK.FMIComponent(::Val{Ver}; fmu = nothing, tolerance = 1e-6,
     der_observed = Equation[]
 
     # parse states
-    fmi_variables_to_mtk_variables!(fmu, FMI.getStateValueReferencesAndNames(fmu),
-        value_references, diffvars, states, observed)
+    fmi_variables_to_mtk_variables!(
+        fmu, FMI.getStateValueReferencesAndNames(fmu),
+        value_references, diffvars, states, observed
+    )
     # create a symbolic variable __mtk_internal_u to pass to the relevant registered
     # functions as the state vector
     if isempty(diffvars)
@@ -137,7 +195,7 @@ function MTK.FMIComponent(::Val{Ver}; fmu = nothing, tolerance = 1e-6,
         # CS FMUs do their own independent integration in a periodic callback, so their
         # unknowns are discrete variables in the `ODESystem`. A default of `missing` allows
         # them to be solved for during initialization.
-        @parameters __mtk_internal_u(t)[1:length(diffvars)]=missing [guess = diffvars]
+        @discretes __mtk_internal_u(t)[1:length(diffvars)] = missing [guess = diffvars]
         push!(observed, __mtk_internal_u ~ copy(diffvars))
     end
 
@@ -153,14 +211,18 @@ function MTK.FMIComponent(::Val{Ver}; fmu = nothing, tolerance = 1e-6,
     end
     fmi_variables_to_mtk_variables!(
         fmu, FMI.getDerivateValueReferencesAndNames(fmu), value_references, dervars,
-        states, der_observed; postprocess_variable = derivative_order_postprocess)
+        states, der_observed; postprocess_variable = derivative_order_postprocess
+    )
     @assert length(derivative_order) == length(dervars)
 
     # parse the inputs to the FMU
     inputs = []
-    fmi_variables_to_mtk_variables!(fmu, FMI.getInputValueReferencesAndNames(fmu),
-        value_references, inputs, states, observed; postprocess_variable = v -> MTK.setinput(
-            v, true))
+    fmi_variables_to_mtk_variables!(
+        fmu, FMI.getInputValueReferencesAndNames(fmu),
+        value_references, inputs, states, observed; postprocess_variable = v -> MTKBase.setinput(
+            v, true
+        )
+    )
     # create a symbolic variable for the input buffer
     __mtk_internal_x = copy(inputs)
     if isempty(__mtk_internal_x)
@@ -169,16 +231,19 @@ function MTK.FMIComponent(::Val{Ver}; fmu = nothing, tolerance = 1e-6,
 
     # parse the outputs of the FMU
     outputs = []
-    fmi_variables_to_mtk_variables!(fmu, FMI.getOutputValueReferencesAndNames(fmu),
-        value_references, outputs, states, observed; postprocess_variable = v -> MTK.setoutput(
-            v, true))
+    fmi_variables_to_mtk_variables!(
+        fmu, FMI.getOutputValueReferencesAndNames(fmu),
+        value_references, outputs, states, observed; postprocess_variable = v -> MTKBase.setoutput(
+            v, true
+        )
+    )
     # create the output buffer. This is only required for CoSimulation to pass it to
     # the callback affect
     if type == :CS
         if isempty(outputs)
             __mtk_internal_o = Float64[]
         else
-            @parameters __mtk_internal_o(t)[1:length(outputs)]=missing [guess = zeros(length(outputs))]
+            @discretes __mtk_internal_o(t)[1:length(outputs)] = missing [guess = zeros(length(outputs))]
             push!(observed, __mtk_internal_o ~ outputs)
         end
     end
@@ -189,7 +254,8 @@ function MTK.FMIComponent(::Val{Ver}; fmu = nothing, tolerance = 1e-6,
     parameter_dependencies = Equation[]
     fmi_variables_to_mtk_variables!(
         fmu, FMI.getParameterValueReferencesAndNames(fmu), value_references,
-        params, [], parameter_dependencies, defs; parameters = true)
+        params, [], parameter_dependencies, defs; parameters = true
+    )
     # create a symbolic variable for the parameter buffer
     __mtk_internal_p = copy(params)
     if isempty(__mtk_internal_p)
@@ -208,11 +274,13 @@ function MTK.FMIComponent(::Val{Ver}; fmu = nothing, tolerance = 1e-6,
     if Ver == 2
         @parameters (wrapper::FMI2InstanceWrapper)(..)[1:buffer_length] = FMI2InstanceWrapper(
             fmu, derivative_value_references, state_value_references, output_value_references,
-            param_value_references, input_value_references, tolerance)
+            param_value_references, input_value_references, tolerance
+        )
     else
         @parameters (wrapper::FMI3InstanceWrapper)(..)[1:buffer_length] = FMI3InstanceWrapper(
             fmu, derivative_value_references, state_value_references,
-            output_value_references, param_value_references, input_value_references)
+            output_value_references, param_value_references, input_value_references
+        )
     end
 
     # any additional initialization equations for the system
@@ -235,33 +303,36 @@ function MTK.FMIComponent(::Val{Ver}; fmu = nothing, tolerance = 1e-6,
 
         # instance management callback which deallocates the instance when
         # necessary and notifies the FMU of completed integrator steps
-        finalize_affect = MTK.ImperativeAffect(fmiFinalize!; observed = (; wrapper))
-        step_affect = MTK.ImperativeAffect(Returns((;)))
-        instance_management_callback = MTK.SymbolicDiscreteCallback(
-            (t == t - 1), step_affect; finalize = finalize_affect, reinitializealg = SciMLBase.NoInit())
+        finalize_affect = MTKBase.ImperativeAffect(fmiFinalize!; observed = (; wrapper))
+        step_affect = MTKBase.ImperativeAffect(Returns((;)))
+        instance_management_callback = MTKBase.SymbolicDiscreteCallback(
+            (t == t - 1), step_affect; finalize = finalize_affect, reinitializealg = SciMLBase.NoInit()
+        )
 
         push!(params, wrapper)
         append!(observed, der_observed)
     elseif type == :CS
-        _functor = if Ver == 2
-            FMI2CSFunctor(state_value_references, output_value_references)
-        else
-            FMI3CSFunctor(state_value_references, output_value_references)
-        end
-        @parameters (functor::(typeof(_functor)))(..)[1:(length(__mtk_internal_u) + length(__mtk_internal_o))] = _functor
+        experiment_stop = Float64(something(stop_time, NaN))
+        native_stop = isnan(experiment_stop) ? nothing : experiment_stop
+        _functor = CSFunctor(length(output_value_references), native_stop, communication_step_size)
+        @parameters (functor::CSFunctor)(..)[1:length(__mtk_internal_o)] = _functor
         # for co-simulation, we need to ensure the output buffer is solved for
         # during initialization
         for (i, x) in enumerate(collect(__mtk_internal_o))
-            push!(initialization_eqs,
+            push!(
+                initialization_eqs,
                 x ~ functor(
-                    wrapper, __mtk_internal_u, __mtk_internal_x, __mtk_internal_p, t)[i])
+                    wrapper, __mtk_internal_u, __mtk_internal_x, __mtk_internal_p, t
+                )[i]
+            )
         end
 
         diffeqs = Equation[]
 
         # use `ImperativeAffect` for instance management here
-        cb_observed = (; inputs = __mtk_internal_x, params = copy(params),
-            t, wrapper, dt = communication_step_size)
+        cb_observed = (;
+            inputs = __mtk_internal_x, params = __mtk_internal_p, t, wrapper, functor,
+        )
         cb_modified = (;)
         # modify the outputs if present
         if symbolic_type(__mtk_internal_o) != NotSymbolic()
@@ -271,15 +342,21 @@ function MTK.FMIComponent(::Val{Ver}; fmu = nothing, tolerance = 1e-6,
         if symbolic_type(__mtk_internal_u) != NotSymbolic()
             cb_modified = (cb_modified..., states = __mtk_internal_u)
         end
-        initialize_affect = MTK.ImperativeAffect(fmiCSInitialize!; observed = cb_observed,
-            modified = cb_modified, ctx = _functor)
-        finalize_affect = MTK.ImperativeAffect(fmiFinalize!; observed = (; wrapper))
+        initialize_affect = MTKBase.ImperativeAffect(
+            fmiCSInitialize!; observed = cb_observed,
+            modified = cb_modified
+        )
+        finalize_affect = MTKBase.ImperativeAffect(fmiFinalize!; observed = (; wrapper))
         # the callback affect performs the stepping
-        step_affect = MTK.ImperativeAffect(
-            fmiCSStep!; observed = cb_observed, modified = cb_modified, ctx = _functor)
-        instance_management_callback = MTK.SymbolicDiscreteCallback(
-            communication_step_size, step_affect; initialize = initialize_affect,
-            finalize = finalize_affect, reinitializealg)
+        step_affect = MTKBase.ImperativeAffect(
+            fmiCSStep!; observed = cb_observed, modified = cb_modified
+        )
+        @parameters (step_due::CSStepDue)(..) = CSStepDue()
+        push!(params, step_due)
+        instance_management_callback = MTKBase.SymbolicDiscreteCallback(
+            step_due(functor, t) > 0.5, step_affect; initialize = initialize_affect,
+            finalize = finalize_affect, reinitializealg
+        )
 
         # guarded in case there are no outputs/states and the variable is `[]`.
         symbolic_type(__mtk_internal_o) == NotSymbolic() || push!(params, __mtk_internal_o)
@@ -289,8 +366,11 @@ function MTK.FMIComponent(::Val{Ver}; fmu = nothing, tolerance = 1e-6,
     end
 
     eqs = [observed; diffeqs]
-    return System(eqs, t, states, params; parameter_dependencies, defaults = defs,
-        discrete_events = [instance_management_callback], name, initialization_eqs)
+    bindings = [eq.lhs => eq.rhs for eq in parameter_dependencies]
+    return System(
+        eqs, t, states, params; bindings, initial_conditions = defs,
+        discrete_events = [instance_management_callback], name, initialization_eqs
+    )
 end
 
 """
@@ -313,7 +393,8 @@ defaults.
 function fmi_variables_to_mtk_variables!(
         fmu::Union{FMI.FMU2, FMI.FMU3}, varmap::AbstractDict,
         value_references::AbstractDict, truevars, allvars,
-        obseqs, defs = Dict(); parameters = false, postprocess_variable = identity)
+        obseqs, defs = Dict(); parameters = false, postprocess_variable = identity
+    )
     for (valRef, varnames) in varmap
         stateT = FMI.dataTypeForValueReference(fmu, valRef)
         snames = Symbol[]
@@ -324,19 +405,23 @@ function fmi_variables_to_mtk_variables!(
             push!(ders, der)
         end
         if parameters
-            vars = [postprocess_variable(MTK.unwrap(only(@parameters $sname::stateT)))
-                    for sname in snames]
+            vars = [
+                postprocess_variable(SymbolicUtils.unwrap(only(@parameters $sname::stateT)))
+                    for sname in snames
+            ]
         else
-            vars = [postprocess_variable(MTK.unwrap(only(@variables $sname(t)::stateT)))
-                    for sname in snames]
+            vars = [
+                postprocess_variable(SymbolicUtils.unwrap(only(@variables $sname(t)::stateT)))
+                    for sname in snames
+            ]
         end
         for i in eachindex(vars)
             der = ders[i]
-            vars[i] = MTK.unwrap(vars[i])
+            vars[i] = SymbolicUtils.unwrap(vars[i])
             for j in 1:der
                 vars[i] = D(vars[i])
             end
-            vars[i] = MTK.default_toterm(vars[i])
+            vars[i] = MTKBase.default_toterm(vars[i])
         end
         for i in eachindex(vars)
             if i == 1
@@ -350,6 +435,7 @@ function fmi_variables_to_mtk_variables!(
         defval = FMI.getStartValue(fmu, valRef)
         defs[vars[1]] = defval
     end
+    return
 end
 
 """
@@ -362,11 +448,24 @@ function parseFMIVariableName(name::AbstractString)
     name = replace(name, "." => "__")
     der = 0
     if startswith(name, "der(")
-        idx = findfirst(',', name)
+
+        # account for multi-dimensional array variable derivatives, e.g. der(x[1,2], 2)
+        array_variable_pattern = r"\[\d+?,\d+?\]"
+        patternmatches = match(array_variable_pattern, name)
+        if (patternmatches !== nothing)
+            safe_array_index_str = replace(String(patternmatches.match), "," => "_")
+            safe_name = replace(name, array_variable_pattern => safe_array_index_str)
+        else
+            safe_name = name
+        end
+
+
+        idx = findfirst(',', safe_name)
         if idx === nothing
             name = @view name[5:(end - 1)]
             der = 1
         else
+
             der = parse(Int, @view name[(idx + 1):(end - 1)])
             name = @view name[5:(idx - 1)]
         end
@@ -420,6 +519,18 @@ mutable struct FMI2InstanceWrapper
     The FMU instance, if present, and `nothing` otherwise.
     """
     instance::Union{FMI.FMU2Component{FMI.FMU2}, Nothing}
+    """
+    Continuous state buffer pre-allocated to avoid simulation allocations.
+    """
+    const states_buffer::Vector{FMI.fmi2Real}
+    """
+    Output buffer pre-allocated to avoid simulation allocations.
+    """
+    const outputs_buffer::Vector{FMI.fmi2Real}
+    """
+    Return buffer caching state and output arrays to eliminate return vcat allocations.
+    """
+    const res_buffer::Vector{FMI.fmi2Real}
 end
 
 """
@@ -428,7 +539,7 @@ end
 Create an `FMI2InstanceWrapper` with no instance.
 """
 function FMI2InstanceWrapper(fmu, ders, states, outputs, params, inputs, tolerance)
-    FMI2InstanceWrapper(fmu, ders, states, outputs, params, inputs, tolerance, nothing)
+    return FMI2InstanceWrapper(fmu, ders, states, outputs, params, inputs, tolerance, nothing, zeros(FMI.fmi2Real, length(states)), zeros(FMI.fmi2Real, length(outputs)), zeros(FMI.fmi2Real, length(states) + length(outputs)))
 end
 
 Base.nameof(::FMI2InstanceWrapper) = :FMI2InstanceWrapper
@@ -442,18 +553,25 @@ a new instance. `inputs` should be in the order of `wrapper.input_value_referenc
 `params` should be in the order of `wrapper.param_value_references`. `t` is the current
 time. Returns the created instance, which is also stored in `wrapper.instance`.
 """
-function get_instance_common!(wrapper::FMI2InstanceWrapper, inputs, params, t)
+function get_instance_common!(wrapper::FMI2InstanceWrapper, inputs, params, t, t_end = nothing)
     wrapper.instance = FMI.fmi2Instantiate!(wrapper.fmu)::FMI.FMU2Component
     if !isempty(inputs)
-        @statuscheck FMI.fmi2SetReal(wrapper.instance, wrapper.input_value_references,
-            Csize_t(length(wrapper.param_value_references)), inputs)
+        @statuscheck FMI.fmi2SetReal(
+            wrapper.instance, wrapper.input_value_references,
+            Csize_t(length(inputs)), inputs
+        )
     end
     if !isempty(params)
-        @statuscheck FMI.fmi2SetReal(wrapper.instance, wrapper.param_value_references,
-            Csize_t(length(wrapper.param_value_references)), params)
+        @statuscheck FMI.fmi2SetReal(
+            wrapper.instance, wrapper.param_value_references,
+            Csize_t(length(wrapper.param_value_references)), params
+        )
     end
+    stop_time_defined = t_end === nothing ? FMI.fmi2False : FMI.fmi2True
+    stop_time = something(t_end, t)
     @statuscheck FMI.fmi2SetupExperiment(
-        wrapper.instance, FMI.fmi2True, wrapper.tolerance, t, FMI.fmi2False, t)
+        wrapper.instance, FMI.fmi2True, wrapper.tolerance, t, stop_time_defined, stop_time
+    )
     @statuscheck FMI.fmi2EnterInitializationMode(wrapper.instance)
     return wrapper.instance
 end
@@ -487,14 +605,29 @@ present and create a new one otherwise. Return the instance.
 
 See `get_instance_common!` for a description of the arguments.
 """
-function get_instance_CS!(wrapper::FMI2InstanceWrapper, states, inputs, params, t)
+function get_instance_CS!(wrapper::FMI2InstanceWrapper, states, inputs, params, t, t_end)
     if wrapper.instance === nothing
-        get_instance_common!(wrapper, inputs, params, t)
+        get_instance_common!(wrapper, inputs, params, t, t_end)
         if !isempty(states)
-            @statuscheck FMI.fmi2SetReal(wrapper.instance, wrapper.state_value_references,
-                Csize_t(length(wrapper.state_value_references)), states)
+            @statuscheck FMI.fmi2SetReal(
+                wrapper.instance, wrapper.state_value_references,
+                Csize_t(length(wrapper.state_value_references)), states
+            )
         end
         @statuscheck FMI.fmi2ExitInitializationMode(wrapper.instance)
+    else
+        if !isempty(states)
+            @statuscheck FMI.fmi2SetReal(
+                wrapper.instance, wrapper.state_value_references,
+                Csize_t(length(wrapper.state_value_references)), states
+            )
+        end
+        if !isempty(inputs)
+            @statuscheck FMI.fmi2SetReal(
+                wrapper.instance, wrapper.input_value_references,
+                Csize_t(length(inputs)), inputs
+            )
+        end
     end
     return wrapper.instance
 end
@@ -505,7 +638,7 @@ end
 Call `fmiXCompletedIntegratorStep` with `noSetFMUStatePriorToCurrentPoint` as false.
 """
 function partiallyCompleteIntegratorStep(wrapper::FMI2InstanceWrapper)
-    @statuscheck FMI.fmi2CompletedIntegratorStep(wrapper.instance, FMI.fmi2False)
+    return @statuscheck FMI.fmi2CompletedIntegratorStep(wrapper.instance, FMI.fmi2False)
 end
 
 """
@@ -518,7 +651,7 @@ function reset_instance!(wrapper::FMI2InstanceWrapper)
     wrapper.instance === nothing && return
     FMI.fmi2Terminate(wrapper.instance)
     FMI.fmi2FreeInstance!(wrapper.instance)
-    wrapper.instance = nothing
+    return wrapper.instance = nothing
 end
 
 """
@@ -560,6 +693,18 @@ mutable struct FMI3InstanceWrapper
     The FMU instance, if present, and `nothing` otherwise.
     """
     instance::Union{FMI.FMU3Instance{FMI.FMU3}, Nothing}
+    """
+    Continuous state buffer pre-allocated to avoid simulation allocations.
+    """
+    const states_buffer::Vector{FMI.fmi3Float64}
+    """
+    Output buffer pre-allocated to avoid simulation allocations.
+    """
+    const outputs_buffer::Vector{FMI.fmi3Float64}
+    """
+    Return buffer caching state and output arrays to eliminate return vcat allocations.
+    """
+    const res_buffer::Vector{FMI.fmi3Float64}
 end
 
 """
@@ -568,7 +713,7 @@ end
 Create an `FMI3InstanceWrapper` with no instance.
 """
 function FMI3InstanceWrapper(fmu, ders, states, outputs, params, inputs)
-    FMI3InstanceWrapper(fmu, ders, states, outputs, params, inputs, nothing)
+    return FMI3InstanceWrapper(fmu, ders, states, outputs, params, inputs, nothing, zeros(FMI.fmi3Float64, length(states)), zeros(FMI.fmi3Float64, length(outputs)), zeros(FMI.fmi3Float64, length(states) + length(outputs)))
 end
 
 Base.nameof(::FMI3InstanceWrapper) = :FMI3InstanceWrapper
@@ -582,16 +727,22 @@ freshly instantiated FMU which needs to be initialized. `inputs` should be in th
 of `wrapper.input_value_references`. `params` should be in the order of
 `wrapper.param_value_references`. `t` is the current time. Returns `wrapper.instance`.
 """
-function get_instance_common!(wrapper::FMI3InstanceWrapper, inputs, params, t)
+function get_instance_common!(wrapper::FMI3InstanceWrapper, inputs, params, t, t_end = nothing)
     if !isempty(params)
-        @statuscheck FMI.fmi3SetFloat64(wrapper.instance, wrapper.param_value_references,
-            params)
+        @statuscheck FMI.fmi3SetFloat64(
+            wrapper.instance, wrapper.param_value_references,
+            params
+        )
     end
+    stop_time_defined = t_end === nothing ? FMI.fmi3False : FMI.fmi3True
+    stop_time = something(t_end, t)
     @statuscheck FMI.fmi3EnterInitializationMode(
-        wrapper.instance, FMI.fmi3False, zero(FMI.fmi3Float64), t, FMI.fmi3False, t)
+        wrapper.instance, FMI.fmi3False, zero(FMI.fmi3Float64), t, stop_time_defined, stop_time
+    )
     if !isempty(inputs)
         @statuscheck FMI.fmi3SetFloat64(
-            wrapper.instance, wrapper.input_value_references, inputs)
+            wrapper.instance, wrapper.input_value_references, inputs
+        )
     end
 
     return wrapper.instance
@@ -627,16 +778,29 @@ present and create a new one otherwise. Return the instance.
 
 See `get_instance_common!` for a description of the arguments.
 """
-function get_instance_CS!(wrapper::FMI3InstanceWrapper, states, inputs, params, t)
+function get_instance_CS!(wrapper::FMI3InstanceWrapper, states, inputs, params, t, t_end)
     if wrapper.instance === nothing
         wrapper.instance = FMI.fmi3InstantiateCoSimulation!(
-            wrapper.fmu; eventModeUsed = false)::FMI.FMU3Instance
-        get_instance_common!(wrapper, inputs, params, t)
+            wrapper.fmu; eventModeUsed = false
+        )::FMI.FMU3Instance
+        get_instance_common!(wrapper, inputs, params, t, t_end)
         if !isempty(states)
             @statuscheck FMI.fmi3SetFloat64(
-                wrapper.instance, wrapper.state_value_references, states)
+                wrapper.instance, wrapper.state_value_references, states
+            )
         end
         @statuscheck FMI.fmi3ExitInitializationMode(wrapper.instance)
+    else
+        if !isempty(inputs)
+            @statuscheck FMI.fmi3SetFloat64(
+                wrapper.instance, wrapper.input_value_references, inputs
+            )
+        end
+        if !isempty(states)
+            @statuscheck FMI.fmi3SetFloat64(
+                wrapper.instance, wrapper.state_value_references, states
+            )
+        end
     end
     return wrapper.instance
 end
@@ -648,9 +812,10 @@ function partiallyCompleteIntegratorStep(wrapper::FMI3InstanceWrapper)
     enterEventMode = Ref(FMI.fmi3False)
     terminateSimulation = Ref(FMI.fmi3False)
     @statuscheck FMI.fmi3CompletedIntegratorStep!(
-        wrapper.instance, FMI.fmi3False, enterEventMode, terminateSimulation)
+        wrapper.instance, FMI.fmi3False, enterEventMode, terminateSimulation
+    )
     @assert enterEventMode[] == FMI.fmi3False
-    @assert terminateSimulation[] == FMI.fmi3False
+    return @assert terminateSimulation[] == FMI.fmi3False
 end
 
 """
@@ -660,11 +825,12 @@ function reset_instance!(wrapper::FMI3InstanceWrapper)
     wrapper.instance === nothing && return
     FMI.fmi3Terminate(wrapper.instance)
     FMI.fmi3FreeInstance!(wrapper.instance)
-    wrapper.instance = nothing
+    return wrapper.instance = nothing
 end
 
 @register_array_symbolic (fn::FMI2InstanceWrapper)(
-    states::Vector{<:Real}, inputs::Vector{<:Real}, params::Vector{<:Real}, t::Real) begin
+    states::Vector{<:Real}, inputs::Vector{<:Real}, params::Vector{<:Real}, t::Real
+) begin
     size = (length(states) + length(fn.output_value_references),)
     eltype = eltype(states)
     ndims = 1
@@ -672,7 +838,8 @@ end
 
 @register_array_symbolic (fn::FMI3InstanceWrapper)(
     wrapper::FMI3InstanceWrapper, states::Vector{<:Real},
-    inputs::Vector{<:Real}, params::Vector{<:Real}, t::Real) begin
+    inputs::Vector{<:Real}, params::Vector{<:Real}, t::Real
+) begin
     size = (length(states) + length(fn.output_value_references),)
     eltype = eltype(states)
     ndims = 1
@@ -686,23 +853,30 @@ for continuous state derivatives and output variables respectively. Needs to be 
 callable struct to enable symbolic registration with an inferred return size.
 """
 function (wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper})(
-        states, inputs, params, t)
+        states, inputs, params, t
+    )
     instance = get_instance_ME!(wrapper, inputs, params, t)
 
-    # TODO: Find a way to do this without allocating. We can't pass a view to these
-    # functions.
-    states_buffer = zeros(length(states))
-    outputs_buffer = zeros(length(wrapper.output_value_references))
+    states_buffer = wrapper.states_buffer
+    outputs_buffer = wrapper.outputs_buffer
+    #buffer size matches
+    @assert length(states_buffer) == length(states)
     # Defined in FMIBase.jl/src/eval.jl
     # Doesn't seem to be documented, but somehow this is the only way to
     # propagate inputs to the FMU consistently. I have no idea why.
-    instance(; x = states, u = inputs, u_refs = wrapper.input_value_references,
-        p = params, p_refs = wrapper.param_value_references, t = t)
+    instance(;
+        x = states, u = inputs, u_refs = wrapper.input_value_references,
+        p = params, p_refs = wrapper.param_value_references, t = t
+    )
     # the spec requires completing the step before getting updated derivative/output values
     partiallyCompleteIntegratorStep(wrapper)
-    instance(; dx = states_buffer, dx_refs = wrapper.derivative_value_references,
-        y = outputs_buffer, y_refs = wrapper.output_value_references)
-    return [states_buffer; outputs_buffer]
+    instance(;
+        dx = states_buffer, dx_refs = wrapper.derivative_value_references,
+        y = outputs_buffer, y_refs = wrapper.output_value_references
+    )
+    wrapper.res_buffer[1:length(states_buffer)] .= states_buffer
+    wrapper.res_buffer[(length(states_buffer) + 1):end] .= outputs_buffer
+    return wrapper.res_buffer
 end
 
 """
@@ -719,214 +893,167 @@ function fmiFinalize!(m, o, ctx, integrator)
     return (;)
 end
 
-"""
-    $(TYPEDEF)
+struct CSStepDue end
 
-A callable struct useful for initializing v2 CoSimulation FMUs. When called, updates the
-internal state of the FMU and gets updated values for output variables.
+(::CSStepDue)(functor, t) = t == functor.step_time[] ? 1.0 : 0.0
 
-# Fields
+variable_communication_step(wrapper) =
+    wrapper.fmu.modelDescription.coSimulation.canHandleVariableCommunicationStepSize === true
 
-$(TYPEDFIELDS)
-"""
-struct FMI2CSFunctor
-    """
-    The value references of state variables in the FMU.
-    """
-    state_value_references::Vector{FMI.fmi2ValueReference}
-    """
-    The value references of output variables in the FMU.
-    """
-    output_value_references::Vector{FMI.fmi2ValueReference}
-end
-
-function (fn::FMI2CSFunctor)(wrapper::FMI2InstanceWrapper, states, inputs, params, t)
-    states = states isa SubArray ? copy(states) : states
-    inputs = inputs isa SubArray ? copy(inputs) : inputs
-    params = params isa SubArray ? copy(params) : params
-    if wrapper.instance !== nothing
-        reset_instance!(wrapper)
-    end
-    instance = get_instance_CS!(wrapper, states, inputs, params, t)
-    if isempty(fn.output_value_references)
-        return eltype(states)[]
+function schedule_cs_step!(ctx, wrapper, integrator)
+    ctx.step_time[] = NaN
+    from = ctx.t_last[]
+    finish = ctx.communication_end[]
+    from < finish || return nothing
+    to = ctx.grid_start[] + ctx.dt * (ctx.step_index[] + 1)
+    if variable_communication_step(wrapper)
+        to = min(to, finish)
     else
-        return FMI.fmi2GetReal(instance, fn.output_value_references)
+        to <= finish || return nothing
+        # The native sum can round above the host grid point.
+        ctx.stop_time !== nothing && from + ctx.dt > ctx.stop_time && return nothing
     end
+    to > from ||
+        throw(ArgumentError("The FMU communication period must advance time at $from."))
+    ctx.step_time[] = to
+    if to < last(integrator.sol.prob.tspan)
+        SciMLBase.add_tstop!(integrator, to)
+    end
+    return nothing
 end
 
-@register_array_symbolic (fn::FMI2CSFunctor)(
-    wrapper::FMI2InstanceWrapper, states::Vector{<:Real},
-    inputs::Vector{<:Real}, params::Vector{<:Real}, t::Real) begin
-    size = (length(states) + length(fn.output_value_references),)
-    eltype = eltype(states)
-    ndims = 1
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-An affect function designed for use with `ImperativeAffect`. Should be triggered during
-callback initialization. `m` should contain the key `:states` with the value being the
-state vector if the FMU has continuous states. `m` should contain the key `:outputs` with
-the value being the output vector if the FMU has output variables. `o` should contain the
-`:inputs`, `:params`, `:t` and `:wrapper` where the latter contains the `FMI2InstanceWrapper`.
-
-Initializes the FMU. Only for use with CoSimulation FMUs.
-"""
-function fmiCSInitialize!(m, o, ctx::FMI2CSFunctor, integrator)
-    states = isdefined(m, :states) ? m.states : ()
-    inputs = o.inputs
-    params = o.params
-    t = o.t
-    wrapper = o.wrapper
-    if wrapper.instance !== nothing
-        reset_instance!(wrapper)
+function initialize_cs_times!(ctx, o, integrator)
+    start, finish = integrator.sol.prob.tspan
+    finish >= start ||
+        throw(ArgumentError("The solve endpoint must be at or after the start time for a Co-Simulation FMU."))
+    stop_time = ctx.stop_time
+    if stop_time !== nothing && stop_time < start
+        throw(ArgumentError("The FMU experiment stop_time must be at or after the solve start time."))
     end
-
-    instance = get_instance_CS!(wrapper, states, inputs, params, t)
-    if isdefined(m, :states)
-        @statuscheck FMI.fmi2GetReal!(instance, ctx.state_value_references, m.states)
-    end
-    if isdefined(m, :outputs)
-        @statuscheck FMI.fmi2GetReal!(instance, ctx.output_value_references, m.outputs)
-    end
-
-    return m
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-An affect function designed for use with `ImperativeAffect`. Should be triggered
-periodically to communicte with the CoSimulation FMU. Has the same requirements as
-`fmiCSInitialize!` for `m` and `o`, with the addition that `o` should have a key
-`:dt` with the value being the communication step size.
-"""
-function fmiCSStep!(m, o, ctx::FMI2CSFunctor, integrator)
-    wrapper = o.wrapper
-    states = isdefined(m, :states) ? m.states : ()
-    inputs = o.inputs
-    params = o.params
-    t = o.t
-    dt = o.dt
-
-    instance = get_instance_CS!(wrapper, states, inputs, params, integrator.t)
-    if !isempty(inputs)
-        FMI.fmi2SetReal(
-            instance, wrapper.input_value_references, Csize_t(length(inputs)), inputs)
-    end
-    @statuscheck FMI.fmi2DoStep(instance, integrator.t - dt, dt, FMI.fmi2True)
-
-    if isdefined(m, :states)
-        @statuscheck FMI.fmi2GetReal!(instance, ctx.state_value_references, m.states)
-    end
-    if isdefined(m, :outputs)
-        @statuscheck FMI.fmi2GetReal!(instance, ctx.output_value_references, m.outputs)
-    end
-
-    return m
+    ctx.grid_start[] = start
+    ctx.step_index[] = 0
+    ctx.communication_end[] = min(Float64(finish), something(stop_time, Inf))
+    ctx.t_last[] = o.t
+    return schedule_cs_step!(ctx, o.wrapper, integrator)
 end
 
 """
     $(TYPEDEF)
 
-A callable struct useful for initializing v3 CoSimulation FMUs. When called, updates the
-internal state of the FMU and gets updated values for output variables.
-
-# Fields
-
-$(TYPEDFIELDS)
+Provides Co-Simulation output values to the initialization problem and tracks the
+communication point and experiment limit during a solve.
 """
-struct FMI3CSFunctor
-    """
-    The value references of state variables in the FMU.
-    """
-    state_value_references::Vector{FMI.fmi3ValueReference}
-    """
-    The value references of output variables in the FMU.
-    """
-    output_value_references::Vector{FMI.fmi3ValueReference}
+struct CSFunctor
+    output_count::Int
+    communication_end::Base.RefValue{Float64}
+    t_last::Base.RefValue{Float64}
+    stop_time::Union{Nothing, Float64}
+    grid_start::Base.RefValue{Float64}
+    step_index::Base.RefValue{Int}
+    step_time::Base.RefValue{Float64}
+    dt::Float64
 end
 
-function (fn::FMI3CSFunctor)(wrapper::FMI3InstanceWrapper, states, inputs, params, t)
-    states = states isa SubArray ? copy(states) : states
-    inputs = inputs isa SubArray ? copy(inputs) : inputs
-    params = params isa SubArray ? copy(params) : params
-    instance = get_instance_CS!(wrapper, states, inputs, params, t)
+CSFunctor(output_count, stop_time, dt) =
+    CSFunctor(output_count, Ref(NaN), Ref(NaN), stop_time, Ref(NaN), Ref(0), Ref(NaN), dt)
 
-    if isempty(fn.output_value_references)
-        return eltype(states)[]
-    else
-        return FMI.fmi3GetFloat64(instance, fn.output_value_references)
-    end
+function (fn::CSFunctor)(wrapper, states, inputs, params, t)
+    get_instance_CS!(wrapper, as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params), t, fn.stop_time)
+    out = zeros(eltype(states), fn.output_count)
+    isempty(out) || get_cs_outputs!(wrapper, out)
+    return out
 end
 
-@register_array_symbolic (fn::FMI3CSFunctor)(
-    wrapper::FMI3InstanceWrapper, states::Vector{<:Real},
-    inputs::Vector{<:Real}, params::Vector{<:Real}, t::Real) begin
-    size = (length(states) + length(fn.output_value_references),)
+as_fmi_vector(values::Vector{Float64}) = values
+as_fmi_vector(values) = Vector{Float64}(values)
+
+@register_array_symbolic (fn::CSFunctor)(
+    wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper}, states::Vector{<:Real},
+    inputs::Vector{<:Real}, params::Vector{<:Real}, t::Real
+) begin
+    size = (fn.output_count,)
     eltype = eltype(states)
     ndims = 1
 end
 
-"""
-    $(TYPEDSIGNATURES)
-"""
-function fmiCSInitialize!(m, o, ctx::FMI3CSFunctor, integrator)
-    states = isdefined(m, :states) ? m.states : ()
-    inputs = o.inputs
-    params = o.params
-    t = o.t
+function fmiCSInitialize!(m, o, _, integrator)
+    ctx = o.functor
     wrapper = o.wrapper
-    if wrapper.instance !== nothing
-        reset_instance!(wrapper)
-    end
-    instance = get_instance_CS!(wrapper, states, inputs, params, t)
-    if isdefined(m, :states)
-        @statuscheck FMI.fmi3GetFloat64!(instance, ctx.state_value_references, m.states)
-    end
-    if isdefined(m, :outputs)
-        @statuscheck FMI.fmi3GetFloat64!(instance, ctx.output_value_references, m.outputs)
-    end
+    reset_instance!(wrapper)
+    initialize_cs_times!(ctx, o, integrator)
+    states = haskey(m, :states) ? m.states : ()
+    get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, ctx.stop_time)
+    return read_cs_values!(m, wrapper)
+end
 
+function get_cs_outputs!(wrapper::FMI2InstanceWrapper, outputs)
+    return @statuscheck FMI.fmi2GetReal!(wrapper.instance, wrapper.output_value_references, outputs)
+end
+
+function get_cs_outputs!(wrapper::FMI3InstanceWrapper, outputs)
+    return @statuscheck FMI.fmi3GetFloat64!(wrapper.instance, wrapper.output_value_references, outputs)
+end
+
+function get_cs_states!(wrapper::FMI2InstanceWrapper, states)
+    return @statuscheck FMI.fmi2GetReal!(wrapper.instance, wrapper.state_value_references, states)
+end
+
+function get_cs_states!(wrapper::FMI3InstanceWrapper, states)
+    return @statuscheck FMI.fmi3GetFloat64!(wrapper.instance, wrapper.state_value_references, states)
+end
+
+function read_cs_values!(m, wrapper)
+    haskey(m, :states) && get_cs_states!(wrapper, m.states)
+    haskey(m, :outputs) && get_cs_outputs!(wrapper, m.outputs)
     return m
 end
 
-"""
-    $(TYPEDSIGNATURES)
-"""
-function fmiCSStep!(m, o, ctx::FMI3CSFunctor, integrator)
+function fmiCSStep!(m, o, _, integrator)
+    ctx = o.functor
+    from = ctx.t_last[]
+    to = ctx.step_time[]
     wrapper = o.wrapper
-    states = isdefined(m, :states) ? m.states : ()
-    inputs = o.inputs
-    params = o.params
-    t = o.t
-    dt = o.dt
-
-    instance = get_instance_CS!(wrapper, states, inputs, params, integrator.t)
-    if !isempty(inputs)
-        FMI.fmi3SetFloat64(instance, wrapper.input_value_references, inputs)
+    variable_step = variable_communication_step(wrapper)
+    h = variable_step ? to - from : ctx.dt
+    if variable_step && from + h > ctx.communication_end[]
+        h = prevfloat(h)
     end
-    eventEncountered = Ref(FMI.fmi3False)
-    terminateSimulation = Ref(FMI.fmi3False)
-    earlyReturn = Ref(FMI.fmi3False)
-    lastSuccessfulTime = Ref(zero(FMI.fmi3Float64))
+    requested = from + h
+    if requested != to
+        grid_tol = 4 * max(eps(to), eps(requested), eps(from), variable_step ? 0.0 : eps(ctx.grid_start[]))
+        if abs(requested - to) > grid_tol
+            reset_instance!(wrapper)
+            error("FMI Co-Simulation step endpoint $requested diverged from scheduled grid time $to.")
+        end
+    end
+    states = haskey(m, :states) ? m.states : ()
+    get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, ctx.stop_time)
+    do_cs_step!(wrapper, from, h)
+    ctx.t_last[] = to
+    ctx.step_index[] += 1
+    schedule_cs_step!(ctx, wrapper, integrator)
+    return read_cs_values!(m, wrapper)
+end
+
+function do_cs_step!(wrapper::FMI2InstanceWrapper, from, h)
+    @statuscheck FMI.fmi2DoStep(wrapper.instance, from, h, FMI.fmi2True)
+    return nothing
+end
+
+function do_cs_step!(wrapper::FMI3InstanceWrapper, from, h)
+    event_encountered = Ref(FMI.fmi3False)
+    terminate_simulation = Ref(FMI.fmi3False)
+    early_return = Ref(FMI.fmi3False)
+    # On success without early return, this internal time may differ from the requested point.
+    last_successful_time = Ref(FMI.fmi3Float64(NaN))
     @statuscheck FMI.fmi3DoStep!(
-        instance, integrator.t - dt, dt, FMI.fmi3True, eventEncountered,
-        terminateSimulation, earlyReturn, lastSuccessfulTime)
-    @assert eventEncountered[] == FMI.fmi3False
-    @assert terminateSimulation[] == FMI.fmi3False
-    @assert earlyReturn[] == FMI.fmi3False
-
-    if isdefined(m, :states)
-        @statuscheck FMI.fmi3GetFloat64!(instance, ctx.state_value_references, m.states)
-    end
-    if isdefined(m, :outputs)
-        @statuscheck FMI.fmi3GetFloat64!(instance, ctx.output_value_references, m.outputs)
-    end
-
-    return m
+        wrapper.instance, from, h, FMI.fmi3True, event_encountered,
+        terminate_simulation, early_return, last_successful_time
+    )
+    @assert event_encountered[] == FMI.fmi3False
+    @assert terminate_simulation[] == FMI.fmi3False
+    @assert early_return[] == FMI.fmi3False
+    return nothing
 end
 
-end # module
+end
