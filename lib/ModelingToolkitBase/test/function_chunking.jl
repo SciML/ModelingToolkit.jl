@@ -232,6 +232,16 @@ count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(co
     @test_throws AssertionError run_expr(checked, sparse(ones(n, n)), u, p, 0.0)
     @test_throws AssertionError run_expr(jac_exprs(; chunk_size = 0, checkbounds = true)[2], sparse(ones(n, n)), u, p, 0.0)
 
+    # A state that shares memory with the stored values of the output.
+    Jalias = copy(pattern)
+    ualias = view(nonzeros(Jalias), 1:n)
+    ualias .= u
+    @test run_expr(iip, Jalias, ualias, p, 0.0) === Jalias
+    @test Jalias == Jref
+    @test MTKB.chunked_jacobian_destination(nonzeros(Jalias), u, p, 0.0) === nonzeros(Jalias)
+    @test MTKB.chunked_jacobian_destination(nonzeros(Jalias), ualias, p, 0.0) !== nonzeros(Jalias)
+    @test (@allocated MTKB.chunked_jacobian_destination(nonzeros(Jalias), u, p, 0.0)) == 0
+
     # Optimization rules of the caller are given the sparse matrix, so nothing is split.
     @test count_helpers_nested(jac_exprs(; chunk_size = 300, optimize = Any[])[2]) == 0
 

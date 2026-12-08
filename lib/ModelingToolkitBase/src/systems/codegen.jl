@@ -607,7 +607,8 @@ chunked, or `nothing` if it is not to be chunked (see the `chunk_size` option of
 
 Chunking splits a vector of expressions, so what is generated in chunks is the function
 that fills the stored values of the Jacobian, in the order they are stored. The in-place
-function of the Jacobian calls it on the stored values of its output. The out-of-place
+function of the Jacobian calls it on the stored values of its output, or on a copy of
+them that is copied back if they may share memory with an argument. The out-of-place
 function is the ordinary one: it is only compiled if it is called.
 """
 function chunked_sparse_jacobian(
@@ -638,9 +639,18 @@ function chunked_sparse_jacobian(
         I, J, _ = findnz(W_sparsity(sys))
         push!(body.args, Expr(:call, assert_jac_length, out, I, J))
     end
-    call = Expr(:call, fill_vals, Expr(:., out, QuoteNode(:nzval)))
+    # The helpers are called one after the other, each reading the arguments again, so the
+    # stored values must not be written while an argument that shares memory with them is
+    # still to be read.
+    nzval = Expr(:., out, QuoteNode(:nzval))
+    dest = gensym(:nzval)
+    dest_call = Expr(:call, chunked_jacobian_destination, nzval)
+    append!(dest_call.args, @view signature.args[2:end])
+    call = Expr(:call, fill_vals, dest)
     append!(call.args, @view signature.args[2:end])
-    push!(body.args, call, out)
+    push!(body.args, Expr(:(=), dest, dest_call), call)
+    push!(body.args, Expr(:||, Expr(:call, :(===), dest, nzval), Expr(:call, copyto!, nzval, dest)))
+    push!(body.args, out)
     iip = Expr(:function, signature, body)
 
     oop = build_function_wrapper(
@@ -651,6 +661,25 @@ function chunked_sparse_jacobian(
     )[1]
     return oop, iip
 end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Where the chunks of a sparse Jacobian write its stored values `nzval`: `nzval` itself,
+or a copy of it if it may share memory with one of the arguments `args` of the Jacobian.
+"""
+function chunked_jacobian_destination(nzval::AbstractVector, args::Vararg{Any, N}) where {N}
+    return any(arg -> may_share_memory(nzval, arg), args) ? copy(nzval) : nzval
+end
+
+may_share_memory(dest::AbstractVector, x::AbstractArray) = Base.mightalias(dest, x)
+may_share_memory(dest::AbstractVector, x::AbstractArray{<:AbstractArray}) = any(el -> may_share_memory(dest, el), x)
+may_share_memory(dest::AbstractVector, x::Tuple) = any(el -> may_share_memory(dest, el), x)
+function may_share_memory(dest::AbstractVector, p::MTKParameters)
+    return may_share_memory(dest, p.tunable) || may_share_memory(dest, p.initials) ||
+        may_share_memory(dest, p.discrete) || may_share_memory(dest, p.constant)
+end
+may_share_memory(dest::AbstractVector, x) = false
 
 function assert_jac_length(arr::SparseMatrixCSC, I::Vector{<:Integer}, J::Vector{<:Integer})
     return @assert findnz(arr)[1:2] == (I, J)
