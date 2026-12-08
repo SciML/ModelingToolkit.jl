@@ -332,6 +332,11 @@ MTK provides 3 distinct connectors:
     `[connect = Stream]`. A `StreamConnector` must have exactly one flow variable.
   - `RegularConnector`: Connectors that don't fall under above categories.
 
+When using connector variables as inputs or outputs of `mtkcompile`, see
+[Connector flows as inputs and outputs](@ref connector_flow_io) for how flow variables
+open connectors. Listing a potential variable does not open the connector, so its
+zero-flow equation is kept.
+
 ### [Defining connectors with `@connector`](@id connector)
 
 `@connector` returns `ModelingToolkit.Model`. It includes a constructor that returns

@@ -94,6 +94,9 @@ Connection
 ```
 
 Connections can be expanded using `expand_connections`.
+`mtkcompile` automatically opens top-level connectors whose flow variables appear in `inputs`,
+`disturbance_inputs`, or `outputs`; see
+[Connector flows as inputs and outputs](@ref connector_flow_io).
 
 ```@docs
 expand_connections
