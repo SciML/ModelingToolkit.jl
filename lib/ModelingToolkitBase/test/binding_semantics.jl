@@ -1,7 +1,7 @@
 using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D, SymbolicContinuousCallback, SymbolicDiscreteCallback
 using OrdinaryDiffEqTsit5: Tsit5
-using Symbolics: SConst
+using Symbolics: SConst, unwrap
 using Test
 
 @testset "Simple metadata bindings" begin
@@ -165,9 +165,78 @@ end
     @parameters p d
     eqs = [D(x) ~ p - d * x]
 
-    sys = System(eqs, t; initial_conditions = [:x => 1.0, :p => 2.0],
-        guesses = [:x => 0.5], bindings = [:d => 2p], name = :a)
+    sys = System(
+        eqs, t; initial_conditions = [:x => 1.0, :p => 2.0],
+        guesses = [:x => 0.5], bindings = [:d => 2p], name = :a
+    )
     @test isequal(initial_conditions(sys), Dict(x => SConst(1.0), p => SConst(2.0)))
     @test isequal(guesses(sys), Dict(x => SConst(0.5)))
     @test isequal(bindings(sys), Dict(d => 2p))
+end
+
+@testset "`Vector{Any}` and canonical maps in initial_conditions, guesses, and bindings" begin
+    @variables x(t)
+    @parameters p d
+    eqs = [D(x) ~ p - d * x]
+    for kw in (:initial_conditions, :guesses, :bindings)
+        getter = getproperty(ModelingToolkitBase, kw)
+        @test isempty(getter(System(eqs, t; name = :a, kw => Any[])))
+        sys = System(eqs, t; name = :a, kw => Any[d => 2.0])
+        @test isequal(getter(sys)[d], SConst(2.0))
+        sys = System(eqs, t; name = :a, kw => Any[:d => 2.0])
+        @test isequal(getter(sys)[d], SConst(2.0))
+    end
+end
+
+@testset "A canonical initial conditions map is stored without copying" begin
+    @variables x(t)
+    @parameters p d
+    eqs = [D(x) ~ p - d * x]
+    ics = ModelingToolkitBase.SymmapT()
+    ics[x] = SConst(1.0)
+    sys = System(eqs, t; initial_conditions = ics, name = :a)
+    ics[p] = SConst(3.0)
+    @test isequal(ModelingToolkitBase.get_initial_conditions(sys)[p], SConst(3.0))
+end
+
+@testset "Symbol keys for observed variables" begin
+    @variables x(t) y(t)
+    @parameters p
+    eqs = [D(x) ~ -p * x]
+    sys1 = System(eqs, t; observed = [y ~ x], initial_conditions = [y => 3.0], name = :a)
+    sys2 = System(eqs, t; observed = [y ~ x], initial_conditions = [:y => 3.0], name = :a)
+    @test isequal(initial_conditions(sys2)[y], SConst(3.0))
+    @test isequal(initial_conditions(sys1), initial_conditions(sys2))
+end
+
+@testset "Symbol keys for subsystem variables" begin
+    @variables x(t)
+    @parameters k
+    @named inner = System([D(x) ~ -k * x], t)
+    @named sub = System([D(x) ~ -k * x], t; systems = [inner])
+    @parameters p
+    for kw in (:initial_conditions, :guesses, :bindings)
+        getter = getproperty(ModelingToolkitBase, kw)
+        for (var, name) in ((sub.k, Symbol("sub₊k")), (sub.inner.k, Symbol("sub₊inner₊k")))
+            explicit = System(Equation[], t, [], [p]; systems = [sub], name = :a, kw => [var => 2p])
+            symbolic = System(Equation[], t, [], [p]; systems = [sub], name = :a, kw => [name => 2p])
+            @test isequal(getter(symbolic), getter(explicit))
+            @test haskey(getter(symbolic), unwrap(var))
+        end
+        # Names match exactly: `:k` names neither `sub.k` nor `sub.inner.k`.
+        @test_throws ["`:k`", "does not name a variable"] System(
+            Equation[], t, [], [p]; systems = [sub], name = :a, kw => [:k => 2p]
+        )
+        @test_throws ArgumentError System(
+            Equation[], t, [], [p]; systems = [sub], name = :a, kw => [Symbol("sub₊nope") => 2p]
+        )
+        @test_throws ["`:nope`", "does not name a variable"] System(
+            Equation[], t, [], [p]; systems = [sub], name = :a, kw => [:nope => 2p]
+        )
+    end
+
+    @variables x(t)
+    sys = System([D(x) ~ -x], t; systems = [sub], initial_conditions = [:x => 1.0, Symbol("sub₊x") => 2.0], name = :a)
+    @test isequal(initial_conditions(sys)[x], SConst(1.0))
+    @test isequal(initial_conditions(sys)[unwrap(sub.x)], SConst(2.0))
 end
