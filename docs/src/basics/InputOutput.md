@@ -26,8 +26,11 @@ This documentation page lists utilities that are useful for working with inputs 
 
 The `inputs` and `disturbance_inputs` keywords of [`mtkcompile`](@ref) specify variables
 supplied externally. These variables are converted to parameters and excluded from the
-equation/unknown balance check. The `outputs` keyword specifies variables to retain as
-unknowns or observed variables of the compiled system, so they are not eliminated.
+equation/unknown balance check. The `outputs` keyword records variables as outputs of the
+compiled system (see [`outputs`](@ref)), for use by tools such as linearization and
+control-function generation. Apart from the connector-flow handling below, it does not
+change how the system is simplified; an output may end up as an unknown or as an observed
+variable.
 
 If a `Flow` variable of one of the compiled system's own top-level connectors (including
 connector-array elements or a connector nested in one) is listed in any of these keywords,
@@ -37,8 +40,8 @@ for the entire array. Flow inputs and disturbance inputs become parameters suppl
 externally; flows listed only as outputs must be determined by the model's other equations.
 For example, listing a top-level pin's current `pin.i` as an output omits the default
 `0 ~ pin.i` equation.
-This also applies when that connector is connected inside the model; equations from explicit
-connections are still generated. Each nested connector is handled independently: listing a
+The omission also applies when that connector is connected inside the model; equations
+from explicit connections are still generated. Each nested connector is handled independently: listing a
 parent connector's flow does not omit its child connectors' zero-flow equations. Flows of
 subcomponents' connectors, such as `R.p.i`, are unaffected.
 
