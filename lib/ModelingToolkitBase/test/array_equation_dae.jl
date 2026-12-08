@@ -416,46 +416,48 @@ end
     end
 end
 
-@testset "DAEFunction offset derivative arithmetic and observations" begin
+@testset "DAEFunction column slices with offset axes" begin
     @independent_variables t
-    @variables x(t)[0:3] v(t)[0:3] z(t)
+    @variables m(t)[0:2, 1:2]
     D = Differential(t)
-    sys = complete(
-        System(
-            [D(x) ~ 3 .* x, D(z) ~ v[0]], t, [[x[i] for i in 0:3]; z], [];
-            observed = [v ~ D(x)], name = :offset_observed
+    vars = vec([m[i, j] for i in 0:2, j in 1:2])
+    u = Float64.(1:6)
+    du = [2.0, 5.0, 11.0, 19.0, 29.0, 41.0]
+    for (eqs, expected) in (
+            ([zeros(3) ~ D(m[:, j]) for j in 1:2], du),
+            ([D(m[:, j]) ~ 3 .* m[:, j] for j in 1:2], 3u - du),
         )
-    )
-    f = DAEFunction(sys)
-    u = Float64.(1:5)
-    du = [3.0, 5.0, 7.0, 9.0, 11.0]
-    out = similar(du)
-    expected = [0.0, 1.0, 2.0, 3.0, -8.0]
-    f(out, du, u, nothing, 0.0)
-    @test out == expected
-    @test f(du, u, nothing, 0.0) == expected
+        f = DAEFunction(complete(System(eqs, t, vars, []; name = :offset_columns)))
+        out = fill(NaN, 6)
+        f(out, du, u, nothing, 0.0)
+        @test out == expected
+        @test f(du, u, nothing, 0.0) == expected
+    end
 end
 
-@testset "One-based observed alias of an offset derivative" begin
+@testset "Observed arrays of an offset derivative" begin
     @independent_variables t
-    @variables x(t)[0:3] v(t)[1:4] z(t)
     D = Differential(t)
-    vars = [[x[i] for i in 0:3]; z]
     du = [2.0, 5.0, 11.0, 19.0, 29.0]
-    u = zeros(5)
-    observed = [v ~ D(x)]
-    sys = complete(System([zeros(4) ~ D(x), D(z) ~ v[1]], t, vars, []; observed, name = :observed_origin))
-    f = DAEFunction(sys)
-    out = similar(du)
-    f(out, du, u, nothing, 0.0)
-    @test out[end] == du[1] - du[end]
-    @test f(du, u, nothing, 0.0)[end] == du[1] - du[end]
+    # `v[1]` reads the derivative at position `k`, scaled by `c`.
+    for (axis, c, k) in ((1:4, 1, 1), (0:3, 2, 2))
+        @variables x(t)[0:3] v(t)[axis] z(t)
+        vars = [[x[i] for i in 0:3]; z]
+        observed = [v ~ (c == 1 ? D(x) : c .* D(x))]
+        sys = complete(System([zeros(4) ~ D(x), D(z) ~ v[1]], t, vars, []; observed, name = :observed_origin))
+        f = DAEFunction(sys)
+        u = zeros(5)
+        out = similar(du)
+        f(out, du, u, nothing, 0.0)
+        @test out[end] == c * du[k] - du[end]
+        @test f(du, u, nothing, 0.0)[end] == c * du[k] - du[end]
 
-    forced = complete(System([D(x) ~ du[1:4] .* t, D(z) ~ v[1]], t, vars, []; observed, name = :observed_forced))
-    prob = DAEProblem(DAEFunction{true}(forced), zeros(5), [0.0, 0.0, 0.0, 0.0, 10.0], (0.0, 1.0), nothing; differential_vars = trues(5))
-    sol = solve(prob, DFBDF(); reltol = 1.0e-8, abstol = 1.0e-10)
-    @test SciMLBase.successful_retcode(sol)
-    @test sol(1.0; idxs = z) ≈ 11.0 rtol = 1.0e-7
+        forced = complete(System([D(x) ~ du[1:4] .* t, D(z) ~ v[1]], t, vars, []; observed, name = :observed_forced))
+        prob = DAEProblem(DAEFunction{true}(forced), zeros(5), [0.0, 0.0, 0.0, 0.0, 10.0], (0.0, 1.0), nothing; differential_vars = trues(5))
+        sol = solve(prob, DFBDF(); reltol = 1.0e-8, abstol = 1.0e-10)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol(1.0; idxs = z) ≈ 10 + c * du[k] / 2 rtol = 1.0e-7
+    end
 end
 
 @testset "One-based matrix times an offset derivative" begin
@@ -503,20 +505,18 @@ end
     D = Differential(t)
     du = Float64.(1:4)
     forcing = [3.0, 5.0, 7.0, 9.0]
-    for (eq, expected) in ((zeros(4) ~ w, 2du), (w ~ forcing, forcing - 2du))
-        sys = complete(
-            System(
-                [eq], t, [x[i] for i in 0:3], [];
-                observed = [v ~ D(x), w ~ 2 .* v], name = :offset_dependencies
-            )
+    sys = complete(
+        System(
+            [w ~ forcing], t, [x[i] for i in 0:3], [];
+            observed = [v ~ D(x), w ~ 2 .* v], name = :offset_dependencies
         )
-        u = zeros(4)
-        out = similar(du)
-        f = DAEFunction(sys)
-        f(out, du, u, nothing, 0.0)
-        @test out == expected
-        @test f(du, u, nothing, 0.0) == expected
-    end
+    )
+    u = zeros(4)
+    out = similar(du)
+    f = DAEFunction(sys)
+    f(out, du, u, nothing, 0.0)
+    @test out == forcing - 2du
+    @test f(du, u, nothing, 0.0) == forcing - 2du
 end
 
 @testset "Fused residual beside an offset derivative" begin

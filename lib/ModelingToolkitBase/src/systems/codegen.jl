@@ -43,23 +43,28 @@ end
     $(TYPEDSIGNATURES)
 
 Bind contiguous array derivatives to reshaped `view`s of the implicit-DAE `du`
-argument and return `(du_symbol, substituter, offset_derivatives, equations)`.
+argument, in place, and return `(du_symbol, substituter, offset_slices)`, where
+`offset_slices` is whether a derivative slice has offset axes.
 
 Unlike [`expand_array_derivatives!`](@ref), which rebuilds each array derivative as an
 `array_literal` of scalar `D(uᵢ)` terms, this keeps a contiguous block of `du` as one
 expression so residual codegen size stays independent of the block length. Observed
 expressions and assertions that mention the same derivatives are included via
-`obs` / `extra_expressions`. Whole derivative blocks are positional, and slices
-index into them using the parent's axes. Noncontiguous layouts use scalar expansion.
+`extra_expressions` / `reserved_symbols`. Slices index the block using the axes of the
+parent array, while the derivative of a whole array is the block itself. Noncontiguous
+layouts fall back to the scalar expansion.
 """
-function array_derivative_arguments(eqs::Vector{Equation}, obs, dvs, D, ir::IRStructure{VartypeT}; extra_expressions = SymbolicT[], reserved_symbols = dvs)
+function array_derivative_arguments!(rhss::Vector{SymbolicT}, dvs, D, ir::IRStructure{VartypeT}; extra_expressions = SymbolicT[], reserved_symbols = dvs)
     terms = Set{SymbolicT}()
     buffer = SU.IRStructureSearchBuffer(ir, terms)
-    for expressions in (eqs, extra_expressions), expr in expressions
-        Symbolics.get_variables!(buffer, expr; is_atomic = array_derivative_is_atomic)
+    for expressions in (rhss, extra_expressions), rhs in expressions
+        Symbolics.get_variables!(buffer, rhs; is_atomic = array_derivative_is_atomic)
     end
     # No array derivatives in the residuals / extras: keep the scalar `du` binding path.
-    isempty(terms) && return map(D, dvs), identity, terms, eqs
+    if isempty(terms)
+        expand_array_derivatives!(rhss, ir)
+        return map(D, dvs), identity, false
+    end
 
     # A fixed sentinel keeps the generated Expr hash-stable across processes; pick the
     # first unused suffix so a user symbol cannot shadow the `du` argument binding.
@@ -84,6 +89,8 @@ function array_derivative_arguments(eqs::Vector{Equation}, obs, dvs, D, ir::IRSt
     arrays = Dict{SymbolicT, SymbolicT}()
     for (parent, positions) in groups
         indices = SU.stable_eachindex(parent)
+        # Contiguous state blocks share one segment of `du`; a view+reshape keeps the
+        # parent shape without copying or emitting one scalar read per element.
         if length(positions) == length(indices) &&
                 positions == collect(first(positions):last(positions)) &&
                 all(isequal(dvs[i], parent[j]) for (i, j) in zip(positions, indices))
@@ -93,31 +100,34 @@ function array_derivative_arguments(eqs::Vector{Equation}, obs, dvs, D, ir::IRSt
                 Symbolics.SArgsT((du, a:b));
                 type = Any, shape = SU.ShapeVecT((1:(b - a + 1),))
             )
-            dims = size(parent)
             arrays[parent] = Symbolics.STerm(
                 reshape,
-                Symbolics.SArgsT((du_view, dims));
-                type = symtype(parent), shape = SU.ShapeVecT(map(n -> 1:n, dims))
+                Symbolics.SArgsT((du_view, size(parent)));
+                type = symtype(parent), shape = SU.shape(parent)
             )
         end
     end
     parent_subs = Dict{SymbolicT, SymbolicT}()
-    offset_derivatives = Set{SymbolicT}()
+    offset_slices = false
     for term in terms
         op = operation(term)
         arg = only(arguments(term))
         parent, _ = split_indexed_var(arg)
         if isequal(op, D)::Bool && haskey(arrays, parent)
+            empty!(parent_subs)
             sh = SU.shape(parent)
-            du_array = arrays[parent]
-            if isequal(arg, parent)
-                subs[term] = du_array
-                any(!isone ∘ first, sh) && push!(offset_derivatives, term)
-            else
-                empty!(parent_subs)
-                parent_subs[parent] = derivative_array_with_axes(du_array, sh)
-                subs[term] = SU.IRSubstituter{false}(ir, parent_subs)(arg)
+            parent_subs[parent] = arrays[parent]
+            if !isequal(arg, parent)
+                origin = Tuple(first.(sh))
+                if !all(isone, origin)
+                    parent_subs[parent] = Symbolics.STerm(
+                        offset_array, Symbolics.SArgsT((origin, arrays[parent]));
+                        type = symtype(parent), shape = sh
+                    )
+                end
+                offset_slices |= !all(isone ∘ first, SU.shape(arg))
             end
+            subs[term] = SU.IRSubstituter{false}(ir, parent_subs)(arg)
         else
             # Noncontiguous or interleaved layouts cannot share a single `du` view.
             expanded = SymbolicT[term]
@@ -125,69 +135,21 @@ function array_derivative_arguments(eqs::Vector{Equation}, obs, dvs, D, ir::IRSt
             subs[term] = SU.IRSubstituter{false}(ir, subs)(only(expanded))
         end
     end
-    if !isempty(offset_derivatives) && !isempty(obs)
-        eqs = bind_offset_observed_indices!(subs, ir, obs, offset_derivatives, eqs, extra_expressions)
-    end
-    return du, SU.IRSubstituter{false}(ir, subs), offset_derivatives, eqs
+    subber = SU.IRSubstituter{false}(ir, subs)
+    map!(subber, rhss, rhss)
+    return du, subber, offset_slices
 end
 
-function derivative_array_with_axes(arr, sh)
-    origin = Tuple(first.(sh))
-    all(isone, origin) && return arr
+# `array_residual_maker` indexes each residual from one, and `reshape` drops offset axes.
+# The symbolic shape of an expression over offset slices does not determine its runtime axes.
+function positional_residual(rhs::SymbolicT)
+    sh = SU.shape(rhs)::SU.ShapeVecT
+    SU.is_array_shape(sh) || return rhs
+    dims = Tuple(length.(sh))
     return Symbolics.STerm(
-        offset_array, Symbolics.SArgsT((origin, arr));
-        type = symtype(arr), shape = sh
+        reshape, Symbolics.SArgsT((rhs, dims));
+        type = symtype(rhs), shape = SU.ShapeVecT(map(n -> 1:n, dims))
     )
-end
-
-function bind_offset_observed_indices!(subs, ir, obs, offset_derivatives, eqs, extra_expressions)
-    # Indexed aliases use their declared axes. Whole-array uses see the positional block.
-    aliases = Dict{SymbolicT, SymbolicT}()
-    for eq in obs
-        eq.rhs in offset_derivatives || continue
-        sh = SU.shape(eq.lhs)
-        if sh isa SU.ShapeVecT && any(!isone ∘ first, sh)
-            aliases[eq.lhs] = derivative_array_with_axes(subs[eq.rhs], sh)
-        end
-    end
-    isempty(aliases) && return eqs
-
-    indexed = Set{SymbolicT}()
-    buffer = SU.IRStructureSearchBuffer(ir, indexed)
-    is_indexed_alias(x) = iscall(x) && operation(x) === getindex && haskey(aliases, first(arguments(x)))
-    for group in (eqs, extra_expressions), expr in group
-        Symbolics.get_variables!(buffer, expr; is_atomic = is_indexed_alias)
-    end
-    isempty(indexed) && return eqs
-
-    subber = SU.IRSubstituter{false}(ir, aliases)
-    indices = Dict{SymbolicT, SymbolicT}(term => subber(term) for term in indexed)
-    merge!(subs, indices)
-    return map(SU.IRSubstituter{false}(ir, indices), eqs)
-end
-
-positional_array(arr) = no_offset_view(arr)
-
-@register_array_symbolic positional_array(arr::AbstractArray) begin
-    size = size(arr)
-    eltype = eltype(arr)
-    ndims = ndims(arr)
-end
-
-function implicit_dae_residuals(eqs, subber, offset_derivatives)
-    rhss = Vector{SymbolicT}(undef, length(eqs))
-    for (i, eq) in enumerate(eqs)
-        rhss[i] = if _iszero(eq.lhs)
-            subber(eq.rhs)
-        elseif eq.lhs in offset_derivatives
-            positional_array(subber(eq.rhs)) - subber(eq.lhs)
-        elseif eq.rhs in offset_derivatives
-            subber(eq.rhs) - positional_array(subber(eq.lhs))
-        else
-            subber(eq.rhs - eq.lhs)
-        end
-    end
-    return rhss
 end
 
 """
@@ -210,6 +172,8 @@ function array_residual_maker(rhss::Vector{SymbolicT})
         sh = SU.shape(rhs)::SU.ShapeVecT
         if SU.is_array_shape(sh)
             n = prod(length, sh)
+            # Elements become consecutive output rows, so a rank > 1 residual is flattened
+            # rather than given a multidimensional region. `vec` here stays symbolic.
             values[i] = length(sh) == 1 ? rhs : vec(rhs)
         else
             n = 1
@@ -392,15 +356,13 @@ function generate_rhs(
             )
         else
             D = Differential(t)
+            ddvs = map(D, dvs)
+            rhss = SymbolicT[_iszero(eq.lhs) ? eq.rhs : eq.rhs - eq.lhs for eq in eqs]
             extra_expressions = SymbolicT[unwrap(eq.rhs) for eq in obs]
             assertion_expr === nothing || push!(extra_expressions, assertion_expr)
             reserved_symbols = Iterators.flatten((dvs, parameters(sys; initial_parameters = true), (eq.lhs for eq in obs), (t,)))
-            ddvs, derivative_subber, offset_derivatives, lowered_eqs = array_derivative_arguments(eqs, obs, dvs, D, get_irstructure(sys); extra_expressions, reserved_symbols)
-            if lowered_eqs !== eqs
-                # IR construction also inlines observations in the system equations.
-                @set! sys.eqs = lowered_eqs
-            end
-            rhss = implicit_dae_residuals(lowered_eqs, derivative_subber, offset_derivatives)
+            ddvs, derivative_subber, offset_slices = array_derivative_arguments!(rhss, dvs, D, get_irstructure(sys); extra_expressions, reserved_symbols)
+            offset_slices && map!(positional_residual, rhss, rhss)
             if derivative_subber !== identity && !isempty(obs)
                 @set! sys.observed = [eq.lhs ~ derivative_subber(unwrap(eq.rhs)) for eq in obs]
             end
