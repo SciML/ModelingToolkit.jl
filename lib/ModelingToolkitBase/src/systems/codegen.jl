@@ -547,8 +547,8 @@ $GENERATE_X_KWARGS
 - `chunk_size`: If `sparse`, how the in-place function is split into helper functions that
   each fill a slice of the stored values. The default, `-1`, splits very large Jacobians
   automatically. `0` never splits. A positive value is the number of symbolic statements
-  to aim for in each helper. A split function requires that the Jacobian it writes to does
-  not share memory with any of its other arguments.
+  to aim for in each helper. If the Jacobian a split function writes to may share memory
+  with one of its other arguments, the stored values are filled into a copy.
 - `checkbounds`: Whether to check correctness of indices at runtime if `sparse`.
   Also forwarded to `build_function_wrapper`.
 
