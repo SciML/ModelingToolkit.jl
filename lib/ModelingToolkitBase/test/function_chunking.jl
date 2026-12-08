@@ -218,7 +218,10 @@ count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(co
     @test J == Jref
     @test rowvals(J) == rowvals(Jref) && J.colptr == Jref.colptr
     # The out-of-place function is not chunked.
-    @test oop == oop_ref
+    # Expr equality compares embedded sparse prototypes by identity, so separately
+    # generated expressions need not compare equal even with identical values.
+    @test count_helpers_nested(oop) == 0
+    @test run_expr(oop, u, p, 0.0) == run_expr(oop_ref, u, p, 0.0)
     @test run_expr(oop, u, p, 0.0) == Jref
 
     # A Jacobian of this size is not split automatically.
