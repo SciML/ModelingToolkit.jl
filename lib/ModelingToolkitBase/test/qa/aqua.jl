@@ -67,7 +67,10 @@ const NONPUBLIC_EXPLICIT_IMPORTS = (
 # declares no public spelling for), and the AD hooks
 # (`ForwardDiff.Dual`, `EnzymeCore.EnzymeRules`) the generated code dispatches on.
 const NONPUBLIC_QUALIFIED_ACCESSES = (
+    # Scratch codegen mirrors Symbolics lowering and needs its internal argument
+    # normalization, output sentinel, and unimplemented-function helper.
     # Symbolics
+    :canonicalize_args, :get_unimplemented_fn, :IIP_OUTSYM, :_recursive_unwrap,
     :CallAndWrap, :canonical_form, :COMMON_ZERO, :executediff, :fixpoint_sub,
     :FixpointSubstituter, :FPSubFilterer, :getdefaultval, :getmetadata_maybe_indexed,
     :hessian_sparsity, :hide_lhs, :ia_solve, :isarraysymbolic, :iswrapped,
@@ -82,7 +85,7 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     :search_variables!, :SmallV, :stable_eachindex, :StableIndex, :StableIndices,
     :subset_ir, :Substituter, :TypeT,
     # SymbolicUtils.Code
-    :create_array,
+    :CodegenPrimitive, :codegen_ir!, :create_array, :get_misc_identifier,
     # SymbolicIndexingInterface
     :supports_tuple_observed,
     # SciMLBase
@@ -116,6 +119,10 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     Symbol("@__doc__"), :Callable, :Cartesian, :deepcopy_internal, :Experimental,
     :HasEltype, :JLOptions, :literal_pow, Symbol("@nospecializeinfer"), Symbol("@ntuple"),
     :ReinterpretArray, :ReshapedArray, :setindex,
+    # Scratch storage inference; there is no public equivalent of promote_op.
+    :promote_op,
+    # Core: reconstructing generated parametric types.
+    :apply_type,
     # Base.Cartesian
     :poplinenum,
     # Base.Experimental

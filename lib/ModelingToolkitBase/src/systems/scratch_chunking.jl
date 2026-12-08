@@ -146,10 +146,19 @@ function _scratch_chunk_rewrites(opts)
     opts.nanmath && (rewrites[:nanmath] = true)
     rewrites[:sort_addmul] = opts.sort_addmul
     rewrites[:scalarize_single_element_regions] = opts.scalarize_single_element_regions
-    rewrites[SU.Code.FUSE_BROADCASTS_KEY] = opts.fuse_broadcasts
-    rewrites[SU.Code.FUSE_UNALIAS_KEY] = opts.fuse_unalias
-    rewrites[SU.Code.FUSE_OUTPUT_ELTYPE_KEY] = opts.fuse_output_eltype
-    rewrites[SU.Code.USE_LITERAL_POW_KEY] = opts.use_literal_pow
+    # Symbolics 7.47 does not yet expose fusion or literal-power options.
+    if hasproperty(opts, :fuse_broadcasts)
+        rewrites[SU.Code.FUSE_BROADCASTS_KEY] = opts.fuse_broadcasts
+    end
+    if hasproperty(opts, :fuse_unalias)
+        rewrites[SU.Code.FUSE_UNALIAS_KEY] = opts.fuse_unalias
+    end
+    if hasproperty(opts, :fuse_output_eltype)
+        rewrites[SU.Code.FUSE_OUTPUT_ELTYPE_KEY] = opts.fuse_output_eltype
+    end
+    if hasproperty(opts, :use_literal_pow)
+        rewrites[SU.Code.USE_LITERAL_POW_KEY] = opts.use_literal_pow
+    end
     return rewrites
 end
 
