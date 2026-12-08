@@ -1,0 +1,28 @@
+name: Sublibrary CI
+
+on:
+  pull_request:
+    branches:
+      - master
+      - 'release-'
+      - as/su-v4
+    paths:
+      - 'lib/**'
+  push:
+    branches:
+      - master
+    paths:
+      - 'lib/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  sublibrary-ci:
+    uses: "SciML/.github/.github/workflows/sublibrary-project-tests.yml@v1"
+    with:
+      check-bounds: auto
+      test-all: ${{ github.event_name == 'workflow_dispatch' }}
+    secrets: "inherit"

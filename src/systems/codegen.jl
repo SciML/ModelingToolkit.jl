@@ -5,6 +5,9 @@ function MTKBase.torn_system_jacobian_sparsity(sys::System)
     @unpack graph, var_to_diff = structure
 
     neqs = nsrcs(graph)
+    # The graph describes the system as tearing produced it. Transformations applied
+    # afterwards, such as `additional_passes`, change equations without updating it.
+    neqs == length(full_equations(sys)) == length(unknowns(sys)) || return nothing
     nsts = ndsts(graph)
     states_idxs = findall(!Base.Fix1(StateSelection.isdervar, structure), 1:nsts)
     var2idx = StructuralTransformations.uneven_invmap(nsts, states_idxs)
@@ -118,7 +121,7 @@ const LINEAR_MATRIX_PARAM_NAME = :linear_Aₘₜₖ
     $(TYPEDSIGNATURES)
 
 Return a symbolic variable representing the `A` matrix returned from
-[`calculate_semiquadratic_form`](@ref).
+`calculate_semiquadratic_form`.
 """
 function get_linear_matrix_param(size::NTuple{2, Int})
     m, n = size
@@ -129,7 +132,7 @@ end
     $(TYPEDSIGNATURES)
 
 Return the name of the `i`th matrix in `B` returned from
-[`calculate_semiquadratic_form`](@ref).
+`calculate_semiquadratic_form`.
 """
 function get_quadratic_form_name(i::Int)
     return Symbol(:quadratic_Bₘₜₖ_, i)
@@ -139,7 +142,7 @@ end
     $(TYPEDSIGNATURES)
 
 Return a symbolic variable representing the `i`th matrix in `B` returned from
-[`calculate_semiquadratic_form`](@ref).
+`calculate_semiquadratic_form`.
 """
 function get_quadratic_form_param(sz::NTuple{2, Int}, i::Int)
     m, n = sz
@@ -190,8 +193,8 @@ end
 
 Generate `f1` and `f2` for [`SemilinearODEFunction`](@ref) (internally represented as a
 `SplitFunction`). `A`, `B`, `C` are the matrices returned from
-[`calculate_semiquadratic_form`](@ref). This expects that the system has the necessary
-extra parameters added by [`add_semiquadratic_parameters`](@ref).
+`calculate_semiquadratic_form`. This expects that the system has the necessary
+extra parameters added by `add_semiquadratic_parameters`.
 
 ## Keyword Arguments
 
@@ -204,10 +207,13 @@ $SEMILINEAR_A_B_C_CONSTRAINT
 $(MTKBase.EXPERIMENTAL_WARNING)
 """
 function generate_semiquadratic_functions(
-        sys::System, A, B, C; stiff_linear = true,
-        stiff_quadratic = false, stiff_nonlinear = false, expression = Val{true}, wrap_gfw = Val{false},
-        eval_expression = false, eval_module = @__MODULE__, kwargs...
+        sys::System, A, B, C, opts::GeneratedFunctionOptions;
+        stiff_linear::Bool = true, stiff_quadratic::Bool = false,
+        stiff_nonlinear::Bool = false
     )
+    (; eval_expression, eval_module) = opts
+    expression = expression_val(opts)
+    wrap_gfw = wrap_gfw_val(opts)
     if A === nothing && B === nothing
         throw(ArgumentError("Cannot generate split form for the system - it has no linear or quadratic part."))
     end
@@ -334,18 +340,32 @@ function generate_semiquadratic_functions(
     end
 
     f1_iip = build_function_wrapper(
-        sys, nothing, Symbolics.DEFAULT_OUTSYM, dvs, ps..., iv; u_arg = 2, p_start = 3,
-        extra_assignments = f1_iip_ir, expression = Val{true}, iip_config = (true, false), kwargs...
+        sys, nothing, [Any[Symbolics.DEFAULT_OUTSYM, dvs]; ps; Any[iv]],
+        BuildFunctionWrapperOptions(;
+            u_arg = 2, p_start = 3, extra_assignments = f1_iip_ir,
+            codegen_function_options = ConstructionBase.setproperties(opts.codegen, (; iip_config = (true, false)))
+        )
     )[1]
     f2_iip = build_function_wrapper(
-        sys, nothing, Symbolics.DEFAULT_OUTSYM, dvs, ps..., iv; u_arg = 2, p_start = 3,
-        extra_assignments = f2_iip_ir, expression = Val{true}, iip_config = (true, false), kwargs...
+        sys, nothing, [Any[Symbolics.DEFAULT_OUTSYM, dvs]; ps; Any[iv]],
+        BuildFunctionWrapperOptions(;
+            u_arg = 2, p_start = 3, extra_assignments = f2_iip_ir,
+            codegen_function_options = ConstructionBase.setproperties(opts.codegen, (; iip_config = (true, false)))
+        )
     )[1]
     f1_oop = build_function_wrapper(
-        sys, f1_expr, dvs, ps..., iv; u_arg = 1, expression = Val{true}, iip_config = (true, false), kwargs...
+        sys, f1_expr, [Any[dvs]; ps; Any[iv]],
+        BuildFunctionWrapperOptions(;
+            u_arg = 1,
+            codegen_function_options = ConstructionBase.setproperties(opts.codegen, (; iip_config = (true, false)))
+        )
     )[1]
     f2_oop = build_function_wrapper(
-        sys, f2_expr, dvs, ps..., iv; u_arg = 1, expression = Val{true}, iip_config = (true, false), kwargs...
+        sys, f2_expr, [Any[dvs]; ps; Any[iv]],
+        BuildFunctionWrapperOptions(;
+            u_arg = 1,
+            codegen_function_options = ConstructionBase.setproperties(opts.codegen, (; iip_config = (true, false)))
+        )
     )[1]
 
     f1 = maybe_compile_function(
@@ -365,9 +385,9 @@ end
 
 Generate the jacobian of `f1` for [`SemilinearODEFunction`](@ref) (internally represented as a
 `SplitFunction`). `A`, `B`, `C` are the matrices returned from
-[`calculate_semiquadratic_form`](@ref). `Cjac` is the jacobian of `C` with respect to the
+`calculate_semiquadratic_form`. `Cjac` is the jacobian of `C` with respect to the
 unknowns of the system, or `nothing` if `C === nothing`. This expects that the system has the
-necessary extra parameters added by [`add_semiquadratic_parameters`](@ref).
+necessary extra parameters added by `add_semiquadratic_parameters`.
 
 ## Keyword Arguments
 
@@ -380,10 +400,13 @@ $SEMILINEAR_A_B_C_CONSTRAINT
 $EXPERIMENTAL_WARNING
 """
 function generate_semiquadratic_jacobian(
-        sys::System, A, B, C, Cjac; sparse = false, stiff_linear = true, stiff_quadratic = false,
-        stiff_nonlinear = false, expression = Val{true}, wrap_gfw = Val{false},
-        eval_expression = false, eval_module = @__MODULE__, kwargs...
+        sys::System, A, B, C, Cjac, opts::GeneratedFunctionOptions;
+        sparse::Bool = false, stiff_linear::Bool = true, stiff_quadratic::Bool = false,
+        stiff_nonlinear::Bool = false
     )
+    (; eval_expression, eval_module) = opts
+    expression = expression_val(opts)
+    wrap_gfw = wrap_gfw_val(opts)
     if sparse
         error("Sparse analytical jacobians for split ODEs is not implemented.")
     end
@@ -511,11 +534,18 @@ function generate_semiquadratic_jacobian(
     oop_expr = length(terms) == 1 ? only(terms) : term(+, terms...)
 
     j_iip, _ = build_function_wrapper(
-        sys, nothing, Symbolics.DEFAULT_OUTSYM, dvs, ps..., iv; u_arg = 2, p_start = 3,
-        extra_assignments = iip_ir, expression = Val{true}, iip_config = (true, false), kwargs...
+        sys, nothing, [Any[Symbolics.DEFAULT_OUTSYM, dvs]; ps; Any[iv]],
+        BuildFunctionWrapperOptions(;
+            u_arg = 2, p_start = 3, extra_assignments = iip_ir,
+            codegen_function_options = ConstructionBase.setproperties(opts.codegen, (; iip_config = (true, false)))
+        )
     )
     j_oop, _ = build_function_wrapper(
-        sys, oop_expr, dvs, ps..., iv; u_arg = 1, expression = Val{true}, iip_config = (true, false), kwargs...
+        sys, oop_expr, [Any[dvs]; ps; Any[iv]],
+        BuildFunctionWrapperOptions(;
+            u_arg = 1,
+            codegen_function_options = ConstructionBase.setproperties(opts.codegen, (; iip_config = (true, false)))
+        )
     )
     return maybe_compile_function(
         expression, wrap_gfw, (2, 3, is_split(sys)),
@@ -528,9 +558,9 @@ end
 
 Return the sparsity pattern of the  jacobian of `f1` for [`SemilinearODEFunction`](@ref)
 (internally represented as a `SplitFunction`). `A`, `B`, `C` are the matrices returned from
-[`calculate_semiquadratic_form`](@ref). `Cjac` is the jacobian of `C` with respect to the
+`calculate_semiquadratic_form`. `Cjac` is the jacobian of `C` with respect to the
 unknowns of the system, or `nothing` if `C === nothing`. This expects that the system has the
-necessary extra parameters added by [`add_semiquadratic_parameters`](@ref).
+necessary extra parameters added by `add_semiquadratic_parameters`.
 
 ## Keyword Arguments
 
@@ -565,7 +595,6 @@ function get_semiquadratic_W_sparsity(
         jac .+= Cjac
     end
     M_sparsity = mm isa UniformScaling ? sparse(I, M, N) :
-        SparseMatrixCSC{Bool, Int64}((!iszero).(mm))
+        SparseMatrixCSC{Bool, Int}((!iszero).(mm))
     return (!_iszero).(jac) .| M_sparsity
 end
-

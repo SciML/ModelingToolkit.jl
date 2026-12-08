@@ -19,6 +19,7 @@ end
 # Test input handling
 @variables x(t) u(t) [input = true] v(t)[1:2] [input = true]
 @test isinput(u)
+@test !isoutput(u)
 
 @named sys = System([D(x) ~ -x + u], t) # both u and x are unbound
 @named sys1 = System([D(x) ~ -x + v[1] + v[2]], t) # both v and x are unbound
@@ -90,6 +91,7 @@ fsys4 = flatten(sys4)
 # Test output handling
 @variables x(t) y(t) [output = true]
 @test isoutput(y)
+@test !isinput(y)
 @named sys = System([D(x) ~ -x, y ~ x], t) # both y and x are unbound
 syss = mtkcompile(sys, outputs = [y]) # This makes y an observed variable
 
@@ -391,6 +393,44 @@ eqs = [D(x) ~ u]
     @test isequal(ModelingToolkitBase.outputs(ss1), [x[1], x[2], x[3]])
 end
 
+@testset "default_codegen_inputs: declared inputs on compiled hierarchical systems" begin
+    # After mtkcompile flattens a hierarchical model, an effective input appears
+    # in equations together with variables from other namespaces and is therefore
+    # classified as bound, so `unbound_inputs` is empty. Input-aware codegen must
+    # fall back to the inputs declared to `mtkcompile` instead of silently
+    # generating input-free dynamics.
+    function TestActuator(; name)
+        @variables u(t) [input = true] o(t) [output = true]
+        return System([o ~ 2u], t; name)
+    end
+    function TestPlant(; name)
+        @variables y(t) i(t)
+        return System([D(y) ~ -y + i], t; name)
+    end
+    @named act = TestActuator()
+    @named plant = TestPlant()
+    @named hier = System([plant.i ~ act.o], t; systems = [act, plant])
+    hier = complete(hier)
+    ss = mtkcompile(hier; inputs = [hier.act.u])
+
+    @test isempty(unbound_inputs(ss))
+    @test length(ModelingToolkitBase.default_codegen_inputs(ss)) == 1
+    @test isequal(
+        collect(ModelingToolkitBase.default_codegen_inputs(ss)),
+        ModelingToolkitBase.inputs(ss)
+    )
+
+    # The `ODEInputFunction` default must pick up the declared input rather than
+    # generating dynamics with the input bound to its operating-point value.
+    f = ModelingToolkitBase.SciMLBase.ODEInputFunction(ss)
+    p = ModelingToolkitBase.get_p(ss, Dict(hier.act.u => 0.0, hier.plant.y => 1.0))
+    @test f([1.0], [0.0], p, 0.0) == [-1.0]
+    @test f([1.0], [5.0], p, 0.0) == [9.0]
+
+    # The control jacobian wrt the declared inputs is non-empty.
+    @test size(ModelingToolkitBase.calculate_control_jacobian(ss)) == (1, 1)
+end
+
 using ModelingToolkitStandardLibrary.Blocks
 
 if @isdefined(ModelingToolkit)
@@ -501,19 +541,19 @@ if @isdefined(ModelingToolkit)
 
         @named motor_dynamics = Blocks.FirstOrder(T = 0.001)
 
-        x0 = [0.85, 1, π/12, π/2]
+        x0 = [0.85, 1, π / 12, π / 2]
 
-        @variables  u(t)[1:2]=zeros(2)
-        @variables y(t)=0.85 v(t)=1 ϕ(t)=π/12 ω(t)=π/2
+        @variables  u(t)[1:2] = zeros(2)
+        @variables y(t) = 0.85 v(t) = 1 ϕ(t) = π / 12 ω(t) = π / 2
 
         eqs = [
             D(y) ~ v,
-            D(v) ~ -gravity + gain_u1 * cos(ϕ)*(motor_dynamics.output.u + gravity/gain_u1),
+            D(v) ~ -gravity + gain_u1 * cos(ϕ) * (motor_dynamics.output.u + gravity / gain_u1),
             D(ϕ) ~ ω,
             D(ω) ~ -d0 * ϕ - d1 * ω + n0 * u[2],
             motor_dynamics.input.u ~ u[1],
         ]
-        @named model = System(eqs, t; systems=[motor_dynamics])
+        @named model = System(eqs, t; systems = [motor_dynamics])
 
         f, x, p, simplified_system = ModelingToolkit.generate_control_function(model, [u;])
 
@@ -533,4 +573,28 @@ if !@isdefined(ModelingToolkit)
         @test inp in Set(parameters(reduced_alg))
         @test out in Set(unknowns(reduced_alg)) || out in Set(observables(reduced_alg))
     end
+end
+
+@testset "Non-floating point inputs are not solvable" begin
+    @variables x(t) y(t) u(t)::Bool [input = true] n(t)::Int [input = true]
+    @named sys = System([y ~ ifelse(u | (x > 10), 1.0, -1.0) + n, D(x) ~ y], t)
+    # Inputs of different types are stored in different buffers; both orders must compile
+    @testset "inputs = $inps" for inps in ([u, n], [n, u])
+        ssys = mtkcompile(sys; inputs = inps)
+        @test !haskey(ModelingToolkitBase.bindings(ssys), u)
+        @test !haskey(ModelingToolkitBase.bindings(ssys), n)
+        prob = ODEProblem(ssys, [x => 0.0, u => true, n => 2], (0.0, 1.0))
+        @test prob.ps[u] === true
+        @test prob.ps[n] === 2
+        @test prob[y] == 3.0
+        @test_throws "Missing values for variables" ODEProblem(ssys, [x => 0.0], (0.0, 1.0))
+    end
+end
+
+@testset "IncompleteInitializationError with operator terms" begin
+    @variables x(t) b(t)::Bool
+    @named sys = System([D(x) ~ -x], t)
+    ssys = mtkcompile(sys)
+    err = ModelingToolkitBase.IncompleteInitializationError(Any[Hold(b)], ssys)
+    @test occursin("Hold", sprint(showerror, err))
 end

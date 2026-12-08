@@ -6,22 +6,31 @@ function (cw::CacheWriter)(p::MTKParameters, sols)
     return cw.fn(p.caches, sols, p)
 end
 
+(cw::CacheWriter)(p::SciMLBase.DespecializedParameters, sols) =
+    cw(SciMLBase.unwrap_parameters(p), sols)
+
 const SCCCacheVarsExprsElT = Dict{TypeT, Vector{SymbolicT}}
 
 const SCC_EXPLICITFUN_CACHE_OUT = unwrap(only(@parameters __outₘₜₖ::Vector{Vector{Any}}))
 
 function CacheWriter(
         sys::AbstractSystem, buffer_types::Vector{TypeT},
-        exprs::SCCCacheVarsExprsElT, solsyms;
-        eval_expression = false, eval_module = @__MODULE__, cse = true, sparse = false
+        exprs::SCCCacheVarsExprsElT, solsyms, opts::GeneratedFunctionOptions;
+        sparse = false
     )
-    ps = parameters(sys; initial_parameters = true)
-    rps = reorder_parameters(sys, ps)
+    (; eval_expression, eval_module) = opts
+    rps = reorder_parameters(sys)  # 1 arg to use the cached version
+    # The SCC cache buffers sit after the persistent `DiffCache` buffers in `p.caches`.
+    cache_offset = if has_index_cache(sys) && get_index_cache(sys) !== nothing
+        length(get_index_cache(sys).caches_buffer_sizes)
+    else
+        0
+    end
     cache_writes = SymbolicT[]
     for (i, T) in enumerate(buffer_types)
         regions = SU.RegionsT()
         values = Symbolics.SArgsT()
-        output = SCC_EXPLICITFUN_CACHE_OUT[i]
+        output = SCC_EXPLICITFUN_CACHE_OUT[i + cache_offset]
         cacheexprs = get(exprs, T, SymbolicT[])
         isempty(cacheexprs) && continue
         N = length(cacheexprs)
@@ -43,15 +52,49 @@ function CacheWriter(
     )
 
     fn, _ = build_function_wrapper(
-        sys, body, SCC_EXPLICITFUN_CACHE_OUT, solsyms..., rps...;
-        p_start = length(solsyms) + 2, p_end = length(rps) + length(solsyms) + 1,
-        compress_args = [2:(length(solsyms) + 1)],
-        expression = Val{true}, cse,
-        iip_config = (true, false)
+        sys, body, [Any[SCC_EXPLICITFUN_CACHE_OUT]; solsyms; rps],
+        BuildFunctionWrapperOptions(;
+            p_start = length(solsyms) + 2, p_end = length(rps) + length(solsyms) + 1,
+            compress_args = [2:(length(solsyms) + 1)],
+            codegen_function_options = ConstructionBase.setproperties(
+                opts.codegen, (; iip_config = (true, false))
+            )
+        )
     )
     fn = eval_or_rgf(fn; eval_expression, eval_module)
     fn = GeneratedFunctionWrapper{(3, 3, is_split(sys))}(fn, nothing)
-    return CacheWriter(fn)
+    return CacheWriter{Any}(fn)
+end
+
+# Backward-compatibility keyword method. The positional `opts::GeneratedFunctionOptions`
+# method above is the primary; this wrapper preserves the historical keyword API.
+function CacheWriter(
+        sys::AbstractSystem, buffer_types::Vector{TypeT},
+        exprs::SCCCacheVarsExprsElT, solsyms;
+        eval_expression = false, eval_module = @__MODULE__, sparse = false
+    )
+    return CacheWriter(
+        sys, buffer_types, exprs, solsyms,
+        GeneratedFunctionOptions(; eval_expression, eval_module); sparse
+    )
+end
+
+# This phrasing allows us to precompile the calls
+@noinline function __explicitfun_copy_states_helper(buffer, sols)
+    offset = 0
+    for sol in sols
+        u = sol.u
+        copyto!(buffer, CartesianIndices(((offset + 1):(offset + length(u)),)), u, CartesianIndices((1:length(u),)))
+        offset += length(u)
+    end
+    return nothing
+end
+
+function __explicitfun_copy_states(@nospecialize(p), sols)
+    buffer_idx = findfirst(Base.Fix2(==, eltype(sols[1].u)) ∘ eltype, p.caches)::Int
+    buffer = p.caches[buffer_idx]::Vector{eltype(sols[1].u)}
+    __explicitfun_copy_states_helper(buffer, sols)
+    return nothing
 end
 
 """
@@ -286,12 +329,41 @@ function build_caches!(sys::System, decomposition::SCCDecomposition)
     banned_vars = Set{SymbolicT}()
     state = Dict{SymbolicT, SymbolicT}()
     ir = get_irstructure(sys)
+    previous_scc_unknowns = SymbolicT[]
     for i in eachindex(decomposition.subsystems)
+        subsys = decomposition.subsystems[i]
+        if decomposition.islinear[i]
+            store_to_mutable_cache!(subsys, CachedLinearAb, nothing)
+            # For linear systems, there is no point in a complicated explicitfun. Just copy
+            # all previous states to the cache buffer.
+
+            cachevars = SCCCacheVarsExprsElT()
+            cacheexprs = SCCCacheVarsExprsElT()
+            push!(decomposition.scc_cachevars, cachevars)
+            push!(decomposition.scc_cacheexprs, cacheexprs)
+
+            if isempty(previous_scc_unknowns)
+                append!(previous_scc_unknowns, unknowns(subsys))
+                continue
+            end
+            T = Real
+            buffer = cachevars[T] = cacheexprs[T] = SymbolicT[]
+            append!(buffer, previous_scc_unknowns)
+            idx = findfirst(isequal(T), decomposition.cachetypes)
+            if idx === nothing
+                push!(decomposition.cachetypes, T)
+                push!(decomposition.cachesizes, 0)
+                idx = lastindex(decomposition.cachetypes)
+            end
+            decomposition.cachesizes[idx] = max(decomposition.cachesizes[idx], length(buffer))
+            append!(previous_scc_unknowns, unknowns(subsys))
+            continue
+        end
         empty!(banned_vars)
         empty!(state)
 
-        subsys = decomposition.subsystems[i]
         union!(banned_vars, unknowns(subsys))
+        append!(previous_scc_unknowns, unknowns(subsys))
         for u in unknowns(subsys)
             push!(banned_vars, split_indexed_var(u)[1])
         end
@@ -351,6 +423,7 @@ function build_caches!(sys::System, decomposition::SCCDecomposition)
             decomposition.cachesizes[idx] = max(decomposition.cachesizes[idx], length(buf))
         end
     end
+    return
 end
 
 """
@@ -400,36 +473,72 @@ end
 struct SCCNonlinearFunction{iip} end
 
 function SCCNonlinearFunction{iip}(
-        decomposition::SCCDecomposition, i::Int, cachesyms, op; eval_expression = false,
-        eval_module = @__MODULE__, cse = true, kwargs...
+        decomposition::SCCDecomposition, i::Int, cachesyms, op;
+        specialize = SciMLBase.AutoSpecialize, eval_expression = false,
+        eval_module = @__MODULE__, kwargs...
     ) where {iip}
     subsys = decomposition.subsystems[i]
     islin = decomposition.islinear[i]
     # generate linear problem instead
     if islin
         return LinearFunction{iip}(
-            subsys; eval_expression, eval_module, cse, cachesyms,
+            subsys; eval_expression, eval_module, cachesyms,
             structural_hint = decomposition.hints[i], kwargs...
         )
     end
     rps = reorder_parameters(subsys)
+
+    if MTKBase.has_any_homotopy(subsys)
+        # This block carries Modelica `homotopy(actual, simplified)` nodes, so compile the
+        # λ-swept residual `f(u, p, λ)` instead of the opaque-`actual` one: the block is
+        # built as a `SciMLBase.HomotopyProblem` below and solved by continuation. `λ` is a
+        # trailing argument, never a parameter, so the block's cache buffers (which are
+        # appended to the parameter list) are unaffected.
+        shadow, λ = MTKBase.lower_homotopy(subsys)
+        hf = MTKBase.generate_homotopy_residual(
+            shadow, λ; expression = Val{false}, wrap_gfw = Val{true},
+            eval_expression, eval_module, cachesyms
+        )
+        return NonlinearFunction{iip, specialize}(hf; sys = subsys)
+    end
+
     f = generate_rhs(
-        subsys; expression = Val{false}, wrap_gfw = Val{true}, cachesyms,
-        eval_expression, eval_module,
+        subsys,
+        GeneratedFunctionOptions(;
+            expression = Val{false}, wrap_gfw = Val{true}, eval_expression, eval_module
+        );
+        cachesyms
     )
 
-    return NonlinearFunction{iip}(f; sys = subsys)
+    return NonlinearFunction{iip, specialize}(f; sys = subsys)
 end
 
-function SciMLBase.SCCNonlinearProblem(sys::System, args...; kwargs...)
-    return SCCNonlinearProblem{true}(sys, args...; kwargs...)
+"""
+$(MTKBase.problem_docstring(SciMLBase.SCCNonlinearProblem, NonlinearFunction, false; init = false))
+
+Systems with multiple SCCs must be time-independent. Convert an algebraic time-dependent
+system with `mtkcompile(NonlinearSystem(sys))` before constructing the problem. On the
+multi-block path, `check_compatibility = true` raises an `ArgumentError` for a time-dependent
+system.
+"""
+function SciMLBase.SCCNonlinearProblem(sys::System, op; kwargs...)
+    return SCCNonlinearProblem{true}(sys, op; kwargs...)
 end
 
-function SciMLBase.SCCNonlinearProblem{iip}(
+function SciMLBase.SCCNonlinearProblem{iip}(sys::System, op; kwargs...) where {iip}
+    specialize = get(kwargs, :specialize, SciMLBase.AutoSpecialize)
+    forwarded_kwargs = (;
+        (key => value for (key, value) in kwargs if key !== :specialize)...,
+    )
+    return SCCNonlinearProblem{iip, specialize}(sys, op; forwarded_kwargs...)
+end
+
+function SciMLBase.SCCNonlinearProblem{iip, specialize}(
         sys::System, op; eval_expression = false,
-        eval_module = @__MODULE__, cse = true, u0_constructor = identity,
-        missing_guess_value = default_missing_guess_value(), combine_sccs = true, kwargs...
-    ) where {iip}
+        eval_module = @__MODULE__, u0_constructor = identity,
+        missing_guess_value = default_missing_guess_value(), combine_sccs = true,
+        check_compatibility = true, kwargs...
+    ) where {iip, specialize}
     if !iscomplete(sys) || get_tearing_state(sys) === nothing
         error("A simplified `System` is required. Call `mtkcompile` on the system before creating an `SCCNonlinearProblem`.")
     end
@@ -441,7 +550,14 @@ function SciMLBase.SCCNonlinearProblem{iip}(
     ts = get_tearing_state(sys)
     sched = get_schedule(sys)
     if sched === nothing
-        @warn "System is simplified but does not have a schedule. This should not happen."
+        verbose = get(kwargs, :verbose, nothing)
+        # other values of `verbose` are for the solver
+        verbosity = verbose isa Union{MTKVerbosity, AbstractVerbosityPreset, Bool} ?
+            MTKVerbosity(verbose) : MTKVerbosity()
+        @SciMLMessage(
+            "System is simplified but does not have a schedule. This should not happen.",
+            verbosity, :missing_scc_schedule
+        )
         var_eq_matching, var_sccs = StructuralTransformations.algebraic_variables_scc(ts)
         condensed_graph = MatchedCondensationGraph(
             DiCMOBiGraph{true}(
@@ -463,11 +579,25 @@ function SciMLBase.SCCNonlinearProblem{iip}(
         end
     end
 
+    if isempty(var_sccs)
+        # `mtkcompile` may reduce every residual equation to an `observed`
+        # assignment, leaving no unknowns. The lowering is then an empty
+        # nonlinear problem; `process_SciMLProblem` reports `u0 === nothing`
+        # for a stateless system, which solvers reject.
+        TProb = MTKBase.get_nonlinear_problem_type(sys)
+        prob = TProb{iip, specialize}(
+            sys, op; eval_expression, eval_module, u0_constructor, missing_guess_value,
+            check_compatibility, jac = true, kwargs...
+        )
+        state_values(prob) === nothing && return remake(prob; u0 = Float64[])
+        return prob
+    end
+
     if length(var_sccs) == 1
         if calculate_A_b(sys; throw = false) !== nothing
             linprob = LinearProblem{iip}(
                 sys, op; eval_expression, eval_module,
-                u0_constructor, cse, kwargs...
+                u0_constructor, check_compatibility, kwargs...
             )
             # Required for filling missing parameter values when this is an initialization
             # problem
@@ -479,10 +609,28 @@ function SciMLBase.SCCNonlinearProblem{iip}(
             end
             return SCCNonlinearProblem((linprob,), (Returns(nothing),), parameter_values(linprob), true; sys)
         else
-            return NonlinearProblem{iip}(
-                sys, op; eval_expression, eval_module, u0_constructor, cse, missing_guess_value, kwargs...
+            # A single nonlinear block is solved directly rather than wrapped in an
+            # `SCCNonlinearProblem`. When it carries Modelica `homotopy(actual, simplified)`
+            # nodes this must be a `HomotopyProblem` so the block is solved by continuation
+            # (the multi-block path below already builds `HomotopyProblem` blocks); a plain
+            # `NonlinearProblem` would drop the λ-sweep and Newton-solve the target directly.
+            TProb = MTKBase.get_nonlinear_problem_type(sys)
+            return TProb{iip, specialize}(
+                sys, op; eval_expression, eval_module, u0_constructor, missing_guess_value,
+                check_compatibility, kwargs...
             )
         end
+    end
+
+    if check_compatibility && is_time_dependent(sys)
+        throw(
+            ArgumentError(
+                """
+                `SCCNonlinearProblem` with multiple SCCs requires a time-independent system. \
+                Convert it with `mtkcompile(NonlinearSystem(sys))` first.
+                """
+            )
+        )
     end
 
     dvs = unknowns(sys)
@@ -491,11 +639,11 @@ function SciMLBase.SCCNonlinearProblem{iip}(
 
     _, u0, p = process_SciMLProblem(
         EmptySciMLFunction{iip}, sys, op; eval_expression, eval_module, symbolic_u0 = true,
-        missing_guess_value, kwargs...
+        missing_guess_value, check_compatibility, kwargs...
     )
     op = calculate_op_from_u0_p(sys, u0, p)
 
-    explicitfuns = []
+    explicitfuns = Union{Returns{Nothing}, CacheWriter{Any}, typeof(__explicitfun_copy_states)}[]
     nlfuns = []
     decomposition = SCCDecomposition(sys, var_sccs, eq_sccs; combine_sccs)
 
@@ -506,19 +654,47 @@ function SciMLBase.SCCNonlinearProblem{iip}(
 
     build_caches!(sys, decomposition)
 
+    # Every SCC subsystem is derived from `sys` via `subset_unknowns_observed`, which shares
+    # the entire parameter portion of the index cache by reference, and none of the subsystem
+    # constructions (`subset_system`, `_collapse_into!`) touch `ps`. The default parameter
+    # reordering is therefore identical between `sys` and every (merged or unmerged) subsystem.
+    if get_index_cache(sys) !== nothing
+        rp = reorder_parameters(sys)
+        cached_reorder = check_mutable_cache(
+            sys, MTKBase.ReorderedDefaultParameters, MTKBase.ReorderedDefaultParameters, nothing
+        )
+        # The parameter array decomposition (`ParameterArrayAssignments`) is likewise a pure
+        # function of the shared parameter layout. Compute it once (param-only) and propagate
+        # to every subsystem; `build_function_wrapper` decomposes each subsystem's small
+        # cachesym tail on top of it (see the `n_param_buffers` handling there).
+        param_paa = MTKBase.ParameterArrayAssignments(
+            MTKBase.compute_array_variable_buffer_idxs(rp)
+        )
+        for subsys in decomposition.subsystems
+            if cached_reorder isa MTKBase.ReorderedDefaultParameters
+                store_to_mutable_cache!(
+                    subsys, MTKBase.ReorderedDefaultParameters, cached_reorder
+                )
+            end
+            store_to_mutable_cache!(subsys, MTKBase.ParameterArrayAssignments, param_paa)
+        end
+    end
+
     for i in eachindex(decomposition.subsystems)
         cachevars = decomposition.scc_cachevars[i]
         cacheexprs = decomposition.scc_cacheexprs[i]
         subsys = decomposition.subsystems[i]
         if isempty(cachevars)
             push!(explicitfuns, Returns(nothing))
+        elseif decomposition.islinear[i]
+            push!(explicitfuns, __explicitfun_copy_states)
         else
             solsyms = view.((dvs,), view(decomposition.var_sccs, 1:(i - 1)))
             push!(
                 explicitfuns,
                 CacheWriter(
-                    sys, decomposition.cachetypes, cacheexprs, solsyms;
-                    eval_expression, eval_module, cse
+                    sys, decomposition.cachetypes, cacheexprs, solsyms,
+                    GeneratedFunctionOptions(; eval_expression, eval_module)
                 )
             )
         end
@@ -528,7 +704,7 @@ function SciMLBase.SCCNonlinearProblem{iip}(
         end
         f = SCCNonlinearFunction{iip}(
             decomposition, i, cachebufsyms, op;
-            eval_expression, eval_module, cse, kwargs...
+            specialize, eval_expression, eval_module, check_compatibility, kwargs...
         )
         push!(nlfuns, f)
     end
@@ -554,17 +730,25 @@ function SciMLBase.SCCNonlinearProblem{iip}(
             end
             BufferTemplate(T, n)
         end
-        p = rebuild_with_caches(p, templates...)
+        p = rebuild_with_caches(get_index_cache(sys), p, templates...)
     end
 
     # yes, `get_p_constructor` since this is only used for `LinearProblem` and
     # will retain the shape of `A`
     u0_constructor = get_p_constructor(u0_constructor, typeof(u0), u0_eltype)
+    # `SCCNonlinearProblem` has no `kwargs` of its own: the SCC solve merges the
+    # `kwargs` of each block, so the solve-time `verbose` goes on the nonlinear blocks.
+    subprob_kwargs = if haskey(kwargs, :verbose)
+        verbose = kwargs[:verbose]
+        (; verbose = verbose isa MTKVerbosity ? verbose.nonlinear_verbosity : verbose)
+    else
+        (;)
+    end
     subprobs = []
     subber = Symbolics.FixpointSubstituter{true}(AtomicArrayDictSubstitutionWrapper(op))
     for (i, (f, vscc)) in enumerate(zip(nlfuns, decomposition.var_sccs))
         _u0 = SymbolicUtils.Code.create_array(
-            typeof(u0), eltype(u0), Val(1), Val(length(vscc)), u0[vscc]...
+            typeof(u0), Any, Val(1), Val(length(vscc)), u0[vscc]...
         )
         symbolic_idxs = findall(x -> x === nothing || symbolic_type(x) !== NotSymbolic(), _u0)
         if f isa LinearFunction
@@ -608,27 +792,45 @@ function SciMLBase.SCCNonlinearProblem{iip}(
                             )
                         end
                     end
+                    MissingGuessValue.HashedRandom() => begin
+                        newval = [hash(dvs[vscc[j]]) for j in symbolic_idxs] ./ 0x1p64
+                        _u0[symbolic_idxs] .= newval
+                        for (idx, j) in enumerate(symbolic_idxs)
+                            write_possibly_indexed_array!(
+                                op, dvs[vscc[j]], Symbolics.SConst(newval[idx]), COMMON_NOTHING
+                            )
+                        end
+                    end
                     MissingGuessValue.Error() => throw(MissingGuessError(dvs[vscc], _u0))
                 end
             end
             _u0 = u0_constructor(u0_eltype.(_u0))
-            prob = NonlinearProblem(f, _u0, p)
+            prob = if MTKBase.has_any_homotopy(decomposition.subsystems[i])
+                # `f` is the λ-swept residual for this block (see `SCCNonlinearFunction`);
+                # solving the block sweeps λ from the `simplified` form to `actual`. Blocks
+                # are solved in dependency order, so each one reaches `λ = 1` before the
+                # next begins.
+                SciMLBase.HomotopyProblem(f, _u0, p; λspan = (0.0, 1.0), subprob_kwargs...)
+            else
+                NonlinearProblem(f, _u0, p; subprob_kwargs...)
+            end
         end
         push!(subprobs, prob)
     end
 
     new_dvs = dvs[reduce(vcat, decomposition.var_sccs)]
     new_eqs = eqs[reduce(vcat, decomposition.eq_sccs)]
+    ic = get_index_cache(sys)
+    new_ic = ic === nothing ? nothing :
+        subset_unknowns_observed(ic, sys, new_dvs, SymbolicT[])
     sys = ConstructionBase.setproperties(
-        sys; unknowns = new_dvs, eqs = new_eqs, index_cache = subset_unknowns_observed(
-            get_index_cache(sys), sys, new_dvs, SymbolicT[]
-        )
+        sys; unknowns = new_dvs, eqs = new_eqs, index_cache = new_ic
     )
 
     if length(subprobs) <= 5
         return SCCNonlinearProblem(Tuple(subprobs), Tuple(explicitfuns), p, true; sys)
     else
-        return SCCNonlinearProblem(subprobs, explicitfuns, p, true; sys)
+        return SCCNonlinearProblem(subprobs, SciMLBase.Void{Any}.(explicitfuns), p, true; sys)
     end
 end
 
@@ -644,15 +846,98 @@ function calculate_op_from_u0_p(sys::System, u0::Union{Nothing, AbstractVector},
     @assert length(rps) == length(p)
 
     for (i, pvars) in enumerate(rps)
-        for (var, val) in zip(pvars, p[i])
+        # `reorder_parameters` flattens by default, so every buffer is a flat variable list.
+        for (var, val) in zip(pvars::Vector{SymbolicT}, p[i])
             write_possibly_indexed_array!(op, var, Symbolics.SConst(val), COMMON_NOTHING)
         end
     end
 
-    _ss = unhack_system(sys)
+    _ss = MTKBase.reverse_all_default_reversible_transformations(sys)
     for eq in observed(_ss)
         write_possibly_indexed_array!(op, eq.lhs, eq.rhs, COMMON_NOTHING)
     end
-    merge!(op, bindings(sys))
+    # Bound parameters are excluded: their values come from the lowered system's own
+    # `bindings`, and having them in `op` trips the "Cannot merge without overriding"
+    # check when the subproblems are built.
+    bound_ps = iscomplete(sys) && get_parameter_bindings_graph(sys) !== nothing ?
+        bound_parameters(sys) : ()
+    for (k, v) in bindings(sys)
+        k in bound_ps && continue
+        op[k] = v
+    end
     return op
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Whether `err`, thrown by `mtkcompile`, reports a structurally unbalanced or singular
+system. See `ModelingToolkitBase.UNBALANCED_SYSTEM_EXCEPTIONS`.
+"""
+function is_structurally_unbalanced_error(err)
+    T = typeof(err)
+    kind = nameof(T)
+    kind in MTKBase.UNBALANCED_SYSTEM_EXCEPTIONS || return false
+    kind === :InvalidSystemException || return true
+    # `InvalidSystemException` also reports problems unrelated to the structure.
+    return fieldcount(T) == 1 && fieldtype(T, 1) <: AbstractString &&
+        occursin("singular", getfield(err, 1))
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Return a `prob -> problem` callable producing the `SCCNonlinearProblem` that a
+`SteadyStateProblem` built on `sys` lowers to: the `NonlinearSystem`
+steady-state residual of the original (uncompiled) model is `mtkcompile`d and
+decomposed into SCCs. The compiled residual system is memoized, while the
+operating point is rebuilt from the queried problem's `u0`/`p` on every call so
+that a `remake`d `SteadyStateProblem` yields a matching lowering. The lowering
+is deferred because building it requires a full `mtkcompile` of the residual
+system, which most `SteadyStateProblem` consumers never need.
+
+The steady-state residual can be structurally unbalanced or singular even when
+the ODE is not, e.g. for a reaction network with a conservation law, where the
+residual determines the steady state only up to the conserved quantities that
+the initial condition fixes. Such a residual has no SCC lowering, so the
+callable then returns the steady-state residual wrapped as a plain
+`NonlinearProblem`, i.e. what `SciMLBase.NonlinearProblem(prob)` builds for a
+`SteadyStateProblem` without a lowering. Pseudo-transient solvers such as
+`DynamicSS` then integrate the ODE as usual.
+"""
+function MTKBase.steady_state_sccprob(sys::System, op; kwargs...)
+    # `nothing`: not compiled yet, `missing`: the residual has no SCC lowering.
+    ref = Ref{Any}(nothing)
+    return function _sccprob(prob)
+        if ref[] === nothing
+            ssys = sys
+            while MTKBase.has_parent(ssys)
+                parent = MTKBase.get_parent(ssys)
+                (parent === nothing || parent === ssys) && break
+                ssys = parent
+            end
+            ref[] = try
+                mtkcompile(NonlinearSystem(ssys))
+            catch err
+                is_structurally_unbalanced_error(err) || rethrow()
+                @debug "The steady-state residual of $(nameof(sys)) cannot be lowered \
+                    to an `SCCNonlinearProblem`; solving the unlowered residual." err
+                missing
+            end
+        end
+        if ref[] === missing
+            return NonlinearProblem{SciMLBase.isinplace(prob)}(
+                prob.f, state_values(prob), parameter_values(prob)
+            )
+        end
+        op = calculate_op_from_u0_p(
+            prob.f.sys, state_values(prob), parameter_values(prob)
+        )
+        # `Initial` parameters are generated per system: `prob.f.sys` also has `Initial(D(x))`
+        # for its derivatives, which the time-independent residual system does not. Transfer
+        # only the `Initial` values it has; its initialization system would treat the others
+        # as solvable and add identities `Initial(x) ~ Initial(x)`.
+        filter!(kv -> !MTKBase.isinitial(first(kv)) || is_parameter(ref[], first(kv)), op)
+        return SCCNonlinearProblem(ref[], op)
+    end
 end

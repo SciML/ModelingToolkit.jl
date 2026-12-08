@@ -113,13 +113,15 @@ end
 function (s::SymbolicUtils.Substituter)(aff::AffectSystem)
     sys = aff.system
     @set! sys.eqs = s(get_eqs(sys))
-    @set! sys.parameter_dependencies = (get_parameter_dependencies(sys))
-    @set! sys.defaults = Dict([k => s(v) for (k, v) in defaults(sys)])
-    @set! sys.guesses = Dict([k => s(v) for (k, v) in guesses(sys)])
+    @set! sys.observed = s(get_observed(sys))
+    @set! sys.bindings = Dict(s(k) => s(v) for (k, v) in get_bindings(sys))
+    @set! sys.initial_conditions = Dict(
+        s(k) => s(v) for (k, v) in get_initial_conditions(sys)
+    )
+    @set! sys.guesses = Dict(s(k) => s(v) for (k, v) in get_guesses(sys))
     @set! sys.unknowns = s(get_unknowns(sys))
     @set! sys.ps = s(get_ps(sys))
     return AffectSystem(sys, s(aff.unknowns), s(aff.parameters), s(aff.discretes))
-
 end
 
 function AffectSystem(spec::SymbolicAffect; iv = nothing, alg_eqs = Equation[], kwargs...)
@@ -133,13 +135,18 @@ end
 
 function AffectSystem(
         affect::Vector{Equation}; discrete_parameters = SymbolicT[],
-        iv = nothing, extra_eqs = Equation[], kwargs...
+        iv = nothing, parent_sys, kwargs...
     )
     isempty(affect) && return nothing
     if isnothing(iv)
         iv = t_nounits
-        @warn "No independent variable specified. Defaulting to t_nounits."
+        @SciMLMessage(
+            "No independent variable specified. Defaulting to t_nounits.",
+            _system_verbosity(parent_sys), :affect_default_independent_variable
+        )
     end
+    _unhack_sys = reverse_all_default_reversible_transformations(parent_sys)
+    extra_eqs = Equation[alg_equations(_unhack_sys); observed(_unhack_sys)]
     affect = [affect; extra_eqs]
 
     discrete_parameters = SymbolicAffect(affect; discrete_parameters).discrete_parameters
@@ -149,17 +156,47 @@ function AffectSystem(
             error("Non-time dependent parameter $p passed in as a discrete. Must be declared as @parameters $p(t).")
     end
 
+    parent_dvs = Set{SymbolicT}()
+    for var in [unknowns(parent_sys); observables(parent_sys)]
+        push!(parent_dvs, var)
+        push!(parent_dvs, split_indexed_var(var)[1])
+    end
+    for var in values(analytically_integrated(parent_sys))
+        push!(discrete_parameters, var)
+    end
+    parent_ps = Set{SymbolicT}(parameters(parent_sys))
+    for p in parameters(parent_sys)
+        p in parent_dvs && continue
+        push!(parent_ps, split_indexed_var(p)[1])
+    end
+    iv = get_iv(parent_sys)::SymbolicT
+
     dvs = OrderedSet{SymbolicT}()
     params = OrderedSet{SymbolicT}()
     _varsbuf = Set{SymbolicT}()
     for eq in affect
-        collect_vars!(dvs, params, eq, iv, Pre)
         empty!(_varsbuf)
-        SU.search_variables!(_varsbuf, eq; is_atomic = OperatorIsAtomic{Pre}())
-        filter!(x -> iscall(x) && operation(x) === Pre(), _varsbuf)
-        union!(params, _varsbuf)
-        diffvs = collect_applied_operators(eq, Differential)
-        union!(dvs, diffvs)
+        SU.search_variables!(_varsbuf, eq; is_atomic = OperatorIsAtomic{Union{Pre, Differential}}())
+        for var in _varsbuf
+            isequal(var, iv) && continue
+            Moshi.Match.@match var begin
+                BSImpl.Term(; f) && if f isa Pre end => begin
+                    push!(params, var)
+                    continue
+                end
+                BSImpl.Term(; f) && if f isa Differential end => begin
+                    push!(dvs, var)
+                    continue
+                end
+                _ => nothing
+            end
+
+            if var in parent_dvs
+                push!(dvs, var)
+                continue
+            end
+            push!(params, var)
+        end
     end
     pre_params = filter(haspre, params)
     sys_params = SymbolicT[]
@@ -187,13 +224,17 @@ function AffectSystem(
     # This `@invokelatest` should not be necessary, but it works around the inference bug
     # in https://github.com/JuliaLang/julia/issues/59943. Remove it at your own risk, the
     # bug took weeks to reduce to an MWE.
-    affectsys = (@invokelatest mtkcompile(affectsys; fully_determined = nothing))::System
+    affectsys = (
+        @invokelatest mtkcompile(
+            affectsys; fully_determined = nothing, homotopy = homotopy_enabled(parent_sys)
+        )
+    )::System
     # get accessed parameters p from Pre(p) in the callback parameters
     accessed_params = Vector{SymbolicT}(filter(isparameter, map(unPre, collect(pre_params))))
     union!(accessed_params, sys_params)
 
     # add scalarized unknowns to the map.
-    _obs = observed(unhack_system(affectsys))
+    _obs = observed(reverse_all_default_reversible_transformations(affectsys))
     _dvs = vcat(unknowns(affectsys), map(eq -> eq.lhs, _obs))
     _dvs = __safe_scalarize_vars(_dvs)
     _discs = __safe_scalarize_vars(discretes)
@@ -256,7 +297,7 @@ end
 The `Pre` operator. Used by the callback system to indicate the value of a parameter or variable
 before the callback is triggered.
 """
-struct Pre <: Symbolics.Operator end
+struct Pre <: SU.Operator end
 Pre(x) = Pre()(x)
 SymbolicUtils.promote_symtype(::Type{Pre}, T) = T
 SymbolicUtils.isbinop(::Pre) = false
@@ -315,11 +356,13 @@ end
 const Affect = Union{AffectSystem, ImperativeAffect}
 
 """
-    SymbolicContinuousCallback(eqs::Vector{Equation}, affect = nothing, iv = nothing;
-                               affect_neg = affect, initialize = nothing, finalize = nothing,
-                               rootfind = SciMLBase.LeftRootFind, initialize_save_discretes = true)
+    SymbolicContinuousCallback(
+        eqs::Vector{Equation}, affect = nothing, iv = nothing;
+        affect_neg = affect, initialize = nothing, finalize = nothing,
+        rootfind = SciMLBase.LeftRootFind, initialize_save_discretes = true
+    )
 
-A [`ContinuousCallback`](@ref SciMLBase.ContinuousCallback) specified symbolically. Takes a vector of equations `eq`
+A [`ContinuousCallback`](https://docs.sciml.ai/DiffEqDocs/stable/features/callback_functions/) specified symbolically. Takes a vector of equations `eq`
 as well as the positive-edge `affect` and negative-edge `affect_neg` that apply when *any* of `eq` are satisfied.
 By default `affect_neg = affect`; to only get rising edges specify `affect_neg = nothing`.
 
@@ -334,7 +377,7 @@ sharp discontinuity between integrator steps (which in this example would not no
 guaranteed to be triggered.
 
 Once detected the integrator will "wind back" through a root-finding process to identify the point when the condition became active; the method used
-is specified by `rootfind` from [`SciMLBase.RootfindOpt`](@ref). If we denote the time when the condition becomes active as `tc`,
+is specified by `rootfind` from [`SciMLBase.RootfindOpt`](https://docs.sciml.ai/DiffEqDocs/stable/features/callback_functions/). If we denote the time when the condition becomes active as `tc`,
 the value in the integrator after windback will be:
 * `u[tc-epsilon], p[tc-epsilon], tc` if `LeftRootFind` is used,
 * `u[tc+epsilon], p[tc+epsilon], tc` if `RightRootFind` is used,
@@ -528,8 +571,10 @@ end
 ######## Discrete events #######
 ################################
 """
-    SymbolicDiscreteCallback(conditions::Vector{Equation}, affect = nothing, iv = nothing;
-                             initialize = nothing, finalize = nothing)
+    SymbolicDiscreteCallback(
+        conditions::Vector{Equation}, affect = nothing, iv = nothing;
+        initialize = nothing, finalize = nothing
+    )
 
 A callback that triggers at the first timestep that the conditions are satisfied.
 
@@ -710,7 +755,7 @@ function Base.hash(cb::AbstractCallback, s::UInt)
     s = hash(initialize_affects(cb), s)
     s = hash(finalize_affects(cb), s)
     !is_discrete(cb) && (s = hash(cb.rootfind, s))
-    hash(cb.reinitializealg, s)
+    s = hash(cb.reinitializealg, s)
     !is_discrete(cb) && (s = hash(cb.zero_crossing_id, s))
     return s
 end
@@ -872,17 +917,72 @@ struct ImplicitAffect{DVS, PS, AFFSYS, AFF, UG, AG, AUS, APS, US, PST, UGT, PG, 
     affprob::PROB
 end
 
+"""
+    affect_tolerance(integ, name::Symbol)
+
+The `abstol` or `reltol` an implicit affect's nonlinear solve should be run at, read off the
+integrator that triggered the callback.
+
+The affect equations are the parent system's algebraic and observed equations, so their
+residuals floor at the same roundoff level the ODE solver already lives with; holding the
+affect solve to a tighter tolerance than the integration itself makes a solvable callback
+report as unsolvable.
+
+Not every integrator has tolerances at all: `JumpProcesses`' `SSAIntegrator` stores `opts` as
+`(callback = ...,)`, so the field is simply absent and the nonlinear solver's default is used.
+
+Two values need translating before the nonlinear solver can be given them:
+
+  - `false` is what `OrdinaryDiffEqCore` stores for a tolerance that was not supplied under a
+    discrete problem (`OrdinaryDiffEqCore/src/solve.jl:377-378` and `:389-390` as of 4.16.0). It
+    is not a tolerance, but `Bool <: Number`, so forwarding it reaches
+    `NonlinearSolveBase.get_tolerance` as a *zero* tolerance, which no solve can meet. `nothing`
+    keeps the nonlinear solver's own default instead. (`IDSolve` maps `false` back to the default
+    as well, so this is the outer of two guards.)
+  - A per-component tolerance array is not something the nonlinear solve can take: it compares a
+    scalar norm against the tolerance
+    (`NonlinearSolveBase/src/termination_conditions.jl:246-248`), and the array is sized for the
+    parent system's unknowns rather than the affect's. `minimum` is a deliberate choice of
+    reduction - the tightest component, so the affect is never solved looser than any part of the
+    integration.
+"""
+function affect_tolerance(integ, name::Symbol)
+    opts = integ.opts
+    hasproperty(opts, name) || return nothing
+    tol = getproperty(opts, name)
+    tol isa Bool && return nothing
+    tol isa AbstractArray && return isempty(tol) ? nothing : minimum(tol)
+    return tol
+end
+
 function (ia::ImplicitAffect)(integ)
     ia.affu_setter!(ia.affprob, ia.affu_getter(integ))
     ia.affp_setter!(ia.affprob, ia.affp_getter(integ))
     # remake only updates tspan; result is a transient local, not stored back to struct
     affprob = remake(ia.affprob, tspan = (integ.t, integ.t))
-    affsol = init(affprob, IDSolve())
+    affsol = init(
+        affprob, IDSolve(); abstol = affect_tolerance(integ, :abstol),
+        reltol = affect_tolerance(integ, :reltol)
+    )
     (check_error(affsol) === ReturnCode.InitialFailure) &&
         throw(UnsolvableCallbackError(all_equations(ia.aff)))
     ia.u_setter!(integ, ia.u_getter(affsol))
     ia.p_setter!(integ, ia.p_getter(affsol))
     return ia.reset_jumps && reset_aggregated_jumps!(integ)
+end
+
+"""
+    EMPTY_AFFECT(integ, args...)
+
+Sentinel affect that does nothing. Used as the default `affect` / `affect_neg` when a
+callback specifies no affect, rather than passing `nothing` to SciMLBase (so continuous
+rootfinding still stops at the event). Clears `derivative_discontinuity` so DiffEqBase
+skips the post-affect re-initialization and trailing duplicate save; the root-time
+re-evaluation from `change_t_via_interpolation!` still runs.
+"""
+function EMPTY_AFFECT(integ, args...)
+    SciMLBase.derivative_discontinuity!(integ, false)
+    return nothing
 end
 
 @static if pkgversion(SciMLBase) < v"3"
@@ -916,7 +1016,7 @@ else
     Callable struct for a `VectorContinuousCallback`. Routes an
     integrator call to the appropriate per-equation affect based on the equation index `idx`.
     Created inside [`generate_callback`](@ref) for vectors of `SymbolicContinuousCallback`s.
-    Skips `nothing` affects.
+    Skips `nothing` / [`EMPTY_AFFECT`](@ref) affects.
 
     # Fields
     - `eq2affect`: maps condition equation index → affect index
@@ -930,17 +1030,25 @@ else
     end
 
     function (va::VectorAffect)(integ, evts)
+        applied = false
         for (i, evt) in enumerate(evts)
             if evt == 1
                 f = va.affects[va.eq2affect[i]]
-                f === nothing && continue
+                (f === nothing || f === EMPTY_AFFECT) && continue
                 f(integ)
+                applied = true
             elseif evt == -1
                 f = va.affect_negs[va.eq2affect[i]]
-                f === nothing && continue
+                (f === nothing || f === EMPTY_AFFECT) && continue
                 f(integ)
+                applied = true
             end
         end
+        # DiffEqBase assumes a non-`nothing` VectorContinuousCallback affect modifies
+        # the integrator. Clear the flag when every triggered edge had no real affect so
+        # the post-affect re-init / trailing save are skipped (root-time re-eval remains).
+        applied || SciMLBase.derivative_discontinuity!(integ, false)
+        return
     end
 end
 
@@ -990,9 +1098,9 @@ Returns a function `condition(u,t,integrator)`, condition(out,u,t,integrator)` r
 """
 Base.@nospecializeinfer function compile_condition(
         @nospecialize(cbs::Union{AbstractCallback, Vector{<:AbstractCallback}}),
-        sys, @nospecialize(dvs), @nospecialize(ps);
-        eval_expression = false, eval_module = @__MODULE__, kwargs...
+        sys, @nospecialize(dvs), @nospecialize(ps), opts::GeneratedFunctionOptions
     )
+    (; eval_expression, eval_module) = opts
     u = map(value, dvs)
     p = map.(value, reorder_parameters(sys, ps))
     t = get_iv(sys)
@@ -1005,7 +1113,10 @@ Base.@nospecializeinfer function compile_condition(
     end
 
     fs = build_function_wrapper(
-        sys, condit, u, p..., t; u_arg = 1, kwargs..., cse = false
+        sys, condit, [Any[u]; p; Any[t]], BuildFunctionWrapperOptions(;
+            u_arg = 1,
+            codegen_function_options = opts.codegen
+        )
     )
     fs = GeneratedFunctionWrapper{(2, 3, is_split(sys))}(
         Val{false}, fs...; eval_expression, eval_module
@@ -1081,14 +1192,6 @@ function generate_discrete_callbacks(
 end
 
 """
-    EMPTY_AFFECT(args...)
-
-Sentinel affect that does nothing. Used as the default `affect` and `affect_neg` when a
-callback specifies no affect, rather than passing `nothing` to SciMLBase.
-"""
-EMPTY_AFFECT(args...) = nothing
-
-"""
     generate_callback(cbs::Vector{SymbolicContinuousCallback}, sys; kwargs...)
 
 Generate a `VectorContinuousCallback` (or a single `ContinuousCallback` if there is only
@@ -1100,13 +1203,15 @@ the [`VectorAffect`](@ref) callable structs.
 Initialize/finalize are wrapped in [`VectorOptionalAffect`](@ref) via
 [`wrap_vector_optional_affect`](@ref).
 """
-function generate_callback(cbs::Vector{SymbolicContinuousCallback}, sys; kwargs...)
+function generate_callback(
+        cbs::Vector{SymbolicContinuousCallback}, sys; affect_transform = nothing, kwargs...
+    )
     eqs = map(cb -> flatten_equations(equations(cb)), cbs)
     num_eqs = length.(eqs)
     (isempty(eqs) || sum(num_eqs) == 0) && return nothing
     if sum(num_eqs) == 1
         cb_ind = findfirst(>(0), num_eqs)
-        return generate_callback(cbs[cb_ind], sys; kwargs...)
+        return generate_callback(cbs[cb_ind], sys; affect_transform, kwargs...)
     end
 
     if is_split(sys)
@@ -1117,7 +1222,7 @@ function generate_callback(cbs::Vector{SymbolicContinuousCallback}, sys; kwargs.
     trigger = compile_condition(
         cbs, sys, unknowns(sys), parameters(sys; initial_parameters = true); kwargs...
     )
-    compiled = compile_vector_callback_affects(cbs, sys, ic; kwargs...)
+    compiled = compile_vector_callback_affects(cbs, sys, ic; affect_transform, kwargs...)
 
     # Build eq→affect index map: condition equation i maps to the affect for the callback
     # that owns it (a callback with k equations contributes k entries to this map).
@@ -1125,10 +1230,10 @@ function generate_callback(cbs::Vector{SymbolicContinuousCallback}, sys; kwargs.
     eqs = reduce(vcat, eqs)
 
     @static if pkgversion(SciMLBase) < v"3"
-        affect     = VectorAffect(eq2affect, compiled.affects)
+        affect = VectorAffect(eq2affect, compiled.affects)
         affect_neg = VectorAffect(eq2affect, compiled.affect_negs)
         initialize = wrap_vector_optional_affect(compiled.inits, SciMLBase.INITIALIZE_DEFAULT)
-        finalize   = wrap_vector_optional_affect(compiled.finals, SciMLBase.FINALIZE_DEFAULT)
+        finalize = wrap_vector_optional_affect(compiled.finals, SciMLBase.FINALIZE_DEFAULT)
 
         return VectorContinuousCallback(
             trigger, affect, affect_neg, length(eqs); initialize, finalize,
@@ -1137,9 +1242,9 @@ function generate_callback(cbs::Vector{SymbolicContinuousCallback}, sys; kwargs.
             initialize_save_discretes = cbs[1].initialize_save_discretes
         )
     else
-        affect     = VectorAffect(eq2affect, compiled.affects, compiled.affect_negs)
+        affect = VectorAffect(eq2affect, compiled.affects, compiled.affect_negs)
         initialize = wrap_vector_optional_affect(compiled.inits, SciMLBase.INITIALIZE_DEFAULT)
-        finalize   = wrap_vector_optional_affect(compiled.finals, SciMLBase.FINALIZE_DEFAULT)
+        finalize = wrap_vector_optional_affect(compiled.finals, SciMLBase.FINALIZE_DEFAULT)
 
         return VectorContinuousCallback(
             trigger, affect, length(eqs); initialize, finalize,
@@ -1175,16 +1280,20 @@ function compile_vector_callback_affects(cbs, sys, ic; kwargs...)
     finals = []
     saved_clock_partitions = Vector{Int}[]
     for cb in cbs
-        affect = compile_affect(cb.affect, cb, sys; default = EMPTY_AFFECT, kwargs...)
+        affect, affect_neg = compile_affect_pair(cb, sys; kwargs...)
         push!(affects, affect)
-        affect_neg = (cb.affect_neg === cb.affect) ? affect :
-            compile_affect(cb.affect_neg, cb, sys; default = EMPTY_AFFECT, kwargs...)
         push!(affect_negs, affect_neg)
-        push!(inits, compile_affect(cb.initialize, cb, sys; default = nothing, kwargs...))
-        push!(finals, compile_affect(cb.finalize, cb, sys; default = nothing, kwargs...))
+        push!(
+            inits,
+            compile_affect(cb.initialize, cb, sys; default = nothing, role = :initialize, kwargs...)
+        )
+        push!(
+            finals,
+            compile_affect(cb.finalize, cb, sys; default = nothing, role = :finalize, kwargs...)
+        )
         if ic !== nothing
             save_idxs = get(ic.callback_to_clocks, cb, Int[])
-            for _ in conditions(cb)
+            for _ in flatten_equations(equations(cb))
                 push!(saved_clock_partitions, save_idxs)
             end
         end
@@ -1212,29 +1321,34 @@ to adapt the `f(integrator)` signature to the `(cb, u, t, integrator)` SciMLBase
 - `sys`: the parent system providing compilation context
 - `tspan`: required for `PeriodicCallback` phase computation; may be `nothing` otherwise
 """
-function generate_callback(cb, sys; tspan = nothing, kwargs...)
+function generate_callback(
+        cb, sys; tspan = nothing, affect_transform = nothing, kwargs...
+    )
     is_timed = is_timed_condition(conditions(cb))
     dvs = unknowns(sys)
     ps = parameters(sys; initial_parameters = true)
 
     trigger = is_timed ? conditions(cb) : compile_condition(cb, sys, dvs, ps; kwargs...)
-    affect = compile_affect(cb.affect, cb, sys; default = EMPTY_AFFECT, kwargs...)
-    affect_neg = if is_discrete(cb)
-        nothing
+    if is_discrete(cb)
+        affect = compile_affect(
+            cb.affect, cb, sys; default = EMPTY_AFFECT, affect_transform, role = :affect,
+            kwargs...
+        )
+        affect_neg = nothing
     else
-        (cb.affect === cb.affect_neg) ? affect :
-            compile_affect(cb.affect_neg, cb, sys; default = EMPTY_AFFECT, kwargs...)
+        affect, affect_neg = compile_affect_pair(cb, sys; affect_transform, kwargs...)
     end
     init = compile_affect(
-        cb.initialize, cb, sys; default = SciMLBase.INITIALIZE_DEFAULT,
-        kwargs...
+        cb.initialize, cb, sys; default = SciMLBase.INITIALIZE_DEFAULT, affect_transform,
+        role = :initialize, kwargs...
     )
     final = compile_affect(
-        cb.finalize, cb, sys; default = SciMLBase.FINALIZE_DEFAULT, kwargs...
+        cb.finalize, cb, sys; default = SciMLBase.FINALIZE_DEFAULT, affect_transform,
+        role = :finalize, kwargs...
     )
 
     initialize = isnothing(cb.initialize) ? init : InitFinalizeWrapper(init)
-    finalize   = isnothing(cb.finalize) ? final : InitFinalizeWrapper(final)
+    finalize = isnothing(cb.finalize) ? final : InitFinalizeWrapper(final)
 
     saved_clock_partitions = if is_split(sys)
         get(get_index_cache(sys).callback_to_clocks, cb, ())
@@ -1288,14 +1402,54 @@ Dispatches on the affect type:
 """
 function compile_affect(
         aff::Union{Nothing, Affect}, cb::AbstractCallback, sys::AbstractSystem;
-        default = nothing, kwargs...
+        default = nothing, affect_transform = nothing, role::Symbol = :affect, kwargs...
+    )
+    compiled = _compile_affect(aff, cb, sys; default, kwargs...)
+    return transform_affect(compiled, aff, cb, sys, affect_transform, role)
+end
+
+"""
+    transform_affect(compiled, aff, cb, sys, affect_transform, role)
+
+Apply the problem's `affect_transform` to `compiled`, the compiled form of the symbolic
+affect `aff` of event `cb` in the slot `role`. Returns `compiled` unchanged when there is no
+transform, or when the event has no affect in this slot (`aff === nothing`): such a slot
+keeps the placeholder the callback uses for it (e.g. [`EMPTY_AFFECT`](@ref)), which
+callbacks recognize by identity.
+"""
+function transform_affect(compiled, aff, cb, sys, affect_transform, role::Symbol)
+    (affect_transform === nothing || aff === nothing) && return compiled
+    return affect_transform(compiled, cb, sys; role)
+end
+
+"""
+    compile_affect_pair(cb, sys; affect_transform = nothing, kwargs...)
+
+Compile the rising-edge (`cb.affect`) and falling-edge (`cb.affect_neg`) affects of the
+continuous event `cb`, returning `(affect, affect_neg)`. When both are the same object
+(the default, `affect_neg = affect`), the affect is compiled once, but `affect_transform`
+still runs once per slot, with `role = :affect` and `role = :affect_neg`.
+"""
+function compile_affect_pair(cb, sys; affect_transform = nothing, kwargs...)
+    compiled = _compile_affect(cb.affect, cb, sys; default = EMPTY_AFFECT, kwargs...)
+    compiled_neg = cb.affect_neg === cb.affect ? compiled :
+        _compile_affect(cb.affect_neg, cb, sys; default = EMPTY_AFFECT, kwargs...)
+    return (
+        transform_affect(compiled, cb.affect, cb, sys, affect_transform, :affect),
+        transform_affect(compiled_neg, cb.affect_neg, cb, sys, affect_transform, :affect_neg),
+    )
+end
+
+function _compile_affect(
+        aff::Union{Nothing, Affect}, cb::AbstractCallback, sys::AbstractSystem;
+        default = nothing, mtk_verbosity::MTKVerbosity = DEFAULT_MTK_VERBOSE, kwargs...
     )
     return if isnothing(aff)
         default
     elseif aff isa AffectSystem
         compile_equational_affect(aff, sys; kwargs...)
     elseif aff isa ImperativeAffect
-        compile_functional_affect(aff, sys; kwargs...)
+        compile_functional_affect(aff, sys; mtk_verbosity, kwargs...)
     end
 end
 
@@ -1312,6 +1466,12 @@ function wrap_vector_optional_affect(funs, default)
     return VectorOptionalAffect(funs)
 end
 
+# Name of the integrator argument of generated affect functions. A fixed sentinel, not a
+# `gensym`: `RuntimeGeneratedFunction` types include the argument names, so a `gensym` gives
+# each compiled affect a new type, and every problem built from the same system recompiles
+# the solver. Named like `MTKUNKNOWNS_ARG` and `MTKPARAMETERS_ARG`.
+const MTKINTEGRATOR_ARG = :___mtkintegrator___
+
 """
     add_integrator_header(sys, integrator, out) -> (oop_wrap, iip_wrap)
 
@@ -1322,7 +1482,7 @@ resulting affect function is directly callable with an integrator rather than ex
 `(u, p, t)` arguments.
 """
 function add_integrator_header(
-        sys::AbstractSystem, integrator = gensym(:MTKIntegrator), out = :u
+        sys::AbstractSystem, integrator = MTKINTEGRATOR_ARG, out = :u
     )
     return expr -> Func(
             [DestructuredArgs(expr.args, integrator, inds = [:u, :p, :t])], [],
@@ -1382,14 +1542,19 @@ Base.@nospecializeinfer function compile_equational_affect(
         @nospecialize(op = nothing), kwargs...
     )
     if aff isa AbstractVector
-        aff = make_affect(aff; iv = get_iv(sys))
+        aff = make_affect(aff; iv = get_iv(sys), parent_sys = sys)
     end
     if op === nothing
         op = default_operating_point(aff)
     end
     if isempty(equations(system(aff)))
         return compile_explicit_affect(
-            aff, sys; reset_jumps, eval_expression, eval_module, kwargs...
+            aff, sys,
+            GeneratedFunctionOptions(;
+                eval_expression, eval_module,
+                codegen_function_options = Symbolics.CodegenFunctionOptions(; kwargs...)
+            );
+            reset_jumps
         )
     else
         return compile_implicit_affect(
@@ -1408,14 +1573,15 @@ variables and discrete parameters via `build_function_wrapper`.
 Called from [`compile_equational_affect`](@ref) when `isempty(equations(system(aff)))`.
 """
 Base.@nospecializeinfer function compile_explicit_affect(
-        @nospecialize(aff::AffectSystem), sys;
-        reset_jumps = false, eval_expression = false, eval_module = @__MODULE__, kwargs...
+        @nospecialize(aff::AffectSystem), sys, opts::GeneratedFunctionOptions;
+        reset_jumps = false
     )
+    (; eval_expression, eval_module) = opts
     affsys = system(aff)
     ps_to_update = discretes(aff)
     dvs_to_update = setdiff(unknowns(aff), getfield.(observed(sys), :lhs))
 
-    _affsys = unhack_system(affsys)
+    _affsys = reverse_all_default_reversible_transformations(affsys)
     aff_ir_info = get_ir_info(affsys)
     aff_ir = get_irstructure(affsys)
     obseqs = Equation[]
@@ -1449,19 +1615,33 @@ Base.@nospecializeinfer function compile_explicit_affect(
         indexin((@view lhss[is_p]), ps)
     end
     _ps = reorder_parameters(sys, ps)
-    integ = gensym(:MTKIntegrator)
+    integ = MTKINTEGRATOR_ARG
 
     u_up,
         u_up! = build_function_wrapper(
-        sys, (@view rhss[is_u]), dvs, _ps..., t;
-        u_arg = 1, wrap_code = add_integrator_header(sys, integ, :u),
-        outputidxs = u_idxs, wrap_mtkparameters, iip_config = (false, true)
+        sys, (@view rhss[is_u]), [Any[dvs]; _ps; Any[t]],
+        BuildFunctionWrapperOptions(;
+            u_arg = 1, wrap_mtkparameters,
+            codegen_function_options = setproperties(
+                opts.codegen, (;
+                    wrap_code = add_integrator_header(sys, integ, :u),
+                    outputidxs = u_idxs, iip_config = (false, true),
+                )
+            )
+        )
     )
     p_up,
         p_up! = build_function_wrapper(
-        sys, (@view rhss[is_p]), dvs, _ps..., t;
-        u_arg = 1, wrap_code = add_integrator_header(sys, integ, :p),
-        outputidxs = p_idxs, wrap_mtkparameters, iip_config = (false, true)
+        sys, (@view rhss[is_p]), [Any[dvs]; _ps; Any[t]],
+        BuildFunctionWrapperOptions(;
+            u_arg = 1, wrap_mtkparameters,
+            codegen_function_options = setproperties(
+                opts.codegen, (;
+                    wrap_code = add_integrator_header(sys, integ, :p),
+                    outputidxs = p_idxs, iip_config = (false, true),
+                )
+            )
+        )
     )
 
     u_up! = eval_or_rgf(u_up!; eval_expression, eval_module)
@@ -1484,7 +1664,7 @@ Called from [`compile_equational_affect`](@ref) when `!isempty(equations(system(
 Base.@nospecializeinfer function compile_implicit_affect(
         @nospecialize(aff::AffectSystem), sys;
         reset_jumps = false, eval_expression = false, eval_module = @__MODULE__,
-        @nospecialize(op = nothing), kwargs...
+        @nospecialize(op = nothing), saveat = nothing, kwargs...
     )
     affsys = system(aff)
     ps_to_update = discretes(aff)
@@ -1493,14 +1673,14 @@ Base.@nospecializeinfer function compile_implicit_affect(
     dvs_to_access = unknowns(affsys)
     ps_to_access = [unPre(p) for p in parameters(affsys)]
 
-    affu_getter  = getsym(sys, dvs_to_access)
-    affp_getter  = getsym(sys, ps_to_access)
+    affu_getter = getsym(sys, dvs_to_access)
+    affp_getter = getsym(sys, ps_to_access)
     affu_setter! = setsym(affsys, unknowns(affsys))
     affp_setter! = setsym(affsys, parameters(affsys))
-    u_setter!    = setsym(sys, dvs_to_update)
-    p_setter!    = setsym(sys, ps_to_update)
-    u_getter     = getsym(affsys, dvs_to_update)
-    p_getter     = getsym(affsys, ps_to_update)
+    u_setter! = setsym(sys, dvs_to_update)
+    p_setter! = setsym(sys, ps_to_update)
+    u_getter = getsym(affsys, dvs_to_update)
+    p_getter = getsym(affsys, ps_to_update)
 
     affprob = ImplicitDiscreteProblem(
         affsys, op, (0, 0);
@@ -1564,11 +1744,15 @@ function process_events(sys; callback = nothing, tspan = nothing, kwargs...)
     contin_cbs = generate_continuous_callbacks(sys; kwargs...)
     discrete_cbs = generate_discrete_callbacks(sys; tspan, kwargs...)
     cb = merge_cb(contin_cbs, callback)
-    return (discrete_cbs === nothing) ? cb : CallbackSet(contin_cbs, discrete_cbs...)
+    return (discrete_cbs === nothing) ? cb : CallbackSet(cb, discrete_cbs...)
+end
+
+Base.@nospecializeinfer function _has_symbolic_events(sys)
+    return !isempty(continuous_events(sys)) || !isempty(discrete_events(sys))
 end
 
 """
-    discrete_events(sys::AbstractSystem) :: Vector{SymbolicDiscreteCallback}
+    discrete_events(sys::AbstractSystem)::Vector{SymbolicDiscreteCallback}
 
 Returns a vector of all the `discrete_events` in an abstract system and its component subsystems.
 The `SymbolicDiscreteCallback`s in the returned vector are structs with two fields: `condition` and
