@@ -333,9 +333,9 @@ MTK provides 3 distinct connectors:
   - `RegularConnector`: Connectors that don't fall under above categories.
 
 When using connector variables as inputs or outputs of `mtkcompile`, see
-[Connector flows as inputs and outputs](@ref connector_flow_io) for how flow variables
-open connectors. Listing a potential variable does not open the connector, so its
-zero-flow equation is kept.
+[Specifying inputs and outputs to `mtkcompile`](@ref connector_flow_io) for when MTK omits
+the default zero-flow equation for a connector. Listing a potential variable leaves this
+equation unchanged.
 
 ### [Defining connectors with `@connector`](@id connector)
 

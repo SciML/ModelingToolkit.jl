@@ -185,14 +185,14 @@ end
         residual = SU.substitute(eq.rhs - eq.lhs, port_values; fold = Val(true))
         iszero(SU.unwrap_const(residual)) === true
     end
-    # A potential output alone must preserve the closed connector's zero flow.
+    # A potential output alone must preserve the connector's zero-flow equation.
     potential_boundary, _, _ = ModelingToolkitBase._open_boundary_connectors(
         boundary, [], ModelingToolkitBase.unwrap_vars([boundary.port_1.v])
     )
     @test potential_boundary === boundary
     @test mtkcompile(boundary; outputs = [boundary.port_1.v]) isa System
 
-    # Opening a connector's own flow must keep its child connector closed.
+    # Omitting a connector's zero-flow equation must preserve its child's zero-flow equation.
     @connector function OuterBoundaryPort(; name)
         @named pin = Pin()
         vars = @variables p(t) f(t) [connect = Flow]

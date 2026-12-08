@@ -91,18 +91,20 @@ once — calling `mtkcompile` on an already-compiled system throws
   variables must have known shape and be passed either whole or fully scalarized in sorted
   order. If a `Flow` variable of one of the system's own top-level connectors (including
   connector-array elements or a connector nested in one) is listed here, that connector
-  is treated as an open boundary and its implicit `0 ~ flow` equation is omitted, even
-  when it is connected inside the model. Flows of subcomponents' connectors are unaffected.
+  has its default `0 ~ flow` equation omitted, even when it is connected inside the model.
+  Flows of subcomponents' connectors are unaffected.
 - `outputs`: Variables to treat as outputs of the compiled system. A `Flow` variable of
   one of the system's own top-level connectors (including connector-array elements or a
-  connector nested in one) opens its owning connector and omits its implicit `0 ~ flow`
-  equation, even when connected inside the model. Flows of subcomponents' connectors are
-  unaffected, and potential outputs never open connectors. Flow inputs or outputs on
-  stream connectors throw an error.
+  connector nested in one) causes MTK to omit its owning connector's default `0 ~ flow`
+  equation, even when connected inside the model. Explicit connection equations and child
+  connectors' zero-flow equations are still generated. Flows of subcomponents' connectors
+  are unaffected. Potential outputs leave the default zero-flow equation unchanged. Flow
+  inputs or outputs on connectors containing stream variables, including in nested
+  connectors, throw an error.
 - `disturbance_inputs`: Inputs that represent disturbances. Like `inputs`, they are
   converted to parameters and excluded from the equation/unknown balance check. A `Flow`
   variable of one of the system's own top-level connectors (including connector-array
-  elements or a connector nested in one) opens its owning connector and omits its implicit
+  elements or a connector nested in one) causes MTK to omit its owning connector's default
   `0 ~ flow` equation, even when connected inside the model. Flows of subcomponents'
   connectors are unaffected.
 - `fully_determined = true`: Whether to throw an error when the system is unbalanced, i.e.

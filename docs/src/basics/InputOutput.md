@@ -22,23 +22,29 @@ While many uses of ModelingToolkit for simulation do not require the user to thi
 
 This documentation page lists utilities that are useful for working with inputs and outputs in ModelingToolkit.
 
-## [Connector flows as inputs and outputs](@id connector_flow_io)
+## [Specifying inputs and outputs to `mtkcompile`](@id connector_flow_io)
 
 The `inputs` and `disturbance_inputs` keywords of [`mtkcompile`](@ref) specify variables
-supplied externally, while `outputs` specifies variables to retain as outputs. If a `Flow`
-variable of one of the compiled system's own top-level connectors (including connector-array
-elements or a connector nested in one) is listed in any of these keywords, its owning
-connector is treated as an open boundary and its implicit `0 ~ flow` equation is omitted.
-This also applies when that connector is connected inside the model. Flows of subcomponents'
-connectors, such as `R.p.i`, are unaffected.
+supplied externally. These variables are converted to parameters and excluded from the
+equation/unknown balance check. The `outputs` keyword specifies variables to retain as
+outputs of the compiled system.
 
-For example, listing a top-level pin's current `pin.i` as an output opens that pin.
-Listing a potential variable, such as the voltage `pin.v`, never opens a connector; a
-potential output alone leaves the zero-flow equation unchanged. A flow input, disturbance
-input, or output on a stream connector throws an error. If compiling a model with a flow
-output fails with a structural imbalance, an informational message identifies the
-connector opened because its flow is an output, and the original error is preserved.
-An exposed boundary flow output must appear in some equation, even with
+If a `Flow` variable of one of the compiled system's own top-level connectors (including
+connector-array elements or a connector nested in one) is listed in any of these keywords,
+MTK does not generate the default `0 ~ flow` equation for that connector. For an unconnected
+connector, this leaves the flow free to be set from outside. For example, listing a top-level
+pin's current `pin.i` as an output omits the default `0 ~ pin.i` equation.
+This also applies when that connector is connected inside the model; equations from explicit
+connections are still generated. Each nested connector is handled independently: listing a
+parent connector's flow does not omit its child connectors' zero-flow equations. Flows of
+subcomponents' connectors, such as `R.p.i`, are unaffected.
+
+Listing a potential variable, such as the voltage `pin.v`, does not omit the default
+zero-flow equation. A flow input, disturbance input, or output on a connector containing
+stream variables, including in nested connectors, throws an error. If compiling a model
+with a flow output fails with a structural imbalance, an informational message identifies
+the connector whose default zero-flow equation was omitted, and the original error is
+preserved. Such a flow output must appear in some equation, even with
 `fully_determined = false`.
 
 ## Generating a dynamics function with inputs, ``f``
