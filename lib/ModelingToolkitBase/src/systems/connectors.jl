@@ -803,7 +803,7 @@ function _check_boundary_flow_outputs(sys, flows)
         (flow in used || (indexed && base in used)) && continue
         throw(
             ExtraVariablesSystemException(
-                "The system is unbalanced: boundary flow $flow has no equation."
+                "The system is unbalanced: flow output $flow of a top-level connector appears in no equation."
             )
         )
     end

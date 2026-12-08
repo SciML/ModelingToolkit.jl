@@ -110,7 +110,8 @@ once — calling `mtkcompile` on an already-compiled system throws
 - `fully_determined = true`: Whether to throw an error when the system is unbalanced, i.e.
   when the number of equations differs from the number of unknowns after `inputs` and
   `disturbance_inputs` have been removed. Passing `false` (or `nothing`) skips the balance
-  check, but an exposed boundary flow output must still appear in an equation.
+  check, but a top-level connector flow listed in `outputs` and not also in `inputs`
+  or `disturbance_inputs` must still appear in an equation.
 - `additional_passes = ()`: A collection of functions applied to the system, in order,
   after the built-in compilation passes have run. Each takes and returns a system.
 - `split = true`: Whether the compiled system uses the split parameter representation,
@@ -195,7 +196,7 @@ function mtkcompile(
         if !isempty(boundary_outputs) && nameof(typeof(err)) in UNBALANCED_SYSTEM_EXCEPTIONS
             context = join(
                 map(boundary_outputs) do path
-                    "Connector `$(join(path, NAMESPACE_SEPARATOR))` was opened because its flow is an output."
+                    "The default zero-flow equations of connector `$(join(path, NAMESPACE_SEPARATOR))` were omitted because its flow is listed as an output."
                 end, "\n"
             )
             @info context

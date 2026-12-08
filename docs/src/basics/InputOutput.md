@@ -27,13 +27,16 @@ This documentation page lists utilities that are useful for working with inputs 
 The `inputs` and `disturbance_inputs` keywords of [`mtkcompile`](@ref) specify variables
 supplied externally. These variables are converted to parameters and excluded from the
 equation/unknown balance check. The `outputs` keyword specifies variables to retain as
-outputs of the compiled system.
+unknowns or observed variables of the compiled system, so they are not eliminated.
 
 If a `Flow` variable of one of the compiled system's own top-level connectors (including
 connector-array elements or a connector nested in one) is listed in any of these keywords,
-MTK does not generate the default `0 ~ flow` equation for that connector. For an unconnected
-connector, this leaves the flow free to be set from outside. For example, listing a top-level
-pin's current `pin.i` as an output omits the default `0 ~ pin.i` equation.
+MTK does not generate the default `0 ~ flow` equations for any flow variables of that
+connector. For an array flow, listing even one element omits the default zero-flow equations
+for the entire array. Flow inputs and disturbance inputs become parameters supplied
+externally; flows listed only as outputs must be determined by the model's other equations.
+For example, listing a top-level pin's current `pin.i` as an output omits the default
+`0 ~ pin.i` equation.
 This also applies when that connector is connected inside the model; equations from explicit
 connections are still generated. Each nested connector is handled independently: listing a
 parent connector's flow does not omit its child connectors' zero-flow equations. Flows of
@@ -43,9 +46,9 @@ Listing a potential variable, such as the voltage `pin.v`, does not omit the def
 zero-flow equation. A flow input, disturbance input, or output on a connector containing
 stream variables, including in nested connectors, throws an error. If compiling a model
 with a flow output fails with a structural imbalance, an informational message identifies
-the connector whose default zero-flow equation was omitted, and the original error is
-preserved. Such a flow output must appear in some equation, even with
-`fully_determined = false`.
+the connector whose default zero-flow equations were omitted, and the original error is
+preserved. A flow listed as an output and not also as an input or disturbance input must
+appear in some equation, even with `fully_determined = false`.
 
 ## Generating a dynamics function with inputs, ``f``
 

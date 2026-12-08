@@ -308,12 +308,12 @@ end
     else
         ModelingToolkitBase.ExtraVariablesSystemException
     end
-    @test_logs (:info, r"Connector `port_1` was opened because its flow is an output") begin
+    @test_logs (:info, r"The default zero-flow equations of connector `port_1` were omitted because its flow is listed as an output") begin
         @test_throws balance_error mtkcompile(boundary; outputs = [port_1.i])
     end
     @named unbalanced_boundary = System(Equation[], t; systems = [port_1])
     for fully_determined in (true, false, nothing)
-        @test_logs (:info, r"Connector `port_1` was opened because its flow is an output") begin
+        @test_logs (:info, r"The default zero-flow equations of connector `port_1` were omitted because its flow is listed as an output") begin
             @test_throws ModelingToolkitBase.ExtraVariablesSystemException mtkcompile(
                 unbalanced_boundary; inputs = [port_1.v], outputs = [port_1.i], fully_determined
             )
