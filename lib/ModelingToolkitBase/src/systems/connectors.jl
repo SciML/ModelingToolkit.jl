@@ -345,23 +345,35 @@ end
 
 #positivemax(m, ::Any; tol=nothing)= max(m, something(tol, 1e-8))
 #_positivemax(m, tol) = ifelse((-tol <= m) & (m <= tol), ((3 * tol - m) * (tol + m)^3)/(16 * tol^3) + tol, max(m, tol))
+const STREAM_EPS = 1.0e-4
+function _stream_alpha_cubic(si)
+    r = si / STREAM_EPS
+    return r^2 * (3 - 2 * r)
+end
+# Branch so the cubic is only evaluated inside the smoothing band; `ifelse` is eager.
+function _stream_alpha(si)
+    si > STREAM_EPS && return one(si)
+    si > 0 && return _stream_alpha_cubic(si)
+    return zero(si)
+end
+function _stream_alpha(si::SU.BasicSymbolic)
+    return ifelse(si > STREAM_EPS, 1, ifelse(si > 0, _stream_alpha_cubic(si), 0))
+end
 function _positivemax(m, si)
-    T = typeof(m)
-    relativeTolerance = 1.0e-4
-    nominal = one(T)
-    eps = relativeTolerance * nominal
-    alpha = if si > eps
-        one(T)
-    else
-        if si > 0
-            (si / eps)^2 * (3 - 2 * si / eps)
-        else
-            zero(T)
-        end
-    end
-    return alpha * max(m, 0) + (1 - alpha) * eps
+    alpha = _stream_alpha(si)
+    return alpha * max(m, 0) + (1 - alpha) * STREAM_EPS
 end
 @register_symbolic _positivemax(m, tol)
+# The centered slope preserves the derivative of a differentiable mixture at coupled flow reversals.
+_positive_part_slope(m) = ifelse(m > 0, 1, ifelse(m >= 0, 1 // 2, 0))
+
+Symbolics.@register_derivative _positivemax(m, si) 1 SU.Const{VartypeT}(
+    _stream_alpha(si) * _positive_part_slope(m)
+)
+Symbolics.@register_derivative _positivemax(m, si) 2 SU.Const{VartypeT}(
+    ifelse((si > 0) & (si < STREAM_EPS), 6 * si / STREAM_EPS^2 * (1 - si / STREAM_EPS), 0) *
+        (max(m, 0) - STREAM_EPS)
+)
 positivemax(m, ::Any; tol = nothing) = _positivemax(m, tol)
 mydiv(num, den) =
 if den == 0
@@ -851,14 +863,15 @@ function _generate_connection_set!(
         end
     end
 
-    # all connectors are eventually inside connectors, and all flow variables
+    # all connectors are eventually inside connectors, and flow and stream variables
     # need at least a singleton connectionset (hyperedge) with the inside variant
     for s in subsys
         isconnector(s) || continue
         is_domain_connector(s) && continue
         push!(namespace, nameof(s))
         for v in unknowns(s)
-            Flow === get_connection_type(v) || continue
+            connection_type = get_connection_type(v)
+            (connection_type === Flow || connection_type === Stream) || continue
             add_connection_edge!(connection_state, (ConnectionVertex(namespace, v, false),))
         end
         pop!(namespace)
@@ -1128,35 +1141,60 @@ end
 """
     $(TYPEDSIGNATURES)
 
+The record literal equivalent to `x`, built from its own fields: `s` becomes
+`St(s.p, s.h)`, recursing through nested records and array-valued fields.
+"""
+function record_as_literal(x::SymbolicT)
+    return BSImpl.Const{VartypeT}(record_node_value(x, x, record_leaves(x)))
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
 Replace every record equation of `sys` with one equation per leaf, each inheriting the
 provenance of the equation it was split from.
 
 This runs before structural analysis because equations are canonicalized into the residual
 `rhs - lhs`, and a record cannot be subtracted. Arrays can, so they stay whole until
-`scalarize_tearing_state_eqs!`.
+`scalarize_tearing_state_eqs!`. With `lower_arguments=true`, record arguments in the
+equations are expressed as literals over their leaves for incidence analysis.
 """
 function expand_record_equations(
-        sys::AbstractSystem, source_info::EquationSourceInformation
+        sys::AbstractSystem, source_info::EquationSourceInformation;
+        lower_arguments = false,
     )
     eqs = equations(sys)
-    any(is_record_equation, eqs) || return sys, source_info
-    new_eqs = Equation[]
-    new_source = Vector{Symbol}[]
-    new_is_connection = BitVector()
-    for (i, eq) in enumerate(eqs)
-        expanded = flatten_equation(eq)
-        append!(new_eqs, expanded)
-        src = source_info.eqs_source[i]
-        isconn = source_info.is_connection_equation[i]
-        for _ in eachindex(expanded)
-            push!(new_source, src)
-            push!(new_is_connection, isconn)
+    if any(is_record_equation, eqs)
+        new_eqs = Equation[]
+        new_source = Vector{Symbol}[]
+        new_is_connection = BitVector()
+        for (i, eq) in enumerate(eqs)
+            expanded = flatten_equation(eq)
+            append!(new_eqs, expanded)
+            src = source_info.eqs_source[i]
+            isconn = source_info.is_connection_equation[i]
+            for _ in eachindex(expanded)
+                push!(new_source, src)
+                push!(new_is_connection, isconn)
+            end
         end
-    end
-    @set! sys.eqs = new_eqs
-    return sys, EquationSourceInformation(
+        source_info = EquationSourceInformation(
             new_source, new_is_connection, source_info.init_eqs_source
         )
+        @set! sys.eqs = new_eqs
+        eqs = new_eqs
+    end
+    if lower_arguments && any(v -> Symbolics.issymstruct(v) || is_symstruct_field(v), unknowns(sys))
+        ir = get_irstructure(sys)
+        records = Set{SymbolicT}()
+        search_record_arguments!(SU.IRStructureSearchBuffer(ir, records), eqs)
+        filter!(!isparameter, records)
+        if !isempty(records)
+            rules = Dict{SymbolicT, SymbolicT}(r => record_as_literal(r) for r in records)
+            @set! sys.eqs = substitute_record_arguments(ir, eqs, rules)
+        end
+    end
+    return sys, source_info
 end
 
 
@@ -1378,7 +1416,9 @@ function expand_instream(
                         push!(args, inner_streamvars[i][svar_idx])
                     end
                     append!(args, outer_flowvars)
-                    append!(args, outer_streamvars)
+                    for outer_svar in outer_streamvars
+                        push!(args, instream(outer_svar)[svar_idx])
+                    end
                     expr = BSImpl.Term{VartypeT}(
                         instream_rt, args;
                         type = Real, shape = SU.ShapeVecT()
@@ -1465,7 +1505,7 @@ function instream_rt(
     # outer: ck.m_flow
     inner_f, inner_s, outer_f, outer_s = _instream_split(ins, outs, vars)
 
-    T = float(first(inner_f))
+    T = float(first(isempty(inner_f) ? outer_f : inner_f))
     si = zero(T)
     num = den = zero(T)
     for f in inner_f
@@ -1485,8 +1525,8 @@ function instream_rt(
     for j in 1:outer_n
         @inbounds f = outer_f[j]
         @inbounds s = outer_s[j]
-        num += _positivemax(-f, si) * s
-        den += _positivemax(-f, si)
+        num += _positivemax(f, si) * s
+        den += _positivemax(f, si)
     end
     return num / den
     #=
@@ -1505,4 +1545,42 @@ end
 SymbolicUtils.promote_symtype(::typeof(instream_rt), _::SU.TypeT...) = Real
 function SymbolicUtils.promote_shape(::typeof(instream_rt), @nospecialize(_::SU.ShapeT...))
     return SU.ShapeVecT()
+end
+
+Symbolics.@register_derivative instream_rt(args...) I _instream_derivative(
+    SU.unwrap_const(args[1]), SU.unwrap_const(args[2]), args, I
+)
+
+function _instream_derivative(::Val{ni}, ::Val{no}, args, idx) where {ni, no}
+    idx <= 2 && return SU.Const{VartypeT}(0)
+    flow_indices = [3:(2 + ni); (3 + 2 * ni):(2 + 2 * ni + no)]
+    stream_indices = [(3 + ni):(2 + 2 * ni); (3 + 2 * ni + no):length(args)]
+    si = SU.Const{VartypeT}(0)
+    dsi = SU.Const{VartypeT}(0)
+    for (j, fi) in enumerate(flow_indices)
+        orientation = j <= ni ? -1 : 1
+        flow = orientation * args[fi]
+        si += max(flow, 0)
+        if fi == idx
+            dsi = orientation * _positive_part_slope(flow)
+        end
+    end
+    num = den = dnum = dden = SU.Const{VartypeT}(0)
+    for (j, (fi, hi)) in enumerate(zip(flow_indices, stream_indices))
+        orientation = j <= ni ? -1 : 1
+        flow, stream = orientation * args[fi], args[hi]
+        weight = _positivemax(flow, si)
+        dweight = (Symbolics.@derivative_rule _positivemax(flow, si) 2) * dsi
+        if fi == idx
+            dweight += orientation * (Symbolics.@derivative_rule _positivemax(flow, si) 1)
+        end
+        num += weight * stream
+        den += weight
+        dnum += dweight * stream
+        if hi == idx
+            dnum += weight
+        end
+        dden += dweight
+    end
+    return SU.Const{VartypeT}((dnum - num / den * dden) / den)
 end
