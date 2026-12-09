@@ -321,8 +321,7 @@ function SciMLBase.ODEInputFunction{iip, specialize}(
 
     # The input argument keeps the caller's grouping and order, while `tgrad` and the
     # columns of `controljac` use this scalar basis.
-    input_basis = scalarize_inputs(inputs)
-
+    input_basis = scalarized_vars(vec(unwrap_vars(inputs)))
     if tgrad
         _tgrad = build_deriv(
             calculate_input_tgrad(io_sys, input_basis, disturbance_inputs; simplify)
@@ -379,25 +378,6 @@ function SciMLBase.ODEInputFunction{iip, specialize}(
         analytic = analytic,
         initialization_data
     )
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-The scalar variables that `tgrad` and the columns of `controljac` use as inputs. Each whole
-array in `inputs` is expanded into its elements in column-major order, and indexed scalars
-are kept as given, in the order of `inputs`.
-"""
-function scalarize_inputs(inputs)
-    basis = SymbolicT[]
-    for v in vec(unwrap_vars(inputs))
-        if SU.is_array_shape(SU.shape(v))
-            append!(basis, vec(collect(v)::Array{SymbolicT})::Vector{SymbolicT})
-        else
-            push!(basis, v)
-        end
-    end
-    return basis
 end
 
 """
