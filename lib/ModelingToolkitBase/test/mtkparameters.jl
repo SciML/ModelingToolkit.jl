@@ -606,3 +606,15 @@ end
     ps = MTKParameters(sys, Dict(r[1] => 1.0, q => 1.0, p => 2 * r[1]))
     @test ps isa MTKParameters
 end
+
+@testset "`setp_oop` promotes non-tunable constant buffers instead of losing precision" begin
+    @parameters r::Real [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ r], t, [x], [r])
+    sys = mtkcompile(sys)
+    prob = ODEProblem(sys, [sys.x => 0.0, sys.r => 1.0], (0.0, 1.0))
+    bigval = big"1.00000000000000000001"
+    newp = setp_oop(sys, sys.r)(prob.p, bigval)
+    @test getp(sys, sys.r)(newp) == bigval
+    @test getp(sys, sys.r)(prob.p) === 1.0
+end

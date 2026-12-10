@@ -914,6 +914,31 @@ end
         # `idxs` is a tuple, so we check against all buffers
         fieldtypes(idxs)
     end
+    # Constant and discrete indices don't carry their buffer number in the type, so the
+    # buffers can't be promoted here. If a numeric value fits in none of the buffers,
+    # it would be silently narrowed, so use the non-generated method which widens.
+    for (j, idxT) in enumerate(idxtypes)
+        bufTs = if idxT <: ParameterIndex{SciMLStructures.Constants}
+            fieldtypes(C)
+        elseif idxT <: ParameterIndex{SciMLStructures.Discrete}
+            fieldtypes(D)
+        else
+            continue
+        end
+        valT = vals <: AbstractArray ? eltype(vals) : fieldtype(vals, j)
+        while valT <: AbstractArray
+            valT = eltype(valT)
+        end
+        valT <: Number || continue
+        fits = any(bufTs) do bufT
+            elT = eltype(bufT)
+            while elT <: AbstractArray
+                elT = eltype(elT)
+            end
+            promote_type(valT, elT) === elT
+        end
+        fits || return :($__remake_buffer(indp, oldbuf, collect(idxs), vals; validate))
+    end
     # promote types
     tunablesT = eltype(T)
     for (i, idxT) in enumerate(idxtypes)
