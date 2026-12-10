@@ -306,4 +306,34 @@ end
             @test g2(x_val) ≈ g_seg(x_val) rtol = 1.0e-10
         end
     end
+
+    @testset "Subexpressions replaced during the decomposition" begin
+        @variables x(t) u(t) __affine_form_placeholder_1
+        p = __affine_form_placeholder_1
+        c = ifelse(x > 0, 2, 3)
+        # A variable whose name resembles a generated name
+        @test_throws ArgumentError input_affine_form([D(x) ~ (c - p) * p^2], [p])
+        f, g = input_affine_form([D(x) ~ p * u + c * u], [u])
+        @test Symbolics.value(simplify(g[1, 1] - (p + c))) == 0
+        # A Boolean conditional expression
+        b = ifelse(x > 0, x > 1, x < -1)
+        f, g = input_affine_form([D(x) ~ (!b) * u], [u])
+        @test isequal(g[1, 1], !b)
+        # An input that contains a conditional expression
+        @variables h(::Real)
+        v = h(c)
+        f, g = input_affine_form([D(x) ~ v], [v])
+        @test isequal(g, Num[1;;])
+        @test isequal(f, Num[0])
+    end
+
+    @testset "Linear systems of equations with integer coefficients" begin
+        @variables x(t) u(t)
+        safe_ldiv = ModelingToolkit.MTKTearing.safe_ldiv
+        L = Symbolics.wrap(safe_ldiv([2 1; 1 3], Num[x, u]))
+        f, g = input_affine_form([D(x) ~ L[1]], [u])
+        val(e) = Symbolics.value(substitute(e, Dict(x => 1); fold = Val(true)))
+        @test val(g[1, 1]) ≈ ([2 1; 1 3] \ [0, 1])[1]
+        @test val(f[1]) ≈ ([2 1; 1 3] \ [1, 0])[1]
+    end
 end

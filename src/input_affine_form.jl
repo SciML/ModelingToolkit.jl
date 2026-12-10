@@ -183,15 +183,17 @@ end
 function _input_free_placeholders(exprs, uset)
     placeholders = Dict{Any, Any}()
     function visit(ex)
-        iscall(ex) || return
+        # The inputs are searched for by `semilinear_form` and are not rewritten.
+        (iscall(ex) && !(ex in uset)) || return
         haskey(placeholders, ex) && return
         op = operation(ex)
         args = arguments(ex)
         opaque = op === ifelse ||
             (op === getindex && iscall(args[1]) && operation(args[1]) === affine_form_ldiv)
-        if opaque && !_depends_on(ex, uset)
-            name = Symbol(:__affine_form_placeholder_, length(placeholders) + 1)
-            placeholders[ex] = unwrap(Symbolics.variable(name))
+        T = symtype(ex)
+        if opaque && T <: Real && !(T <: Bool) && !_depends_on(ex, uset)
+            # A generated name does not coincide with a variable of the equations.
+            placeholders[ex] = unwrap(Symbolics.variable(gensym(:affine_form_placeholder)))
             return
         end
         return foreach(visit, args)
@@ -254,7 +256,8 @@ inlines (`inline_linear_sccs = true`), including the minimum-norm least-squares 
 for a singular `A`, but without writing into `b`.
 """
 function affine_form_ldiv(A::AbstractMatrix, b::AbstractVector)
-    T = promote_type(eltype(A), eltype(b))
+    # The solution of a system with integer coefficients is not an integer in general.
+    T = Base.promote_op(/, eltype(A), eltype(b))
     return MTKTearing.safe_ldiv(copyto!(similar(A, T), A), copyto!(similar(b, T), b))
 end
 
