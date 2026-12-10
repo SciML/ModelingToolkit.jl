@@ -2252,6 +2252,38 @@ end
     end
 end
 
+@testset "Issue#5310: `NoInit` starts at the given `u0`" begin
+    @variables x(t) y(t)
+    @parameters k = 1.0 x_init = 1.0
+    @mtkcompile sys = System(
+        [D(x) ~ -k * x + y, 0 ~ y^3 + y - x], t, [x, y], [k, x_init];
+        initialization_eqs = [x ~ x_init], guesses = [y => 0.5]
+    )
+    prob = ODEProblem(sys, [], (0.0, 1.0))
+    # A consistent state other than the one the initialization equations give
+    new_u0 = similar(prob.u0)
+    new_u0[variable_index(sys, x)] = 2.0
+    new_u0[variable_index(sys, y)] = 1.0
+    noinit = SciMLBase.NoInit()
+
+    prob2 = remake(prob; u0 = new_u0)
+    @test init(prob2, Rodas5P(); initializealg = noinit).u == new_u0
+    sol = solve(prob2, Rodas5P(); initializealg = noinit)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u[1] == new_u0
+
+    prob3 = ODEProblem(prob.f, copy(new_u0), prob.tspan, prob.p)
+    @test init(prob3, Rodas5P(); initializealg = noinit).u == new_u0
+
+    prob4 = remake(prob; u0 = new_u0, initializealg = noinit)
+    @test init(prob4, Rodas5P()).u == new_u0
+
+    # Initialization still runs by default and gives `x ~ x_init`
+    integ = init(prob2, Rodas5P())
+    @test integ[x] ≈ 1.0
+    @test integ[y]^3 + integ[y] ≈ integ[x] atol = 1.0e-6
+end
+
 @testset "Initialization copies solved `u0` to `p`" begin
     @parameters σ ρ β A[1:3]
     @variables x(t) y(t) z(t) w(t) w2(t)
