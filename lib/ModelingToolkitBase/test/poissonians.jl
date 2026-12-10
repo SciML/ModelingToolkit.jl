@@ -617,6 +617,19 @@ end
             sol = solve(jprob, Tsit5(); rng = StableRNG(1234))
             @test SciMLBase.successful_retcode(sol)
         end
+
+        # Namespacing the poissonian directly with `renamespace` gives it the same rate as
+        # namespacing an equation that contains it
+        for (nsf, ns) in (
+                (x -> ModelingToolkitBase.renamespace(csys, x), csys),
+                (x -> ModelingToolkitBase.renamespace(psys, ModelingToolkitBase.renamespace(csys, x)), psys.csys),
+            )
+            rate = ns.λ * (ns.X + t)
+            @test isequal(getpoissonianrate(nsf(dN)), rate)
+            eq = nsf(D(V) ~ -V + dN)
+            dN_eq = only(filter(ispoissonian, ModelingToolkitBase.get_variables(eq.rhs)))
+            @test isequal(getpoissonianrate(dN_eq), rate)
+        end
     end
 
     @testset "Zero coefficient poissonian is dropped" begin

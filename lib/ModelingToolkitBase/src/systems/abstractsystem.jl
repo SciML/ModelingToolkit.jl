@@ -1387,7 +1387,10 @@ function renamespace(sys, x::SymbolicT)
     return Moshi.Match.@match x begin
         BSImpl.Sym(; name) => let scope = getmetadata(x, SymScope, LocalScope())::AllScopes
             if scope isa LocalScope
-                return rename(x, renamespace(getname(sys), name))::SymbolicT
+                nsx = rename(x, renamespace(getname(sys), name))::SymbolicT
+                # Given a system, a poissonian's rate is namespaced too (with only a name, the
+                # independent variables aren't known, so the rate is kept)
+                return sys isa AbstractSystem ? namespace_poissonian_rate(nsx, x, sys) : nsx
             elseif scope isa ParentScope
                 return setmetadata(x, SymScope, scope.parent)::SymbolicT
             elseif scope isa GlobalScope
@@ -1529,7 +1532,7 @@ function namespace_poissonians(sys::AbstractSystem)
         ps = copy(ps)
     end
     for i in eachindex(ps)
-        ps[i] = namespace_poissonian_rate(renamespace(sys, ps[i]), ps[i], sys)
+        ps[i] = renamespace(sys, ps[i])
     end
     return ps
 end
@@ -1542,7 +1545,8 @@ the poissonian rate of `x` (if any) namespaced the same way by `namespace_expr`,
 rate refers to the namespaced variables and parameters of `sys`. `kw` is passed on to
 `namespace_expr`. The rate is only namespaced if `x` has `LocalScope`, i.e. if namespacing
 renames it: a `ParentScope` or `GlobalScope` poissonian belongs to an ancestor system, so it
-keeps its rate.
+keeps its rate. Used by `renamespace` when it is given a system, and by `namespace_expr`, which
+renames with only the system's name.
 """
 function namespace_poissonian_rate(
         nsx::SymbolicT, x::SymbolicT, sys::AbstractSystem, n::Symbol = nameof(sys); kw...
