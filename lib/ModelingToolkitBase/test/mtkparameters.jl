@@ -656,3 +656,20 @@ end
     end
     @test scalar_update_allocs(10) == scalar_update_allocs(100_000)
 end
+
+@testset "batched element writes into an array constant copy it once" begin
+    n = 10_000
+    @parameters q c[1:n] [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ q * c[1]], t, [x], [q, c])
+    sys = mtkcompile(sys)
+    ps = MTKParameters(sys, Dict(q => 1.0, c => ones(n)))
+    base = parameter_index(sys, sys.c[1])
+    idxs = [ModelingToolkitBase.ParameterIndex(base.portion, (base.idx[1], base.idx[2], m)) for m in 1:n]
+    vals = collect(1.0:n)
+    newp = remake_buffer(sys, ps, idxs, vals)
+    @test getp(sys, sys.c)(newp) == vals
+    @test getp(sys, sys.c)(ps) == ones(n)
+    batched = @allocated remake_buffer(sys, ps, idxs, vals)
+    @test batched < 4 * @allocated(copy(getp(sys, sys.c)(ps)))
+end
