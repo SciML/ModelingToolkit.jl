@@ -1016,7 +1016,7 @@ end
 # arguments, which `_build_chunked` shares between its helpers since they all get the same `args`.
 Base.@nospecializeinfer function _build_function_wrapper(
         sys::AbstractSystem, @nospecialize(expr), args::Vector{Any},
-        opts::BuildFunctionWrapperOptions, other_arridxs::Union{Nothing, Base.RefValue{Any}}
+        opts::BuildFunctionWrapperOptions, other_arridxs::Union{Nothing, Ref{Any}}
     )
     (;
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
