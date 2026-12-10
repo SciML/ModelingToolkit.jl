@@ -606,3 +606,53 @@ end
     ps = MTKParameters(sys, Dict(r[1] => 1.0, q => 1.0, p => 2 * r[1]))
     @test ps isa MTKParameters
 end
+
+@testset "`setp_oop` on an element of a constant array parameter does not mutate the input" begin
+    @parameters c[1:2] [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ c[1] + c[2]], t, [x], [c])
+    sys = mtkcompile(sys)
+    prob = ODEProblem(sys, [sys.x => 0.0, sys.c => [1.0, 2.0]], (0.0, 1.0))
+    newp = setp_oop(sys, sys.c[1])(prob.p, 9.0)
+    @test getp(sys, sys.c)(newp) == [9.0, 2.0]
+    @test getp(sys, sys.c)(prob.p) == [1.0, 2.0]
+
+    # buffers widened to `Vector{Any}` by a `p_constructor`
+    widen(buf) = eltype(buf) <: AbstractArray ? Vector{Any}(buf) : buf
+    ps = MTKParameters(sys, Dict(sys.c => [1.0, 2.0]); p_constructor = widen)
+    @test eltype(only(ps.constant)) === Any
+    newp = setp_oop(sys, sys.c[1])(ps, 9.0)
+    @test getp(sys, sys.c)(newp) == [9.0, 2.0]
+    @test getp(sys, sys.c)(ps) == [1.0, 2.0]
+end
+
+@testset "scalar `setp_oop` leaves array constants shared" begin
+    @parameters p c[1:2] [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ p * (c[1] + c[2])], t, [x], [p, c])
+    sys = mtkcompile(sys)
+    ps = MTKParameters(sys, Dict(p => 1.0, c => [1.0, 2.0]))
+    newp = setp_oop(sys, sys.p)(ps, 2.0)
+    @test getp(sys, sys.p)(newp) == 2.0
+    @test only(newp.constant)[1] === only(ps.constant)[1]
+
+    # buffers of views are accepted by an update of an unrelated parameter
+    viewify(buf) = eltype(buf) <: AbstractArray ? [view(arr, :) for arr in buf] : buf
+    ps = MTKParameters(sys, Dict(p => 1.0, c => [1.0, 2.0]); p_constructor = viewify)
+    @test eltype(only(ps.constant)) <: SubArray
+    newp = setp_oop(sys, sys.p)(ps, 2.0)
+    @test getp(sys, sys.p)(newp) == 2.0
+
+    # the cost of a scalar update does not depend on the size of the array constants
+    function scalar_update_allocs(n)
+        @parameters p c[1:n] [tunable = false]
+        @variables x(t)
+        @named sys = System([D(x) ~ p * c[1]], t, [x], [p, c])
+        sys = mtkcompile(sys)
+        ps = MTKParameters(sys, Dict(p => 1.0, c => ones(n)))
+        setter = setp_oop(sys, sys.p)
+        setter(ps, 2.0)
+        return @allocated setter(ps, 2.0)
+    end
+    @test scalar_update_allocs(10) == scalar_update_allocs(100_000)
+end
