@@ -160,10 +160,44 @@ function _affine_expansion(exprs::AbstractVector, u::AbstractVector, cache)
     if m == 0
         return zeros(Num, n, 0), wrap.(exprs), affine
     end
+    # `semilinear_form` does not separate all products of `u` with the solutions of linear
+    # systems of equations, for example in a quotient, so these input-independent
+    # subexpressions are replaced by placeholder variables during the decomposition.
+    placeholders = _input_free_placeholders(exprs, uset)
+    if !isempty(placeholders)
+        exprs = [unwrap(Symbolics.substitute(ex, placeholders)) for ex in exprs]
+    end
     A, f = Symbolics.semilinear_form(wrap.(exprs), wrap.(u))
     A = Matrix{Num}(A)
+    if !isempty(placeholders)
+        back = Dict{Any, Any}(v => k for (k, v) in placeholders)
+        A = map(a -> wrap(Symbolics.substitute(unwrap(a), back)), A)
+        f = map(e -> wrap(Symbolics.substitute(unwrap(e), back)), f)
+    end
     affine = affine && !_depends_on(f, uset) && !_depends_on(A, uset)
     return A, f, affine
+end
+
+# Placeholder variables for the elements of solutions of linear systems of equations and the
+# conditional expressions in `exprs` that do not depend on `uset`.
+function _input_free_placeholders(exprs, uset)
+    placeholders = Dict{Any, Any}()
+    function visit(ex)
+        iscall(ex) || return
+        haskey(placeholders, ex) && return
+        op = operation(ex)
+        args = arguments(ex)
+        opaque = op === ifelse ||
+            (op === getindex && iscall(args[1]) && operation(args[1]) === affine_form_ldiv)
+        if opaque && !_depends_on(ex, uset)
+            name = Symbol(:__affine_form_placeholder_, length(placeholders) + 1)
+            placeholders[ex] = unwrap(Symbolics.variable(name))
+            return
+        end
+        return foreach(visit, args)
+    end
+    foreach(visit, exprs)
+    return placeholders
 end
 
 # Replace the subexpressions of `exprs` that `semilinear_form` does not decompose by

@@ -152,6 +152,29 @@ end
         )
         ssys2 = mtkcompile(sys2; inputs = [u], reassemble_alg)
         @test_throws ArgumentError input_affine_form(full_equations(ssys2), [ssys2.u])
+
+        # Coefficients that depend on parameters only. The right-hand side contains the
+        # elements of the solution in the numerator of a quotient, and is affine in the
+        # state variable as well as in the input.
+        @parameters b = 3.0 c = 0.5
+        @named sys3 = System(
+            [
+                D(x) ~ -x + y1 + y2 + y3
+                a * y1 + y2 + c * y3 ~ u + x
+                y1 + b * y2 + y3 ~ 2x
+                c * y1 + y2 + a * y3 ~ u
+            ], t
+        )
+        ssys3 = mtkcompile(sys3; inputs = [u], reassemble_alg)
+        eqs3 = full_equations(ssys3)
+        @test occursin("safe_ldiv", string(eqs3[1].rhs))
+        f3, g3 = input_affine_form(eqs3, [ssys3.x, ssys3.u])
+        Y = [2.0 1 0.5; 1 3 1; 0.5 1 2]
+        pmap = Dict(ssys3.a => 2.0, ssys3.b => 3.0, ssys3.c => 0.5)
+        val(e) = Symbolics.value(substitute(e, pmap; fold = Val(true)))
+        @test val(g3[1, 1]) ≈ sum(Y \ [1.0, 2, 0]) - 1 rtol = 1.0e-10
+        @test val(g3[1, 2]) ≈ sum(Y \ [1.0, 0, 1]) rtol = 1.0e-10
+        @test abs(val(f3[1])) < 1.0e-12
     end
 
     @testset "Array variables" begin
