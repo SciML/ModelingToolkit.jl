@@ -388,7 +388,9 @@ scalar `inputs` are held fixed, and unknown `disturbance_inputs` are zero, as th
 """
 function calculate_input_tgrad(sys::System, inputs, disturbance_inputs; simplify = false)
     check_symbolic_ad_allowed(sys)
-    rhs = [eq.rhs for eq in full_equations(sys)]
+    # Scalarize first, so that reductions such as `sum(u)` refer to the scalar elements
+    # `u[1], u[2], ...` and are held fixed together with them below.
+    rhs = SymbolicT[unwrap(Symbolics.scalarize(eq.rhs)) for eq in full_equations(sys)]
     if disturbance_inputs !== nothing && !isempty(disturbance_inputs)
         zero_dists = Dict(unwrap_vars(disturbance_inputs) .=> 0)
         rhs = [substitute(r, zero_dists) for r in rhs]
@@ -399,10 +401,13 @@ function calculate_input_tgrad(sys::System, inputs, disturbance_inputs; simplify
     consts = SymbolicT[
         SSym(gensym(:held); type = symtype(v), shape = SU.shape(v)) for v in held
     ]
-    rhs = [substitute(r, Dict(zip(held, consts))) for r in rhs]
+    # Build each substitution map once and reuse it for every equation.
+    to_consts = Dict(zip(held, consts))
+    from_consts = Dict(zip(consts, held))
+    rhs = [substitute(r, to_consts) for r in rhs]
     iv = get_iv(sys)
     tgrad = [expand_derivatives(Differential(iv)(r), simplify) for r in rhs]
-    return Num.(substitute.(tgrad, Ref(Dict(zip(consts, held)))))
+    return Num.([substitute(g, from_consts) for g in tgrad])
 end
 
 """

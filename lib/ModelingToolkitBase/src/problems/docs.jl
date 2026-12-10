@@ -376,6 +376,8 @@ const INPUTFN_KWARGS = """
   order given.
 - `disturbance_inputs`: The disturbance input variables. The system must have been
   simplified using `mtkcompile` with these variables passed as `disturbance_inputs`.
+- When `eval_expression = true`, use `Base.invokelatest` to call a derivative from the
+  same Julia function that constructed it.
 """
 
 const CONTROLJAC_KWARGS = """

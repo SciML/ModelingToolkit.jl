@@ -635,6 +635,47 @@ end
         @test f([3.0], [[5.0, 7.0]], p, 0.5) ≈ [28.0]
         @test f.controljac([3.0], [[5.0, 7.0]], p, 0.5) ≈ [3.0 1.0]
     end
+
+    @testset "tgrad holds array inputs fixed through reductions" begin
+        @variables x(t) = 2.0 u(t)[1:2] [input = true]
+        dot = ModelingToolkitBase.LinearAlgebra.dot
+        sys = mtkcompile(
+            System([D(x) ~ x * sum(u) + t * dot(u, u)], t; name = :sys); inputs = [u]
+        )
+        p = ModelingToolkitBase.get_p(sys, Dict(u => [0.0, 0.0]))
+        # f(2, [3, 5], 0.5) = 2*8 + 0.5*34 = 33, df/dt (u held) = dot(u, u) = 34
+        layouts = (([u], [[3.0, 5.0]]), ([u[1], u[2]], [3.0, 5.0]))
+        for (ins, uv) in layouts
+            fo = InputFn{false}(sys; inputs = ins, tgrad = true)
+            @test fo([2.0], uv, p, 0.5) ≈ [33.0]
+            dT = fo.tgrad([2.0], uv, p, 0.5)
+            @test dT isa Vector{Float64}
+            @test dT == [34.0]
+            fi = InputFn{true}(sys; inputs = ins, tgrad = true)
+            out = [-91.0]
+            fi.tgrad(out, [2.0], uv, p, 0.5)
+            @test out == [34.0]
+        end
+    end
+
+    @testset "tgrad allocations grow linearly with the number of equations" begin
+        @variables u(t) [input = true]
+        function tgrad_bytes(n)
+            @variables x(t)[1:n]
+            sys = mtkcompile(
+                System([D(x[i]) ~ -x[i] + t * u for i in 1:n], t; name = :big);
+                inputs = [u]
+            )
+            calc() = ModelingToolkitBase.calculate_input_tgrad(sys, [u], nothing)
+            g = calc() # warm up
+            @test all(gi -> isequal(Symbolics.unwrap(gi), Symbolics.unwrap(u)), g)
+            return @allocated calc()
+        end
+        b1 = tgrad_bytes(1024)
+        b2 = tgrad_bytes(2048)
+        # linear growth doubles the bytes; quadratic growth would quadruple them
+        @test b2 < 3 * b1
+    end
 end
 
 using ModelingToolkitStandardLibrary.Blocks
