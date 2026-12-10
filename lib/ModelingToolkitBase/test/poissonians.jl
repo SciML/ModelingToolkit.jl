@@ -581,6 +581,44 @@ end
         @test length(sys_jumps) == 2
     end
 
+    @testset "Poissonian rates are namespaced in composed systems" begin
+        @parameters λ = 10.0
+        @variables X(t) = 1.0 V(t) = 0.0 Y(t) = 1.0
+        @poissonians dN(λ * (X + t))
+
+        @named csys = System([D(X) ~ -X, D(V) ~ -V + dN], t)
+        @named psys = System([D(Y) ~ -Y], t; systems = [csys])
+        @named gsys = System(Equation[], t; systems = [psys])
+
+        # `ns` is `csys` as namespaced in the flattened `sys`
+        for (sys, ns) in ((psys, csys), (gsys, psys.csys))
+            fsys = ModelingToolkitBase.flatten(sys)
+
+            # The rate uses the namespaced variables and parameters, but not a namespaced `t`
+            rate = ns.λ * (ns.X + t)
+            dN_ns = only(ModelingToolkitBase.poissonians(fsys))
+            @test ModelingToolkitBase.getname(dN_ns) == Symbol(nameof(ns), "₊dN")
+            @test isequal(getpoissonianrate(dN_ns), rate)
+
+            # The poissonian in the flattened equations has the same rate
+            eq = only(filter(eq -> isequal(eq.lhs, D(ns.V)), equations(fsys)))
+            dN_eq = only(filter(ispoissonian, ModelingToolkitBase.get_variables(eq.rhs)))
+            @test isequal(getpoissonianrate(dN_eq), rate)
+
+            # A system built from the flattened equations finds the rate's variables
+            @named rebuilt = System(equations(fsys), t)
+            @test issetequal(ModelingToolkitBase.unknowns(rebuilt), ModelingToolkitBase.unknowns(fsys))
+            @test issetequal(ModelingToolkitBase.parameters(rebuilt), [ns.λ])
+
+            # The generated jump uses the namespaced rate, and the problem can be solved
+            compiled = mtkcompile(fsys)
+            @test isequal(only(ModelingToolkitBase.jumps(compiled)).rate, rate)
+            jprob = JumpProblem(compiled, [], (0.0, 1.0))
+            sol = solve(jprob, Tsit5(); rng = StableRNG(1234))
+            @test SciMLBase.successful_retcode(sol)
+        end
+    end
+
     @testset "Zero coefficient poissonian is dropped" begin
         @parameters λ₁ λ₂
         @variables X(t)

@@ -1529,9 +1529,28 @@ function namespace_poissonians(sys::AbstractSystem)
         ps = copy(ps)
     end
     for i in eachindex(ps)
-        ps[i] = renamespace(sys, ps[i])
+        ps[i] = namespace_poissonian_rate(renamespace(sys, ps[i]), ps[i], sys)
     end
     return ps
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Given `nsx`, the result of namespacing `x` with the name `n` of `sys`, return `nsx` with
+the poissonian rate of `x` (if any) namespaced the same way by `namespace_expr`, so that the
+rate refers to the namespaced variables and parameters of `sys`. `kw` is passed on to
+`namespace_expr`. The rate is only namespaced if `x` has `LocalScope`, i.e. if namespacing
+renames it: a `ParentScope` or `GlobalScope` poissonian belongs to an ancestor system, so it
+keeps its rate.
+"""
+function namespace_poissonian_rate(
+        nsx::SymbolicT, x::SymbolicT, sys::AbstractSystem, n::Symbol = nameof(sys); kw...
+    )
+    rate = getpoissonianrate(x)
+    rate === nothing && return nsx
+    getmetadata(x, SymScope, LocalScope()) isa LocalScope || return nsx
+    return setmetadata(nsx, PoissonianRateCtx, namespace_expr(rate, sys, n; kw...))
 end
 
 function namespace_assignment(eq::Assignment, sys)
@@ -1594,7 +1613,7 @@ function namespace_expr(O::SymbolicT, sys::AbstractSystem, n::Symbol = nameof(sy
     isvar = isvariable(O)
     return Moshi.Match.@match O begin
         BSImpl.Const() => (return cache[O] = O)
-        BSImpl.Sym() => (return cache[O] = (isvar ? renamespace(n, O) : O))
+        BSImpl.Sym() => (return cache[O] = (isvar ? namespace_poissonian_rate(renamespace(n, O), O, sys, n; cache, ivs) : O))
         BSImpl.Term(; f, args, metadata, type, shape) => begin
             newargs = copy(parent(args))
             for i in eachindex(args)
