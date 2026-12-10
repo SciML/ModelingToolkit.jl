@@ -48,6 +48,8 @@ makedocs(
         "https://coveralls.io/github/SciML/ModelingToolkit.jl?branch=master",
         # The vendor site intermittently returns HTTP 500 to automated link checks.
         "https://www.3ds.com/products/catia/dymola/",
+        # The CI link check could not fetch this PDF (curl failed); the host is not reachable from every network.
+        "https://ep.liu.se/ecp/043/075/ecp09430097.pdf",
 
     ],
     format = Documenter.HTML(;
