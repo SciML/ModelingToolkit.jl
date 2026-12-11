@@ -3,6 +3,7 @@ using SciMLBase
 using SciMLStructures
 using SparseArrays
 using SymbolicUtils: unwrap, iscall, operation
+using SymbolicUtils.Code: Assignment
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 using Test
 import Symbolics
@@ -448,6 +449,10 @@ end
     @test sol[x[1]][end] ≈ exp(-1)
     @test sol[y][end] ≈ exp(-1)
 
+    for kval in (0, 4)
+        @test_throws BoundsError prob.f(prob.u0, remake(prob; p = [k => kval]).p, 0.0)
+    end
+
     @mtkcompile sys = System(
         [D(x[1]) ~ -x[1], D(x[2]) ~ -x[2], D(x[3]) ~ -x[3]], t, [x], [k];
         discrete_events = [[0.5] => [x[1] ~ Pre(x[k])]]
@@ -456,4 +461,68 @@ end
     sol = solve(prob, Tsit5(); reltol = 1.0e-10, abstol = 1.0e-10)
     @test SciMLBase.successful_retcode(sol)
     @test sol[x[1]][end] ≈ exp(-1) / 2
+end
+
+@testset "Bounds checks on nested symbolic indices" begin
+    @variables x(t)[1:3]
+    @parameters k::Int ix[1:2]::Int
+    sys = complete(System(Equation[], t, collect(x), [k, ix]; name = :sys))
+    u = [1.0, 2.0, 3.0]
+    for (expr, expected) in ((x[ix[k]], 2.0), (x[1 + mod(ix[k], 3)], 3.0))
+        f = generate_custom_function(sys, expr; expression = Val(false))
+        p = MTKParameters(sys, [k => 2, ix => [1, 2]])
+        @test f(u, p, 0.0) == expected
+        for k_bad in (0, 3)
+            p = MTKParameters(sys, [k => k_bad, ix => [1, 2]])
+            @test_throws BoundsError f(u, p, 0.0)
+        end
+    end
+    f = generate_custom_function(sys, x[ix[k]]; expression = Val(false))
+    for ix_bad in (0, 4)
+        p = MTKParameters(sys, [k => 2, ix => [1, ix_bad]])
+        @test_throws BoundsError f(u, p, 0.0)
+    end
+end
+
+@testset "Bounds checks in symbolic preface assignments" begin
+    @variables x(t)[1:3] tmp
+    @parameters k::Int j::Int
+    preface = [Assignment(unwrap(tmp), unwrap(x[k]))]
+    sys = complete(System(Equation[], t, collect(x), [k, j]; name = :sys, preface))
+    f = generate_custom_function(sys, tmp + x[j]; expression = Val(false))
+    u = [1.0, 2.0, 3.0]
+    @test f(u, MTKParameters(sys, [k => 1, j => 2]), 0.0) == 3.0
+    for k_bad in (0, 4)
+        p = MTKParameters(sys, [k => k_bad, j => 2])
+        @test_throws BoundsError f(u, p, 0.0)
+    end
+end
+
+@testset "Bounds checks in wrapped observed expressions" begin
+    @variables x(t)[1:3] y(t)
+    @parameters k::Int ix[1:2]::Int
+    # The outer index is always valid, so only checking it cannot catch a bad k.
+    sys = complete(
+        System(
+            Equation[], t, collect(x), [k, ix];
+            observed = [y ~ x[1 + mod(ix[k], 3)]], name = :sys
+        )
+    )
+    f = generate_custom_function(sys, y; expression = Val(false))
+    g, g! = generate_custom_function(sys, sparse([1, 2], [1, 2], [y, x[2]]); expression = Val(false))
+    u = [3.0, 5.0, 9.0]
+    p = MTKParameters(sys, [k => 2, ix => [1, 2]])
+    @test f(u, p, 0.0) == 9.0
+    expected = sparse([1, 2], [1, 2], [9.0, 5.0])
+    @test g(u, p, 0.0) == expected
+    dest = copy(expected)
+    fill!(nonzeros(dest), 0.0)
+    g!(dest, u, p, 0.0)
+    @test dest == expected
+    for k_bad in (0, 3)
+        p = MTKParameters(sys, [k => k_bad, ix => [1, 2]])
+        @test_throws BoundsError f(u, p, 0.0)
+        @test_throws BoundsError g(u, p, 0.0)
+        @test_throws BoundsError g!(dest, u, p, 0.0)
+    end
 end
