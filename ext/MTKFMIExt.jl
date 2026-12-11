@@ -133,8 +133,9 @@ unsupported.
   For example, `OrdinaryDiffEqCore.BrownFullBasicInit()`.
 - `stop_time`: An optional hard limit passed to the Co-Simulation FMU at initialization.
   The native experiment stop time is undefined when `stop_time` is omitted or `NaN`.
-  Communication ends at the solve endpoint or an earlier explicit limit. The host solve
-  continues to its endpoint using the last FMU sample.
+  Up to v11.48.0 it defaulted to `tspan[2]`. Communication ends at the solve endpoint or
+  an earlier explicit limit. The host solve continues to its endpoint using the last FMU
+  sample.
 - `type`: Either `:ME` or `:CS` depending on whether `fmu` is a Model Exchange or
   CoSimulation FMU respectively.
 - `name`: The name of the system.
