@@ -384,10 +384,16 @@ end
     end
 
     # All operators use the same code path. Thus, `Hold` is sufficient
-    # to test an argument that is an expression.
-    @test isequal(cv(y ~ Hold(p * v + w)), ([y, v, w], [p]))
+    # to test an argument that is an expression. The order of the terms
+    # in an expression can change between Julia versions. Thus, compare
+    # the unknowns as sets.
+    us, ps = cv(y ~ Hold(p * v + w))
+    @test issetequal(us, [y, v, w])
+    @test isequal(ps, [p])
     # An operator in the argument of an operator
-    @test isequal(cv(y ~ Sample(clk)(Hold(v + w))), ([y, v, w], []))
+    us, ps = cv(y ~ Sample(clk)(Hold(v + w)))
+    @test issetequal(us, [y, v, w])
+    @test isempty(ps)
     # Scoped variables in an argument
     @test isequal(cv(y ~ Hold(a_p + v)), ([y, v], []))
     @test isequal(cv(y ~ Hold(a_p + v); depth = 1), ([a], []))
