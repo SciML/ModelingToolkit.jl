@@ -606,3 +606,27 @@ end
     ps = MTKParameters(sys, Dict(r[1] => 1.0, q => 1.0, p => 2 * r[1]))
     @test ps isa MTKParameters
 end
+
+# https://github.com/SciML/ModelingToolkit.jl/issues/5548
+@testset "`remake_buffer` on an element of a non-tunable array parameter" begin
+    @parameters p c[1:2] [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ p * (c[1] + c[2])], t, [x], [p, c])
+    sys = mtkcompile(sys)
+    newps() = MTKParameters(sys, Dict(p => 1.0, c => [1.0, 2.0]))
+    elt = parameter_index(sys, sys.c[1])
+    whole = parameter_index(sys, c)
+
+    # Abstractly typed values take the non-generated path that validates the type
+    ps = newps()
+    @test getp(sys, c)(remake_buffer(sys, ps, [elt], Any[9.0])) == [9.0, 2.0]
+    @test getp(sys, c)(ps) == [1.0, 2.0]
+    @test getp(sys, c)(remake_buffer(sys, newps(), [elt], [9.0])) == [9.0, 2.0]
+    @test getp(sys, c)(remake_buffer(sys, newps(), [sys.c[1]], Any[9.0])) == [9.0, 2.0]
+    @test getp(sys, c)(remake_buffer(sys, newps(), [whole], Any[[3.0, 4.0]])) == [3.0, 4.0]
+
+    # Values of the wrong type are still rejected
+    @test_throws TypeError remake_buffer(sys, newps(), [elt], Any["a"])
+    @test_throws TypeError remake_buffer(sys, newps(), [elt], Any[[1.0, 2.0]])
+    @test_throws TypeError remake_buffer(sys, newps(), [whole], Any[3.0])
+end
