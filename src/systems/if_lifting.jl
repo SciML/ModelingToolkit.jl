@@ -17,15 +17,22 @@ struct CondRewriter{V <: MTKVerbosity}
     is `true`). `expression < 0` is evaluated on an up-crossing and `expression <= 0` is
     evaluated on a down-crossing to get the updated value of the condition variable.
     """
-    conditions::Dict{Any, @NamedTuple{dependency, expression}}
+    conditions::OrderedCollections.OrderedDict{Any, @NamedTuple{dependency, expression}}
     """
     The verbosity specifier controlling diagnostic output.
     """
     verbose::V
+    """
+    Names which generated condition variables must not take.
+    """
+    occupied_names::Set{Symbol}
 end
 
-function CondRewriter(iv, verbose::MTKVerbosity = MTKVerbosity())
-    return CondRewriter(iv, Dict{Any, @NamedTuple{dependency, expression}}(), verbose)
+function CondRewriter(
+        iv, verbose::MTKVerbosity = MTKVerbosity(), occupied_names = Set{Symbol}()
+    )
+    conditions = OrderedCollections.OrderedDict{Any, @NamedTuple{dependency, expression}}()
+    return CondRewriter(iv, conditions, verbose, occupied_names)
 end
 
 """
@@ -47,8 +54,13 @@ function new_cond_sym(cw::CondRewriter, expr, dep)
         cw.conditions[existing_var] = (dependency = (dep | existing_dep), expression = expr)
         return existing_var
     end
-    # generate a new condition variable
-    cvar = gensym("cond")
+    # Numbered per system rather than `gensym`ed so that compilation is reproducible
+    n = length(cw.conditions) + 1
+    while Symbol(:ifelse_cond_, n) in cw.occupied_names
+        n += 1
+    end
+    cvar = Symbol(:ifelse_cond_, n)
+    push!(cw.occupied_names, cvar)
     st = symtype(expr)
     iv = cw.iv
     cv = unwrap(first(@discretes $(cvar)(iv)::st = true)) # TODO: real init
@@ -233,6 +245,15 @@ function expression_is_time_dependent(expr, iv)
     end
 end
 
+function if_lifting_order_key(expr::BasicSymbolic)
+    iscall(expr) || return repr(string(expr))
+    keys = String[if_lifting_order_key(arg) for arg in arguments(expr)]
+    if SU.isadd(expr) || SU.ismul(expr)
+        sort!(keys)
+    end
+    return string(repr(string(operation(expr))), '(', join(keys, ','), ')')
+end
+
 """
     $(TYPEDSIGNATURES)
 
@@ -266,7 +287,10 @@ function rewrite_ifs(cw::CondRewriter, expr, dep)
         )
     end
 
-    # recurse into the rest of the cases
+    if SU.isadd(expr) || SU.ismul(expr)
+        order = sortperm(String[if_lifting_order_key(arg) for arg in args])
+        args = [args[i] for i in order]
+    end
     args = map(ex -> rewrite_ifs(cw, ex, dep), args)
     return maketerm(typeof(expr), op, args, metadata(expr))
 end
@@ -572,7 +596,14 @@ function IfLifting(sys::System, verbose::MTKVerbosity)
     if !is_time_dependent(sys)
         throw(ArgumentError("IfLifting is only supported for time-dependent systems."))
     end
-    cw = CondRewriter(get_iv(sys), verbose)
+    occupied_names = Set{Symbol}(
+        getname(v)
+            for v in Iterators.flatten((unknowns(sys), parameters(sys), observables(sys)))
+            if hasname(v)
+    )
+    iv = get_iv(sys)
+    push!(occupied_names, getname(iv))
+    cw = CondRewriter(iv, verbose, occupied_names)
 
     eqs = copy(equations(sys))
     obs = copy(observed(sys))
