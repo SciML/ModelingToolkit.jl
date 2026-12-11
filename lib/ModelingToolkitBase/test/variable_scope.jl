@@ -179,3 +179,105 @@ end
     @named sys = System([D(x) ~ p[1] * x + p[2]], t)
     @test_nowarn complete(sys)
 end
+
+@testset "Issue#4990: `GlobalScope` parameter with an initial condition and no consumer" begin
+    ga = GlobalScope(only(@parameters garr[1:3]))
+    @named provider = System(
+        Equation[], t, [], [];
+        initial_conditions = Dict(ga => [1.0, 2.0, 3.0])
+    )
+    @variables y(t)
+    @named nonconsumer = System(
+        [D(y) ~ y], t, [y], [];
+        initial_conditions = Dict(y => 1.0)
+    )
+    @named outer = System(Equation[], t; systems = [provider, nonconsumer])
+    sys = mtkcompile(outer)
+    @test any(isequal(value(ga)), parameters(sys))
+    prob = ODEProblem(sys, [], (0.0, 1.0))
+    @test prob.ps[ga] == [1.0, 2.0, 3.0]
+    @test prob[sys.nonconsumer.y] == 1.0
+end
+
+@testset "Nested local and global parameters with the same name" begin
+    @parameters p
+    @variables x(t)
+    global_p = GlobalScope(p)
+    @named provider = System(Equation[], t, [], []; initial_conditions = [global_p => 3.0])
+    @named group = System(
+        Equation[], t, [], [p];
+        systems = [provider], initial_conditions = [p => 5.0]
+    )
+    @named consumer = System(
+        [D(x) ~ -x], t, [x], [];
+        initial_conditions = [x => 2global_p + 1]
+    )
+    @named outer = System(Equation[], t; systems = [group, consumer])
+    local_p = group.p
+
+    for finalize in (complete, mtkcompile), override_local in (false, true)
+        @testset "$finalize, local override = $override_local" begin
+            sys = finalize(outer)
+            op = override_local ? [local_p => 11.0] : []
+            prob = ODEProblem(sys, op, (0.0, 1.0))
+            @test prob.ps[global_p] == 3.0
+            @test prob.ps[local_p] == (override_local ? 11.0 : 5.0)
+            @test prob.u0 == [7.0]
+            du = similar(prob.u0)
+            prob.f(du, prob.u0, prob.p, 0.0)
+            @test du == [-7.0]
+        end
+    end
+end
+
+@testset "Global initializer discovery excludes the independent variable" begin
+    @independent_variables τ
+    @parameters p
+    @named provider = System(
+        Equation[], τ, [], [];
+        initial_conditions = [τ => 0.0, GlobalScope(p) => 3.0]
+    )
+    for finalize in (complete, mtkcompile), root_iv in (τ, t)
+        @testset "$finalize with root independent variable $root_iv" begin
+            @named outer = System(Equation[], root_iv; systems = [provider])
+            sys = finalize(outer)
+            @test isequal(parameters(sys), [value(p)])
+            @test value(initial_conditions(sys)[value(τ)]) == 0.0
+        end
+    end
+
+    @named group = System(Equation[], t; systems = [provider])
+    for finalize in (complete, mtkcompile), flatten_group in (false, true)
+        @testset "$finalize, flatten group first = $flatten_group" begin
+            subgroup = flatten_group ? flatten(group) : group
+            @named outer = System(Equation[], t; systems = [subgroup])
+            sys = finalize(outer)
+            @test isequal(parameters(sys), [value(p)])
+            @test value(initial_conditions(sys)[value(τ)]) == 0.0
+        end
+    end
+end
+
+@testset "Sibling initializer order preserves global parameter discovery" begin
+    @parameters p
+    @variables x(t)
+    @named consumer = System([D(x) ~ -x], t, [x], []; initial_conditions = [x => 1.0])
+    @named global_provider = System(
+        Equation[], t, [], []; initial_conditions = [GlobalScope(p) => 3.0]
+    )
+    @named parent_provider = System(
+        Equation[], t, [], []; initial_conditions = [ParentScope(p) => 5.0]
+    )
+    for finalize in (complete, mtkcompile), (providers, expected) in (
+                ([global_provider, parent_provider], 3.0),
+                ([parent_provider, global_provider], 5.0),
+            )
+        @testset "$finalize, first value = $expected" begin
+            @named outer = System(Equation[], t; systems = [providers; consumer])
+            sys = finalize(outer)
+            @test count(isequal(value(p)), parameters(sys)) == 1
+            prob = ODEProblem(sys, [], (0.0, 1.0))
+            @test prob.ps[p] == expected
+        end
+    end
+end
