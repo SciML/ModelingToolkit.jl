@@ -1107,7 +1107,9 @@ function linearize_symbolic(
         kwargs...
     )
     # We cannot use `inline_linear_sccs` since it prevents symbolic AD
-    reassemble_alg = MTKTearing.DefaultReassembleAlgorithm(; inline_linear_sccs = false)
+    reassemble_alg = if isempty(MTKBase.jumps(sys)) && isempty(MTKBase.poissonians(sys))
+        default_reassemble_algorithm(; inline_linear_sccs = false)
+    end
     sys = mtkcompile(sys; inputs, outputs, simplify, split, reassemble_alg, kwargs...)
     check_symbolic_ad_allowed(sys)
     diff_idxs, alge_idxs = eq_idxs(sys)
