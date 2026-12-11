@@ -3085,7 +3085,12 @@ macro namespace(expr)
     return esc(_config(expr, true))
 end
 
-function component_post_processing(__source__, expr, isconnector)
+const _HAS_PER_METHOD_COMPILER_OPTIONS = hasfield(Method, :compile)
+
+function component_post_processing(__source__, expr, isconnector, option::Union{Nothing, QuoteNode} = nothing)
+    if option !== nothing && option.value !== :despecialize
+        throw(ArgumentError("expected :despecialize as the constructor compilation option"))
+    end
     @assert expr isa Expr && (
         expr.head == :function || (
             expr.head == :(=) &&
@@ -3100,11 +3105,26 @@ function component_post_processing(__source__, expr, isconnector)
     fname = sig.args[1]
     args = sig.args[2:end]
 
-    out = quote
-        $Base.@__doc__ function $fname($(args...))
+    # On Julia with per-method `@compiler_options` support, wrap both the
+    # outer constructor and the inner closure (where the symbolic build
+    # actually happens). Keep inference enabled for callers and keep the
+    # closure out of the caller's native code.
+    despecialize = option !== nothing && _HAS_PER_METHOD_COMPILER_OPTIONS
+    closure_body = if despecialize
+        quote
+            $Base.Experimental.@compiler_options compile = min
+            $Base.@noinline
+            $body
+        end
+    else
+        body
+    end
+
+    fexpr_block = quote
+        function $fname($(args...))
             # we need to create a closure to escape explicit return in `body`.
-            res = (() -> $body)()
-            if $isdefined(res, :gui_metadata) && $getfield(res, :gui_metadata) === nothing
+            res = (() -> $closure_body)()
+            return if $isdefined(res, :gui_metadata) && $getfield(res, :gui_metadata) === nothing
                 __mtk_gui_name = $(Meta.quot(fname))
                 if $isconnector
                     $Setfield.@set!(res.connector_type = $connector_type(res))
@@ -3121,24 +3141,30 @@ function component_post_processing(__source__, expr, isconnector)
             end
         end
     end
+    func_expr = fexpr_block.args[end]
+    if despecialize
+        func_expr = :($Base.Experimental.@compiler_options compile = min $func_expr)
+    end
+
+    out = quote
+        $Base.@__doc__ $func_expr
+    end
     return set_component_line_number!(__source__, out)
 end
 
 function set_component_line_number!(__source__::LineNumberNode, expr::Expr)
-    # To set the LineNumberNode correctly (and thus fix Go-to-definition), we modify the
-    # LineNumberNode in the `function` body. `dump(expr)` looks like this:
-    #   head: Symbol block
-    #     2: Expr
-    #       head: Symbol macrocall
-    #         3: Expr
-    #           head: Symbol function
-    #           args: Array{Any}((2,))
-    #             2: Expr
-    #               head: Symbol block
-    #               args: Array{Any}((5,))
-    #                 1: LineNumberNode
-    @assert expr.args[2].args[3].args[2].args[1] isa LineNumberNode
-    expr.args[2].args[3].args[2].args[1] = __source__
+    # `expr` is the :block returned by the outer `quote`. `expr.args[2]` is
+    # the outermost macrocall (`@__doc__`, possibly wrapping
+    # `@compiler_options`, which wraps the function definition). Walk
+    # through the macrocall chain to find the function, then update the
+    # LineNumberNode at the top of its body so Go-to-definition works.
+    fexpr = expr.args[2]
+    while fexpr isa Expr && fexpr.head === :macrocall
+        fexpr = fexpr.args[end]
+    end
+    @assert fexpr isa Expr && fexpr.head === :function
+    @assert fexpr.args[2].args[1] isa LineNumberNode
+    fexpr.args[2].args[1] = __source__
     return expr
 end
 
@@ -3155,6 +3181,10 @@ Mark a system constructor function as building a component. For example,
 end
 ```
 
+Use `@component :despecialize function ... end` to opt a constructor into
+minimum compilation on Julia versions that support method-local compiler options.
+Older Julia versions accept this syntax and use ordinary compilation.
+
 ModelingToolkitBase systems are either components or connectors. Components define dynamics of
 the model. Connectors are used to connect components together. See the
 [Model building reference](@ref model_building_api) section of the documentation for more
@@ -3164,6 +3194,10 @@ See also: [`@connector`](@ref).
 """
 macro component(expr)
     return esc(component_post_processing(__source__, expr, false))
+end
+
+macro component(option::QuoteNode, expr)
+    return esc(component_post_processing(__source__, expr, false, option))
 end
 
 """
