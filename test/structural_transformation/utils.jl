@@ -434,6 +434,47 @@ end
         integ = init(prob, ImplicitEM())
         @test integ.ps[p] ≈ 3.0
     end
+
+    # https://github.com/SciML/ModelingToolkit.jl/issues/4878
+    @testset "Higher-order SDE" begin
+        noise_by_lhs(sys) = Dict(
+            eq.lhs => row for (eq, row) in
+                zip(equations(sys), eachrow(ModelingToolkit.get_noise_eqs(sys)))
+        )
+        @parameters ω = 1.0 Q = 100.0
+        @variables x(t) = 1.0 v(t) = 0.0 y(t) = 1.0
+        @brownians B B2
+        xt = unwrap(default_toterm(unwrap(D(x))))
+        xtt = unwrap(default_toterm(unwrap(D(D(x)))))
+
+        @mtkcompile sys = System([D(D(x)) + ω / Q * D(x) + ω^2 * x ~ B], t)
+        rows = noise_by_lhs(sys)
+        @test length(rows) == 2
+        @test all(SU._iszero, rows[unwrap(D(x))])
+        @test SU.unwrap_const(only(rows[unwrap(D(xt))])) == 1
+
+        # Matches the same model written by hand in first order
+        @mtkcompile sys1 = System([D(x) ~ v, D(v) ~ -ω / Q * v - ω^2 * x + B], t)
+        prob = SDEProblem(sys, [xt => 0.0], (0.0, 1.0); seed = 1)
+        prob1 = SDEProblem(sys1, [], (0.0, 1.0); seed = 1)
+        sol = solve(prob, EM(); dt = 0.01)
+        sol1 = solve(prob1, EM(); dt = 0.01)
+        @test ModelingToolkit.SciMLBase.successful_retcode(sol)
+        @test sol[x] ≈ sol1[x]
+
+        @mtkcompile sys = System([D(D(D(x))) ~ -x + B], t)
+        rows = noise_by_lhs(sys)
+        @test length(rows) == 3
+        @test all(SU._iszero, rows[unwrap(D(x))])
+        @test all(SU._iszero, rows[unwrap(D(xt))])
+        @test SU.unwrap_const(only(rows[unwrap(D(xtt))])) == 1
+
+        @mtkcompile sys = System([D(D(x)) ~ -x + B, D(y) ~ -y + B + 2B2], t)
+        rows = noise_by_lhs(sys)
+        @test all(SU._iszero, rows[unwrap(D(x))])
+        @test SU.unwrap_const.(rows[unwrap(D(xt))]) == [1, 0]
+        @test SU.unwrap_const.(rows[unwrap(D(y))]) == [1, 2]
+    end
 end
 
 @testset "Deprecated `mtkcompile` and `@mtkcompile`" begin

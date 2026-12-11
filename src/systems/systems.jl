@@ -40,14 +40,25 @@ function MTKBase.__mtkcompile(
         @unpack graph, var_to_diff, var_types = structure
         new_eqs = copy(equations(state))
         dvar2eq = Dict{SymbolicT, Int}()
+        # Order lowering in `mtkcompile` turns `D(D(x))` into `D(x) ~ xˍt` and `D(xˍt)`.
+        # Lower-order derivatives get noise-free lowering equations, and the
+        # highest-order derivative is also keyed by its lowered form.
+        lowered_dvars = Set{SymbolicT}()
         eqs = equations(state)
         for (v, dv) in enumerate(var_to_diff)
             dv === nothing && continue
+            lowered_dvar = __lowered_derivative(fullvars, var_to_diff, v, dv)
+            if var_to_diff[dv] !== nothing
+                push!(lowered_dvars, fullvars[dv])
+                push!(lowered_dvars, lowered_dvar)
+                continue
+            end
             deqs = 𝑑neighbors(graph, dv)
             if length(deqs) != 1
                 error("$(eqs[deqs]) is not handled.")
             end
             dvar2eq[fullvars[dv]] = only(deqs)
+            dvar2eq[lowered_dvar] = only(deqs)
         end
         for (j, bj) in enumerate(brown_vars), i in 𝑑neighbors(graph, bj)
 
@@ -81,7 +92,10 @@ function MTKBase.__mtkcompile(
             # differential equations always precede algebraic equations
             _iszero(dvar) && break
             g_row = get(dvar2eq, dvar, 0)
-            iszero(g_row) && error("$dvar isn't handled.")
+            if iszero(g_row)
+                dvar in lowered_dvars && continue
+                error("$dvar isn't handled.")
+            end
             g_row > size(g, 1) && continue
             @views copyto!(sorted_g_rows[i, :], g[g_row, :])
         end
@@ -129,6 +143,20 @@ function MTKBase.__mtkcompile(
         end
         return ssys
     end
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Return the form `fullvars[dv]` takes after order lowering: the first derivative of
+`default_toterm(fullvars[v])` when `fullvars[v]` is itself a derivative, else
+`fullvars[dv]` unchanged.
+"""
+function __lowered_derivative(fullvars, var_to_diff, v::Int, dv::Int)
+    dvar = fullvars[dv]
+    invview(var_to_diff)[v] === nothing && return dvar
+    D1 = Differential(operation(dvar).x)
+    return unwrap(D1(default_toterm(fullvars[v])))::SymbolicT
 end
 
 function MTKBase.simplify_sde_system(
