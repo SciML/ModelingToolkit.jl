@@ -491,19 +491,17 @@ end
     @test any(!iszero, out)
 end
 
-@testset "SDEProblem rejects array equations" begin
+@testset "SDE array drift requires one diffusion row per scalar drift row" begin
     n = 5
     @independent_variables t
     @variables u(t)[1:n]
     D = Differential(t)
-    eqs = [D(u[2:(n - 1)]) ~ -u[2:(n - 1)], u[1] ~ 0.0, u[n] ~ 0.0]
-    @named sys = System(eqs, t, collect(u), []; noise_eqs = [0.01, 0.01, 0.01])
-    sys = complete(sys)
-    op = [u[i] => 0.0 for i in 1:n]
-    err = @test_throws ArgumentError SDEProblem(
-        sys, op, (0.0, 0.1); build_initializeprob = false
+    eqs = [D(u[2:(n - 1)]) ~ -u[2:(n - 1)], 0 ~ u[1], 0 ~ u[n]]
+    err = @test_throws ModelingToolkitBase.IllFormedNoiseEquationsError System(
+        eqs, t, collect(u), []; name = :sys, noise_eqs = fill(0.01, 3)
     )
-    @test occursin("array equations", err.value.msg)
+    @test chomp(sprint(showerror, err.value)) ==
+        "Noise equations are ill-formed. Expected 5 diffusion rows, one per scalar drift row, but received 3."
 end
 
 @testset "OOP nonlinear residual promotes Dual inputs" begin
