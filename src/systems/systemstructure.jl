@@ -61,6 +61,73 @@ end
 
 
 """
+    eliminate_input_aliases!(state::TearingState, inputs)
+
+Eliminate the variables of `state` that are equal to one of the `inputs`. For an equation
+`x ~ u` with the variable `x` and the input `u`, `x` is substituted by `u` and the
+derivatives of `x` by the corresponding derivatives of `u` in all equations, the derivative
+variables of `x` become the derivatives of `u`, and `x ~ u` becomes an observed equation.
+Since the derivatives of an input are unknowns, the input then takes the role of `x` in index
+reduction, e.g. a joint angle `phi ~ q` of a mechanism whose measured angle is the input `q`.
+"""
+function eliminate_input_aliases!(state::TearingState, inputs)
+    StateSelection.complete!(state.structure)
+    (; fullvars, structure) = state
+    (; graph, var_to_diff) = structure
+    iv = get_iv(state.sys)
+    iv === nothing && return state
+    eqs = equations(state)
+    eqs_to_rm = Int[]
+    vars_to_rm = Int[]
+    changed = true
+    while changed
+        changed = false
+        for ieq in eachindex(eqs)
+            ieq in eqs_to_rm && continue
+            # Variables eliminated before are still incident in the graph
+            nbrs = filter(!in(vars_to_rm), 𝑠neighbors(graph, ieq))
+            length(nbrs) == 1 || continue
+            x = only(nbrs)
+            # A derivative equal to an input, e.g. `D(x) ~ u`, is a differential equation
+            invview(var_to_diff)[x] === nothing || continue
+            xsym = fullvars[x]
+            MTKTearing.is_input_derivative(xsym, inputs) && continue
+            eq = eqs[ieq]
+            a, b, islinear = Symbolics.linear_expansion(eq.rhs - eq.lhs, xsym)
+            islinear || continue
+            a = SU.unwrap_const(unwrap(a))
+            a isa Number && isone(abs(a)) || continue
+            u = unwrap(isone(a) ? -b : b)
+            u in inputs || continue
+            rules = Dict{SymbolicT, SymbolicT}(xsym => u)
+            affected = Set{Int}(𝑑neighbors(graph, x))
+            dx = var_to_diff[x]
+            order = 1
+            while dx isa Int
+                du = unwrap((Differential(iv)^order)(u))
+                rules[fullvars[dx]] = du
+                fullvars[dx] = du
+                union!(affected, 𝑑neighbors(graph, dx))
+                dx = var_to_diff[dx]
+                order += 1
+            end
+            for e in affected
+                e == ieq && continue
+                eqs[e] = substitute(eqs[e], rules)
+                state.original_eqs[e] = substitute(state.original_eqs[e], rules)
+            end
+            push!(state.additional_observed, xsym ~ u)
+            push!(eqs_to_rm, ieq)
+            push!(vars_to_rm, x)
+            changed = true
+        end
+    end
+    isempty(vars_to_rm) && return state
+    StateSelection.rm_eqs_vars!(state, sort!(eqs_to_rm), sort!(vars_to_rm))
+    return state
+end
+
+"""
 Turn input variables into parameters of the system.
 """
 function inputs_to_parameters!(state::TearingState, inputsyms::OrderedSet{SymbolicT}, outputsyms::OrderedSet{SymbolicT})
@@ -81,6 +148,14 @@ function inputs_to_parameters!(state::TearingState, inputsyms::OrderedSet{Symbol
         state, Int[], vars_to_rm; eqs_sorted_and_uniqued = true,
         vars_sorted_and_uniqued = true
     )
+    eliminate_input_aliases!(state, inputsyms)
+    sys = state.sys
+    # The derivatives of the inputs that occur in the equations remain variables: index
+    # reduction may introduce further occurrences of them, e.g. by differentiating
+    # `w ~ D(phi)` when `phi` and `w` are inputs.
+    for (i, v) in enumerate(state.fullvars)
+        MTKTearing.is_input_derivative(v, inputsyms) && (state.always_present[i] = true)
+    end
 
     binds = copy(parent(bindings(sys)))
     for var in inputsyms
