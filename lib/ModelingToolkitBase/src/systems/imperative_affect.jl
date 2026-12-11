@@ -219,6 +219,58 @@ function check_assignable(sys, sym)
     end
 end
 
+function solution_index_parameter_values(sol, i, partitions = nothing)
+    if SymbolicIndexingInterface.is_parameter_timeseries(sol) != SymbolicIndexingInterface.Timeseries()
+        if partitions !== nothing && !isempty(partitions)
+            throw(ArgumentError("Discrete observation replay requires saved discrete parameters"))
+        end
+        return parameter_values(sol)
+    end
+    discs = SymbolicIndexingInterface.get_parameter_timeseries_collection(sol)
+    ps = parameter_values(discs)
+    partition_indices = isnothing(partitions) ? eachindex(discs) : partitions
+    isempty(partition_indices) && return ps
+    storage = discrete_save_storage(discs)
+    save_times = current_time(sol)
+    # A solution slice can share the discrete collection and have its own time vector.
+    if storage === nothing || storage.save_times !== save_times
+        throw(ArgumentError("Discrete observation replay requires the original solution with save-position metadata"))
+    end
+    ps = copy(ps)
+    time = save_times[i]
+    tspan = sol.prob.tspan
+    reverse_time = last(tspan) < first(tspan)
+    for ts_idx in partition_indices
+        partition = discs[ts_idx]
+        times = current_time(partition)
+        positions = storage.positions[ts_idx]
+        if length(positions) != length(times)
+            throw(ArgumentError("Discrete observation replay requires save positions for partition $ts_idx"))
+        end
+        j = searchsortedlast(times, time; rev = reverse_time)
+        while j >= firstindex(times) && times[j] == time && positions[j] > i
+            j -= 1
+        end
+
+        val = if j >= firstindex(times)
+            state_values(partition, j)
+        elseif (pre_val = get(storage.pre_affect_values, (i, ts_idx), nothing)) !== nothing
+            pre_val
+        elseif i == firstindex(save_times) && !isempty(times) &&
+                first(times) == time == first(tspan)
+            storage.initial_values[ts_idx]
+        elseif isempty(times)
+            throw(ArgumentError("Cannot access discrete parameters at time $time before any save"))
+        else
+            throw(ArgumentError("Cannot access discrete parameters at time $time before their initial save $(first(times))"))
+        end
+        ps = SymbolicIndexingInterface.with_updated_parameter_timeseries_values(
+            sol, ps, ts_idx => val
+        )
+    end
+    return ps
+end
+
 """
     FunctionalAffect
 
@@ -244,7 +296,7 @@ On a delay system the generated readers also take the history function,
 - `upd_funs`: `NamedTuple` of setter callables mapping each modified variable name to its setter
 - `hook_free_upd_funs`: setters without parameter hooks, or `nothing` when `upd_funs` is hook-free
 """
-struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF}
+struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF, MP}
     user_affect::UF
     ctx::CTX
     reset_jumps::Bool
@@ -254,9 +306,45 @@ struct FunctionalAffect{UF, CTX, MOF, OF, MN, OST, UPS, HF}
     obs_sym_tuple::OST
     upd_funs::UPS
     hook_free_upd_funs::HF
+    mod_partitions::MP
+end
+
+function FunctionalAffect(
+        user_affect, ctx, reset_jumps, mod_og_val_fun, obs_fun, mod_names, obs_sym_tuple,
+        upd_funs, hook_free_upd_funs
+    )
+    return FunctionalAffect(
+        user_affect, ctx, reset_jumps, mod_og_val_fun, obs_fun, mod_names, obs_sym_tuple,
+        upd_funs, hook_free_upd_funs, ()
+    )
+end
+
+struct AffectObservations{F, Names, Partitions, States} <: Function
+    f::F
+    names::Names
+    partitions::Partitions
+    states::States
+    missing_discrete_history::Bool
+end
+
+prepare_imperative_affect(build_observed_at, f) = f
+
+@inline function (observed_at::AffectObservations)(u, p, t)
+    return NamedTuple{unval(observed_at.names)}(observed_at.f(u, p, t))
+end
+
+function (observed_at::AffectObservations)(sol::SciMLBase.AbstractTimeseriesSolution, i::Integer)
+    check_saved_states(sol, observed_at.states)
+    if observed_at.missing_discrete_history
+        throw(ArgumentError("Observation replay requires a saved partition for each observed discrete parameter"))
+    end
+    # Time-independent parameters used by the reader must stay constant throughout the solve.
+    p = solution_index_parameter_values(sol, i, observed_at.partitions)
+    return observed_at(state_values(sol, i), p, current_time(sol)[i])
 end
 
 @inline function (fa::FunctionalAffect)(integ)
+    capture_pre_affect_discrete_values!(integ, fa.mod_partitions)
     # Read through the SII getters, so any value provider works, not just an integrator
     u = state_values(integ)
     p = parameter_values(integ)
@@ -302,7 +390,7 @@ Two parts of the affect still see the value provider itself:
 function without_parameter_hooks(fa::FunctionalAffect)
     return FunctionalAffect(
         fa.user_affect, fa.ctx, fa.reset_jumps, fa.mod_og_val_fun, fa.obs_fun,
-        fa.mod_names, fa.obs_sym_tuple, hook_free_setters(fa), nothing
+        fa.mod_names, fa.obs_sym_tuple, hook_free_setters(fa), nothing, fa.mod_partitions
     )
 end
 
@@ -331,6 +419,97 @@ function functional_affect_parts(fa::FunctionalAffect)
         observed_names = unval(fa.obs_sym_tuple), modified_values = fa.mod_og_val_fun,
         observed_values = fa.obs_fun, setters = hook_free_setters(fa),
         fa.reset_jumps,
+    )
+end
+
+function discrete_timeseries_indexes(sys, exprs)
+    indices = SymbolicIndexingInterface.get_all_timeseries_indexes(sys, exprs)
+    return Tuple(idx for idx in indices if idx isa Int)
+end
+
+function has_symbolic_subscript(var::SymbolicT)
+    return iscall(var) && operation(var) === getindex && !all(SU.isconst, arguments(var)[2:end])
+end
+
+function add_observation_dependencies!(
+        deps::Set{SymbolicT}, sys, obs_subber, exprs::Union{AbstractArray, Tuple}
+    )
+    for expr in exprs
+        add_observation_dependencies!(deps, sys, obs_subber, unwrap(expr))
+    end
+    return deps
+end
+
+function add_observation_dependencies!(deps::Set{SymbolicT}, sys, obs_subber, expr)
+    for var in SU.search_variables(obs_subber(expr))
+        var in deps && continue
+        push!(deps, var)
+        if has_symbolic_subscript(var)
+            add_observation_dependencies!(deps, sys, obs_subber, arguments(var))
+        elseif Symbolics.issymstruct(var) || SU.is_array_shape(SU.shape(var))
+            (is_parameter(sys, var) || !symbolic_has_known_size(var)) && continue
+            add_observation_dependencies!(deps, sys, obs_subber, scalarized_vars((var,)))
+        elseif iscall(var) && operation(var) isa SymbolicT
+            # arguments of a callable parameter
+            add_observation_dependencies!(deps, sys, obs_subber, arguments(var))
+        end
+    end
+    return deps
+end
+
+function observation_dependencies(sys, exprs)
+    allsyms = all_symbols(sys)
+    exprs = map(ex -> symbol_to_symbolic(sys, unwrap(ex); allsyms), exprs)
+    return add_observation_dependencies!(
+        Set{SymbolicT}(), sys, get_ir_info(sys).obs_subber, exprs
+    )
+end
+
+# Contiguous ranges keep the dependency tuple short and isbits for array unknowns.
+function state_dependency_ranges(sys, deps)
+    ranges = UnitRange{Int}[]
+    for (i, dv) in enumerate(flat_unknowns(sys))
+        dv in deps || continue
+        if !isempty(ranges) && last(ranges[end]) + 1 == i
+            ranges[end] = first(ranges[end]):i
+        else
+            push!(ranges, i:i)
+        end
+    end
+    return Tuple(ranges)
+end
+
+function discrete_replay_requirements(sys, deps)
+    is_time_dependent(sys) || return (), false
+    iv = get_iv(sys)::SymbolicT
+    partitions = BitSet()
+    missing_history = false
+    for var in deps
+        root, projected = split_field_access(var)
+        dynamic_index = has_symbolic_subscript(var)
+        idx = dynamic_index ? nothing : timeseries_parameter_index(sys, var)
+        root_idx = projected ? timeseries_parameter_index(sys, root) : nothing
+        for index in (idx, root_idx)
+            index === nothing || push!(partitions, index.timeseries_idx)
+        end
+        if idx === nothing && root_idx === nothing && is_discrete_like_symbolic(root, iv) &&
+                (is_parameter(sys, root) || (projected && !dynamic_index && is_parameter(sys, var)))
+            missing_history = true
+        end
+    end
+    return Tuple(partitions), missing_history
+end
+
+# `state_values(sol, i)` fills unsaved unknowns with their initial values
+function check_saved_states(sol, state_ranges)
+    saved_subsystem = SciMLBase.get_saved_subsystem(sol)
+    (saved_subsystem === nothing || isempty(state_ranges)) && return
+    saved = BitSet(SciMLBase.get_saved_state_idxs(saved_subsystem))
+    all(r -> all(in(saved), r), state_ranges) && return
+    throw(
+        ArgumentError(
+            "Observation replay requires every unknown the observations read to be saved; include them all in `save_idxs`"
+        )
     )
 end
 
@@ -463,10 +642,16 @@ function compile_functional_affect(
         expression = Val{false},
         codegen_function_options = Symbolics.CodegenFunctionOptions(; kwargs...)
     )
-    obs_fun = build_explicit_observed_function(
-        sys, Symbolics.scalarize.(obs_exprs), opts; output_type = Tuple
-    )
-    obs_sym_tuple = (obs_syms...,)
+    obs_exprs = Symbolics.scalarize.(obs_exprs)
+    obs_fun = build_explicit_observed_function(sys, obs_exprs, opts; output_type = Tuple)
+    obs_names = Val((obs_syms...,))
+    user_affect = prepare_imperative_affect(func(affect)) do
+        obs_deps = observation_dependencies(sys, obs_exprs)
+        partitions, missing_history = discrete_replay_requirements(sys, obs_deps)
+        return AffectObservations(
+            obs_fun, obs_names, partitions, state_dependency_ranges(sys, obs_deps), missing_history
+        )
+    end
 
     # okay so now to generate the stuff to assign it back into the system
     mod_names = (mod_syms...,)
@@ -480,8 +665,9 @@ function compile_functional_affect(
     )
 
     return FunctionalAffect(
-        func(affect), context(affect), reset_jumps,
-        mod_og_val_fun, obs_fun, Val(mod_names), Val(obs_sym_tuple), upd_funs, hook_free_upd_funs
+        user_affect, context(affect), reset_jumps,
+        mod_og_val_fun, obs_fun, Val(mod_names), obs_names, upd_funs, hook_free_upd_funs,
+        discrete_timeseries_indexes(sys, mod_exprs)
     )
 end
 

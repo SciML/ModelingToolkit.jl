@@ -715,3 +715,35 @@ end
     sys = mtkcompile(System([D(s.x) ~ -s.x, D(s.y) ~ s.x + s.y], t, [s], []; name = :e))
     @test issetequal(unknowns(sys), Symbolics.unwrap.([s.x, s.y]))
 end
+
+include("replay_affect.jl")
+
+@testset "saved-index replay of a record argument (split: $split)" for split in (true, false)
+    @variables x(t) r(t)::Pair2 q(t)
+    reader = Ref{Any}()
+    point = Ref{Any}()
+    function capture(modified, observed, ctx, integrator, observed_at)
+        point[] = observed
+        reader[] = observed_at
+        return nothing
+    end
+    event = ModelingToolkitBase.SymbolicDiscreteCallback(
+        [0.75], ModelingToolkitBase.ImperativeAffect(ReplayAffect(capture); observed = (; q));
+        reinitializealg = SciMLBase.NoInit()
+    )
+    sys = mtkcompile(
+        System(
+            [D(x) ~ 1.0, D(r.x) ~ 2.0, r.y ~ 3r.x], t, [x, r], [];
+            observed = [q ~ pair_sum(r)], discrete_events = [event], name = :sys
+        ); split
+    )
+    prob = ODEProblem(sys, [x => 0.0, r.x => 10.0], (0.0, 1.0))
+    function replay(; kwargs...)
+        sol = solve(prob, Tsit5(); tstops = [0.5], kwargs...)
+        return reader[](sol, findfirst(==(0.5), sol.t)).q
+    end
+    @test replay() ≈ 44.0
+    @test point[].q ≈ 46.0
+    @test replay(; save_idxs = [r.x]) ≈ 44.0
+    @test_throws ArgumentError replay(; save_idxs = [x])
+end

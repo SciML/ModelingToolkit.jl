@@ -845,7 +845,7 @@ end
 ####################################
 
 """
-    ExplicitAffect{DVS, PS, UF, PF}
+    ExplicitAffect{DVS, PS, UF, PF, MP}
 
 Callable struct representing a compiled explicit affect (one with no algebraic equations).
 Invokes `u_up!` to update state variables and `p_up!` to update discrete parameters, then
@@ -857,23 +857,26 @@ optionally resets aggregated jumps. Created by [`compile_explicit_affect`](@ref)
 - `reset_jumps`: if `true`, call `reset_aggregated_jumps!` after the update
 - `u_up!`: compiled in-place function that writes updated state into the integrator
 - `p_up!`: compiled in-place function that writes updated parameters into the integrator
+- `mod_partitions`: discrete timeseries indexes written by the affect
 """
-struct ExplicitAffect{DVS, PS, UF, PF}
+struct ExplicitAffect{DVS, PS, UF, PF, MP}
     dvs_to_update::DVS
     ps_to_update::PS
     reset_jumps::Bool
     u_up!::UF
     p_up!::PF
+    mod_partitions::MP
 end
 
 function (ea::ExplicitAffect)(integ)
+    capture_pre_affect_discrete_values!(integ, ea.mod_partitions)
     isempty(ea.dvs_to_update) || ea.u_up!(integ)
     isempty(ea.ps_to_update) || ea.p_up!(integ)
     return ea.reset_jumps && reset_aggregated_jumps!(integ)
 end
 
 """
-    ImplicitAffect{DVS, PS, AFFSYS, AFF, UG, AG, AUS, APS, US, PST, UGT, PG, PROB}
+    ImplicitAffect{DVS, PS, AFFSYS, AFF, UG, AG, AUS, APS, US, PST, UGT, PG, PROB, MP}
 
 Callable struct representing a compiled implicit affect (one whose equations require solving
 an `ImplicitDiscreteProblem` at each callback invocation). Created by
@@ -899,8 +902,9 @@ arrays directly; `remake` is then called to produce a transient local copy with 
 - `u_getter`: reads solved unknowns from the affect solution
 - `p_getter`: reads solved parameters from the affect solution
 - `affprob`: the pre-built `ImplicitDiscreteProblem` (mutated in-place each call)
+- `mod_partitions`: discrete timeseries indexes written by the affect
 """
-struct ImplicitAffect{DVS, PS, AFFSYS, AFF, UG, AG, AUS, APS, US, PST, UGT, PG, PROB}
+struct ImplicitAffect{DVS, PS, AFFSYS, AFF, UG, AG, AUS, APS, US, PST, UGT, PG, PROB, MP}
     dvs_to_update::DVS
     ps_to_update::PS
     affsys::AFFSYS
@@ -915,6 +919,7 @@ struct ImplicitAffect{DVS, PS, AFFSYS, AFF, UG, AG, AUS, APS, US, PST, UGT, PG, 
     u_getter::UGT
     p_getter::PG
     affprob::PROB
+    mod_partitions::MP
 end
 
 """
@@ -966,6 +971,7 @@ function (ia::ImplicitAffect)(integ)
     )
     (check_error(affsol) === ReturnCode.InitialFailure) &&
         throw(UnsolvableCallbackError(all_equations(ia.aff)))
+    capture_pre_affect_discrete_values!(integ, ia.mod_partitions)
     ia.u_setter!(integ, ia.u_getter(affsol))
     ia.p_setter!(integ, ia.p_getter(affsol))
     return ia.reset_jumps && reset_aggregated_jumps!(integ)
@@ -1647,7 +1653,10 @@ Base.@nospecializeinfer function compile_explicit_affect(
     u_up! = eval_or_rgf(u_up!; eval_expression, eval_module)
     p_up! = eval_or_rgf(p_up!; eval_expression, eval_module)
 
-    return ExplicitAffect(dvs_to_update, ps_to_update, reset_jumps, u_up!, p_up!)
+    return ExplicitAffect(
+        dvs_to_update, ps_to_update, reset_jumps, u_up!, p_up!,
+        discrete_timeseries_indexes(sys, ps_to_update)
+    )
 end
 
 """
@@ -1693,7 +1702,7 @@ Base.@nospecializeinfer function compile_implicit_affect(
         reset_jumps,
         affu_getter, affp_getter, affu_setter!, affp_setter!,
         u_setter!, p_setter!, u_getter, p_getter,
-        affprob
+        affprob, discrete_timeseries_indexes(sys, ps_to_update)
     )
 end
 
