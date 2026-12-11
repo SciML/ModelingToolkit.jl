@@ -369,3 +369,31 @@ end
         end
     end
 end
+
+@testset "`collect_vars!` searches expressions in operator arguments" begin
+    using ModelingToolkitBase: collect_vars!, OrderedSet, SymbolicT
+    @variables v(t) w(t) z(t) a(t)
+    @parameters p
+    clk = Clock(0.1)
+    a_p = ParentScope(a)
+    function cv(eq; depth = 0)
+        us = OrderedSet{SymbolicT}()
+        ps = OrderedSet{SymbolicT}()
+        collect_vars!(us, ps, eq, unwrap(t); depth)
+        return collect(us), collect(ps)
+    end
+
+    # All operators use the same code path. Thus, `Hold` is sufficient
+    # to test an argument that is an expression.
+    @test isequal(cv(y ~ Hold(p * v + w)), ([y, v, w], [p]))
+    # An operator in the argument of an operator
+    @test isequal(cv(y ~ Sample(clk)(Hold(v + w))), ([y, v, w], []))
+    # Scoped variables in an argument
+    @test isequal(cv(y ~ Hold(a_p + v)), ([y, v], []))
+    @test isequal(cv(y ~ Hold(a_p + v); depth = 1), ([a], []))
+    # The variables in operator arguments come after the other variables.
+    @test isequal(cv(D(y) + z ~ 0), ([z, y], []))
+
+    @named sys = System([y ~ Sample(clk)(v + w)], t)
+    @test issetequal(unknowns(sys), [y, v, w])
+end
