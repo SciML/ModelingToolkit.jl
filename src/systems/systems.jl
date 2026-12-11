@@ -69,11 +69,19 @@ function MTKBase.__mtkcompile(
                 if !iszero(new_idxs[i]) &&
                 invview(var_to_diff)[i] === nothing
         ]
-        # Analytically eliminating `D(x) = 0` causes problems for SDEs
+        postpasses = get(kwargs, :additional_passes, ())
+        compiler_idx = findfirst(discrete_compile_pass, postpasses)
+        compiler_passes = isnothing(compiler_idx) ? () : [postpasses[compiler_idx]]
+        # Analytically eliminating `D(x) = 0` causes problems for SDEs.
+        # The outer compilation runs postpasses after assembling the noise equations.
         ode_sys = mtkcompile(
             sys; inputs, outputs, disturbance_inputs, eliminate_mm_zeros = false,
-            verbose, kwargs...
+            verbose, kwargs..., additional_passes = (), discrete_compiler_passes = compiler_passes,
         )
+        # The inner compilation consumes the compiler only if it dispatches the discrete hook.
+        if !isnothing(compiler_idx) && isempty(compiler_passes)
+            deleteat!(postpasses, compiler_idx)
+        end
         eqs = equations(ode_sys)
         sorted_g_rows = fill(COMMON_ZERO, length(eqs), size(g, 2))
         for (i, eq) in enumerate(eqs)
@@ -107,12 +115,12 @@ function MTKBase.__mtkcompile(
             Vector{Equation}(full_equations(ode_sys)),
             get_iv(ode_sys), unknowns(ode_sys),
             [parameters(ode_sys); collect(bound_parameters(ode_sys))]; noise_eqs,
-            name = nameof(ode_sys), observed = observed(ode_sys), bindings = bindings(sys),
-            initial_conditions = initial_conditions(sys),
+            name = nameof(ode_sys), observed = observed(ode_sys), bindings = bindings(ode_sys),
+            initial_conditions = initial_conditions(ode_sys),
             assertions = assertions(sys),
-            guesses = guesses(sys), initialization_eqs = initialization_equations(sys),
-            continuous_events = continuous_events(sys),
-            discrete_events = discrete_events(sys),
+            guesses = guesses(ode_sys), initialization_eqs = initialization_equations(ode_sys),
+            continuous_events = continuous_events(ode_sys),
+            discrete_events = discrete_events(ode_sys),
             gui_metadata = get_gui_metadata(sys),
             tstops = symbolic_tstops(sys), tspan = get_tspan(sys)
         )
