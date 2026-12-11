@@ -669,12 +669,23 @@ Where the chunks of a sparse Jacobian write its stored values `nzval`: `nzval` i
 or a copy of it if it may share memory with one of the arguments `args` of the Jacobian.
 """
 function chunked_jacobian_destination(nzval::AbstractVector, args::Vararg{Any, N}) where {N}
-    return any(arg -> may_share_memory(nzval, arg), args) ? copy(nzval) : nzval
+    return any_may_share_memory(nzval, args...) ? copy(nzval) : nzval
+end
+
+# Written without closures: `any` with one allocates on Julia 1.10.
+any_may_share_memory(dest::AbstractVector) = false
+function any_may_share_memory(dest::AbstractVector, x, rest::Vararg{Any, N}) where {N}
+    return may_share_memory(dest, x) || any_may_share_memory(dest, rest...)
 end
 
 may_share_memory(dest::AbstractVector, x::AbstractArray) = Base.mightalias(dest, x)
-may_share_memory(dest::AbstractVector, x::AbstractArray{<:AbstractArray}) = any(el -> may_share_memory(dest, el), x)
-may_share_memory(dest::AbstractVector, x::Tuple) = any(el -> may_share_memory(dest, el), x)
+function may_share_memory(dest::AbstractVector, x::AbstractArray{<:AbstractArray})
+    for el in x
+        may_share_memory(dest, el) && return true
+    end
+    return false
+end
+may_share_memory(dest::AbstractVector, x::Tuple) = any_may_share_memory(dest, x...)
 function may_share_memory(dest::AbstractVector, p::MTKParameters)
     return may_share_memory(dest, p.tunable) || may_share_memory(dest, p.initials) ||
         may_share_memory(dest, p.discrete) || may_share_memory(dest, p.constant)
