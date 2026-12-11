@@ -22,6 +22,20 @@ While many uses of ModelingToolkit for simulation do not require the user to thi
 
 This documentation page lists utilities that are useful for working with inputs and outputs in ModelingToolkit.
 
+## [Specifying inputs and outputs to `mtkcompile`](@id connector_flow_io)
+
+The `inputs` and `disturbance_inputs` keywords of [`mtkcompile`](@ref) specify variables
+supplied externally, which become parameters. The `outputs` keyword records variables as
+outputs of the compiled system (see [`ModelingToolkit.outputs`](@ref)); apart from the
+connector flow handling below, it does not change simplification.
+
+When a flow variable of one of the system's own top-level connectors is listed in any of
+these keywords, MTK omits that connector's default zero-flow equations. A flow input can
+then be set externally, while a flow output is determined by the rest of the model.
+For example, listing a pin's current `pin.i` in `outputs` omits the default `0 ~ pin.i` equation.
+
+Potential variables do not omit zero-flow equations; listing flows of stream connectors throws an error.
+
 ## Generating a dynamics function with inputs, ``f``
 
 ModelingToolkit can generate the dynamics of a system, the function ``M\dot x = f(x, u, p, t)`` above, such that the user can pass not only the state ``x`` and parameters ``p`` but also an external input ``u``. To this end, the function [`ModelingToolkit.generate_control_function`](@ref) exists.
