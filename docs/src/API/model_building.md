@@ -336,7 +336,7 @@ While ModelingToolkit is unable to simplify, compile and solve such systems on i
 has the ability to represent them. Compilation strategies can be implemented independently
 on top of [`ModelingToolkitBase.mtkcompile`](@ref) using the `additional_passes` functionality.
 
-!!! warn
+!!! warning
 
     These operators are considered experimental API.
 

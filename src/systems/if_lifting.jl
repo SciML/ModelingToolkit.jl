@@ -561,7 +561,7 @@ Lifting proceeds through the following process:
 `IfLifting(sys)` uses the [`MTKVerbosity`](@ref) stored on `sys`, which `mtkcompile` sets
 before it runs `additional_passes`. `IfLifting(sys, verbose::MTKVerbosity)` uses `verbose`.
 
-!!! warn
+!!! warning
 
     This is an experimental simplification pass. It may have bugs. Please open issues with
     MWEs for any bugs encountered while using this.
