@@ -541,7 +541,7 @@ function clause_values(c, curr_map)
     parts = String[]
     for v in Symbolics.get_variables(c)
         val = Symbolics.value(Symbolics.substitute(v, curr_map))
-        push!(parts, val isa Number ? "$v = $(@sprintf("%.4g", val))" : "$v = $val")
+        push!(parts, "$v = $(format_value(val))")
     end
     return join(parts, ", ")
 end
