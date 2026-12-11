@@ -1,3 +1,12 @@
+function _prepare_system_for_tearing(sys)
+    sys, statemachines = extract_top_level_statemachines(sys)
+    sys, source_info = expand_connections(sys, Val(true))
+    sys = MTKBase.discover_maybe_zeros(sys)
+    sys, source_info = MTKBase.apply_limited_lowering(sys, source_info)
+    sys, source_info = MTKBase.expand_record_equations(sys, source_info; lower_arguments = true)
+    return sys, source_info, statemachines
+end
+
 function MTKBase.__mtkcompile(
         sys::System;
         inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
@@ -6,11 +15,7 @@ function MTKBase.__mtkcompile(
         sort_eqs = true, verbose::MTKVerbosity = MTKVerbosity(),
         kwargs...
     )
-    sys, statemachines = extract_top_level_statemachines(sys)
-    sys, source_info = expand_connections(sys, Val(true))
-    sys = MTKBase.discover_maybe_zeros(sys)
-    sys, source_info = MTKBase.apply_limited_lowering(sys, source_info)
-    sys, source_info = MTKBase.expand_record_equations(sys, source_info; lower_arguments = true)
+    sys, source_info, statemachines = _prepare_system_for_tearing(sys)
     state = TearingState(sys, source_info; sort_eqs, defer_scalarization = true)
     append!(state.statemachines, statemachines)
 

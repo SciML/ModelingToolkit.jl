@@ -277,9 +277,10 @@ end
     $(TYPEDSIGNATURES)
 
 Bind each variable in `inputs` to a new time-independent parameter by adding the equation
-`input ~ parameter`. Returns the modified system and the parameters, in the order of `inputs`.
+`input ~ parameter` and append its source entry to `source_info`. Return the modified
+system and the parameters in the order of `inputs`.
 """
-function _bind_inputs_to_parameters(sys::System, inputs::Vector{SymbolicT})
+function _bind_inputs_to_parameters!(source_info, sys::System, inputs::Vector{SymbolicT})
     existing_names = Set{Symbol}(getname(p) for p in MTKBase.get_ps(sys))
     params = SymbolicT[]
     eqs = copy(MTKBase.get_eqs(sys))
@@ -288,6 +289,8 @@ function _bind_inputs_to_parameters(sys::System, inputs::Vector{SymbolicT})
         p = _input_parameter(var, existing_names)
         push!(params, p)
         push!(eqs, var ~ p)
+        push!(source_info.eqs_source, Symbol[])
+        push!(source_info.is_connection_equation, false)
         # A constant initial value of the input serves as the default operating-point value
         # of the parameter it is bound to.
         if haskey(ics, var) && _is_constant_value(ics[var])
@@ -1198,6 +1201,31 @@ function _warn_zero_signals(
 end
 
 """
+    has_clocked_partitions(sys::System) -> Bool
+
+Return `true` if clock inference on the unsimplified model `sys` finds a clock other than the
+continuous clock, that is, if the model has clocked partitions, for example equations written
+with `ShiftIndex(Clock(dt))`, `Sample` and `Hold`. A clocked input suffices even when all
+equations are continuous. Such a model is linearized with [`linearize_hybrid`](@ref); a model
+without clocked partitions is linearized with [`linearize`](@ref).
+
+A discrete-time model whose shifts refer to the independent variable, `ShiftIndex(t)`, has no
+clock and is neither linearized by `linearize` nor by `linearize_hybrid`; the predicate returns
+`false` for it.
+
+The model is required to be unsimplified; it may be completed. A simplified system throws an
+`ArgumentError`, since its clock partitions have been removed by the simplification.
+"""
+function has_clocked_partitions(sys::System)
+    isscheduled(sys) && throw(ArgumentError("`has_clocked_partitions` requires the unsimplified model; the system $(nameof(sys)) is simplified."))
+    is_time_dependent(sys) || return false
+    sys, source_info, _ = _prepare_system_for_tearing(sys)
+    state = TearingState(sys, source_info; defer_scalarization = true)
+    ci = MTKTearing.infer_clocks!(MTKTearing.ClockInference(state))
+    return any(!SciMLBase.iscontinuous, ci.all_clocks)
+end
+
+"""
     hl = linearize_hybrid(sys, inputs, outputs; op = Dict(), t = 0.0, kwargs...)
 
 Linearize the hybrid (clocked) system `sys` partition by partition. The model may contain
@@ -1267,7 +1295,7 @@ reported by a warning.
 - Remaining keyword arguments are forwarded to the structural simplification of each
   partition.
 
-See also [`linearize`](@ref), [`HybridLinearization`](@ref) and
+See also [`has_clocked_partitions`](@ref), [`linearize`](@ref), [`HybridLinearization`](@ref) and
 [`ClockPartitionLinearization`](@ref).
 """
 function linearize_hybrid(
@@ -1307,18 +1335,14 @@ function linearize_hybrid(
         end
     end
 
-    # The model is preprocessed as in `mtkcompile`; the inputs are then bound to parameters
-    # before clock inference, so that they stay variables of their partition.
-    sys, statemachines = extract_top_level_statemachines(sys)
+    sys, source_info, statemachines = _prepare_system_for_tearing(sys)
     if warn_unsupported && !isempty(statemachines)
         @warn "The system has state machines. State machines are not accounted for by `linearize_hybrid`."
     end
-    sys = expand_connections(sys)
-    sys = MTKBase.discover_maybe_zeros(sys)
-    sys = MTKBase.apply_limited_lowering(sys)
-    sys, input_params = _bind_inputs_to_parameters(sys, inputs)
+    # Bind inputs before clock inference to preserve their partition membership.
+    sys, input_params = _bind_inputs_to_parameters!(source_info, sys, inputs)
     iv = get_iv(sys)::SymbolicT
-    state = TearingState(sys; defer_scalarization = true)
+    state = TearingState(sys, source_info; defer_scalarization = true)
     ci = MTKTearing.ClockInference(state)
     ci = MTKTearing.infer_clocks!(ci)
     tss, clocked_inputs, continuous_id, id_to_clock = MTKTearing.split_system(ci)
