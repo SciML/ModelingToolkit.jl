@@ -1,3 +1,39 @@
+using Base.CoreLogging: NullLogger, with_logger
+
+function _can_validate_pde_elements(eq::Equation)
+    lhs_shape = SU.shape(eq.lhs)
+    rhs_shape = SU.shape(eq.rhs)
+    return lhs_shape isa SU.ShapeVecT && rhs_shape isa SU.ShapeVecT &&
+        SU.is_array_shape(lhs_shape) && lhs_shape == rhs_shape &&
+        all(!isempty, lhs_shape) && !hasunit(eq.lhs) && !hasunit(eq.rhs)
+end
+
+function _check_pde_units(unit_type, eqs)
+    try
+        return with_logger(NullLogger()) do
+            check_units(unit_type, eqs)
+        end
+    catch native_error
+        can_retry = native_error isa ValidationError
+        if can_retry && eqs isa Equation && _can_validate_pde_elements(eqs)
+            return check_units(unit_type, vec(Symbolics.scalarize(eqs)))
+        end
+        if can_retry && eqs isa Vector && all(eq -> eq isa Equation, eqs) &&
+                any(_can_validate_pde_elements, eqs)
+            # Identify which native equations need a fallback after a vector check fails.
+            try
+                return foreach(eq -> _check_pde_units(unit_type, eq), eqs)
+            catch retry_error
+                retry_error isa ValidationError || rethrow()
+                rethrow(native_error)
+            end
+        end
+        # Emit diagnostics from a native rejection only once it is final.
+        check_units(unit_type, eqs)
+        rethrow()
+    end
+end
+
 """
 $(TYPEDEF)
 
@@ -111,14 +147,24 @@ struct PDESystem <: AbstractSystem
             description = "",
             name
         )
+        eqs = eqs isa Tuple ? collect(eqs) : eqs
+        if ivs isa Tuple
+            ivs = isempty(ivs) ? SymbolicT[] : collect(ivs)
+        end
+        dvs = dvs isa Tuple ? [dvs...] : dvs
+        ps = ps isa Tuple ? collect(ps) : ps
         if checks == true || (checks & CheckUnits) > 0
             u = __get_unit_type(dvs, ivs, ps)
-            check_units(u, eqs)
+            if u !== nothing
+                _check_pde_units(u, eqs)
+            end
         end
 
         eqs = eqs isa Vector ? eqs : [eqs]
+        absent_parameters = ps isa Union{Nothing, SciMLBase.NullParameters}
 
         if !isnothing(analytic)
+            analytic = analytic isa Tuple ? collect(analytic) : analytic
             analytic = analytic isa Vector ? analytic : [analytic]
             if length(analytic) != length(dvs)
                 throw(ArgumentError("The number of analytic solutions must match the number of dependent variables"))
@@ -127,7 +173,7 @@ struct PDESystem <: AbstractSystem
             if isnothing(analytic_func)
                 analytic_func = map(analytic) do eq
                     args = arguments(eq.lhs)
-                    p = ps isa SciMLBase.NullParameters ? [] :
+                    p = absent_parameters ? [] :
                         map(p -> p isa Pair ? first(p) : p, ps)
                     args = vcat(DestructuredArgs(p), args)
                     ex = Func(args, [], eq.rhs) |> toexpr
@@ -147,7 +193,7 @@ struct PDESystem <: AbstractSystem
         var_to_name = Dict{Symbol, SymbolicT}()
         dvs_vec = SymbolicT[unwrap(v) for v in dvs]
         collect_var_to_name!(var_to_name, dvs_vec)
-        if !(ps isa SciMLBase.NullParameters)
+        if !absent_parameters
             ps_vec = SymbolicT[unwrap(p) for p in ps]
             collect_var_to_name!(var_to_name, ps_vec)
         end
@@ -192,6 +238,11 @@ end
 get_unknowns(sys::PDESystem) = getfield(sys, :dvs)
 has_unknowns(::PDESystem) = true
 
+function get_ps(sys::PDESystem)
+    ps = getfield(sys, :ps)
+    return ps === nothing ? SymbolicT[] : ps
+end
+
 # PDESystem stores field roles as variable metadata instead of dedicated fields.
 # Return unwrapped variables to match the AbstractSystem input/output interface.
 function get_inputs(sys::PDESystem)
@@ -217,7 +268,7 @@ function Base.propertynames(sys::PDESystem; private = false)
             push!(names, getname(s))
         end
         ps = get_ps(sys)
-        if !(ps isa SciMLBase.NullParameters)
+        if !(ps isa Union{Nothing, SciMLBase.NullParameters})
             for s in ps
                 hasname(s) || continue
                 push!(names, getname(s))

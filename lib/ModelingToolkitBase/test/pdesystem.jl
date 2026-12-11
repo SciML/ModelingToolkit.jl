@@ -1,5 +1,8 @@
 using ModelingToolkitBase, DiffEqBase, LinearAlgebra, Test
 using ModelingToolkitBase: t_nounits as t, D_nounits as Dt
+using ModelingToolkitBase: VariableUnit, get_unit, setmetadata
+using DynamicQuantities: @u_str
+using Logging: Warn
 using Symbolics: getname
 
 # Define some variables
@@ -219,4 +222,225 @@ end
 
     # Access own variables (namespaced)
     @test isequal(renamespace(outer, q), outer.q)
+end
+
+@testset "PDESystem tuple inputs" begin
+    @parameters x a
+    @variables u(..) v(..)
+    Dxx = Differential(x)^2
+    eqs = (Dt(u(t, x)) ~ a * Dxx(u(t, x)), Dt(v(t, x)) ~ a * Dxx(v(t, x)))
+    bcs = (
+        u(0, x) ~ sin(π * x), u(t, 0) ~ 0, u(t, 1) ~ 0,
+        v(0, x) ~ sin(2 * π * x), v(t, 0) ~ 0, v(t, 1) ~ 0,
+    )
+    domains = [t ∈ (0.0, 1.0), x ∈ (0.0, 1.0)]
+    analytic = (
+        u(t, x) ~ exp(-a * π^2 * t) * sin(π * x),
+        v(t, x) ~ exp(-a * (2 * π)^2 * t) * sin(2 * π * x),
+    )
+
+    @named sys = PDESystem(eqs, bcs, domains, (t, x), (u, v), (a => 2,); analytic)
+    @test isequal(sys.eqs, [eqs...])
+    @test isequal(Tuple(sys.bcs), bcs)
+    @test isequal(Tuple(sys.ivs), (t, x))
+    @test isequal(Tuple(sys.dvs), (u, v))
+    @test isequal(Tuple(sys.ps), (a => 2,))
+    @test isequal(independent_variables(sys), [t, x])
+    @test isequal(parameters(sys), [a])
+    @test length(sys.analytic_func) == 2
+    @test sys.analytic_func[u(t, x)]([0.4], 0.25, 0.25) ≈ sqrt(0.5) * exp(-π^2 / 10)
+    @test sys.analytic_func[v(t, x)]([0.4], 0.25, 0.25) ≈ exp(-2 * π^2 / 5)
+
+    @named child = PDESystem(eqs[2], collect(bcs[4:6]), domains, [t, x], [v], [a])
+    @named parent_sys = PDESystem(
+        eqs[1], bcs[1:3], domains, (t, x), (u,), (a,); systems = [child]
+    )
+    @test getname.(unknowns(parent_sys)) == [:u, :child₊v]
+end
+
+@testset "PDESystem explicit absent parameters" begin
+    @parameters x
+    @variables w(..)
+    Dx = Differential(x)
+    @named sys = PDESystem(
+        Dx(w(x)) ~ 1, [w(0) ~ 0], [x ∈ (0.0, 1.0)], [x], [w], nothing;
+        analytic = [w(x) ~ x]
+    )
+    @test sys.ps === nothing
+    @test :w in propertynames(sys)
+    @test sys.analytic_func[w(x)]((), 0.25) == 0.25
+    @test isempty(parameters(sys))
+    @test_throws ArgumentError sys.nonexistent
+end
+
+@testset "PDESystem native array equation units" begin
+    @parameters z [unit = u"m"] rate [unit = u"m^-1"] bad_rate [unit = u"s^-1"]
+    @variables field(z)[1:2]
+    Dz = Differential(z)
+    eq = Dz(field) ~ [rate, 2 * rate]
+    bad_eq = Dz(field) ~ [rate, bad_rate]
+    bcs = [field[1] ~ 0, field[2] ~ 0]
+    domains = [z ∈ (1.0, 2.0)]
+    dvs = [field[1], field[2]]
+    ps = [rate, bad_rate]
+    scalar_eqs = [Dz(field[1]) ~ rate, Dz(field[2]) ~ 2 * rate]
+
+    @named scalar_sys = PDESystem(scalar_eqs, bcs, domains, [z], dvs, ps)
+    @test isequal(scalar_sys.eqs, scalar_eqs)
+    @test isequal(
+        PDESystem(eq, bcs, domains, [z], dvs, ps; name = :array_sys).eqs, [eq]
+    )
+    @test_throws ModelingToolkitBase.ValidationError PDESystem(
+        (bad_eq,), bcs, domains, (z,), dvs, (rate, bad_rate); name = :incompatible
+    )
+
+    @variables A::Vector{Real} B::Vector{Real}
+    unknown_shape_eq = Equation(A, B)
+    @test isequal(
+        PDESystem(
+            [unknown_shape_eq], Equation[], domains, [z], [A, B]; name = :unknown_shape
+        ).eqs, [unknown_shape_eq]
+    )
+    @test isequal(
+        PDESystem(
+            [unknown_shape_eq, eq], bcs, domains, [z], [A, B, dvs...], ps; name = :mixed_shapes
+        ).eqs, [unknown_shape_eq, eq]
+    )
+
+    @testset "zero-length array equations" begin
+        @variables empty_metres[1:0] [unit = u"m"]
+        @variables empty_seconds[1:0] [unit = u"s"]
+        @variables empty_length[1:0] [unit = u"m"]
+        empty_bad = empty_metres ~ empty_seconds
+        empty_good = empty_metres ~ empty_length
+        empty_dvs = [empty_metres, empty_seconds]
+
+        @test_throws ModelingToolkitBase.ValidationError PDESystem(
+            empty_bad, Equation[], domains, [z], empty_dvs; name = :empty_single
+        )
+        @test_throws ModelingToolkitBase.ValidationError PDESystem(
+            [empty_bad], Equation[], domains, [z], empty_dvs; name = :empty_vector
+        )
+        @test isequal(
+            PDESystem(
+                empty_good, Equation[], domains, [z], [empty_metres, empty_length];
+                name = :empty_compatible
+            ).eqs, [empty_good]
+        )
+
+        @test_throws ModelingToolkitBase.ValidationError PDESystem(
+            [eq, empty_bad, unknown_shape_eq], bcs, domains, [z],
+            [dvs..., empty_dvs..., A, B], ps; name = :mixed_incompatible
+        )
+        mixed = [eq, empty_good, unknown_shape_eq]
+        @test isequal(
+            PDESystem(
+                mixed, bcs, domains, [z], [dvs..., empty_metres, empty_length, A, B], ps;
+                name = :mixed_compatible
+            ).eqs, mixed
+        )
+    end
+end
+
+@testset "PDESystem units from wrapped arrays" begin
+    @parameters z
+    @variables A[1:2] [unit = u"m"]
+    @variables B[1:2] [unit = u"s"]
+    @variables C[1:2] [unit = u"m"]
+    domains = [z ∈ (1.0, 2.0)]
+    bcs = Equation[]
+    incompatible = [A ~ B]
+    compatible = [A ~ C]
+
+    @test_logs (:warn, r"units .* do not match") min_level = Warn begin
+        @test_throws ModelingToolkitBase.ValidationError PDESystem(
+            incompatible, bcs, domains, [z], [A, B]; name = :incompatible
+        )
+    end
+    @test isequal(
+        PDESystem(compatible, bcs, domains, [z], [A, C]; name = :compatible).eqs, compatible
+    )
+    @test isequal(
+        PDESystem(
+            incompatible, bcs, domains, [z], [A, B]; checks = false, name = :unchecked
+        ).eqs, incompatible
+    )
+end
+
+@testset "PDESystem array validation diagnostics" begin
+    @parameters z [unit = u"m"] rate [unit = u"m^-1"] bad_rate [unit = u"s^-1"]
+    @variables field(z)[1:2] [unit = u"m"]
+    Dz = Differential(z)
+    compatible = Dz(field) ~ (rate .* field)
+    incompatible = Dz(field) ~ (bad_rate .* field)
+    domains = [z ∈ (1.0, 2.0)]
+    bcs = Equation[]
+
+    for input in (compatible, [compatible])
+        @test_logs min_level = Warn begin
+            sys = PDESystem(input, bcs, domains, [z], [field], [rate]; name = :compatible)
+            @test isequal(sys.eqs, [compatible])
+        end
+    end
+    for input in (incompatible, [incompatible])
+        @test_logs (:warn, r"units .* do not match") min_level = Warn match_mode = :any begin
+            @test_throws ModelingToolkitBase.ValidationError PDESystem(
+                input, bcs, domains, [z], [field], [bad_rate]; name = :incompatible
+            )
+        end
+    end
+end
+
+@testset "PDESystem native validation before scalarization" begin
+    @parameters z [unit = u"m"] value_m [unit = u"m"]
+    @variables A[1:3] [unit = u"m"] B[1:3] [unit = u"m"] C[1:3] [unit = u"m"]
+    @variables S[1:3] [unit = u"s"] T[1:3] [unit = u"s"]
+    domains = [z ∈ (1.0, 2.0)]
+    bcs = Equation[]
+
+    @testset "explicit array expression units" begin
+        rhs = setmetadata(B .+ C, VariableUnit, u"s")
+        matching_rhs = setmetadata(S .+ T, VariableUnit, u"m")
+        @test get_unit(rhs) == u"s"
+
+        bad = Equation(A, rhs)
+        @test_throws ModelingToolkitBase.ValidationError PDESystem(
+            [bad], bcs, domains, [z], [A, B, C]; name = :annotated_mismatch
+        )
+        good = Equation(A, matching_rhs)
+        @test isequal(
+            PDESystem(good, bcs, domains, [z], [A, S, T]; name = :annotated_match).eqs, [good]
+        )
+
+        elementwise = Equation(fill(value_m, 3), [value_m, 2 * value_m, 3 * value_m])
+        mixed = [elementwise, good]
+        @test isequal(
+            PDESystem(mixed, bcs, domains, [z], [A, S, T], [value_m]; name = :mixed_match).eqs, mixed
+        )
+        @test_throws ModelingToolkitBase.ValidationError PDESystem(
+            [elementwise, bad], bcs, domains, [z], [A, B, C], [value_m]; name = :mixed_mismatch
+        )
+    end
+
+    @testset "direct equations with unequal sizes" begin
+        @variables One[1:1] [unit = u"m"] Two[1:2] [unit = u"m"]
+        for shorter in (One, Two)
+            eq = Equation(shorter, A)
+            for input in (eq, [eq])
+                @test isequal(
+                    PDESystem(input, bcs, domains, [z], [shorter, A]; name = :unequal_size).eqs, [eq]
+                )
+            end
+        end
+
+        # The native validator rejects symbolic array literals even when the elements agree.
+        for count in (1, 2)
+            eq = Equation(fill(value_m, count), fill(value_m, 3))
+            for input in (eq, [eq])
+                @test_throws ModelingToolkitBase.ValidationError PDESystem(
+                    input, bcs, domains, [z], [A], [value_m]; name = :unequal_literal_size
+                )
+            end
+        end
+    end
 end
