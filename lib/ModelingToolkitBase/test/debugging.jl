@@ -315,6 +315,14 @@ end
     msg = diagnose(qsys, fill(2.0, n), fill(2.0, n))
     @test count("raised to power", msg) == ModelingToolkitBase.DIAGNOSIS_MAX_FINDINGS
     @test occursin("(and 10 more of these)", msg)
+    # a term that blows up is listed even when the large terms being amplified fill the cap
+    @variables r(t)
+    @mtkcompile rsys = System([[D(q[i]) ~ -q[i]^2 for i in 1:n]; D(r) ~ 1 / r], t)
+    state = [isequal(v, r) ? 0.0 : 2.0 for v in ModelingToolkitBase.flat_unknowns(rsys)]
+    msg = diagnose(rsys, state, state)
+    @test occursin("division by very small value r(t) ≈ 0", msg)
+    @test count("raised to power", msg) == ModelingToolkitBase.DIAGNOSIS_MAX_FINDINGS - 1
+    @test occursin("(and 11 more of these)", msg)
 end
 
 struct UnprintableError <: Exception end
@@ -393,6 +401,15 @@ end
     msg = diagnose(wsys, [1.0, 2.0], [1.0, 2.0])
     @test occursin("division by very small value (w(t))[1] ≈ 0", msg)
     @test isempty(diagnose(wsys, [3.0, 2.0], [3.0, 2.0]))
+
+    # an equation that uses one element of an observed array variable does not use the
+    # equations of its other elements
+    @variables s(t) v(t)[1:2]
+    @mtkcompile vsys = System([D(x) ~ -x, D(s) ~ 1 / v[2], v ~ [sqrt(x), s - 1]], t)
+    state = [isequal(u, x) ? -1.0 : 1.0 for u in ModelingToolkitBase.flat_unknowns(vsys)]
+    msg = diagnose(vsys, state, state)
+    @test occursin("division by very small value (v(t))[2] ≈ 0", msg)
+    @test !occursin("sqrt", msg)
 
     # the analysis does not grow the system's IR
     ir = ModelingToolkitBase.get_irstructure(osys)

@@ -174,6 +174,12 @@ end
 # At most this many findings are listed; the rest are only counted.
 const DIAGNOSIS_MAX_FINDINGS = 50
 
+# How likely a finding is to be why the integration failed. Findings are listed most likely
+# first, so that the cap on their number never hides a term that blows up behind a large
+# one that is only being amplified.
+const FINDING_BLOWS_UP = 0
+const FINDING_AMPLIFIED = 1
+
 """
     $(TYPEDEF)
 
@@ -188,7 +194,9 @@ expression of unknowns, observed variables and parameters.
 mutable struct SingularityAnalysis{S}
     # substitutes the state the integrator failed from, folding numbers
     const subber::S
-    const diagnosis::Vector{String}
+    # each finding's priority and a function that builds its text, which is only called if
+    # the finding is listed
+    const findings::Vector{Tuple{Int, Any}}
     # subexpressions already checked
     const visited::IdDict{SymbolicT, Nothing}
     # what a subexpression may depend on to evaluate to a number: the analysis has no
@@ -198,8 +206,6 @@ mutable struct SingularityAnalysis{S}
     const evaluable::IdDict{SymbolicT, Bool}
     # equations in which an evaluation threw; this is reported once per equation
     const failed::Set{Equation}
-    # findings not listed because there were more than `DIAGNOSIS_MAX_FINDINGS`
-    unlisted::Int
 end
 
 function SingularityAnalysis(sys::AbstractSystem, substitution_map)
@@ -208,8 +214,8 @@ function SingularityAnalysis(sys::AbstractSystem, substitution_map)
     # and the observed variables' values are added to a copy of the substitutions
     subber = SymbolicUtils.IRSubstituter{true}(copy(get_irstructure(sys)), copy(substitution_map))
     return SingularityAnalysis(
-        subber, String[], IdDict{SymbolicT, Nothing}(),
-        Set{SymbolicT}(keys(substitution_map)), IdDict{SymbolicT, Bool}(), Set{Equation}(), 0
+        subber, Tuple{Int, Any}[], IdDict{SymbolicT, Nothing}(),
+        Set{SymbolicT}(keys(substitution_map)), IdDict{SymbolicT, Bool}(), Set{Equation}()
     )
 end
 
@@ -241,10 +247,19 @@ function find_singularities(sys::AbstractSystem, substitution_map)
     for (i, eq) in obs
         find_singular_subterms(EquationLabel(eq, i), eq.rhs, ctx)
     end
-    if ctx.unlisted > 0
-        push!(ctx.diagnosis, "(and $(ctx.unlisted) more of these)")
+    return list_findings(ctx)
+end
+
+# The texts of at most `DIAGNOSIS_MAX_FINDINGS` findings, most likely causes first and
+# otherwise in the order they were found, and how many more there are.
+function list_findings(ctx::SingularityAnalysis)
+    findings = sort(ctx.findings; by = first, alg = MergeSort)
+    n = min(length(findings), DIAGNOSIS_MAX_FINDINGS)
+    diagnosis = String[findings[k][2]() for k in 1:n]
+    if length(findings) > n
+        push!(diagnosis, "(and $(length(findings) - n) more of these)")
     end
-    return ctx.diagnosis
+    return diagnosis
 end
 
 """
@@ -280,7 +295,16 @@ function used_observed(eqs, obs)
             used[k] || (used[k] = true; push!(queue, k))
         end
         SU.iscall(expr) || return
-        foreach(visit, SU.arguments(expr))
+        args = SU.arguments(expr)
+        if SU.operation(expr) === getindex && haskey(defs, expr)
+            # an element of an observed array variable: only its own equation is used,
+            # not those of the other elements
+            for k in 2:length(args)
+                visit(args[k])
+            end
+        else
+            foreach(visit, args)
+        end
         return
     end
     foreach(eq -> visit(eq.rhs), eqs)
@@ -414,24 +438,19 @@ function argument_values(vals)
 end
 
 # `message()` builds the finding's text, only if it is listed.
-function add_finding!(message, ctx::SingularityAnalysis)
-    if length(ctx.diagnosis) < DIAGNOSIS_MAX_FINDINGS
-        push!(ctx.diagnosis, message())
-    else
-        ctx.unlisted += 1
-    end
+function add_finding!(message, ctx::SingularityAnalysis, priority = FINDING_BLOWS_UP)
+    push!(ctx.findings, (priority, message))
     return nothing
 end
 
 function find_singular_subterms(at::EquationLabel, expr, ctx::SingularityAnalysis)
     expr = unwrap(expr)
-    !SymbolicUtils.iscall(expr) && return ctx.diagnosis
-    haskey(ctx.visited, expr) && return ctx.diagnosis
+    !SymbolicUtils.iscall(expr) && return nothing
+    haskey(ctx.visited, expr) && return nothing
     ctx.visited[expr] = nothing
     op = SymbolicUtils.operation(expr)
     args = SymbolicUtils.arguments(expr)
-    diagnosis = ctx.diagnosis
-    nfindings = length(diagnosis) + ctx.unlisted
+    nfindings = length(ctx.findings)
     # valuing the whole term first values all of its subterms in one substitution
     val = value_at_state(expr, ctx, at)
 
@@ -465,21 +484,21 @@ function find_singular_subterms(at::EquationLabel, expr, ctx::SingularityAnalysi
                     "$at: ($(args[1])) raised to power $e with base ≈ $(format_value(b)) going to 0; result diverges."
                 end
             elseif e > 0 && abs(b) > 1
-                add_finding!(ctx) do
+                add_finding!(ctx, FINDING_AMPLIFIED) do
                     "$at: ($(args[1]) ≈ $(format_value(b))) raised to power $e - base magnitude is large and being amplified."
                 end
             end
         end
     end
     # a term that is not finite although its arguments are, e.g. `exp` overflowing
-    if val isa Number && !isfinite(val) && length(diagnosis) + ctx.unlisted == nfindings
+    if val isa Number && !isfinite(val) && length(ctx.findings) == nfindings
         nonfinite_term!(at, expr, val, args, ctx)
     end
 
     for arg in args
         find_singular_subterms(at, arg, ctx)
     end
-    return diagnosis
+    return nothing
 end
 
 # Report `expr`, whose value `val` is not finite, if the values of its arguments are: the
