@@ -5,6 +5,7 @@ using Symbolics
 using SciMLBase
 using SymbolicIndexingInterface: getp
 using OrdinaryDiffEqBDF: DFBDF
+using LinearAlgebra: Diagonal
 using DiffEqBase: BrownFullBasicInit
 
 # A system whose interior is written as one array equation over slices, as produced by a
@@ -284,6 +285,25 @@ end
         @test sol(1.0; idxs = x) ≈ fill(exp(-1), n) rtol = 1.0e-6
     end
     @test sizes[1] == sizes[2]
+
+    empty!(sizes)
+    for n in (36, 384)
+        @independent_variables t
+        @variables x(t)[0:(n - 1)]
+        D = Differential(t)
+        vars = [x[i] for i in 0:(n - 1)]
+        sys = complete(System([zeros(n) ~ D(x)], t, vars, []; name = :offset_derivative))
+        push!(sizes, syntax_nodes(DAEFunction(sys; expression = Val{true})))
+
+        f = DAEFunction(sys)
+        du = Float64.(1:n)
+        u = zeros(n)
+        out = similar(du)
+        f(out, du, u, nothing, 0.0)
+        @test out == du
+        @test f(du, u, nothing, 0.0) == du
+    end
+    @test sizes[1] == sizes[2]
 end
 
 @testset "derivatives in observed expressions" begin
@@ -346,15 +366,185 @@ end
 @testset "array derivative sentinel collision" begin
     @independent_variables t
     @variables x(t)[1:6]
-    @parameters __mtk_dae_du[1:6]
+    @parameters __mtk_dae_du[1:6] __mtk_dae_du_1[1:6] __mtk_dae_du_2[1:6]
     D = Differential(t)
+    ps = [__mtk_dae_du, __mtk_dae_du_1, __mtk_dae_du_2]
+    for n in eachindex(ps)
+        sys = complete(
+            System(
+                [D(x) ~ -x .+ sum(ps[1:n])], t, collect(x),
+                ps[1:n]; name = :collision
+            )
+        )
+        prob = DAEProblem(
+            sys, [
+                x => ones(6), D(x) => fill(sum(1:n) - 1.0, 6),
+                [p => fill(Float64(i), 6) for (i, p) in enumerate(ps[1:n])]...,
+            ],
+            (0.0, 1.0); build_initializeprob = false
+        )
+        out = zeros(6)
+        prob.f(out, prob.du0, prob.u0, prob.p, 0.0)
+        @test out == zeros(6)
+        @test prob.f(prob.du0, prob.u0, prob.p, 0.0) == zeros(6)
+    end
+end
+
+@testset "DAEFunction derivative slices with offset axes" begin
+    for origin in (0, 2)
+        @testset "origin = $origin" begin
+            @independent_variables t
+            @variables x(t)[origin:(origin + 3)]
+            D = Differential(t)
+            interior = origin:(origin + 2)
+            boundary = origin + 3
+            vars = [x[i] for i in origin:boundary]
+            sys = complete(
+                System(
+                    [D(x[interior]) ~ -x[interior], D(x[boundary]) ~ -x[boundary]],
+                    t, vars, []; name = :offset_decay
+                )
+            )
+            f = DAEFunction(sys)
+            u = collect(1.0:4.0)
+            du = -2u
+            out = zeros(4)
+            f(out, du, u, nothing, 0.0)
+            @test out == u
+            @test f(du, u, nothing, 0.0) == u
+        end
+    end
+end
+
+@testset "DAEFunction column slices with offset axes" begin
+    @independent_variables t
+    @variables m(t)[0:2, 1:2]
+    D = Differential(t)
+    vars = vec([m[i, j] for i in 0:2, j in 1:2])
+    u = Float64.(1:6)
+    du = [2.0, 5.0, 11.0, 19.0, 29.0, 41.0]
+    for (eqs, expected) in (
+            ([zeros(3) ~ D(m[:, j]) for j in 1:2], du),
+            ([D(m[:, j]) ~ 3 .* m[:, j] for j in 1:2], 3u - du),
+        )
+        f = DAEFunction(complete(System(eqs, t, vars, []; name = :offset_columns)))
+        out = fill(NaN, 6)
+        f(out, du, u, nothing, 0.0)
+        @test out == expected
+        @test f(du, u, nothing, 0.0) == expected
+    end
+end
+
+@testset "Observed arrays of an offset derivative" begin
+    @independent_variables t
+    D = Differential(t)
+    du = [2.0, 5.0, 11.0, 19.0, 29.0]
+    # `v[1]` reads the derivative at position `k`, scaled by `c`.
+    for (axis, c, k) in ((1:4, 1, 1), (0:3, 2, 2))
+        @variables x(t)[0:3] v(t)[axis] z(t)
+        vars = [[x[i] for i in 0:3]; z]
+        observed = [v ~ (c == 1 ? D(x) : c .* D(x))]
+        sys = complete(System([zeros(4) ~ D(x), D(z) ~ v[1]], t, vars, []; observed, name = :observed_origin))
+        f = DAEFunction(sys)
+        u = zeros(5)
+        out = similar(du)
+        f(out, du, u, nothing, 0.0)
+        @test out[end] == c * du[k] - du[end]
+        @test f(du, u, nothing, 0.0)[end] == c * du[k] - du[end]
+
+        forced = complete(System([D(x) ~ du[1:4] .* t, D(z) ~ v[1]], t, vars, []; observed, name = :observed_forced))
+        prob = DAEProblem(DAEFunction{true}(forced), zeros(5), [0.0, 0.0, 0.0, 0.0, 10.0], (0.0, 1.0), nothing; differential_vars = trues(5))
+        sol = solve(prob, DFBDF(); reltol = 1.0e-8, abstol = 1.0e-10)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol(1.0; idxs = z) ≈ 10 + c * du[k] / 2 rtol = 1.0e-7
+    end
+end
+
+@testset "One-based matrix times an offset derivative" begin
+    @independent_variables t
+    @variables x(t)[0:3]
+    D = Differential(t)
+    weights = [3.0, 5.0, 7.0, 9.0]
+    eq = zeros(4) ~ Diagonal(weights) * D(x)
+    sys = complete(System([eq], t, [x[i] for i in 0:3], []; name = :derivative_product))
+    f = DAEFunction(sys)
+    du = [1.0, 3.0, 7.0, 13.0]
+    u = zeros(4)
+    out = similar(du)
+    @test f(du, u, nothing, 0.0) == weights .* du
+    @test begin
+        f(out, du, u, nothing, 0.0)
+        out == weights .* du
+    end
+end
+
+@testset "One-based forcing for whole offset derivatives" begin
+    for ranges in ((0:3,), (0:1, 2:4))
+        @independent_variables t
+        @variables x(t)[ranges...]
+        D = Differential(t)
+        vars = vec([x[Tuple(i)...] for i in CartesianIndices(ranges)])
+        du = Float64.(1:length(vars))
+        forcing = reshape(2du .+ 1, length.(ranges))
+        sys = complete(System([D(x) ~ forcing], t, vars, []; name = :offset_forcing))
+        f = DAEFunction(sys)
+        u = zeros(length(du))
+        out = similar(du)
+        expected = vec(forcing) - du
+        @test f(du, u, nothing, 0.0) == expected
+        @test begin
+            f(out, du, u, nothing, 0.0)
+            out == expected
+        end
+    end
+end
+
+@testset "Offset axes through observed array dependencies" begin
+    @independent_variables t
+    @variables x(t)[0:3] v(t)[1:4] w(t)[1:4]
+    D = Differential(t)
+    du = Float64.(1:4)
+    forcing = [3.0, 5.0, 7.0, 9.0]
     sys = complete(
         System(
-            [D(x) ~ -x .+ __mtk_dae_du], t, collect(x),
-            [__mtk_dae_du]; name = :collision
+            [w ~ forcing], t, [x[i] for i in 0:3], [];
+            observed = [v ~ D(x), w ~ 2 .* v], name = :offset_dependencies
         )
     )
-    @test_throws ArgumentError DAEFunction(sys)
+    u = zeros(4)
+    out = similar(du)
+    f = DAEFunction(sys)
+    f(out, du, u, nothing, 0.0)
+    @test out == forcing - 2du
+    @test f(du, u, nothing, 0.0) == forcing - 2du
+end
+
+@testset "Fused residual beside an offset derivative" begin
+    function residual_allocations(origin, n)
+        @independent_variables t
+        axis = origin:(origin + 3)
+        @variables a(t)[axis] v(t)[1:n]
+        D = Differential(t)
+        sys = complete(
+            System(
+                [zeros(4) ~ D(a), D(v) ~ -3 .* v], t,
+                [[a[i] for i in axis]; collect(v)], []; name = :mixed_axes
+            )
+        )
+        f = DAEFunction(sys; fuse_broadcasts = true)
+        u = Float64.(1:(n + 4))
+        du = reverse(u)
+        expected = [du[1:4]; -3 .* u[5:end] - du[5:end]]
+        out = similar(du)
+        f(out, du, u, nothing, 0.0)
+        @test out == expected
+        @test f(du, u, nothing, 0.0) == expected
+        return @allocated f(out, du, u, nothing, 0.0)
+    end
+
+    for n in (384, 4096)
+        @test residual_allocations(0, n) <= residual_allocations(1, n) + 1024
+    end
 end
 
 @testset "Multidimensional derivative code size" begin
