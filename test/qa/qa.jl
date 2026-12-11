@@ -332,7 +332,7 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     :getunshifted, :process_SciMLProblem, :scalarized_vars, :split_indexed_var, :unwrap_vars,
     :wrap_symbolic_linear_interface,
     # ModelingToolkitTearing
-    :backshift_expr, :ClockInference, :DefaultReassembleAlgorithm, :get_time_domain,
+    :backshift_expr, :ClockInference, :safe_ldiv, :DefaultReassembleAlgorithm, :get_time_domain,
     :has_time_domain, :infer_clocks!, :Inferred, :InferredDiscrete, :input_timedomain,
     :InputTimeDomainElT, :IOTimeDomainArgsT, :output_timedomain,
     :scalarize_tearing_state_eqs!, :shift_discrete_system, :split_system,
