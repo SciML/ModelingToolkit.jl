@@ -160,6 +160,7 @@ end
         @safetestset "MultiObjective Optimization" include("optimization/multiobjective.jl")
         @safetestset "InfiniteOpt Extension Test" include("optimization/test_infiniteopt.jl")
         @safetestset "Dynamic Optimization Collocation Solvers" include("optimization/dynamic_optimization.jl")
+        @safetestset "Pyomo ipopt Threads" include("optimization/pyomo_ipopt_threads.jl")
     end
 
     if GROUP == "All" || GROUP == "QA"
