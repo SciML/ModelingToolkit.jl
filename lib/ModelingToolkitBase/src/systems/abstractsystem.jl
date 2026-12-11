@@ -694,6 +694,17 @@ function complete(
         if add_initial_parameters
             sys = add_initialization_parameters(sys; split, _unhack_sys)::T
         end
+        if !split && any(Symbolics.isarraysymbolic, get_ps(sys))
+            ps = SymbolicT[]
+            for p in get_ps(sys)
+                if Symbolics.isarraysymbolic(p) && symbolic_has_known_size(p)
+                    append!(ps, collect(p))
+                else
+                    push!(ps, p)
+                end
+            end
+            @set! sys.ps = unique!(ps)
+        end
         cb_alg_eqs = Equation[alg_equations(_unhack_sys); observed(_unhack_sys)]
         if has_continuous_events(sys) && is_time_dependent(sys)
             cevts = SymbolicContinuousCallback[]

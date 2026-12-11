@@ -104,9 +104,6 @@ function InitializationProblem{iip, specialize}(
         idx === nothing || deleteat!(get_ps(isys), idx)
     end
 
-    if !is_split(sys)
-        @set! isys.ps = mapreduce(collect, vcat, get_ps(isys))
-    end
     if is_steadystateprob && time_dependent_init
         @set! isys.ps = filter(!isequal(get_iv(sys)::SymbolicT), get_ps(isys))
         binds = copy(parent(bindings(isys)))
