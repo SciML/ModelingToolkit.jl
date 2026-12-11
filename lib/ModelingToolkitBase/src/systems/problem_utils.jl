@@ -2264,7 +2264,30 @@ function check_elementwise_missing_array_parameters(sys::AbstractSystem, op::Abs
     return
 end
 
-function build_operating_point(sys::AbstractSystem, op; fast_path = false)
+function check_partial_initial_arrays(op::SymmapT)
+    for (k, v) in op
+        Symbolics.isarraysymbolic(v) && isinitial(k) || continue
+        (is_numeric_const_array(v) || !symbolic_has_known_size(v)) && continue
+        indices = SU.stable_eachindex(v)
+        supplied = count(indices) do i
+            value = v[i]
+            return value !== COMMON_NOTHING && value !== COMMON_SENTINEL
+        end
+        0 < supplied < length(indices) || continue
+        throw(
+            ArgumentError(
+                "Partial `Initial` array override for `$k` is unsupported with split " *
+                    "parameter storage. Supply the entire array or set initial conditions " *
+                    "with `u0`, `guesses`, or `initialization_eqs`."
+            )
+        )
+    end
+    return
+end
+
+function build_operating_point(
+        sys::AbstractSystem, op; fast_path = false, validate_initial_arrays = false
+    )
     if !fast_path
         op = operating_point_preprocess(sys, op)
     end
@@ -2275,6 +2298,9 @@ function build_operating_point(sys::AbstractSystem, op; fast_path = false)
     op = Dict{SymbolicT, SymbolicT}(op)
     check_elementwise_missing_array_parameters(sys, op)
     op = as_atomic_dict_with_defaults(op, COMMON_NOTHING)
+    # Check the user map after combining whole-array and indexed assignments
+    # and before merging model defaults into it.
+    validate_initial_arrays && check_partial_initial_arrays(op)
     ics = add_toterms(initial_conditions(sys); replace = is_discrete_system(sys))
     left_merge!(op, ics)
     map!(values(op)) do v
@@ -2804,7 +2830,7 @@ end
 
 function __process_SciMLProblem(
         @nospecialize(constructor), sys::AbstractSystem, op::AnyDict,
-        opts::SciMLProblemOptions; kwargs...
+        opts::SciMLProblemOptions; _generated_operating_point = false, kwargs...
     )
     (;
         fn_opts, floatT, u0Type, u0_eltype, build_initializeprob, implicit_dae, guesses,
@@ -2829,7 +2855,8 @@ function __process_SciMLProblem(
     accepts_array_equations(constructor) || check_array_equations(eqs)
     dvs = flat_unknowns(sys)
 
-    op = build_operating_point(sys, op; fast_path = true)
+    validate_initial_arrays = is_split(sys) && !is_initializeprob && !_generated_operating_point
+    op = build_operating_point(sys, op; fast_path = true, validate_initial_arrays)
 
     check_inputmap_keys(sys, op)
 
