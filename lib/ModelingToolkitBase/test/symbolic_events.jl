@@ -2239,6 +2239,33 @@ end
     end
 end
 
+@testset "Discretes updated alongside unknowns read the pre-event state" begin
+    @variables x(t)
+    @discretes q(t) = 0.0
+    cb = SymbolicDiscreteCallback([1.0] => [x ~ -Pre(x), q ~ x]; discrete_parameters = [q])
+    @mtkcompile sys = System([D(x) ~ -1.0], t, [x], [q]; discrete_events = [cb])
+    sol = solve(ODEProblem(sys, [x => 0.5], (0.0, 2.0)), Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
+    @test sol(1.5; idxs = q) ≈ 0.5
+    @test sol(1.5; idxs = x) ≈ 0.0 atol = 1.0e-8
+end
+
+@testset "Allocations of mixed explicit affects do not grow with the state" begin
+    @variables x(t)
+    @discretes q(t) = 0.0
+    cb = SymbolicDiscreteCallback([1.0] => [x ~ -Pre(x), q ~ x]; discrete_parameters = [q])
+    @mtkcompile sys = System([D(x) ~ -1.0], t, [x], [q]; discrete_events = [cb])
+    affect! = ModelingToolkitBase.compile_equational_affect(
+        only(ModelingToolkitBase.discrete_events(sys)).affect, sys
+    )
+    p = ODEProblem(sys, [x => 0.5], (0.0, 2.0)).p
+    function affect_allocations(n)
+        integ = (; u = fill(0.5, n), p, t = 1.0)
+        affect!(integ)
+        return @allocated affect!(integ)
+    end
+    @test affect_allocations(100_000) == affect_allocations(1)
+end
+
 @testset "ODEProblems built from the same system have the same type" begin
     @variables x(t)
     @parameters a t1
