@@ -448,6 +448,10 @@ end
     @test sol[x[1]][end] ≈ exp(-1)
     @test sol[y][end] ≈ exp(-1)
 
+    for kval in (0, 4)
+        @test_throws BoundsError prob.f(prob.u0, remake(prob; p = [k => kval]).p, 0.0)
+    end
+
     @mtkcompile sys = System(
         [D(x[1]) ~ -x[1], D(x[2]) ~ -x[2], D(x[3]) ~ -x[3]], t, [x], [k];
         discrete_events = [[0.5] => [x[1] ~ Pre(x[k])]]

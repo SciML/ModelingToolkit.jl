@@ -805,5 +805,98 @@ end
 end
 
 include("scc_two_blocks_regression.jl")
+
+@testset "Array unknowns indexed by a parameter" begin
+    @variables x[1:3] y w
+    @parameters k::Int = 1
+    # `x[2]` and `x[3]` also appear directly, so their blocks come first
+    @mtkcompile sys = System(
+        [
+            0 ~ x[1]^3 + x[1] - x[k] / 2 - (x[2] + x[3]) / 10,
+            0 ~ x[2]^3 + x[2] - 10, 0 ~ x[3]^3 + x[3] - 2,
+        ]
+    )
+    prob = SCCNonlinearProblem(sys, [x => ones(3)])
+    for kval in 1:3
+        sol = solve(remake(prob; p = [k => kval]))
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x[2:3]] ≈ [2.0, 1.0]
+        @test sol[x[1]]^3 + sol[x[1]] ≈ sol[x[kval]] / 2 + 0.3 atol = 1.0e-12
+    end
+
+    @mtkcompile sys = System(
+        [0 ~ x[1]^3 + x[1] - x[k] / 2, 0 ~ x[2]^3 + x[2] - 10, 0 ~ x[3]^3 + x[3] - 2]
+    )
+    prob = SCCNonlinearProblem(sys, [x => ones(3)])
+    for kval in 1:3
+        sol = solve(remake(prob; p = [k => kval]))
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x[2:3]] ≈ [2.0, 1.0]
+        @test sol[x[1]]^3 + sol[x[1]] ≈ sol[x[kval]] / 2 atol = 1.0e-12
+    end
+    for kval in (0, 4)
+        @test_throws BoundsError solve(remake(prob; p = [k => kval]))
+    end
+
+    # `x[k]` is cached in blocks that own no element of `x`
+    @mtkcompile sys = System(
+        [
+            0 ~ y^3 + y - x[k], 0 ~ w^3 + w - y - x[k],
+            0 ~ x[1]^3 + x[1] - 2, 0 ~ x[2]^3 + x[2] - 10, 0 ~ x[3]^3 + x[3] - 30,
+        ]
+    )
+    prob = SCCNonlinearProblem(sys, [x => ones(3), y => 1.0, w => 1.0])
+    for kval in 1:3
+        sol = solve(remake(prob; p = [k => kval]))
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x] ≈ [1.0, 2.0, 3.0]
+        @test sol[y]^3 + sol[y] ≈ kval
+        @test sol[w]^3 + sol[w] ≈ sol[y] + kval
+    end
+
+    # Blocks are not linear in `x[1]` when `x[k]` can be `x[1]`
+    for (eqs, x1s) in (
+            ([0 ~ 2x[1] - x[k] - 1, 0 ~ x[2]^3 + x[2] - 10, 0 ~ x[3]^3 + x[3] - 2], (1.0, 1.5, 1.0)),
+            ([0 ~ 3x[1] - x[k] - 1, 0 ~ 2x[2] - 4, 0 ~ 2x[3] - 2], (0.5, 1.0, 2 / 3)),
+        )
+        @mtkcompile sys = System(eqs)
+        prob = SCCNonlinearProblem(sys, [x => ones(3)])
+        for kval in 1:3
+            sol = solve(remake(prob; p = [k => kval]))
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[x] ≈ [x1s[kval], 2.0, 1.0]
+        end
+    end
+
+    @variables z(t)[1:2] a(t)
+    @parameters kk::Int = 2
+    @mtkcompile sys = System(
+        [D(a) ~ -a, 0 ~ z[1]^3 + z[1] - z[kk] - a, 0 ~ z[2]^3 + z[2] - 10], t
+    )
+    prob = ODEProblem(sys, [a => 1.0], (0.0, 1.0); guesses = [z => ones(2)])
+    @test prob.f.initialization_data.initializeprob isa SCCNonlinearProblem
+    sol = solve(prob, Rodas5P(); reltol = 1.0e-8, abstol = 1.0e-8)
+    @test SciMLBase.successful_retcode(sol)
+    for i in (1, lastindex(sol.t))
+        z1 = sol[z[1]][i]
+        @test z1^3 + z1 ≈ sol[z[2]][i] + sol[a][i] rtol = 1.0e-6
+    end
+    @test sol[a][end] ≈ exp(-1) rtol = 1.0e-6
+
+    # 3z[1] = z[kk] + a with z[2] = 2 and a = exp(-t)
+    for inline_linear_sccs in (false, true)
+        reassemble_alg = StructuralTransformations.DefaultReassembleAlgorithm(; inline_linear_sccs)
+        @mtkcompile sys = System(
+            [D(a) ~ -a, 0 ~ 3z[1] - z[kk] - a, 0 ~ 2z[2] - 4], t
+        ) reassemble_alg = reassemble_alg
+        prob = ODEProblem(sys, [a => 1.0], (0.0, 1.0); guesses = [z => ones(2)])
+        for (kval, z1) in ((1, exp(-1) / 2), (2, (2 + exp(-1)) / 3))
+            sol = solve(remake(prob; p = [kk => kval]), Rodas5P(); reltol = 1.0e-10, abstol = 1.0e-10)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[z[1]][end] ≈ z1 rtol = 1.0e-8
+        end
+    end
+end
+
 include("scc_zero_state_regression.jl")
 include("scc_array_cache_regression.jl")
