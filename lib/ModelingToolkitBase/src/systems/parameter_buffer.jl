@@ -530,10 +530,15 @@ function ArrayInterface.ismutable(
         }
     ) where {T, I, D, C, N, H}
     return ArrayInterface.ismutable(T) || ArrayInterface.ismutable(I) ||
-        any(ArrayInterface.ismutable, fieldtypes(D)) ||
+        any(buffer_ismutable, fieldtypes(D)) ||
         any(ArrayInterface.ismutable, fieldtypes(C)) ||
         any(ArrayInterface.ismutable, fieldtypes(N))
 end
+
+# `ArrayInterface.ismutable` has no rule for `BlockedArray` and falls back to `true`, even
+# when the data it wraps is an `SVector`. A discrete buffer is as mutable as its data.
+buffer_ismutable(::Type{B}) where {B} = ArrayInterface.ismutable(B)
+buffer_ismutable(::Type{<:BlockedArray{T, N, R}}) where {T, N, R} = buffer_ismutable(R)
 
 function SymbolicIndexingInterface.parameter_values(p::MTKParameters, pind::ParameterIndex)
     return _ducktyped_parameter_values(p, pind)
@@ -553,10 +558,14 @@ end
 end
 @inline _buffer_getindex(bufs, i::Int, j, k) = isempty(k) ? bufs[i][j] : bufs[i][j][k...]
 
-@inline function _buffer_setindex!(bufs::Tuple{}, val, i::Int, j, k, validate_size::Bool)
+@inline function _buffer_setindex!(
+        bufs::Tuple{}, val, i::Int, j, k, validate_size::Bool, rebuild_static::Bool = false
+    )
     throw(BoundsError(bufs, i))
 end
-@inline function _buffer_setindex!(bufs::Tuple, val, i::Int, j, k, validate_size::Bool)
+@inline function _buffer_setindex!(
+        bufs::Tuple, val, i::Int, j, k, validate_size::Bool, rebuild_static::Bool = false
+    )
     if i === 1
         buf = first(bufs)
         if isempty(k)
@@ -565,11 +574,16 @@ end
             end
             buf[j] = val
         else
-            buf[j][k...] = val
+            parameter = buf[j]
+            if rebuild_static && parameter isa StaticArray && !ArrayInterface.ismutable(typeof(parameter))
+                buf[j] = Base.setindex(parameter, val, k...)
+            else
+                parameter[k...] = val
+            end
         end
         return nothing
     end
-    return _buffer_setindex!(Base.tail(bufs), val, i - 1, j, k, validate_size)
+    return _buffer_setindex!(Base.tail(bufs), val, i - 1, j, k, validate_size, rebuild_static)
 end
 
 function _ducktyped_parameter_values(p, pind::ParameterIndex)
@@ -611,7 +625,7 @@ function SymbolicIndexingInterface.set_parameter!(
     else
         i, j, k... = idx
         if portion isa SciMLStructures.Discrete
-            _buffer_setindex!(p.discrete, val, i, j, k, validate_size)
+            _buffer_setindex!(p.discrete, val, i, j, k, validate_size, true)
         elseif portion isa SciMLStructures.Constants
             _buffer_setindex!(p.constant, val, i, j, k, validate_size)
         elseif portion === NONNUMERIC_PORTION
@@ -627,9 +641,25 @@ function SymbolicIndexingInterface.set_parameter!(
 end
 
 function restore_static_buffers(oldbufs::Tuple, newbufs::Tuple)
-    return ntuple(Val(length(newbufs))) do i
-        similar_type.(oldbufs[i], eltype(newbufs[i]))(newbufs[i])
+    return map(restore_static_buffer, oldbufs, newbufs)
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Convert `newbuf`, rebuilt from the immutable `oldbuf` with `similar`, back to `oldbuf`'s
+static array type, keeping `newbuf`'s (possibly promoted) eltype. Mutable storage, such as
+a `Vector` held by a nonnumeric buffer, is returned as is.
+"""
+restore_static_buffer(oldbuf, newbuf) = newbuf
+function restore_static_buffer(oldbuf::StaticArray, newbuf)
+    if eltype(oldbuf) <: AbstractArray
+        newbuf = map(restore_static_buffer, oldbuf, newbuf)
     end
+    return similar_type(oldbuf, eltype(newbuf))(newbuf)
+end
+function restore_static_buffer(oldbuf::BlockedArray, newbuf::BlockedArray)
+    return BlockedArray(restore_static_buffer(parent(oldbuf), parent(newbuf)), axes(oldbuf))
 end
 
 function narrow_buffer_type_and_fallback_undefs(
@@ -1028,7 +1058,7 @@ end
                     Expr(
                         :tuple,
                         (
-                            :($similar_type($(fieldtype(D, i)), $(discretesT[i]))(discretes[$i]))
+                            :($restore_static_buffer(oldbuf.discrete[$i], discretes[$i]))
                                 for i in 1:length(discretesT)
                         )...
                     )
@@ -1103,10 +1133,20 @@ end
 # Required for DiffEqArray constructor to work during interpolation
 Base.size(::NestedGetIndex) = ()
 
+function writable_discrete_buffer(buf::BlockedArray)
+    buffer_ismutable(typeof(buf)) && return buf
+    return BlockedArray(collect(parent(buf)), axes(buf))
+end
+
 function SymbolicIndexingInterface.with_updated_parameter_timeseries_values(
         ::AbstractSystem, ps::MTKParameters,
         args::Pair{<:Any, <:NestedGetIndex}...
     )
+    isempty(args) && return ps
+    discrete = map(writable_discrete_buffer, ps.discrete)
+    if discrete !== ps.discrete
+        ps = @set ps.discrete = discrete
+    end
     for (i, ngi) in args
         for (j, val) in enumerate(ngi.x)
             copyto!(view(ps.discrete[j], Block(i)), val)

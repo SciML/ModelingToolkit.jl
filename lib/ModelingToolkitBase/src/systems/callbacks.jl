@@ -856,7 +856,9 @@ optionally resets aggregated jumps. Created by [`compile_explicit_affect`](@ref)
 - `ps_to_update`: symbolic discrete parameters modified by this affect
 - `reset_jumps`: if `true`, call `reset_aggregated_jumps!` after the update
 - `u_up!`: compiled in-place function that writes updated state into the integrator
-- `p_up!`: compiled in-place function that writes updated parameters into the integrator
+- `p_up!`: compiled in-place function that writes updated parameters into writable
+  discrete buffers. Static discrete buffers are staged in writable storage and their
+  updated values are installed in the integrator with their original storage types.
 """
 struct ExplicitAffect{DVS, PS, UF, PF}
     dvs_to_update::DVS
@@ -868,8 +870,32 @@ end
 
 function (ea::ExplicitAffect)(integ)
     isempty(ea.dvs_to_update) || ea.u_up!(integ)
-    isempty(ea.ps_to_update) || ea.p_up!(integ)
+    if !isempty(ea.ps_to_update)
+        update_explicit_discretes!(ea.p_up!, integ, _unwrap_mtk_parameters(integ.p))
+    end
     return ea.reset_jumps && reset_aggregated_jumps!(integ)
+end
+
+update_explicit_discretes!(update!, integ, p) = update!(integ)
+
+function update_explicit_discretes!(update!, integ, p::MTKParameters)
+    if ismutable(integ)
+        discrete = map(writable_discrete_buffer, p.discrete)
+        if discrete !== p.discrete
+            # Use the compiled in-place update to preserve assignment conversion and
+            # the aliases of any discrete buffers that are already writable.
+            writable_p = @set p.discrete = discrete
+            update!((u = integ.u, p = writable_p, t = integ.t))
+            restored = map(p.discrete, discrete) do oldbuf, newbuf
+                return oldbuf === newbuf ? oldbuf : restore_static_buffer(oldbuf, newbuf)
+            end
+            updated_p = @set p.discrete = restored
+            integ.p = integ.p isa SciMLBase.DespecializedParameters ?
+                SciMLBase.DespecializedParameters(updated_p) : updated_p
+            return nothing
+        end
+    end
+    return update!(integ)
 end
 
 """
