@@ -202,7 +202,11 @@ end
         @test_throws ModelingToolkitBase.RecordFieldKeyError System(
             eqs, t, [n], []; kw => [n.f.y => 1.0], name = :a
         )
-        @test_throws ModelingToolkitBase.IndexedArrayKeyError System(
+        # `bindings` folds element keys into the whole array (#5210), so binding only
+        # `m[1]` is rejected as a partial binding instead.
+        err = kw === :bindings ? ModelingToolkitBase.PartialArrayBindingError :
+            ModelingToolkitBase.IndexedArrayKeyError
+        @test_throws err System(
             [D(m) ~ m], t, [m], []; kw => [m[1] => 1.0], name = :a
         )
     end

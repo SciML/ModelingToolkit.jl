@@ -346,3 +346,35 @@ end
     sys = mtkcompile(sys)
     @test length(ModelingToolkitBase.bound_parameters(sys)) == 2
 end
+
+@testset "Bindings keyed on elements of an array parameter (#5210)" begin
+    @parameters p[1:2] q
+    @variables x(t) = 1.0
+    eqs = [D(x) ~ -p[1] * x + p[2]]
+    @named ref = System(eqs, t; bindings = [p => [1.0, 2.0]])
+    ref_binding = ModelingToolkitBase.bindings(ref)[p]
+
+    @testset "$desc" for (desc, bnds) in [
+            ("element-wise", [p[1] => 1.0, p[2] => 2.0]),
+            ("slice", [p[1:2] => [1.0, 2.0]]),
+            ("dict", Dict(p[1] => 1.0, p[2] => 2.0)),
+        ]
+        @named sys = System(eqs, t; bindings = bnds)
+        @test isequal(ModelingToolkitBase.bindings(sys)[p], ref_binding)
+        @test !any(k -> isequal(k, p[1]) || isequal(k, p[2]), keys(ModelingToolkitBase.bindings(sys)))
+        sys = mtkcompile(sys)
+        prob = ODEProblem(sys, [], (0.0, 1.0))
+        @test prob.ps[p] == [1.0, 2.0]
+    end
+
+    @testset "Symbolic values" begin
+        @named sys = System(eqs, t, [x], [p, q]; bindings = [p[1] => 2q, p[2] => q], initial_conditions = [q => 3.0])
+        sys = mtkcompile(sys)
+        prob = ODEProblem(sys, [], (0.0, 1.0))
+        @test prob.ps[p] == [6.0, 3.0]
+    end
+
+    @test_throws ModelingToolkitBase.PartialArrayBindingError System(eqs, t; bindings = [p[1] => 1.0], name = :sys)
+    @test_throws ModelingToolkitBase.ConflictingArrayBindingError System(eqs, t; bindings = [p => [1.0, 2.0], p[1] => 1.0], name = :sys)
+    @test_throws ModelingToolkitBase.ConflictingArrayBindingError System(eqs, t; bindings = [p[1] => 1.0, p => [1.0, 2.0]], name = :sys)
+end
