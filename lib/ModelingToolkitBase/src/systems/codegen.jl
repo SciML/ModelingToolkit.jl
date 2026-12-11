@@ -473,8 +473,11 @@ end
 
 Calculate the gradient of the equations of `sys` with respect to the independent variable.
 `simplify` is forwarded to `Symbolics.expand_derivatives`.
+By default, unresolved derivatives are returned as symbolic `Differential` terms.
+State values restored inside unresolved multiargument derivatives are held fixed.
+Set `throw_no_derivative = true` to reject unresolved derivatives.
 """
-function calculate_tgrad(sys::System; simplify = false)
+function calculate_tgrad(sys::System; simplify = false, throw_no_derivative = false)
     check_symbolic_ad_allowed(sys)
     # We need to remove explicit time dependence on the unknown because when we
     # have `u(t) * t` we want to have the tgrad to be `u(t)` instead of `u'(t) *
@@ -484,10 +487,66 @@ function calculate_tgrad(sys::System; simplify = false)
     xs = flat_unknowns(sys)
     rule = Dict(map((x, xt) -> xt => x, detime_dvs.(xs), xs))
     rhs = substitute.(rhs, Ref(rule))
-    tgrad = [expand_derivatives(Differential(iv)(r), simplify) for r in rhs]
+    tgrad = [
+        expand_derivatives(Differential(iv)(r), simplify; throw_no_derivative)
+            for r in rhs
+    ]
     reverse_rule = Dict(map((x, xt) -> x => xt, detime_dvs.(xs), xs))
-    tgrad = Num.(substitute.(tgrad, Ref(reverse_rule)))
+    if !throw_no_derivative && any(gr -> unexpanded_derivative(gr) !== nothing, tgrad)
+        add_held_tgrad_state_rules!(reverse_rule, tgrad)
+    end
+    tgrad = Num.(Symbolics.substitute_in_deriv.(tgrad, Ref(reverse_rule)))
+    throw_no_derivative && check_tgrad_expanded(sys, tgrad)
     return tgrad
+end
+
+hold_tgrad_state(x) = x
+Symbolics.@register_derivative hold_tgrad_state(x) 1 SConst(0)
+
+function add_held_tgrad_state_rules!(restoration, tgrad)
+    held_states = Dict(
+        state => STerm(hold_tgrad_state, SArgsT((bound,)); type = symtype(bound), shape = SU.shape(bound))
+            for (state, bound) in restoration
+    )
+    for gr in tgrad
+        SU.query(gr) do ex
+            isdifferential(ex) || return false
+            call = only(arguments(ex))
+            if iscall(call) && length(arguments(call)) > 1
+                # Making the state time-dependent here would turn a partial into a total derivative.
+                restoration[ex] = Symbolics.substitute_in_deriv(ex, held_states)
+            end
+            return false
+        end
+    end
+    return nothing
+end
+
+function unexpanded_derivative(ex)
+    ex = unwrap(ex)
+    iscall(ex) || return nothing
+    operation(ex) isa Differential && return ex
+    for arg in arguments(ex)
+        term = unexpanded_derivative(arg)
+        term === nothing || return term
+    end
+    return nothing
+end
+
+function check_tgrad_expanded(sys::System, tgrad)
+    for (i, gr) in enumerate(tgrad)
+        term = unexpanded_derivative(gr)
+        term === nothing && continue
+        msg = """
+        Cannot generate the time gradient for equation $i of system $(nameof(sys)) because \
+        `$term` is an unresolved derivative with respect to $(get_iv(sys)).
+        """
+        if show_api_guidance()
+            msg *= "Leave `tgrad = false` (the default) to let the solver compute the time gradient."
+        end
+        throw(ArgumentError(msg))
+    end
+    return nothing
 end
 
 """
@@ -620,7 +679,7 @@ function generate_tgrad(
     wrap_gfw = wrap_gfw_val(opts)
     dvs = flat_unknowns(sys)
     ps = parameters(sys; initial_parameters = true)
-    tgrad = calculate_tgrad(sys, simplify = simplify)
+    tgrad = calculate_tgrad(sys; simplify, throw_no_derivative = true)
     p = reorder_parameters(sys, ps)
     res = build_function_wrapper(
         sys, tgrad,
