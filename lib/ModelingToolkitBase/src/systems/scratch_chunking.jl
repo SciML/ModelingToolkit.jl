@@ -293,6 +293,9 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
     indices = codegen_options.outputidxs
     indices === nothing && (indices = eachindex(expr))
     length(indices) <= length(roots) || return nothing
+    # Writes are grouped by the helper that computes their root, which reorders them. Only
+    # distinct destinations make the order irrelevant; a repeated one needs its last write.
+    allunique(indices) || return nothing
     for (i, output_index) in enumerate(indices)
         codegen_options.skipzeros && _iszero(expr[i]) && continue
         root = roots[i]

@@ -505,3 +505,32 @@ end
         @test oop(state, ring8_p, 0.0) == expected
     end
 end
+
+@testset "scratch chunks keep the last write to a repeated output index" begin
+    @variables w[1:2]
+    wsys = mtkcompile(System([0 ~ w[1] - 1, 0 ~ w[2] - 2]; name = :repeated_outputs))
+    ws = MTKB.unwrap.(collect(w))
+    s, c = sin(ws[1]), cos(ws[2])
+    function scratch_iip(exprs, outputidxs)
+        return MTKB.build_function_wrapper(
+            wsys, exprs, ws; u_arg = 1, wrap_mtkparameters = false, chunk_size = 1,
+            chunk_sharing = :scratch, outputidxs
+        )[2]
+    end
+    # The same symbolic root is written first and last, with a different one in between.
+    for (outputidxs, expected) in (([1, 1, 1], [sin(0.5)]), ([1, 2, 1], [sin(0.5), cos(0.5)]))
+        iip = scratch_iip([s, c, s], outputidxs)
+        @test !MTKB._is_scratch_constructor(iip)
+        out = zeros(length(expected))
+        run_expr(iip, out, [0.5, 0.5])
+        @test out == expected
+    end
+    # Distinct explicit indices are still written through scratch helpers.
+    iip = scratch_iip([s, c, s * c], [3, 1, 2])
+    @test MTKB._is_scratch_constructor(iip)
+    f = eval(iip)
+    @test length(f.helpers) > 1
+    out = zeros(3)
+    Base.invokelatest(f, out, [0.5, 0.5])
+    @test out == [cos(0.5), sin(0.5) * cos(0.5), sin(0.5)]
+end
