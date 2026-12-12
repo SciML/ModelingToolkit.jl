@@ -1070,7 +1070,9 @@ Base.@nospecializeinfer function build_function_wrapper(
     pref = has_preface(sys) ? preface(sys) : nothing
     expr = ir_info.obs_subber(expr)
     expr = lower_codegen_record_arguments(ir, expr, args, extra_assignments, pref, ir_info.obs_subber)
-    expr = check_symbolic_indices(expr)
+    checkbounds = Ref(opts.codegen.checkbounds)
+    check_indices = Base.Fix2(check_symbolic_indices, checkbounds)
+    expr = check_indices(expr)
     stmts = SU.IRStructureSearchBuffer(ir, Set{SymbolicT}())
     SU.search_variables!(stmts, expr; is_atomic = Returns(true))
     for subexpr in stmts
@@ -1147,7 +1149,7 @@ Base.@nospecializeinfer function build_function_wrapper(
         append!(assignments, other_assigns)
     end
 
-    append!(assignments, Iterators.map(check_symbolic_indices, extra_assignments))
+    append!(assignments, Iterators.map(check_indices, extra_assignments))
 
     for (i, arg) in enumerate(args)
         # Make sure to use the proper names for arguments
@@ -1181,7 +1183,7 @@ Base.@nospecializeinfer function build_function_wrapper(
 
     # add preface assignments
     if pref !== nothing
-        append!(assignments, Iterators.map(check_symbolic_indices, pref))
+        append!(assignments, Iterators.map(check_indices, pref))
     end
 
     wrap_code = opts.codegen.wrap_code .∘ wrap_assignments(false, assignments)
@@ -1202,11 +1204,11 @@ Base.@nospecializeinfer function build_function_wrapper(
 
     optimize = resolve_optimize_option(opts.codegen.optimize)
     # Write the wrapper-derived code-generation options (the composed `wrap_code`, the
-    # `output_type`-derived `similarto`, and the resolved `optimize`) into the nested
-    # `CodegenFunctionOptions`. `setproperties` overrides only these fields and preserves the
-    # rest (`nanmath`, `checkbounds`, `iip_config`, ...), so `codegen_function` still sees a
+    # `output_type`-derived `similarto`, the resolved `optimize`, and any array loop bounds
+    # requirement) into the nested `CodegenFunctionOptions`. `setproperties` preserves the
+    # other options, so `codegen_function` still sees a
     # single concrete `CodegenFunctionOptions` type and is compiled once.
-    codegen_options = setproperties(opts.codegen, (; wrap_code, similarto, optimize))
+    codegen_options = setproperties(opts.codegen, (; wrap_code, similarto, optimize, checkbounds = checkbounds[]))
     return Symbolics.codegen_function(ir, expr, args, codegen_options)
 end
 

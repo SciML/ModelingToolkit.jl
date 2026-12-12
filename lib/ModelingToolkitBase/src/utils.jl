@@ -1935,6 +1935,18 @@ function has_const_int_indices(x::SymbolicT)
     end
 end
 
+# SymbolicUtils excludes the internal ArrayOp index symbol from atomic variables.
+function is_arrayop_index(x::SymbolicT)
+    return Moshi.Match.@match x begin
+        BSImpl.Term(; f, args) && if f === getindex end => begin
+            array = first(args)
+            SU.issym(array) && !SU.default_is_atomic(array) &&
+                SU.symtype(array) === Vector{Int} && SU.shape(array) == SU.Unknown(1)
+        end
+        _ => false
+    end
+end
+
 """
     $TYPEDSIGNATURES
 
@@ -1943,7 +1955,9 @@ as `x[k]` for a parameter `k`.
 """
 function is_symbolically_indexed(x::SymbolicT)
     return Moshi.Match.@match x begin
-        BSImpl.Term(; f, args) && if f === getindex end => any(!SU.isconst, Iterators.drop(args, 1))
+        BSImpl.Term(; f, args) && if f === getindex end =>
+            any(i -> !SU.isconst(i) && !is_arrayop_index(i), Iterators.drop(args, 1))
+        BSImpl.ArrayOp(; term) && if term isa SymbolicT end => is_symbolically_indexed(term)
         _ => false
     end
 end
@@ -1962,32 +1976,38 @@ end
 """
     $TYPEDSIGNATURES
 
-Replace every `x[k]` with a non-constant index in `expr` by `getindex_checked(x, k)`.
+Guard runtime indices in `expr`. Set `checkbounds[]` when an array loop needs its original indexing expression for lowering.
 """
-function check_symbolic_indices(expr)
+function check_symbolic_indices(expr, checkbounds)
     indexed = Set{SymbolicT}()
     search_symbolically_indexed!(indexed, expr)
     filter!(is_symbolically_indexed, indexed)
     isempty(indexed) && return expr
     rules = Dict{SymbolicT, SymbolicT}()
     for v in indexed
-        args = map(check_symbolic_indices, arguments(v))
+        args = arguments(v)
+        # ArrayOp lowering infers its loop ranges and offsets from getindex calls.
+        if any(i -> SU.query(is_arrayop_index, i), Iterators.drop(args, 1))
+            checkbounds[] = true
+            continue
+        end
+        checked_args = map(Base.Fix2(check_symbolic_indices, checkbounds), args)
         rules[v] = STerm(
-            getindex_checked, SArgsT(args); type = SU.symtype(v), shape = SU.shape(v)
+            getindex_checked, SArgsT(checked_args); type = SU.symtype(v), shape = SU.shape(v)
         )
     end
-    return SU.substitute(expr, rules; fold = Val(false))
+    return isempty(rules) ? expr : SU.substitute(expr, rules; fold = Val(false))
 end
 
-function check_symbolic_indices(assignment::Assignment)
-    rhs = check_symbolic_indices(assignment.rhs)
+function check_symbolic_indices(assignment::Assignment, checkbounds)
+    rhs = check_symbolic_indices(assignment.rhs, checkbounds)
     return rhs === assignment.rhs ? assignment : Assignment(assignment.lhs, rhs)
 end
 
 function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::SymbolicT)
     return SU.search_variables!(buf, expr; is_atomic = is_symbolically_indexed)
 end
-function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::Num)
+function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::Union{Num, Symbolics.Arr})
     return search_symbolically_indexed!(buf, unwrap(expr))
 end
 function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::Union{AbstractArray, Tuple})
