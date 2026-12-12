@@ -468,6 +468,34 @@ function generate_diffusion_function(sys::System, opts::GeneratedFunctionOptions
     )
 end
 
+function collect_tgrad_names!(names, expr)
+    if issym(expr)
+        push!(names, nameof(expr))
+    elseif iscall(expr)
+        op = operation(expr)
+        op isa SymbolicT && collect_tgrad_names!(names, op)
+        for arg in arguments(expr)
+            collect_tgrad_names!(names, arg)
+        end
+    end
+    return nothing
+end
+
+function freeze_tgrad_rhs(expr::SymbolicT, rule)
+    frozen = get(rule, expr, nothing)
+    frozen === nothing || return frozen
+    iscall(expr) || return expr
+
+    op = operation(expr)
+    # Preserve the substitution boundary of operators such as `Differential`.
+    SU.default_substitute_filter(expr) || return detime_dvs(expr)
+    # A symbolic operation can itself contain a term in `rule`.
+    op isa SymbolicT && return detime_dvs(substitute(expr, rule))
+
+    args = map(arg -> freeze_tgrad_rhs(arg, rule), arguments(expr))
+    return maketerm(typeof(expr), op, args, metadata(expr))
+end
+
 """
     $(TYPEDSIGNATURES)
 
@@ -484,17 +512,39 @@ function calculate_tgrad(sys::System; simplify = false)
     xs = [flat_unknowns(sys); ps]
     # Hold the unknowns and time-dependent parameters fixed, so that `u(t) * t` gives
     # `u(t)` instead of `u'(t) * t + u(t)`. Each is replaced by a fresh symbol, not by its
-    # bare name, which can be the name of `iv`.
-    frozen = map(x -> SSym(gensym(:tgrad); type = symtype(x), shape = SU.shape(x)), xs)
+    # bare name, which can be the name of `iv`. User-chosen names can also match `gensym`.
+    eqs = full_equations(sys)
+    names = Set{Symbol}()
+    collect_tgrad_names!(names, iv)
+    for eq in eqs
+        collect_tgrad_names!(names, eq.rhs)
+    end
+    frozen = map(xs) do x
+        name = gensym(:tgrad)
+        while name in names
+            name = gensym(:tgrad)
+        end
+        SSym(name; type = symtype(x), shape = SU.shape(x))
+    end
     rule = Dict{SymbolicT, SymbolicT}(zip(xs, frozen))
-    rhs = [detime_dvs(substitute(eq.rhs, rule)) for eq in full_equations(sys)]
+    rhs = [freeze_tgrad_rhs(eq.rhs, rule) for eq in eqs]
     tgrad = [expand_derivatives(Differential(iv)(r), simplify) for r in rhs]
     reverse_rule = Dict{SymbolicT, SymbolicT}(zip(frozen, xs))
-    tgrad = substitute.(tgrad, Ref(reverse_rule))
     # `substitute` does not look inside a derivative that could not be expanded. Give the
     # fresh symbols left there their bare names, so that none reaches generated code.
-    leftover = Dict{SymbolicT, SymbolicT}(zip(frozen, detime_dvs.(xs)))
-    return Num.(substitute.(tgrad, Ref(leftover); filterer = Returns(true)))
+    skipped = Ref(false)
+    tgrad = substitute(
+        tgrad, reverse_rule; filterer = expr -> begin
+            descend = SU.default_substitute_filter(expr)
+            skipped[] |= !descend
+            descend
+        end
+    )
+    if skipped[]
+        leftover = Dict{SymbolicT, SymbolicT}(zip(frozen, detime_dvs.(xs)))
+        tgrad = substitute(tgrad, leftover; filterer = Returns(true))
+    end
+    return Num.(tgrad)
 end
 
 """
