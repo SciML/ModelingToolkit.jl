@@ -257,7 +257,7 @@ function _mtkcompile!(
         @set! sys.inputs = union(MTKBase.get_inputs(sys), input_parameters)
         state.sys = sys
     end
-    eliminate_perfect_aliases!(state; verbose)
+    eliminate_perfect_aliases!(state; verbose, return_aliases = false)
     StateSelection.trivial_tearing!(state)
     sys, mm = alias_elimination!(state; fully_determined, verbose, kwargs...)
     old_to_new_eq, old_to_new_var, aliases = eliminate_perfect_aliases!(state; verbose)

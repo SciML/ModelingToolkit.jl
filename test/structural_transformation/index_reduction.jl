@@ -129,3 +129,43 @@ let
     # The constraint is respected along the whole trajectory.
     @test norm(ssol[p.x] .^ 2 + ssol[p.y] .^ 2 .- 1) < 1.0e-2
 end
+
+@testset "Rows of differentiated equations rewritten by exact linear tearing" begin
+    # The equations `x ~ 2a + 3b + k` and `y ~ 5a + 7b + k` are not integer-linear because
+    # of the parameter `k`, but their derivatives are. Their derivatives form a linear
+    # system in `D(a)` and `D(b)`, which the tearing algorithm rewrites in triangular form.
+    # The symbolic equations must be rewritten accordingly; at t = 0, the solution of
+    # [2 3; 5 7] [D(a); D(b)] = [-x; -y] is D(a) = 1, D(b) = -1.
+    @parameters k = 0.5
+    @variables x(t)=1.0 y(t)=2.0 a(t) b(t) c(t) d(t)
+    @named sys = System(
+        [D(x) ~ -x, D(y) ~ -y, x ~ 2a + 3b + k, y ~ 5a + 7b + k, D(a) ~ c, D(b) ~ d], t)
+    ssys = mtkcompile(sys)
+    prob = ODEProblem(ssys, [], (0.0, 1.0); guesses = [a => 0.0, b => 0.0])
+    sol = solve(prob, Rodas5P())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[c][1] ≈ 1.0
+    @test sol[d][1] ≈ -1.0
+    @test sol[c] ≈ exp.(-sol.t) rtol = 1e-5
+end
+
+@testset "Rows of `mm` remapped with the sign of a perfect alias" begin
+    # `d` is eliminated as an alias of `-c` (from `a + b + c ~ 0` and `a + b - d ~ 0`). The
+    # rows of the integer-linear subsystem must be remapped with the sign, since the exact
+    # linear tearing rewrites the symbolic equations from these rows. The derivatives are
+    # D(x) = -1 and D(y) = 1, from 3D(x) + 4D(y) = g - c and 2D(x) + 3D(y) = f with
+    # c = f = 1 and g = 2.
+    @variables a(t) b(t) c(t) d(t) x(t) y(t) f(t) g(t)
+    @named sys = System(
+        [0 ~ a + b + c, 0 ~ a + b - d, 0 ~ c + 3D(x) + 4D(y) - g, 0 ~ 2D(x) + 3D(y) - f,
+            0 ~ f^2 - 1, 0 ~ g^2 - 4, 0 ~ c^2 - 1, 0 ~ a^2 + d^2 - 2], t)
+    ssys = mtkcompile(sys)
+    us = unknowns(ssys)
+    val(v) = isequal(v, g) ? 2.0 : isequal(v, x) || isequal(v, y) ? 0.0 : 1.0
+    dval(v) = isequal(v, x) ? -1.0 : isequal(v, y) ? 1.0 : 0.0
+    prob = DAEProblem(ssys, [us .=> val.(us); D.(us) .=> dval.(us)], (0.0, 1.0);
+        build_initializeprob = false)
+    residual = similar(prob.u0)
+    prob.f(residual, prob.du0, prob.u0, prob.p, 0.0)
+    @test norm(residual) < 1e-12
+end
