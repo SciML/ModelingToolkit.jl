@@ -2532,8 +2532,9 @@ function maybe_build_initialization_problem(
     end
 
     orig_op = copy(op)
+    (; jac, sparse, sparsity, simplify) = opts.fn_opts
     initializeprob = ModelingToolkitBase.InitializationProblem{iip, specialize}(
-        sys, t, op, opts; guesses, fast_path = true
+        sys, t, op, opts; guesses, fast_path = true, jac, sparse, sparsity, simplify
     )
     initsys = initializeprob.f.sys::System
     needs_remake = false
