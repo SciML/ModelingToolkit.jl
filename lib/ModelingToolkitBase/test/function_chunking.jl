@@ -797,6 +797,14 @@ end
     aliased_state .= state
     @test f(overlapping, aliased_state, params, 0.0) === overlapping
     @test nonzeros(overlapping) == nonzeros(separate)
+    # On this copying path, scratch that the function allocated itself is reused, so it
+    # allocates as much as a call with caller scratch, which needs fresh scratch instead.
+    owned_allocations(f, out, state, params) = @allocated f(out, state, params, 0.0)
+    caller_scratch = Vector{Float64}(undef, MTKB.scratch_length(f))
+    owned_allocations(f, overlapping, aliased_state, params)
+    scratch_allocations(f, overlapping, caller_scratch, aliased_state, params)
+    @test owned_allocations(f, overlapping, aliased_state, params) ==
+        scratch_allocations(f, overlapping, caller_scratch, aliased_state, params) > 0
     nslots = MTKB.scratch_length(f)
     shared = Vector{Float64}(undef, max(nslots, length(state)))
     scratch_state = view(shared, 1:length(state))

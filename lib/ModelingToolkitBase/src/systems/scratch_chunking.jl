@@ -6,8 +6,8 @@ Call as `f(out, args...)` to allocate scratch, or `f(out, scratch, args...)` to 
 The result equals that of the unchunked function for any arguments whose memory is
 reachable through their fields, even if the inputs, output and scratch share memory. If they
 provably do not (see `_chunk_inputs_disjoint`), the helpers write `out` and `scratch`
-directly; otherwise they write a copy of `out` (of the same type) and fresh scratch, and
-`out` is stored after every input has been read. An
+directly; otherwise they write a copy of `out` (of the same type) and fresh scratch (unless
+`f` allocated the scratch itself), and `out` is stored after every input has been read. An
 `out` that is not an `Array` or a `SubArray` of one always takes the copying path, as do
 inputs with `#undef` array elements or too large to walk within the budget of
 `_chunk_inputs_disjoint`. Global state, raw addresses held as integers or wrapped by
@@ -84,12 +84,16 @@ end
 # provably share no memory with them (`_chunk_inputs_disjoint`); otherwise they write fresh
 # buffers and `out` is stored at the end, after every input has been read. The copy of `out`
 # has its type, so each helper is compiled for one output type. Scratch that the callable
-# allocated itself (`owned`) cannot alias anything and is reused.
+# allocated itself (`owned`) cannot alias anything, so it is neither checked nor replaced.
 function _run_scratch_chunks(
         helpers::Tuple, out, scratch, owned::Bool, args::Vararg{Any, N}
     ) where {N}
     known = _has_storage_root(typeof(out))
-    if known && _chunk_inputs_disjoint((out, scratch), args)
+    disjoint = known && (
+        owned ? _chunk_inputs_disjoint((out,), args) :
+            _chunk_inputs_disjoint((out, scratch), args)
+    )
+    if disjoint
         _call_scratch_helpers(helpers, out, scratch, args...)
     else
         target = known ? _same_type_copy(out) : copy(out)
