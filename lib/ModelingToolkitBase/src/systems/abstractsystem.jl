@@ -1382,6 +1382,30 @@ function renamespace(names::AbstractVector, x::AbstractArray{SymbolicT})
     return _renamespace(names, x)
 end
 
+namespace_ivs(sys::AbstractSystem, x::SymbolicT) = independent_variables(sys)
+# Without a system, the arguments of unknown calls in `x`, such as `t` in `u(t)`, stay unqualified.
+function namespace_ivs(_, x::SymbolicT)
+    ivs = SymbolicT[]
+    collect_call_arguments!(ivs, x)
+    return ivs
+end
+
+function collect_call_arguments!(ivs::Vector{SymbolicT}, x::SymbolicT)
+    return Moshi.Match.@match x begin
+        BSImpl.Term(; f, args) => begin
+            f isa SymbolicT && append!(ivs, args)
+            foreach(arg -> collect_call_arguments!(ivs, arg), args)
+        end
+        BSImpl.AddMul(; dict) => foreach(arg -> collect_call_arguments!(ivs, arg), keys(dict))
+        BSImpl.Div(; num, den) => (collect_call_arguments!(ivs, num); collect_call_arguments!(ivs, den))
+        BSImpl.ArrayOp(; expr, term) => begin
+            collect_call_arguments!(ivs, expr)
+            term isa SymbolicT && collect_call_arguments!(ivs, term)
+        end
+        _ => nothing
+    end
+end
+
 """
     $(TYPEDSIGNATURES)
 
@@ -1404,6 +1428,14 @@ function renamespace(sys, x::SymbolicT)
             if f === getindex || f isa Symbolics.SymbolicGetproperty
                 newargs = copy(parent(args))
                 newargs[1] = renamespace(sys, args[1])
+                if any(i -> !SU.isconst(args[i]), 2:length(args))
+                    n = getname(sys)
+                    cache = Base.IdDict{SymbolicT, SymbolicT}()
+                    ivs = namespace_ivs(sys, x)
+                    for i in 2:length(args)
+                        newargs[i] = _namespace_expr(args[i], n, cache, ivs)
+                    end
+                end
                 return BSImpl.Term{VartypeT}(f, newargs; type, shape, metadata)
             elseif f isa SymbolicT
                 let scope = getmetadata(x, SymScope, LocalScope())::Union{LocalScope, ParentScope, GlobalScope}
@@ -1424,6 +1456,14 @@ function renamespace(sys, x::SymbolicT)
                 return BSImpl.Term{VartypeT}(f, newargs; type, shape, metadata)
             end
             error()
+        end
+        BSImpl.ArrayOp(; output_idx, expr, term, ranges, reduce, type, shape, metadata) => begin
+            n = getname(sys)
+            cache = Base.IdDict{SymbolicT, SymbolicT}()
+            ivs = namespace_ivs(sys, x)
+            newterm = term isa SymbolicT ? _namespace_expr(term, n, cache, ivs) : term
+            newexpr = _namespace_expr(expr, n, cache, ivs)
+            return BSImpl.ArrayOp{VartypeT}(output_idx, newexpr, reduce, newterm, ranges; type, shape, metadata)
         end
     end
 end
@@ -1591,6 +1631,9 @@ function namespace_expr(O::AbstractSet, sys::AbstractSystem, n::Symbol = nameof(
     return O2
 end
 function namespace_expr(O::SymbolicT, sys::AbstractSystem, n::Symbol = nameof(sys); cache = Base.IdDict{SymbolicT, SymbolicT}(), ivs = independent_variables(sys))
+    return _namespace_expr(O, n, cache, ivs)
+end
+function _namespace_expr(O::SymbolicT, n::Symbol, cache, ivs)
     any(isequal(O), ivs) && return O
     cached = get(cache, O, nothing)
     if cached !== nothing
@@ -1603,7 +1646,7 @@ function namespace_expr(O::SymbolicT, sys::AbstractSystem, n::Symbol = nameof(sy
         BSImpl.Term(; f, args, metadata, type, shape) => begin
             newargs = copy(parent(args))
             for i in eachindex(args)
-                newargs[i] = namespace_expr(newargs[i], sys, n; cache, ivs)
+                newargs[i] = _namespace_expr(newargs[i], n, cache, ivs)
             end
             if isvar
                 rescoped = renamespace(n, O)
@@ -1621,20 +1664,20 @@ function namespace_expr(O::SymbolicT, sys::AbstractSystem, n::Symbol = nameof(sy
             newdict = copy(dict)
             empty!(newdict)
             for (k, v) in dict
-                newdict[namespace_expr(k, sys, n; cache, ivs)] = v
+                newdict[_namespace_expr(k, n, cache, ivs)] = v
             end
             return cache[O] = BSImpl.AddMul{VartypeT}(coeff, newdict, variant; type, shape, metadata)
         end
         BSImpl.Div(; num, den, type, shape, metadata) => begin
-            num = namespace_expr(num, sys, n; cache, ivs)
-            den = namespace_expr(den, sys, n; cache, ivs)
+            num = _namespace_expr(num, n, cache, ivs)
+            den = _namespace_expr(den, n, cache, ivs)
             return cache[O] = BSImpl.Div{VartypeT}(num, den, false; type, shape, metadata)
         end
         BSImpl.ArrayOp(; output_idx, expr, term, ranges, reduce, type, shape, metadata) => begin
             if term isa SymbolicT
-                term = namespace_expr(term, sys, n; cache, ivs)
+                term = _namespace_expr(term, n, cache, ivs)
             end
-            expr = namespace_expr(expr, sys, n; cache, ivs)
+            expr = _namespace_expr(expr, n, cache, ivs)
             return cache[O] = BSImpl.ArrayOp{VartypeT}(output_idx, expr, reduce, term, ranges; type, shape, metadata)
         end
     end
