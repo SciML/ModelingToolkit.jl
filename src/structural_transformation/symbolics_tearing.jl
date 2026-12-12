@@ -121,11 +121,22 @@ incidence of the rows.
 """
 function apply_linear_rewrites!(state::TearingState, extras)
     rewrites = get(extras, :linear_rewrite, nothing)
-    rewrites === nothing && return state
+    (rewrites === nothing || isempty(rewrites)) && return state
     eqs = equations(state)
+    mm = state.mm
+    mm_row_of = mm === nothing ? nothing :
+        Dict{Int, Int}(e => i for (i, e) in enumerate(mm.nzrows))
+    add_buffer = SymbolicT[]
     for (ieq, cols, coeffs) in rewrites
-        rhs = sum(coeffs[i] * state.fullvars[cols[i]] for i in eachindex(cols); init = Symbolics.COMMON_ZERO)
-        eqs[ieq] = Symbolics.COMMON_ZERO ~ Symbolics.unwrap(rhs)
+        rhs = ModelingToolkit.build_expr_from_coeffs_vars!(add_buffer, coeffs, cols, state.fullvars)
+        eqs[ieq] = Symbolics.COMMON_ZERO ~ rhs
+        # A tearing algorithm may rewrite a copy of `mm` (see `LinearBlockTearing`); the
+        # row of `state.mm` must agree with the equation.
+        i = mm_row_of === nothing ? nothing : get(mm_row_of, ieq, nothing)
+        if i !== nothing
+            mm.row_cols[i] = copy(cols)
+            mm.row_vals[i] = copy(coeffs)
+        end
     end
     return state
 end

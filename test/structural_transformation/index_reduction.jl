@@ -148,3 +148,24 @@ end
     @test sol[d][1] ≈ -1.0
     @test sol[c] ≈ exp.(-sol.t) rtol = 1e-5
 end
+
+@testset "Rows of `mm` remapped with the sign of a perfect alias" begin
+    # `d` is eliminated as an alias of `-c` (from `a + b + c ~ 0` and `a + b - d ~ 0`). The
+    # rows of the integer-linear subsystem must be remapped with the sign, since the exact
+    # linear tearing rewrites the symbolic equations from these rows. The derivatives are
+    # D(x) = -1 and D(y) = 1, from 3D(x) + 4D(y) = g - c and 2D(x) + 3D(y) = f with
+    # c = f = 1 and g = 2.
+    @variables a(t) b(t) c(t) d(t) x(t) y(t) f(t) g(t)
+    @named sys = System(
+        [0 ~ a + b + c, 0 ~ a + b - d, 0 ~ c + 3D(x) + 4D(y) - g, 0 ~ 2D(x) + 3D(y) - f,
+            0 ~ f^2 - 1, 0 ~ g^2 - 4, 0 ~ c^2 - 1, 0 ~ a^2 + d^2 - 2], t)
+    ssys = mtkcompile(sys)
+    us = unknowns(ssys)
+    val(v) = isequal(v, g) ? 2.0 : isequal(v, x) || isequal(v, y) ? 0.0 : 1.0
+    dval(v) = isequal(v, x) ? -1.0 : isequal(v, y) ? 1.0 : 0.0
+    prob = DAEProblem(ssys, [us .=> val.(us); D.(us) .=> dval.(us)], (0.0, 1.0);
+        build_initializeprob = false)
+    residual = similar(prob.u0)
+    prob.f(residual, prob.du0, prob.u0, prob.p, 0.0)
+    @test norm(residual) < 1e-12
+end
