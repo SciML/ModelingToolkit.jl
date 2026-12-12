@@ -170,17 +170,40 @@ end
         sys::System, op; expression = Val{false}, lb = DeriveBounds(), ub = DeriveBounds(),
         check_length = true, check_compatibility = true, kwargs...
     ) where {iip, spec}
+    if is_time_dependent(sys)
+        sys = NonlinearSystem(sys)
+    end
+    fn_opts = SciMLFunctionOptions(; check_compatibility, expression, kwargs...)
+    opts = SciMLProblemOptions(
+        sys;
+        fn_opts, check_length, build_initializeprob = supports_initialization(sys),
+        time_dependent_init = is_time_dependent(sys),
+        circular_dependency_max_cycle_length = length(all_symbols(sys)),
+        kwargs...
+    )
+    return NonlinearProblem{iip, spec}(sys, op, opts; lb, ub, kwargs...)
+end
+
+"""
+    SciMLBase.NonlinearProblem{iip, spec}(sys::System, op, opts::SciMLProblemOptions; lb = DeriveBounds(), ub = DeriveBounds(), kwargs...)
+
+Public entry point that builds a `NonlinearProblem` directly from a pre-assembled
+`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
+"""
+function SciMLBase.NonlinearProblem{iip, spec}(
+        sys::System, op, opts::SciMLProblemOptions{E};
+        lb = DeriveBounds(), ub = DeriveBounds(), kwargs...
+    ) where {iip, spec, E}
     check_complete(sys, NonlinearProblem)
     if is_time_dependent(sys)
         sys = NonlinearSystem(sys)
     end
-    check_compatibility && check_compatible_system(NonlinearProblem, sys)
+    opts.fn_opts.check_compatibility && check_compatible_system(NonlinearProblem, sys)
 
     _iip = resolve_iip(iip, op)
     f, u0,
         p = process_SciMLProblem(
-        NonlinearFunction{_iip, spec}, sys, op;
-        check_length, check_compatibility, expression, kwargs...
+        NonlinearFunction{_iip, spec}, sys, op, opts; options_struct = Val(true), kwargs...
     )
 
     lb, ub = resolve_nonlinear_bounds(sys, op, lb, ub)
@@ -190,14 +213,14 @@ end
     # rather than a property of the function: attach it to the problem's keywords so it
     # is forwarded to `solve`/`init` like any other option (and can be overridden there).
     kwargs = merge_limited_postcondition(
-        sys, _iip, kwargs; expression, eval_expression = get(kwargs, :eval_expression, false),
+        sys, _iip, kwargs; expression = Val{E}, eval_expression = get(kwargs, :eval_expression, false),
         eval_module = get(kwargs, :eval_module, @__MODULE__)
     )
     ptype = getmetadata(sys, ProblemTypeCtx, StandardNonlinearProblem())
     args = (; f, u0, p, ptype)
 
     return maybe_codegen_scimlproblem(
-        expression, NonlinearProblem{_iip}, args; lb, ub, kwargs...
+        Val{E}, NonlinearProblem{_iip}, args; lb, ub, kwargs...
     )
 end
 
@@ -231,14 +254,34 @@ end
         sys::System, op; check_length = false, lb = DeriveBounds(), ub = DeriveBounds(),
         check_compatibility = true, expression = Val{false}, kwargs...
     ) where {iip, spec}
+    fn_opts = SciMLFunctionOptions(; check_compatibility, expression, kwargs...)
+    opts = SciMLProblemOptions(
+        sys;
+        fn_opts, check_length, build_initializeprob = supports_initialization(sys),
+        time_dependent_init = is_time_dependent(sys),
+        circular_dependency_max_cycle_length = length(all_symbols(sys)),
+        kwargs...
+    )
+    return NonlinearLeastSquaresProblem{iip, spec}(sys, op, opts; lb, ub, kwargs...)
+end
+
+"""
+    SciMLBase.NonlinearLeastSquaresProblem{iip, spec}(sys::System, op, opts::SciMLProblemOptions; lb = DeriveBounds(), ub = DeriveBounds(), kwargs...)
+
+Public entry point that builds a `NonlinearLeastSquaresProblem` directly from a
+pre-assembled `SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
+"""
+function SciMLBase.NonlinearLeastSquaresProblem{iip, spec}(
+        sys::System, op, opts::SciMLProblemOptions{E};
+        lb = DeriveBounds(), ub = DeriveBounds(), kwargs...
+    ) where {iip, spec, E}
     check_complete(sys, NonlinearLeastSquaresProblem)
-    check_compatibility && check_compatible_system(NonlinearLeastSquaresProblem, sys)
+    opts.fn_opts.check_compatibility && check_compatible_system(NonlinearLeastSquaresProblem, sys)
 
     _iip = resolve_iip(iip, op)
     f, u0,
         p = process_SciMLProblem(
-        NonlinearFunction{_iip, spec}, sys, op;
-        check_length, check_compatibility, expression, kwargs...
+        NonlinearFunction{_iip, spec}, sys, op, opts; options_struct = Val(true), kwargs...
     )
 
     lb, ub = resolve_nonlinear_bounds(sys, op, lb, ub)
@@ -247,7 +290,7 @@ end
     args = (; f, u0, p)
 
     return maybe_codegen_scimlproblem(
-        expression, NonlinearLeastSquaresProblem{_iip}, args; lb, ub, kwargs...
+        Val{E}, NonlinearLeastSquaresProblem{_iip}, args; lb, ub, kwargs...
     )
 end
 
