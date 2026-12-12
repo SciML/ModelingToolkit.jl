@@ -470,12 +470,26 @@ function unwrap_vars(vars::AbstractArray)
     return result
 end
 
+defsdict(x) = defsdict(x, Dict{Symbol, SymbolicT}(), System[])
 defsdict(x::SymmapT) = x
 defsdict(x::Vector{Any}) = isempty(x) ? SymmapT() : defsdict(Dict(x))
-function defsdict(x::Union{AbstractDict, AbstractArray{<:Pair}})
+defsdict(x::SymmapT, ::Dict{Symbol, SymbolicT}, ::Vector{System}) = x
+function defsdict(
+        x::Vector{Any}, var_to_name::Dict{Symbol, SymbolicT}, systems::Vector{System}
+    )
+    return isempty(x) ? SymmapT() : defsdict(Dict(x), var_to_name, systems)
+end
+
+function defsdict(
+        x::Union{AbstractDict, AbstractArray{<:Pair}},
+        var_to_name::Dict{Symbol, SymbolicT}, systems::Vector{System}
+    )
     result = SymmapT()
     for (k, v) in x
         k = unwrap(k)
+        if k isa Symbol
+            k = resolve_symbol_key(k, var_to_name, systems)
+        end
         # This is where a user's own map enters the system, so it gets the strict check:
         # a projection of a composite is not a key, whether that composite is an array or
         # a record. A `SymmapT` passes through the method above instead, which is how
@@ -484,6 +498,41 @@ function defsdict(x::Union{AbstractDict, AbstractArray{<:Pair}})
         result[k] = SU.Const{VartypeT}(v)
     end
     return result
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Find the variable named `name` among the variables in `var_to_name`, or, for a namespaced
+name such as `Symbol("sub₊x")`, the variable `sub.x` of the subsystem `sub` in `systems`.
+Names are matched exactly, so `:x` never refers to a subsystem's `x`. Throws an
+`ArgumentError` if no variable has the name.
+"""
+function resolve_symbol_key(
+        name::Symbol, var_to_name::Dict{Symbol, SymbolicT}, systems::Vector{System}
+    )
+    var = get(var_to_name, name, nothing)
+    var === nothing || return var
+    path = split(String(name), NAMESPACE_SEPARATOR)
+    i = length(path) > 1 ? findfirst(sys -> nameof(sys) == Symbol(path[1]), systems) : nothing
+    if i !== nothing
+        obj = systems[i]
+        for part in Iterators.drop(path, 1)
+            obj = getproperty(obj, Symbol(part))
+        end
+        obj = unwrap(obj)
+        obj isa SymbolicT && return obj
+    end
+    throw(
+        ArgumentError(
+            """
+            The key `:$name` does not name a variable of this system. A `Symbol` key must \
+            be the name of an unknown, parameter or observed variable of the system, or a \
+            namespaced name such as `Symbol("sub₊x")` for the variable `sub.x` of a \
+            subsystem.
+            """
+        )
+    )
 end
 
 as_atomicmap(::Type{T}, x::AtomicMapT{T}) where {T} = x
@@ -642,9 +691,12 @@ function System(
     end
     var_to_name = Dict{Symbol, SymbolicT}()
 
-    bindings = defsdict(bindings)
-    initial_conditions = defsdict(initial_conditions)
-    guesses = defsdict(guesses)
+    collect_var_to_name!(var_to_name, dvs)
+    collect_var_to_name!(var_to_name, ps)
+    collect_var_to_name!(var_to_name, SymbolicT[eq.lhs for eq in observed])
+    bindings = defsdict(bindings, var_to_name, systems)
+    initial_conditions = defsdict(initial_conditions, var_to_name, systems)
+    guesses = defsdict(guesses, var_to_name, systems)
     all_dvs = as_atomic_array_set(dvs)
     if iv === nothing
         for k in keys(bindings)
