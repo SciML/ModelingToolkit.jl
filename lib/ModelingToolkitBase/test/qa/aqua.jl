@@ -121,9 +121,6 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     :ReinterpretArray, :ReshapedArray, :setindex,
     # Scratch storage inference; there is no public equivalent of promote_op.
     :promote_op,
-    # Chunked in-place functions copy inputs that alias their output or scratch, as
-    # broadcasting does; Base declares no public spelling for its aliasing helpers.
-    :mightalias, :unalias,
     # Core: reconstructing generated parametric types.
     :apply_type,
     # Base.Cartesian

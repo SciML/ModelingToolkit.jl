@@ -3,11 +3,10 @@
 
 In-place generated function with `N` input arguments and shared scalar scratch storage.
 Call as `f(out, args...)` to allocate scratch, or `f(out, scratch, args...)` to reuse it.
-The output and scratch must not share memory. An input that `Base.mightalias` the output or
-scratch is copied before the first helper runs: an array as a whole, an `MTKParameters` by
-its overlapping buffers (`tunable`, `initials`, `discrete`, `constant`, `nonnumeric` and
-`caches`); see `_unalias_chunk_input`. Memory reached through the elements of a buffer, or
-through other non-array inputs, is not checked. Scratch must have at least
+The result equals that of the unchunked function for any arguments, even if the inputs,
+output and scratch share memory. If they provably do not (see `_chunk_inputs_disjoint`),
+the helpers write `out` and `scratch` directly; otherwise they write a copy of `out` and
+fresh scratch, and `out` is stored after every input has been read. Scratch must have at least
 `scratch_length(f)` elements and the element type inferred from the inputs and generated
 computation, independently of `eltype(out)`. The inference-only `type_probe` is never called.
 Homogeneous computations use their concrete scalar type. Mixed computations use a small
@@ -62,29 +61,32 @@ function _scratch_eltype(f::_ScratchChunkedFunction, args::Vararg{Any, N}) where
     return _scratch_storage_type(T)
 end
 
-# Helpers write `out` and `scratch` before later helpers read the inputs. Like the recompute
-# chunks (`_call_chunks`), copy what might share memory with either of them first, so the
-# result matches the unchunked function. Unaliased inputs are not copied.
-function _unalias_scratch_input(out, scratch, x)
-    return _unalias_chunk_input(scratch, _unalias_chunk_input(out, x))
-end
-
-@generated function _run_scratch_chunks(helpers::F, out, scratch, args...) where {F <: Tuple}
+@generated function _call_scratch_helpers(helpers::F, out, scratch, args...) where {F <: Tuple}
     body = Expr(:block)
-    inputs = [Symbol(:input_, j) for j in 1:length(args)]
-    for (j, input) in enumerate(inputs)
-        push!(
-            body.args,
-            :($input = $_unalias_scratch_input(out, scratch, $(Expr(:ref, :args, j))))
-        )
-    end
     for i in 1:fieldcount(F)
         call = Expr(:call, Expr(:call, getfield, :helpers, i), :out, :scratch)
-        append!(call.args, inputs)
+        for j in 1:length(args)
+            push!(call.args, Expr(:ref, :args, j))
+        end
         push!(body.args, call)
     end
     push!(body.args, :out)
     return body
+end
+
+# Helpers write `out` and `scratch` before later helpers read the inputs. Like the recompute
+# chunks (`_call_chunks`), they write the caller's buffers directly only if the inputs
+# provably share no memory with them (`_chunk_inputs_disjoint`); otherwise they write fresh
+# buffers and `out` is stored at the end, after every input has been read.
+function _run_scratch_chunks(helpers::Tuple, out, scratch, args::Vararg{Any, N}) where {N}
+    if _chunk_inputs_disjoint((out, scratch), args)
+        _call_scratch_helpers(helpers, out, scratch, args...)
+    else
+        target = copy(out)
+        _call_scratch_helpers(helpers, target, similar(scratch), args...)
+        copyto!(out, target)
+    end
+    return out
 end
 
 function (f::_ScratchChunkedFunction{N})(out, args::Vararg{Any, N}) where {N}
@@ -103,8 +105,6 @@ function (f::_ScratchChunkedFunction{N})(out, scratch, args::Vararg{Any, N}) whe
             "scratch element type must preserve the inferred computation types"
         )
     )
-    Base.mightalias(out, scratch) &&
-        throw(ArgumentError("scratch must not share memory with the output"))
     return _run_scratch_chunks(f.helpers, out, scratch, args...)
 end
 
@@ -227,9 +227,9 @@ end
 Return ordinary out-of-place source and a constructor expression for an in-place
 `_ScratchChunkedFunction`, or `nothing` when chunking is inapplicable. Its two call
 signatures are `(out, args...)` and `(out, scratch, args...)`; the former allocates a
-vector whose element type is inferred from the inputs and computation. The output and
-scratch must not share memory; inputs aliasing either are copied before use. Explicit
-`outputidxs` are not supported and also lead to `nothing`.
+vector whose element type is inferred from the inputs and computation. Shared memory between
+inputs, output and scratch is handled by the callable (see `_ScratchChunkedFunction`).
+Explicit `outputidxs` are not supported and also lead to `nothing`.
 
 Only real, non-integer scalar intermediates cross helper boundaries through scratch.
 Other intermediates are recomputed, preserving integer indices, booleans, and objects.

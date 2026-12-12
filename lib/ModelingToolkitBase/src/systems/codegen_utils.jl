@@ -825,14 +825,15 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   subexpressions; `0` (the default) never splits; a positive value splits any function with more
   reachable statements than `chunk_size` into helpers of about `chunk_size` statements. The
   statements of each slice are counted by a traversal of the IR from its elements.
-  A chunked in-place function writes each helper's slice directly into `out` before later
-  helpers read the inputs, so it first copies what `Base.mightalias` `out`: an array input as a
-  whole (`Base.unalias`), and an `MTKParameters` input by its overlapping buffers (`tunable`,
-  `initials`, and the buffers of `discrete`, `constant`, `nonnumeric` and `caches`). This keeps
-  it equivalent to the unchunked function, which reads its inputs before it stores the results,
-  at the cost of one pointer comparison per array or buffer when nothing is aliased. Memory
-  reached through the elements of a buffer, through other non-array inputs, or that
-  `Base.dataids` cannot see is not checked, and such inputs must not share memory with `out`.
+  A chunked in-place function gives the same result as the unchunked one, which reads its
+  inputs before it stores the results, for any arguments, including inputs that share memory
+  with `out`. Its helpers write `out` directly only if the inputs provably share no memory
+  with it: `out` is an `Array` or a `SubArray` of one, and every input is built only from
+  `Array`s with pointer-free isbits elements, whose byte ranges do not meet that of `out`, and
+  immutable values (numbers, tuples, `MTKParameters`, array wrappers, ...). This costs a
+  range comparison per array and no allocation. Otherwise, for example for an input that
+  aliases `out` or one that contains a mutable object other than an `Array`, the helpers write
+  a copy of `out`, which is copied back once they have all run.
 - `chunk_sharing`: `:recompute` (default) recomputes shared work in each helper.
   `:scratch` computes shared real scalar values once and passes them through scratch. It does
   not split a function with explicit `outputidxs`, since its helpers reorder the writes.
@@ -1001,62 +1002,134 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
 end
 
 """
-    _unalias_chunk_input(dest, x)
+    _chunk_inputs_disjoint(dests::Tuple, args::Tuple)
 
-Return `x`, or a copy of the parts of `x` that `Base.mightalias` `dest`, for a chunked
-in-place function that writes `dest` before it has read all of `x`. An array is passed to
-`Base.unalias`. For an `MTKParameters`, every buffer that generated code reads (`tunable`,
-`initials`, and each buffer of `discrete`, `constant`, `nonnumeric` and `caches`) is checked,
-and only the overlapping ones are copied into a rebuilt object. Other inputs are returned as
-they are. Without overlap nothing is copied or allocated.
+Whether the inputs `args` of a chunked in-place function provably share no memory with
+the buffers `dests` it writes (its output, and its scratch in scratch mode), nor do those
+buffers overlap each other. Only then may the helpers write `dests` directly. Otherwise the
+caller writes into fresh buffers and copies the output at the end, so no input value can
+be read after an earlier helper has overwritten it, whatever the argument types are.
 
-Memory reached through the elements of a buffer, such as an array stored as a nonnumeric
-parameter, is not checked.
+The proof is structural and does not rely on `Base.dataids`, which wrappers need not
+forward:
+
+  - A buffer in `dests` must be an `Array`, or a `SubArray` of one, whose byte range is
+    known.
+  - An input `Array` with pointer-free isbits elements is disjoint if its byte range does
+    not intersect any buffer.
+  - Pointer-free isbits values (numbers, `nothing`, ...) and `String`s and `Symbol`s own no
+    writable memory.
+  - Any other immutable value (`Tuple`, `NamedTuple`, `SubArray`, `PermutedDimsArray`,
+    `MTKParameters`, closures, custom wrappers, ...) is disjoint if all its fields are.
+
+Everything else is not proven disjoint and takes the copying path: mutable objects other
+than `Array`, `Array`s whose elements are not pointer-free isbits values (they can refer to
+other memory), and pointers. That path is correct for any input, because the inputs are not
+written until all helpers have run.
 """
-_unalias_chunk_input(dest, x) = Base.unalias(dest, x)
-function _unalias_chunk_input(dest, p::MTKParameters)
-    buffers = (p.tunable, p.initials, p.discrete, p.constant, p.nonnumeric, p.caches)
-    _buffers_mightalias(dest, buffers) || return p
-    return MTKParameters(_unalias_buffers(dest, buffers)...)
+function _chunk_inputs_disjoint(dests::Tuple, args::Tuple)
+    spans = map(_storage_span, dests)
+    _spans_known(spans) || return false
+    _dest_spans_disjoint(spans) || return false
+    return _all_disjoint_from(spans, args)
 end
 
-# Recursion over the buffer tuples keeps both functions inferable for heterogeneous buffers.
-_buffers_mightalias(dest, x::AbstractArray) = Base.mightalias(dest, x)
-_buffers_mightalias(dest, x::Tuple) = _any_buffer_mightalias(dest, x...)
-_buffers_mightalias(dest, x) = false
-_any_buffer_mightalias(dest) = false
-function _any_buffer_mightalias(dest, x, rest...)
-    return _buffers_mightalias(dest, x) || _any_buffer_mightalias(dest, rest...)
+# Byte range written through a destination buffer, or `nothing` if it is not known.
+function _storage_span(x::Array)
+    start = UInt(pointer(x))
+    return (start, start + UInt(sizeof(x)))
+end
+_storage_span(x::SubArray) = _storage_span(parent(x))
+_storage_span(x) = nothing
+
+_spans_known(::Tuple{Vararg{Tuple{UInt, UInt}}}) = true
+_spans_known(_) = false
+
+function _span_clear(spans, s)
+    for d in spans
+        s[2] <= d[1] || d[2] <= s[1] || return false
+    end
+    return true
 end
 
-_unalias_buffers(dest, x::Tuple) = map(Base.Fix1(_unalias_buffers, dest), x)
-_unalias_buffers(dest, x) = Base.unalias(dest, x)
+_dest_spans_disjoint(::Tuple{Any}) = true
+_dest_spans_disjoint(spans::Tuple{Any, Any}) = _span_clear((spans[1],), spans[2])
+
+# Splat recursion rather than `all` with a closure, which can box over heterogeneous tuples.
+# `Vararg{Any, N}` makes Julia specialize on the remaining arguments instead of boxing them.
+_all_disjoint_from(spans, args::Tuple) = _each_disjoint_from(spans, args...)
+_each_disjoint_from(spans) = true
+function _each_disjoint_from(spans, x, rest::Vararg{Any, N}) where {N}
+    return _disjoint_from(spans, x) && _each_disjoint_from(spans, rest...)
+end
+
+function _disjoint_from(spans, x::Array)
+    return _ptr_free_isbits(eltype(x)) && _span_clear(spans, _storage_span(x))
+end
+_disjoint_from(spans, ::Union{String, Symbol}) = true
+function _disjoint_from(spans, x)
+    T = typeof(x)
+    isbitstype(T) && return _ptr_free_isbits(T)
+    ismutabletype(T) && return false
+    return _fields_disjoint_from(spans, x)
+end
+
+# Unrolled over the fields of an immutable value. Recursion only enters immutable values,
+# which cannot form cycles, so it terminates.
+@generated function _fields_disjoint_from(spans, x)
+    ex = :(true)
+    for i in fieldcount(x):-1:1
+        ex = :(isdefined(x, $i) && _disjoint_from(spans, getfield(x, $i)) && $ex)
+    end
+    return ex
+end
+
+# A pointer is the only way an isbits value can refer to other memory. The generator may
+# only call functions defined before it.
+function _ptr_free_type(T)
+    isprimitivetype(T) && return !(T <: Ptr)
+    return all(_ptr_free_type, fieldtypes(T))
+end
+@generated _ptr_free_isbits(::Type{T}) where {T} = isbitstype(T) && _ptr_free_type(T)
+
+# The buffer a chunked in-place function writes into: `out` itself if no input can alias it,
+# otherwise a copy that is written back after all helpers have run.
+function _chunk_output_target(out, args::Tuple)
+    return _chunk_inputs_disjoint((out,), args) ? out : copy(out)
+end
 
 # Combine the helper functions `helpers` (generated anonymous `:function` expressions with the
 # same signature) into one function with that signature. The in-place version calls each
 # helper in turn and returns `out`, the out-of-place version `vcat`s the results of the helpers.
-# A helper writes its slice before later helpers read the inputs, so the in-place version first
-# replaces each input that might share memory with `out` by a copy (`_unalias_chunk_input`). An
-# unchunked function reads its inputs before it stores the results, and this keeps the chunked
-# one equivalent to it. Inputs that do not alias `out` are passed through without a copy.
+# A helper writes its slice before later helpers read the inputs. Unless the inputs provably
+# share no memory with `out` (`_chunk_inputs_disjoint`), the in-place version therefore runs
+# the helpers on a copy of `out` and copies it back at the end, so that, like the unchunked
+# function, it reads all inputs before it stores into `out`. The helpers are called from one
+# place, so each is compiled once.
 function _call_chunks(helpers::Vector{Expr}, iip::Bool)
     signature = helpers[1].args[1]
     all(arg -> arg isa Symbol, signature.args) || return nothing
     body = Expr(:block)
+    out = signature.args[1]
+    target = out
     if iip
-        out = signature.args[1]
-        unalias = GlobalRef(@__MODULE__, :_unalias_chunk_input)
-        for arg in @view signature.args[2:end]
-            push!(body.args, :($arg = $unalias($out, $arg)))
-        end
+        target = gensym(:chunk_target)
+        inputs = Expr(:tuple, signature.args[2:end]...)
+        choose = GlobalRef(@__MODULE__, :_chunk_output_target)
+        push!(body.args, :($target = $choose($out, $inputs)))
     end
     results = Expr(:call, :vcat)
     for helper in helpers
-        call = Expr(:call, helper)
-        append!(call.args, signature.args)
+        call = Expr(:call, helper, target)
+        append!(call.args, @view signature.args[2:end])
         push!(iip ? body.args : results.args, call)
     end
-    push!(body.args, iip ? signature.args[1] : results)
+    if iip
+        copyback = GlobalRef(Base, :copyto!)
+        push!(body.args, :($target === $out || $copyback($out, $target)), out)
+    else
+        push!(body.args, results)
+    end
     return Expr(:function, signature, body)
 end
 

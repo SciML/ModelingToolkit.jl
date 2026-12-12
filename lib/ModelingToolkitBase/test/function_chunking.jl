@@ -270,6 +270,20 @@ count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(co
     @test dense(; chunk_size = 300) == dense(; chunk_size = 0)
 end
 
+# Array wrappers that do not forward `Base.dataids`. The immutable one is traced through its
+# field; the mutable one cannot be traced at all.
+struct ImmutableWrapper{V} <: AbstractVector{Float64}
+    data::V
+end
+Base.size(v::ImmutableWrapper) = size(v.data)
+Base.getindex(v::ImmutableWrapper, i::Int) = v.data[i]
+mutable struct OpaqueVector <: AbstractVector{Float64}
+    data::Vector{Float64}
+    n::Int
+end
+Base.size(v::OpaqueVector) = (v.n,)
+Base.getindex(v::OpaqueVector, i::Int) = v.data[i]
+
 @testset "automatically chunked sparse Jacobian with inputs aliasing the stored values" begin
     # Helpers write slices of `J.nzval` before later helpers read the state, so an aliased state
     # is copied first and the result is that of the unchunked function, which reads first.
@@ -303,6 +317,12 @@ end
     SS = MTKB.SciMLStructures
     ustate = [0.2 * sin(i) for i in 1:nbig]
     scratch_allocations(f, J, s, u, p) = @allocated f(J, s, u, p, 0.0)
+    unchunked = MTKB.generate_jacobian(
+        bigsys; sparse = true, expression = Val{false}, chunk_size = 0
+    )[2]
+    unchunked_reference = copy(pattern)
+    unchunked(unchunked_reference, ustate, pbig, 0.0)
+    @test all(isfinite, nonzeros(unchunked_reference))
     for chunk_sharing in (:recompute, :scratch)
         ex = MTKB.generate_jacobian(
             bigsys; sparse = true, expression = Val{true}, chunk_sharing
@@ -326,19 +346,57 @@ end
         @test Base.invokelatest(f, shared, ustate, pshared, 0.0) === shared
         @test nonzeros(shared) == nonzeros(disjoint)
         @test rowvals(shared) == rowvals(disjoint) && shared.colptr == disjoint.colptr
-        # Disjoint buffers, including a tunable view of other memory, are not copied.
+        @test nonzeros(disjoint) == nonzeros(unchunked_reference)
+
+        # Inputs of any type that share memory with the stored values, through the
+        # generated-function wrapper: an explicit tuple of parameter buffers, a single
+        # parameter buffer (wrapped as `(p, nothing)`), and states wrapped in a
+        # `PermutedDimsArray`, in an immutable wrapper, and in a mutable wrapper whose memory
+        # neither `Base.dataids` nor a structural walk can see.
+        gfw = MTKB.generate_jacobian(
+            bigsys; sparse = true, expression = Val{false}, wrap_gfw = Val{true}, chunk_sharing
+        )
+        aliasing_inputs = (
+            (false, J -> (ustate, (view(nonzeros(J), 1:1), copy(pbig.initials)))),
+            (false, J -> (ustate, view(nonzeros(J), 1:1))),
+            (true, J -> (PermutedDimsArray(view(nonzeros(J), 1:nbig), (1,)), [0.7])),
+            (true, J -> (ImmutableWrapper(view(nonzeros(J), 1:nbig)), [0.7])),
+            (true, J -> (OpaqueVector(nonzeros(J), nbig), [0.7])),
+        )
+        for (state_in_J, make_inputs) in aliasing_inputs
+            J = copy(pattern)
+            fill!(nonzeros(J), 0.0)
+            nonzeros(J)[1] = 0.7
+            state_in_J && (nonzeros(J)[1:nbig] .= ustate)
+            uarg, parg = make_inputs(J)
+            @test Base.invokelatest(gfw, J, uarg, parg, 0.0) === J
+            @test nonzeros(J) == nonzeros(unchunked_reference)
+        end
+
+        # Common disjoint inputs are written directly, without allocating: plain arrays, views
+        # of other arrays, `MTKParameters`, including a tunable view of other memory, and the
+        # parameter tuples of the generated-function wrapper.
         pview = SS.replace(SS.Tunable(), pbig, view([0.7], 1:1))
-        for params in (pbig, pview)
+        common_inputs = (
+            (ustate, pbig), (ustate, pview), (view(copy(ustate), 1:nbig), pbig),
+            (ustate, ([0.7], nothing)), (ustate, ([0.7], copy(pbig.initials))),
+        )
+        for (uarg, parg) in common_inputs
             if chunk_sharing === :scratch
-                T = MTKB._scratch_eltype(f.f, ustate, params, 0.0)
+                T = MTKB._scratch_eltype(f.f, uarg, parg, 0.0)
                 s = Vector{T}(undef, MTKB.scratch_length(f))
-                Base.invokelatest(scratch_allocations, f, disjoint, s, ustate, params)
-                @test Base.invokelatest(scratch_allocations, f, disjoint, s, ustate, params) == 0
+                Base.invokelatest(scratch_allocations, f, disjoint, s, uarg, parg)
+                @test Base.invokelatest(scratch_allocations, f, disjoint, s, uarg, parg) == 0
             else
-                Base.invokelatest(jac_allocations, f, disjoint, ustate, params)
-                @test Base.invokelatest(jac_allocations, f, disjoint, ustate, params) == 0
+                Base.invokelatest(jac_allocations, f, disjoint, uarg, parg)
+                @test Base.invokelatest(jac_allocations, f, disjoint, uarg, parg) == 0
             end
-            @test Base.invokelatest(f, copy(pattern), ustate, params, 0.0) == disjoint
+            @test Base.invokelatest(f, copy(pattern), uarg, parg, 0.0) == disjoint
+        end
+        if chunk_sharing === :recompute
+            # The wrapper's own `(p, nothing)` call does not allocate either.
+            Base.invokelatest(jac_allocations, gfw, disjoint, ustate, [0.7])
+            @test Base.invokelatest(jac_allocations, gfw, disjoint, ustate, [0.7]) == 0
         end
     end
 end
@@ -437,7 +495,10 @@ end
     actual = similar(separate)
     @test f(actual, shared, scratch_state, params, 0.0) === actual
     @test nonzeros(actual) == nonzeros(separate)
-    @test_throws ArgumentError f(actual, nonzeros(actual), state, params, 0.0)
+    # Scratch that shares memory with the output gives the same values too.
+    actual = similar(separate)
+    @test f(actual, nonzeros(actual), state, params, 0.0) === actual
+    @test nonzeros(actual) == nonzeros(separate)
     oop, iip = MTKB.generate_jacobian(
         model; sparse = true, chunk_size = 2,
         chunk_sharing = :scratch, expression = Val{false}, iip_config = (false, true)

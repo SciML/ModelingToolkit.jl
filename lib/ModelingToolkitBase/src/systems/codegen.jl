@@ -411,8 +411,8 @@ function generate_rhs(
     end
     # Very large right-hand sides are chunked automatically. In-place SciML functions are called
     # with an `out` (`du`) that is distinct from `u` and `p`, as the SciMLBase in-place function
-    # documentation states for `f(du, u, p, t)`; an array or `MTKParameters` buffer that aliases
-    # `du` regardless is copied before the first helper runs (see `_unalias_chunk_input`).
+    # documentation states for `f(du, u, p, t)`; inputs that alias `du` regardless give the
+    # unchunked result (see `_chunk_inputs_disjoint`).
     res = build_function_wrapper(
         sys, rhss, collect(Any, args), BuildFunctionWrapperOptions(;
             p_start, extra_assignments, u_arg, n_param_buffers, p_end_kw...,
@@ -549,12 +549,12 @@ $GENERATE_X_KWARGS
   each fill a slice of the stored values. The default, `-1`, splits very large Jacobians
   automatically. `0` never splits. A positive value is the number of symbolic statements
   to aim for in each helper. A split function gives the same stored values as an unsplit one
-  when an argument shares memory with the Jacobian, for example a state or a tunable buffer
-  that is a view of `J.nzval`. Before the first helper runs, an array argument that
-  `Base.mightalias` the stored values is copied, and so is each such buffer of an
-  `MTKParameters` argument (`tunable`, `initials`, and the buffers of `discrete`, `constant`,
-  `nonnumeric` and `caches`). Memory reached through the elements of a buffer, or through
-  other non-array arguments, is not checked and must not be shared. If the caller gives `optimize`
+  for any arguments, including ones that share memory with the Jacobian, such as a state,
+  a parameter vector or tuple, or an array wrapper that is a view of `J.nzval`. Its helpers
+  write `J.nzval` directly only when the arguments provably share no memory with it, which
+  holds without allocating for plain arrays, numbers, `MTKParameters` and immutable wrappers
+  of these. Otherwise they write a copy of the stored values that is copied back at the end
+  (see `BuildFunctionWrapperOptions`). If the caller gives `optimize`
   rules, the Jacobian is never split, since the rules are written for the whole sparse matrix.
 - `chunk_sharing`: `:recompute` (default) or `:scratch`; see `BuildFunctionWrapperOptions`.
 - `checkbounds`: Whether to check correctness of indices at runtime if `sparse`.
