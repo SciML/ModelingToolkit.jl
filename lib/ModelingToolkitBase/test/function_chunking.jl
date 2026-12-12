@@ -654,6 +654,14 @@ end
     many = [zeros(3) for _ in 1:1000]
     @test !disjoint(dests, (many,))
     @test disjoint((zeros(2000),), (many,))
+    # Elements and entries that need no visit of their own count against it too.
+    for values in (
+            Any[1.0 for _ in 1:1000], Function[sin for _ in 1:1000], fill("a", 1000),
+            Dict{Symbol, Any}(Symbol(:k, i) => float(i) for i in 1:1000),
+        )
+        @test !disjoint(dests, (values,))
+        @test disjoint((zeros(2500),), (values,))
+    end
     # The walk of disjoint values allocates nothing.
     for args in (
             (Holder(Ref(1.0)),), (falses(5),), (reinterpret(UInt64, zeros(3)),),
@@ -688,14 +696,42 @@ end
         @test typeof(c) === typeof(x) && c == x
         @test length(parent(c)) == length(x) && !Base.mightalias(c, x)
     end
-    # Other index types keep their indices into a parent of the original size.
-    offset = view(v, Base.IdentityUnitRange(2:3))
-    c = MTKB._same_type_copy(offset)
-    @test typeof(c) === typeof(offset) && c == offset && length(parent(c)) == length(v)
+    # Other index types keep their indices into a parent of the original size, which is a
+    # view itself, of the same type, for a view of a view.
+    diagonal = [CartesianIndex(1, 1), CartesianIndex(2, 2), CartesianIndex(3, 3)]
+    for x in (
+            view(v, Base.IdentityUnitRange(2:3)), view(view(M, 1:3, 1:3), diagonal),
+            view(view(view(M, 1:4, 1:4), 1:3, 1:3), diagonal),
+        )
+        c = MTKB._same_type_copy(x)
+        @test typeof(c) === typeof(x) && c == x && size(parent(c)) == size(parent(x))
+    end
     copy_allocations(x) = @allocated MTKB._same_type_copy(x)
     small_view = view(zeros(10^6), 1:10)
     copy_allocations(small_view)
     @test copy_allocations(small_view) < 1000
+    # A chunked function whose output is the diagonal of a matrix, through a view of a view,
+    # and whose state is the first column of that matrix.
+    small = ring_system(3; name = :diagonal_ring)
+    small_rhss = [eq.rhs for eq in equations(small)]
+    small_p = MTKB.MTKParameters(small, [only(parameters(small)) => 0.7])
+    state = [0.3, -0.2, 0.5]
+    expected = zeros(3)
+    run_expr(build_rhs(small, small_rhss; chunk_size = 0)[2], expected, state, small_p, 0.0)
+    for chunk_sharing in (:recompute, :scratch)
+        ex = build_rhs(small, small_rhss; chunk_size = 1, chunk_sharing)[2]
+        if chunk_sharing === :scratch
+            @test MTKB._is_scratch_constructor(ex)
+        else
+            @test count_helpers(ex) > 1
+        end
+        f = MTKB.eval_or_rgf(ex)
+        A = zeros(3, 3)
+        A[:, 1] .= state
+        du = view(view(A, 1:3, 1:3), diagonal)
+        @test Base.invokelatest(f, du, view(A, :, 1), small_p, 0.0) === du
+        @test collect(du) == expected
+    end
     for chunk_sharing in (:recompute, :scratch)
         f = MTKB.eval_or_rgf(build_rhs(sys, rhss; chunk_size = 50, chunk_sharing)[2])
         du = view(zeros(n + 1), 1:n)

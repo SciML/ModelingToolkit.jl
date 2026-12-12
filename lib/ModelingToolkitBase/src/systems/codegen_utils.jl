@@ -1041,8 +1041,10 @@ buffers, which bounds the cost of the copying path), beyond the nesting depth
 `_MAX_WALK_DEPTH`, at pointers (`Ptr`, `Core.LLVMPtr`), at undefined fields and array
 elements, at `@atomic` fields that may hold references, at a `Memory` reached directly, and
 at values with no fields that are not isbits (such as a `Core.SimpleVector`), whose contents
-it cannot read. The copying path is correct for any input, because the inputs are
-not written until all helpers have run.
+it cannot read. A value whose static type is abstract is walked by a dynamically dispatched
+call, and what is reached through it is walked for at most `_MAX_HOP_BUDGET` (511) values,
+after which the walk takes the copying path. The copying path is correct for any input,
+because the inputs are not written until all helpers have run.
 
 Not covered, because it is not reachable through the fields of the arguments: global state
 read by registered functions, raw addresses held as integers or wrapped by `unsafe_wrap`, and
@@ -1122,8 +1124,9 @@ end
 _ptr_free_isbits(T) = isconcretetype(T) && isbitstype(T) && _ptr_free_type(T)
 
 # Statements that walk the value `val` of declared type `T`, `level` values below the value
-# the generated walk was called with. They decrement `budget` per value visited and return
-# -1 from the walk if it gives up, or `nothing` if `val` needs no check. A value of concrete
+# the generated walk was called with. They decrement `budget` per value visited, per call,
+# and per array element that needs no visit of its own, and return -1 from the walk if it
+# gives up, or `nothing` if `val` needs no check. A value of concrete
 # type is walked inline: passing an immutable that holds references to a call that
 # inference leaves dynamic, as it may for this recursion, would allocate a box for it. A
 # value of abstract type, or of a type that repeats on the current inline path (which keeps
@@ -1146,6 +1149,8 @@ function _walk_stmts(T, val, level, seen, nodes)
         if !_ptr_free_isbits(eltype(T))
             i = gensym(:i)
             el = _walk_stmts(eltype(T), :(@inbounds $y[$i]), level + 1, seen, nodes)
+            # Elements such as `String`s need no visit, but they still cost a step each.
+            el === nothing && (el = :(budget -= 1; budget < 0 && return -1))
             push!(
                 body.args, :(
                     for $i in eachindex($y)
@@ -1165,7 +1170,8 @@ function _walk_stmts(T, val, level, seen, nodes)
             k, v = gensym(:key), gensym(:val)
             kex = _walk_stmts(K, k, level + 1, seen, nodes)
             vex = _walk_stmts(V, v, level + 1, seen, nodes)
-            push!(
+            # Keys and values that need no check, such as `Symbol`s, need no loop.
+            kex === vex === nothing || push!(
                 body.args, :(
                     for ($k, $v) in $y
                         $kex
@@ -1199,6 +1205,8 @@ end
 function _walk_call(val, level)
     given, rest = gensym(:given), gensym(:rest)
     return quote
+        budget -= 1
+        budget < 0 && return -1
         $given = min(budget, $_MAX_HOP_BUDGET)
         $rest = _disjoint_walk(a, b, depth + $level, $given, $val)::Int
         $rest < 0 && return -1
@@ -1220,15 +1228,19 @@ end
 # whichever path is taken. A `SubArray` is copied into a new parent that holds only its
 # elements, if its index types allow it (integers, unit and step ranges, slices of `OneTo`
 # and integer vectors). Otherwise it keeps its indices into an uninitialised parent of the
-# original size: one allocation of that size, of which only the viewed elements are written.
+# type and size of the original one, a view itself if that is a view: one allocation of that
+# size, of which only the viewed elements are written.
 _same_type_copy(x::Array) = copy(x)
 function _same_type_copy(x::SubArray)
-    y = _compact_view(x)
-    if !(y isa typeof(x))
-        y = typeof(x)(similar(parent(x)), x.indices, x.offset1, x.stride1)
-    end
+    y = _same_type_similar(x)
     copyto!(y, x)
     return y
+end
+_same_type_similar(x::Array) = similar(x)
+function _same_type_similar(x::SubArray)
+    y = _compact_view(x)
+    y isa typeof(x) && return y
+    return typeof(x)(_same_type_similar(parent(x)), x.indices, x.offset1, x.stride1)
 end
 function _compact_view(x::SubArray)
     indices = map(_compact_index, x.indices)
