@@ -704,7 +704,7 @@ function eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixCLI
     # `D(x)` as an unmatched highest differentiated variable, and thinks Pantelides made a
     # mistake.
     for v in 𝑑vertices(graph)
-        StateSelection.is_present(structure, v) || state.always_present[v] || push!(vars_to_rm, v)
+        StateSelection.is_present(structure, v) || push!(vars_to_rm, v)
     end
 
     sys = ConstructionBase.setproperties(
