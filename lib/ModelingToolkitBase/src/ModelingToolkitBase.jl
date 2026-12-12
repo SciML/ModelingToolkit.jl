@@ -307,6 +307,7 @@ include("systems/abstractsystem.jl")
 # *signatures* annotate those types (e.g. the `opts::GeneratedFunctionOptions` positional
 # in callbacks.jl), since signature type annotations are resolved at definition time.
 include("systems/codegen_utils.jl")
+include("systems/scratch_chunking.jl")
 include("systems/connectiongraph.jl")
 include("systems/connectors.jl")
 include("systems/imperative_affect.jl")

@@ -1,4 +1,4 @@
-using ModelingToolkitBase, Test
+using ModelingToolkitBase, Test, SparseArrays
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 import ModelingToolkitBase as MTKB
 
@@ -23,6 +23,12 @@ function build_rhs(sys, rhss; kwargs...)
 end
 
 run_expr(ex, args...) = Base.invokelatest(eval(ex), args...)
+
+expr_isequal(a, b) = a isa Expr ?
+    (
+        b isa Expr && a.head === b.head && length(a.args) == length(b.args) &&
+        all(expr_isequal(x, y) for (x, y) in zip(a.args, b.args))
+    ) : isequal(a, b)
 
 # The helper calls of a combined function: the statements of an in-place one, the arguments of
 # the `vcat` of an out-of-place one.
@@ -110,19 +116,18 @@ end
     @test du_prob == expected
 end
 
-@testset "aliased output still works without chunking; chunked with separate buffers is bitwise equal" begin
+@testset "aliased output gives the same result with and without chunking" begin
     @variables y(t)[1:4]
     ring = mtkcompile(System([D(y[i]) ~ y[mod1(i + 1, 4)]^2 for i in 1:4], t; name = :small))
     ring_rhss = [eq.rhs for eq in equations(ring)]
     ring_p = MTKB.MTKParameters(ring, [])
-    for kwargs in ((;), (; chunk_size = 0))
-        iip = build_rhs(ring, ring_rhss; kwargs...)[2]
+    chunked = build_rhs(ring, ring_rhss; chunk_size = 1)[2]
+    @test expect_chunked(chunked)
+    for iip in (build_rhs(ring, ring_rhss)[2], build_rhs(ring, ring_rhss; chunk_size = 0)[2], chunked)
         buffer = [1.0, 2.0, 3.0, 4.0]
         @test run_expr(iip, buffer, buffer, ring_p, 0.0) === buffer
         @test buffer == [4.0, 9.0, 16.0, 1.0]
     end
-    chunked = build_rhs(ring, ring_rhss; chunk_size = 1)[2]
-    @test expect_chunked(chunked)
     out = zeros(4)
     @test run_expr(chunked, out, [1.0, 2.0, 3.0, 4.0], ring_p, 0.0) === out
     @test out == [4.0, 9.0, 16.0, 1.0]
@@ -195,4 +200,392 @@ end
     @test du == reference
     # an explicit plain Array type is still `vcat`ed
     @test count_helpers(build_rhs(sys, rhss; chunk_size = 1, output_type = Array)[1]) > 1
+end
+
+# The helper calls anywhere in `ex`.
+count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(count_helpers_nested, ex.args; init = 0) : 0
+
+@testset "sparse Jacobian" begin
+    jac_exprs(; kwargs...) = MTKB.generate_jacobian(sys; sparse = true, expression = Val{true}, kwargs...)
+    oop_ref, iip_ref = jac_exprs(; chunk_size = 0)
+    @test count_helpers_nested(iip_ref) == 0
+    pattern = similar(MTKB.W_sparsity(sys), Float64)
+    Jref = copy(pattern)
+    fill!(nonzeros(Jref), NaN)
+    @test run_expr(iip_ref, Jref, u, p, 0.0) === Jref
+    @test !any(isnan, nonzeros(Jref))
+
+    oop, iip = jac_exprs(; chunk_size = 300)
+    @test count_helpers_nested(iip) > 1
+    J = copy(pattern)
+    fill!(nonzeros(J), NaN)
+    @test run_expr(iip, J, u, p, 0.0) === J
+    @test J == Jref
+    @test rowvals(J) == rowvals(Jref) && J.colptr == Jref.colptr
+    # The out-of-place function is not chunked.
+    # On Julia ≥ 1.13, Expr == compares leaves with ===. SymbolicUtils weak
+    # hash-consing makes sharing of embedded sparse prototypes depend on GC.
+    @test expr_isequal(oop, oop_ref)
+    @test count_helpers_nested(oop) == 0
+    @test run_expr(oop, u, p, 0.0) == run_expr(oop_ref, u, p, 0.0)
+    @test run_expr(oop, u, p, 0.0) == Jref
+
+    # A Jacobian of this size is not split automatically.
+    @test jac_exprs()[2] == iip_ref
+
+    # The check of the sparsity pattern of the output stays outside of the helpers.
+    checked = jac_exprs(; chunk_size = 300, checkbounds = true)[2]
+    @test count_helpers_nested(checked) > 1
+    J = copy(pattern)
+    @test run_expr(checked, J, u, p, 0.0) == Jref
+    @test_throws AssertionError run_expr(checked, sparse(ones(n, n)), u, p, 0.0)
+    @test_throws AssertionError run_expr(jac_exprs(; chunk_size = 0, checkbounds = true)[2], sparse(ones(n, n)), u, p, 0.0)
+
+    # Optimization rules of the caller are given the sparse matrix, so nothing is split.
+    @test count_helpers_nested(jac_exprs(; chunk_size = 300, optimize = Any[])[2]) == 0
+
+    # A system without an independent variable.
+    @variables y[1:n]
+    @parameters c
+    nlsys = mtkcompile(System([0 ~ c * y[i]^2 + y[mod1(i + 1, n)] - y[mod1(i + 7, n)] * y[i] for i in 1:n]; name = :nl))
+    nlp = MTKB.MTKParameters(nlsys, [c => 0.3])
+    nlref = MTKB.generate_jacobian(nlsys; sparse = true, expression = Val{true}, chunk_size = 0)
+    nlchunked = MTKB.generate_jacobian(nlsys; sparse = true, expression = Val{true}, chunk_size = 300)
+    @test count_helpers_nested(nlchunked[2]) > 1 && count_helpers_nested(nlref[2]) == 0
+    Jnl = run_expr(nlref[1], u, nlp)
+    Jnl2 = copy(Jnl)
+    fill!(nonzeros(Jnl2), NaN)
+    @test run_expr(nlchunked[2], Jnl2, u, nlp) === Jnl2
+    @test Jnl2 == Jnl
+
+    # Asked for only one of the two functions, nothing is split and the other one stays off.
+    for config in ((true, false), (false, true))
+        chunked = jac_exprs(; chunk_size = 300, iip_config = config)
+        unchunked = jac_exprs(; chunk_size = 0, iip_config = config)
+        @test all(expr_isequal(a, b) for (a, b) in zip(chunked, unchunked))
+    end
+
+    # A dense Jacobian is generated as before.
+    dense(; kwargs...) = MTKB.generate_jacobian(sys; expression = Val{true}, kwargs...)
+    @test dense(; chunk_size = 300) == dense(; chunk_size = 0)
+end
+
+@testset "automatically chunked sparse Jacobian with inputs aliasing the stored values" begin
+    # Helpers write slices of `J.nzval` before later helpers read the state, so an aliased state
+    # is copied first and the result is that of the unchunked function, which reads first.
+    nbig = 1500
+    bigsys = ring_system(nbig; name = :aliasring)
+    pbig = MTKB.MTKParameters(bigsys, [only(parameters(bigsys)) => 0.7])
+    iip_expr = MTKB.generate_jacobian(bigsys; sparse = true, expression = Val{true})[2]
+    @test count_helpers_nested(iip_expr) > 1
+    iip = eval(iip_expr)
+    pattern = similar(MTKB.W_sparsity(bigsys), Float64)
+    @test nnz(pattern) > nbig
+    overlapping = copy(pattern)
+    fill!(nonzeros(overlapping), 0.0)
+    state = view(nonzeros(overlapping), 1:nbig)
+    state .= range(-1.0, 1.0; length = nbig)
+    separate = copy(pattern)
+    fill!(nonzeros(separate), NaN)
+    separate_state = collect(state)
+    @test Base.invokelatest(iip, separate, separate_state, pbig, 0.0) === separate
+    @test Base.invokelatest(iip, overlapping, state, pbig, 0.0) === overlapping
+    @test all(isfinite, nonzeros(separate))
+    @test nonzeros(overlapping) == nonzeros(separate)
+    @test rowvals(overlapping) == rowvals(separate) && overlapping.colptr == separate.colptr
+    # Unaliased arguments are not copied.
+    jac_allocations(f, J, u, p) = @allocated f(J, u, p, 0.0)
+    Base.invokelatest(jac_allocations, iip, separate, separate_state, pbig)
+    @test Base.invokelatest(jac_allocations, iip, separate, separate_state, pbig) == 0
+
+    # A tunable buffer that shares memory with the stored values is copied as well, in both
+    # chunking modes, while disjoint parameter buffers are passed through without allocating.
+    SS = MTKB.SciMLStructures
+    ustate = [0.2 * sin(i) for i in 1:nbig]
+    scratch_allocations(f, J, s, u, p) = @allocated f(J, s, u, p, 0.0)
+    for chunk_sharing in (:recompute, :scratch)
+        ex = MTKB.generate_jacobian(
+            bigsys; sparse = true, expression = Val{true}, chunk_sharing
+        )[2]
+        if chunk_sharing === :scratch
+            @test MTKB._is_scratch_constructor(ex)
+            f = MTKB.eval_or_rgf(ex)
+            @test length(f.f.helpers) > 1
+        else
+            @test count_helpers_nested(ex) > 1
+            f = iip
+        end
+        disjoint = copy(pattern)
+        fill!(nonzeros(disjoint), NaN)
+        @test Base.invokelatest(f, disjoint, ustate, pbig, 0.0) === disjoint
+        @test all(isfinite, nonzeros(disjoint))
+        shared = copy(pattern)
+        fill!(nonzeros(shared), 0.0)
+        nonzeros(shared)[1] = 0.7
+        pshared = SS.replace(SS.Tunable(), pbig, view(nonzeros(shared), 1:1))
+        @test Base.invokelatest(f, shared, ustate, pshared, 0.0) === shared
+        @test nonzeros(shared) == nonzeros(disjoint)
+        @test rowvals(shared) == rowvals(disjoint) && shared.colptr == disjoint.colptr
+        # Disjoint buffers, including a tunable view of other memory, are not copied.
+        pview = SS.replace(SS.Tunable(), pbig, view([0.7], 1:1))
+        for params in (pbig, pview)
+            if chunk_sharing === :scratch
+                T = MTKB._scratch_eltype(f.f, ustate, params, 0.0)
+                s = Vector{T}(undef, MTKB.scratch_length(f))
+                Base.invokelatest(scratch_allocations, f, disjoint, s, ustate, params)
+                @test Base.invokelatest(scratch_allocations, f, disjoint, s, ustate, params) == 0
+            else
+                Base.invokelatest(jac_allocations, f, disjoint, ustate, params)
+                @test Base.invokelatest(jac_allocations, f, disjoint, ustate, params) == 0
+            end
+            @test Base.invokelatest(f, copy(pattern), ustate, params, 0.0) == disjoint
+        end
+    end
+end
+
+@testset "scratch sharing in a sparse Jacobian" begin
+    @variables z(t)[1:4]
+    @parameters gain
+    shared = sin(sum(z[i] for i in 1:4))
+    model = mtkcompile(System([D(z[i]) ~ gain * z[i] * shared for i in 1:4], t; name = :scratch_shared))
+    parameter = only(parameters(model))
+    params = MTKB.MTKParameters(model, [parameter => 0.7])
+    state = [0.1, 0.3, 0.7, 1.1]
+    reference_expr = MTKB.generate_jacobian(
+        model; sparse = true, chunk_size = 2,
+        chunk_sharing = :recompute
+    )[2]
+    chunked = MTKB.generate_jacobian(model; sparse = true, chunk_size = 2, chunk_sharing = :scratch)[2]
+    @test chunked.args[1] === MTKB._ScratchJacobian
+    @test length(chunked.args[2].args[2].args) > 1
+    # The derivative's shared cosine appears in exactly one helper.
+    count_cos(x) = x isa Expr ? count_cos(x.args) : 0
+    count_cos(xs::Vector) = sum(count_cos, xs; init = 0)
+    count_cos(x::GlobalRef) = Int(x.name === :cos)
+    count_cos(x::typeof(cos)) = 1
+    @test count_cos(chunked.args[2].args[2]) == 1
+
+    # Generation and the first call occur in the same world, without eval.
+    function generate_and_call(model, out, state, params)
+        f = MTKB.generate_jacobian(
+            model; sparse = true, chunk_size = 2,
+            chunk_sharing = :scratch, expression = Val{false}
+        )[2]
+        f(out, state, params, 0.0)
+        return f
+    end
+    scratch_allocations(f, out, scratch, state, params) = @allocated f(out, scratch, state, params, 0.0)
+    bitwise_equal(a, b) = isbitstype(eltype(a)) ?
+        reinterpret(UInt8, a) == reinterpret(UInt8, b) : isequal(a, b)
+    bindings = names(MTKB; all = true, imported = true)
+    reference = MTKB.eval_or_rgf(reference_expr)
+    dualtype = typeof(MTKB.ForwardDiff.Dual(0.0, 1.0))
+    for T in (Float64, Float32, BigFloat, dualtype)
+        expected = similar(MTKB.W_sparsity(model), T)
+        actual = copy(expected)
+        reference(expected, state, params, 0.0)
+        f = generate_and_call(model, actual, state, params)
+        @test f isa MTKB._ScratchJacobian
+        @test length(f.f.helpers) > 1
+        @test bitwise_equal(nonzeros(actual), nonzeros(expected))
+        @test MTKB.scratch_length(f) == MTKB.scratch_length(f.f) > 0
+        # Intermediate arithmetic follows the Float64 inputs, independent of output type.
+        scratch = Vector{Float64}(undef, MTKB.scratch_length(f))
+        @test f(actual, scratch, state, params, 0.0) === actual
+        @test bitwise_equal(nonzeros(actual), nonzeros(expected))
+        if T === Float64
+            scratch_allocations(f, actual, scratch, state, params)
+            @test scratch_allocations(f, actual, scratch, state, params) == 0
+        end
+    end
+    dual_state = [MTKB.ForwardDiff.Dual(v, 1.0) for v in state]
+    dual_parameter = MTKB.ForwardDiff.Dual(0.7, 0.0)
+    for (u, value, T) in (
+            (dual_state, 0.7, dualtype),
+            (Float32.(state), 0.7, Float32), (state, dual_parameter, dualtype),
+        )
+        case_params = MTKB.MTKParameters(model, [parameter => value])
+        expected = similar(MTKB.W_sparsity(model), T)
+        actual = copy(expected)
+        reference(expected, u, case_params, 0.0)
+        f = generate_and_call(model, actual, u, case_params)
+        @test f isa MTKB._ScratchJacobian
+        @test length(f.f.helpers) > 1
+        @test bitwise_equal(nonzeros(actual), nonzeros(expected))
+        storage_type = @inferred MTKB._scratch_eltype(f.f, u, case_params, 0.0)
+        @test storage_type !== Any
+        @test (@inferred f(actual, u, case_params, 0.0)) === actual
+        scratch = Vector{storage_type}(undef, MTKB.scratch_length(f))
+        f(actual, scratch, u, case_params, 0.0)
+        @test bitwise_equal(nonzeros(actual), nonzeros(expected))
+        scratch_allocations(f, actual, scratch, u, case_params)
+        @test scratch_allocations(f, actual, scratch, u, case_params) == 0
+    end
+    # A state that aliases the stored values or the scratch is copied before the first helper.
+    f = generate_and_call(model, similar(MTKB.W_sparsity(model), Float64), state, params)
+    separate = similar(MTKB.W_sparsity(model), Float64)
+    reference(separate, state, params, 0.0)
+    overlapping = similar(separate)
+    aliased_state = view(nonzeros(overlapping), 1:length(state))
+    aliased_state .= state
+    @test f(overlapping, aliased_state, params, 0.0) === overlapping
+    @test nonzeros(overlapping) == nonzeros(separate)
+    nslots = MTKB.scratch_length(f)
+    shared = Vector{Float64}(undef, max(nslots, length(state)))
+    scratch_state = view(shared, 1:length(state))
+    scratch_state .= state
+    actual = similar(separate)
+    @test f(actual, shared, scratch_state, params, 0.0) === actual
+    @test nonzeros(actual) == nonzeros(separate)
+    @test_throws ArgumentError f(actual, nonzeros(actual), state, params, 0.0)
+    oop, iip = MTKB.generate_jacobian(
+        model; sparse = true, chunk_size = 2,
+        chunk_sharing = :scratch, expression = Val{false}, iip_config = (false, true)
+    )
+    @test_throws MTKB.Symbolics.FunctionUnimplementedError oop(state, params, 0.0)
+    @test iip isa MTKB._ScratchJacobian
+    wrapped = (; nzval = zeros(nnz(MTKB.W_sparsity(model))))
+    wrapped_reference = (; nzval = similar(wrapped.nzval))
+    reference(wrapped_reference, state, params, 0.0)
+    @test iip(wrapped, state, params, 0.0) === wrapped
+    @test bitwise_equal(wrapped.nzval, wrapped_reference.nzval)
+    for (sparse, chunk_size) in (
+            (false, 0), (false, 2), (false, -1),
+            (true, 0), (true, 2), (true, -1),
+        )
+        @test_throws ArgumentError MTKB.generate_jacobian(
+            model;
+            sparse, chunk_size, chunk_sharing = :invalid
+        )
+    end
+    @test_throws ArgumentError MTKB.BuildFunctionWrapperOptions(; chunk_sharing = :invalid)
+    @test_throws ArgumentError MTKB.eval_or_rgf(
+        chunked; eval_expression = true,
+        compiler_options = MTKB.CompilerOptions(; optlevel = 0)
+    )
+    p = MTKB.reorder_parameters(model)
+    args = (MTKB.flat_unknowns(model), p..., t)
+    rhss = [eq.rhs for eq in equations(model)]
+    keyword_chunks = MTKB.build_function_wrapper(
+        model, rhss, args...;
+        u_arg = 1, chunk_size = 2, require_chunking = true
+    )
+    @test expect_chunked(keyword_chunks[2])
+    @test MTKB.build_function_wrapper(
+        model, rhss, args...;
+        u_arg = 1, chunk_size = typemax(Int), require_chunking = true
+    ) === nothing
+    @test names(MTKB; all = true, imported = true) == bindings
+end
+
+# fᵢ = xᵢ₊₁³ + sin(xᵢ) + xᵢ xᵢ₋₁: three stored values per column of the Jacobian.
+function cubic_ring(n; name = :cubic_ring)
+    @variables x(t)[1:n]
+    eqs = [D(x[i]) ~ x[mod1(i + 1, n)]^3 + sin(x[i]) + x[i] * x[mod1(i - 1, n)] for i in 1:n]
+    return mtkcompile(System(eqs, t; name))
+end
+
+@testset "sparse Jacobian chunks ignore outputidxs like ordinary sparse codegen" begin
+    ring8 = cubic_ring(8; name = :outputidxs_ring)
+    ring8_p = MTKB.MTKParameters(ring8, [])
+    state = [0.2i for i in 1:8]
+    outputidxs = reverse(1:24)
+    jac(; kwargs...) = MTKB.generate_jacobian(
+        ring8; sparse = true, expression = Val{false}, outputidxs, kwargs...
+    )
+    oop_ref, iip_ref = jac(; chunk_size = 0)
+    expected = oop_ref(state, ring8_p, 0.0)
+    @test nnz(expected) == 24
+    @test nonzeros(expected)[1] ≈ cos(0.2) + 1.6
+    for chunk_sharing in (:scratch, :recompute)
+        oop, iip = jac(; chunk_size = 2, chunk_sharing)
+        if chunk_sharing === :scratch
+            @test iip isa MTKB._ScratchJacobian
+            @test length(iip.f.helpers) > 1
+        else
+            @test count_helpers_nested(
+                MTKB.generate_jacobian(
+                    ring8; sparse = true, expression = Val{true}, outputidxs,
+                    chunk_size = 2, chunk_sharing
+                )[2]
+            ) > 1
+        end
+        J = similar(MTKB.W_sparsity(ring8), Float64)
+        fill!(nonzeros(J), NaN)
+        Jref = copy(J)
+        iip_ref(Jref, state, ring8_p, 0.0)
+        @test iip(J, state, ring8_p, 0.0) === J
+        @test nonzeros(J) == nonzeros(Jref) == nonzeros(expected)
+        @test rowvals(J) == rowvals(expected) && J.colptr == expected.colptr
+        J_oop = oop(state, ring8_p, 0.0)
+        @test rowvals(J_oop) == rowvals(expected) && J_oop.colptr == expected.colptr
+        @test nonzeros(J_oop) == nonzeros(expected)
+    end
+end
+
+@testset "optimize rules of a sparse Jacobian see the whole matrix in place and out of place" begin
+    ring8 = cubic_ring(8; name = :optimize_ring)
+    ring8_p = MTKB.MTKParameters(ring8, [])
+    state = [0.2i for i in 1:8]
+    # Doubles a sparse matrix, and leaves anything else, such as its stored-value vector, alone.
+    detect(ir, expr) = expr isa SparseMatrixCSC ? true : nothing
+    function double(ir, expr, _)
+        vals = Any[2 * v for v in nonzeros(expr)]
+        return ir, SparseMatrixCSC(size(expr)..., copy(expr.colptr), copy(rowvals(expr)), vals)
+    end
+    rule = MTKB.SU.Code.OptimizationRule("double_sparse", detect, double, 0)
+    plain = MTKB.generate_jacobian(ring8; sparse = true, expression = Val{false}, chunk_size = 0)[1]
+    expected = 2 .* plain(state, ring8_p, 0.0)
+    for chunk_sharing in (:scratch, :recompute), chunk_size in (2, -1)
+        kwargs = (; sparse = true, chunk_size, chunk_sharing, optimize = [rule])
+        iip_expr = MTKB.generate_jacobian(ring8; expression = Val{true}, kwargs...)[2]
+        @test !MTKB._is_scratch_constructor(iip_expr)
+        @test count_helpers_nested(iip_expr) == 0
+        oop, iip = MTKB.generate_jacobian(ring8; expression = Val{false}, kwargs...)
+        J = similar(MTKB.W_sparsity(ring8), Float64)
+        fill!(nonzeros(J), NaN)
+        @test iip(J, state, ring8_p, 0.0) === J
+        @test J == expected
+        @test oop(state, ring8_p, 0.0) == expected
+    end
+end
+
+@testset "scratch chunks decline explicit output indices, keeping the last write" begin
+    @variables w[1:2]
+    wsys = mtkcompile(System([0 ~ w[1] - 1, 0 ~ w[2] - 2]; name = :repeated_outputs))
+    ws = MTKB.unwrap.(collect(w))
+    s, c = sin(ws[1]), cos(ws[2])
+    function wrapper_iip(exprs, outputidxs; chunk_size = 1)
+        return MTKB.build_function_wrapper(
+            wsys, exprs, ws; u_arg = 1, wrap_mtkparameters = false, chunk_size,
+            chunk_sharing = :scratch, outputidxs
+        )[2]
+    end
+    # Helpers would group the writes by chunk. A root written first and last with another
+    # in between, and distinct entries addressing the same element (`1` and
+    # `CartesianIndex(1)`), need the order of the writes; distinct ones are declined too.
+    cases = (
+        ([s, c, s], [1, 1, 1], [0.5, 0.5], [sin(0.5)]),
+        ([s, c, s], [1, 2, 1], [0.5, 0.5], [sin(0.5), cos(0.5)]),
+        ([s, s, c, s], Any[3, 2, CartesianIndex(1), 1], [0.5, 0.2], fill(sin(0.5), 3)),
+        ([s, c, s * c], [3, 1, 2], [0.5, 0.5], [cos(0.5), sin(0.5) * cos(0.5), sin(0.5)]),
+    )
+    for (exprs, outputidxs, x, expected) in cases
+        iip = wrapper_iip(exprs, outputidxs)
+        @test !MTKB._is_scratch_constructor(iip)
+        out = zeros(length(expected))
+        run_expr(iip, out, x)
+        @test out == expected
+        ordinary = zeros(length(expected))
+        run_expr(wrapper_iip(exprs, outputidxs; chunk_size = 0), ordinary, x)
+        @test out == ordinary
+    end
+    # Without explicit indices, the outputs are still written through scratch helpers.
+    iip = wrapper_iip([s, c, s * c], nothing)
+    @test MTKB._is_scratch_constructor(iip)
+    f = eval(iip)
+    @test length(f.helpers) > 1
+    out = zeros(3)
+    Base.invokelatest(f, out, [0.5, 0.5])
+    @test out == [sin(0.5), cos(0.5), sin(0.5) * cos(0.5)]
 end
