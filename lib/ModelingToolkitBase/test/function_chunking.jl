@@ -404,7 +404,8 @@ Base.getindex(v::OpaqueVector, i::Int) = v.data[i]
 end
 
 # A ring whose right-hand side reads array-valued constants (stored as `Vector{Vector{Int}}`
-# and `Vector{Vector{Float64}}`) and nonnumeric interpolation and callable parameters.
+# and `Vector{Vector{Float64}}`) and nonnumeric interpolation and callable parameters, with a
+# `DiffCache` in the caches of its parameters.
 const RING_INTERPOLATION = LinearInterpolation([1.0, 2.0, 3.0], [0.0, 1.0, 2.0])
 function parameter_ring(n)
     @variables x(t)[1:n]
@@ -416,7 +417,8 @@ function parameter_ring(n)
             (x[mod1(i + 1, n)] - 2x[i] + x[mod1(i - 1, n)])^2 / (1 + x[i]^2)
             for i in 1:n
     ]
-    sys = mtkcompile(System(eqs, t; name = :parameter_ring))
+    sys, _ = MTKB.add_diffcache(System(eqs, t; name = :parameter_ring), 3)
+    sys = mtkcompile(sys)
     ps = MTKB.MTKParameters(
         sys, [
             k => 0.7, idx => [2, 3], w => [0.5, 1.0, 2.0],
@@ -434,6 +436,7 @@ end
     @test weights_buffer !== nothing
     @test any(b -> eltype(b) <: LinearInterpolation, ps.nonnumeric)
     @test any(b -> eltype(b) === typeof(sin), ps.nonnumeric)
+    @test any(b -> eltype(b) <: MTKB.DiffCacheAllocatorAPIWrapper, ps.caches)
     pattern = similar(MTKB.W_sparsity(psys), Float64)
     ustate = [0.2 * sin(i) for i in 1:nring]
     unchunked = MTKB.generate_jacobian(
@@ -485,12 +488,67 @@ end
     end
 end
 
+# A callable parameter that holds a lock, whose fields are `@atomic`.
+struct LockedScale
+    lock::ReentrantLock
+    scale::Float64
+end
+(f::LockedScale)(x) = lock(() -> f.scale * x, f.lock)
+
+@testset "chunked sparse Jacobian with a callable parameter that holds a lock" begin
+    nring = 40
+    @variables x(t)[1:nring]
+    @parameters (locked::LockedScale)(..)
+    eqs = [
+        D(x[i]) ~ locked(t) * (x[mod1(i + 1, nring)] - x[i])^2 / (1 + x[i]^2)
+            for i in 1:nring
+    ]
+    lsys = mtkcompile(System(eqs, t; name = :locked_ring))
+    ps = MTKB.MTKParameters(lsys, [locked => LockedScale(ReentrantLock(), 0.7)])
+    ustate = [0.2 * sin(i) for i in 1:nring]
+    pattern = similar(MTKB.W_sparsity(lsys), Float64)
+    reference = copy(pattern)
+    MTKB.generate_jacobian(lsys; sparse = true, expression = Val{false}, chunk_size = 0)[2](
+        reference, ustate, ps, 0.0
+    )
+    @test all(isfinite, nonzeros(reference))
+    # The `@atomic` fields of the lock are not read, so the inputs are not proven disjoint.
+    @test !MTKB._chunk_inputs_disjoint((nonzeros(reference),), (ustate, ps, 0.0))
+    for chunk_sharing in (:recompute, :scratch)
+        f = MTKB.generate_jacobian(
+            lsys; sparse = true, expression = Val{false}, chunk_size = 10, chunk_sharing
+        )[2]
+        if chunk_sharing === :scratch
+            @test f isa MTKB._ScratchJacobian && length(f.f.helpers) > 1
+        end
+        J = copy(pattern)
+        fill!(nonzeros(J), NaN)
+        @test f(J, ustate, ps, 0.0) === J
+        @test nonzeros(J) == nonzeros(reference)
+    end
+end
+
 # Values for the structural disjointness proof.
 struct Holder{T}
     x::T
 end
 mutable struct Cycle
     next::Any
+end
+mutable struct AtomicHolder
+    @atomic x::Any
+end
+mutable struct AtomicCount
+    @atomic n::Int
+end
+mutable struct Partial
+    x::Vector{Float64}
+    Partial() = new()
+end
+struct Tree
+    left::Tree
+    right::Tree
+    Tree() = new()
 end
 
 @testset "proof that chunk inputs are disjoint from the outputs" begin
@@ -555,10 +613,53 @@ end
     # Pointers are not followed.
     @test !disjoint(dests, (pointer(zeros(2)),))
     @test !disjoint(dests, (Holder(Ptr{Float64}(0)),))
+    # `@atomic` fields that may hold references are not read; pointer-free isbits ones need
+    # no read.
+    @test !disjoint(dests, (ReentrantLock(),))
+    @test !disjoint(dests, (Threads.Condition(),))
+    @test !disjoint(dests, (AtomicHolder(zeros(2)),))
+    @test disjoint(dests, (AtomicCount(1),))
+    # Values without fields that are not isbits cannot be read.
+    @test !disjoint(dests, (Core.svec(d),))
+    @test !disjoint(dests, (Core.svec(),))
+    # A `Dict`: its keys and values are walked, and its storage is checked.
+    @test disjoint(dests, (Dict(:a => zeros(2)),))
+    @test !disjoint(dests, (Dict(:a => d),))
+    @test disjoint(dests, (Dict{Symbol, Any}(:a => zeros(2), :b => sin),))
+    isbits_dict = Dict(1 => 1.0, 2 => 2.0)
+    vals = getfield(isbits_dict, :vals)
+    GC.@preserve isbits_dict begin
+        stored_vals = unsafe_wrap(Array, pointer(vals), length(vals))
+        @test !disjoint((stored_vals,), (isbits_dict,))
+    end
+    @test disjoint(dests, (isbits_dict,))
+    # A mutable object with an undefined field, and fields of abstract type.
+    @test !disjoint(dests, (Partial(),))
+    @test disjoint(dests, (Holder{Any}(zeros(2)),))
+    @test !disjoint(dests, (Holder{Any}(d),))
+    # A closure is walked through its captured values.
+    captures_out = let out = d
+        () -> out
+    end
+    captures_other = let other = zeros(2)
+        () -> other
+    end
+    @test !disjoint(dests, (captures_out,))
+    @test disjoint(dests, (captures_other,))
+    # A recursive type is walked by calls where its type repeats, rather than expanded.
+    count_nodes(ex) = ex isa Expr ? 1 + sum(count_nodes, ex.args; init = 0) : 1
+    @test count_nodes(MTKB._walk_stmts(Tree, :x, 0, (), Ref(0))) < 200
+    @test !disjoint(dests, (Tree(),))
+    # The walk gives up beyond a budget of values that grows with the output.
+    many = [zeros(3) for _ in 1:1000]
+    @test !disjoint(dests, (many,))
+    @test disjoint((zeros(2000),), (many,))
     # The walk of disjoint values allocates nothing.
     for args in (
             (Holder(Ref(1.0)),), (falses(5),), (reinterpret(UInt64, zeros(3)),),
-            ([zeros(2), zeros(3)],), (cache,), nonnumeric,
+            ([zeros(2), zeros(3)],), (cache,), nonnumeric, (isbits_dict,),
+            (Dict{Symbol, Any}(:a => zeros(2), :b => sin),), (captures_other,),
+            (AtomicCount(1),), (many,),
         )
         allocations(dests, args)
         @test allocations(dests, args) == 0

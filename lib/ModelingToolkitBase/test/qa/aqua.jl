@@ -126,6 +126,9 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     # Core: the device pointer type, which the proof that chunk inputs are disjoint from the
     # outputs does not follow, as it does not follow `Ptr`.
     :LLVMPtr,
+    # Base: the proof that chunk inputs are disjoint from the outputs does not read
+    # `@atomic` fields.
+    :isfieldatomic,
     # Base.Cartesian
     :poplinenum,
     # Base.Experimental

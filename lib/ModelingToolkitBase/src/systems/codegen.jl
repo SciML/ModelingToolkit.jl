@@ -555,8 +555,10 @@ $GENERATE_X_KWARGS
   arguments provably share no memory with it, which holds without allocating for numbers,
   arrays, `MTKParameters` (with array-valued, interpolation, callable or cache parameters)
   and wrappers of these. Otherwise they write a copy of the stored values that is copied
-  back at the end. Global state, raw addresses held as integers and separate `mmap` views of
-  the same file are not covered (see `BuildFunctionWrapperOptions`). If the caller gives `optimize`
+  back at the end; so do arguments with `#undef` array elements and arguments too large to
+  walk within a budget of about `nnz(J)` values. Global state, raw addresses held as
+  integers or wrapped by `unsafe_wrap`, and separate `mmap` views of the same file are not
+  covered (see `BuildFunctionWrapperOptions`). If the caller gives `optimize`
   rules, the Jacobian is never split, since the rules are written for the whole sparse matrix.
 - `chunk_sharing`: `:recompute` (default) or `:scratch`; see `BuildFunctionWrapperOptions`.
 - `checkbounds`: Whether to check correctness of indices at runtime if `sparse`.

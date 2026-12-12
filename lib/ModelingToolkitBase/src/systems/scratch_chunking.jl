@@ -7,9 +7,11 @@ The result equals that of the unchunked function for any arguments whose memory 
 reachable through their fields, even if the inputs, output and scratch share memory. If they
 provably do not (see `_chunk_inputs_disjoint`), the helpers write `out` and `scratch`
 directly; otherwise they write a copy of `out` (of the same type) and fresh scratch, and
-`out` is stored after every input has been read. An `out` that is not an `Array` or a
-`SubArray` of one always takes the copying path. Global state, raw addresses held as
-integers and separate `mmap` views of the same file are not covered. Scratch must have at least
+`out` is stored after every input has been read. An
+`out` that is not an `Array` or a `SubArray` of one always takes the copying path, as do
+inputs with `#undef` array elements or too large to walk within the budget of
+`_chunk_inputs_disjoint`. Global state, raw addresses held as integers or wrapped by
+`unsafe_wrap`, and separate `mmap` views of the same file are not covered. Scratch must have at least
 `scratch_length(f)` elements and the element type inferred from the inputs and generated
 computation, independently of `eltype(out)`. The inference-only `type_probe` is never called.
 Homogeneous computations use their concrete scalar type. Mixed computations use a small

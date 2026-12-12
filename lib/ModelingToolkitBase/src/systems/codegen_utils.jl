@@ -833,11 +833,13 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   every input finds no array whose bytes meet those of `out`. This holds without allocating
   for numbers, arrays, `MTKParameters` (including array-valued constants, interpolations and
   other callables held as nonnumeric parameters, and `DiffCache` caches), tuples and array
-  wrappers. Otherwise, for example for an input that aliases `out`, the helpers write a copy
-  of `out`, which is copied back once they have all run. An `out` of another type, such as a
-  `ComponentArray`, always takes this copying path. Not covered: global state read by
-  registered functions, raw addresses held as integers, and separate `mmap` views of the same
-  file.
+  wrappers. Otherwise the helpers write a copy of `out`, which is copied back once they have
+  all run: for an input that aliases `out`, an array with `#undef` elements, an `@atomic`
+  field that may hold a reference, or inputs too large to walk within a budget of about
+  `length(out)` values (at least 256), which bounds the walk by the cost of the copy. An
+  `out` of another type, such as a `ComponentArray`, always takes this copying path. Not
+  covered: global state read by registered functions or held in modules, raw addresses held
+  as integers or wrapped by `unsafe_wrap`, and separate `mmap` views of the same file.
 - `chunk_sharing`: `:recompute` (default) recomputes shared work in each helper.
   `:scratch` computes shared real scalar values once and passes them through scratch. It does
   not split a function with explicit `outputidxs`, since its helpers reorder the writes.
@@ -1022,30 +1024,36 @@ forward:
     `Array` is what the helpers may write.
   - An input `Array` is disjoint if its byte range does not meet a buffer and, unless its
     elements are pointer-free isbits values, if each element is assigned and disjoint.
-  - Pointer-free isbits values (numbers, `nothing`, ...) own no other memory. `String`s,
-    `Symbol`s, types and modules own no writable memory.
+  - Pointer-free isbits values (numbers, `nothing`, ...) refer to no other memory.
+  - `String`s and `Symbol`s are immutable. Types and modules are not walked: like other
+    global state, the fields of a type and the globals of a module are not covered.
   - A `Dict` is disjoint if its storage does not meet a buffer and its keys and values are
-    disjoint.
+    disjoint; with pointer-free isbits keys and values, only its storage is checked.
   - Any other value (`Tuple`, `MTKParameters`, `SubArray`, `PermutedDimsArray`, `Ref`,
     closures, interpolations, custom wrappers, ...) is disjoint if all its fields are
-    defined and disjoint. A mutable object's own fields are a separate allocation, never
-    part of an `Array`'s memory.
+    defined and disjoint. The fields of a mutable object are stored in that object, which
+    Julia never allocates inside an `Array`; an `Array` that `unsafe_wrap`s the address of an
+    object is not covered.
 
-The walk gives up, which takes the copying path, beyond the nesting depth
-`_MAX_WALK_DEPTH` (this also ends cycles), at pointers (`Ptr`, `Core.LLVMPtr`), at
-undefined fields and elements, and at a `Memory` reached directly. The copying path is correct
-for any input, because the inputs are not written until all helpers have run.
+The walk gives up, which takes the copying path, when it has visited more values than the
+budget `_walk_budget(dests)` (at least `_MIN_WALK_BUDGET`, otherwise the length of the
+buffers, which bounds the cost of the copying path), beyond the nesting depth
+`_MAX_WALK_DEPTH`, at pointers (`Ptr`, `Core.LLVMPtr`), at undefined fields and array
+elements, at `@atomic` fields that may hold references, at a `Memory` reached directly, and
+at values with no fields that are not isbits (such as a `Core.SimpleVector`), whose contents
+it cannot read. The copying path is correct for any input, because the inputs are
+not written until all helpers have run.
 
 Not covered, because it is not reachable through the fields of the arguments: global state
-read by registered functions, raw addresses held as integers, and separate `mmap` views of
-the same file.
+read by registered functions, raw addresses held as integers or wrapped by `unsafe_wrap`, and
+separate `mmap` views of the same file.
 """
 function _chunk_inputs_disjoint(dests::Tuple, args::Tuple)
     roots = map(_storage_root, dests)
     _roots_known(roots) || return false
     _dest_roots_disjoint(roots) || return false
     a, b = _root_pair(roots)
-    return _each_disjoint_from(a, b, 0, args...)
+    return _each_disjoint_from(a, b, _walk_budget(dests), args...) >= 0
 end
 
 # The `Array` whose memory a destination buffer writes, or `nothing` if it is not known, and
@@ -1061,7 +1069,7 @@ _roots_known(::Tuple{Vararg{Array}}) = true
 _roots_known(_) = false
 
 # The walk passes the destination arrays, which are heap objects, rather than isbits byte
-# ranges, so that dynamically dispatched calls over abstractly typed elements need no boxing.
+# ranges, so that dynamically dispatched calls over abstractly typed values need no boxing.
 _root_pair(roots::Tuple{Array}) = (roots[1], nothing)
 _root_pair(roots::Tuple{Array, Array}) = roots
 
@@ -1080,14 +1088,29 @@ function _span_off(root, s)
 end
 _span_clear(a, b, s) = _span_off(a, s) && (b === nothing || _span_off(b, s))
 
-# Deep or cyclic structures take the copying path.
+# The number of values the walk may visit before it gives up. The copying path costs a copy
+# of the buffers and a copy back, so a walk of about as many steps costs no more than the
+# path it may avoid; the floor keeps the fast path for small outputs with ordinary inputs.
+const _MIN_WALK_BUDGET = 256
+_walk_budget(dests::Tuple) = max(_MIN_WALK_BUDGET, sum(length, dests))
+
+# Deep structures take the copying path; the budget also ends cycles.
 const _MAX_WALK_DEPTH = 16
+# A walk of a value whose type is not known where it is read is a dynamically dispatched
+# call, which boxes its `Int` arguments and result unless they are small enough for Julia's
+# cache of boxed integers. Such a call is given at most this much of the budget.
+const _MAX_HOP_BUDGET = 511
+# Values of concrete type are walked inline, up to this many per generated walk.
+const _MAX_INLINE_NODES = 64
 
 # Splat recursion rather than `all` with a closure, which can box over heterogeneous tuples.
 # `Vararg{Any, N}` makes Julia specialize on the remaining arguments instead of boxing them.
-_each_disjoint_from(a, b, depth) = true
-function _each_disjoint_from(a, b, depth, x, rest::Vararg{Any, N}) where {N}
-    return _disjoint_from(a, b, depth, x) && _each_disjoint_from(a, b, depth, rest...)
+# The walk returns the remaining budget, or -1 if it gave up.
+_each_disjoint_from(a, b, budget) = budget
+function _each_disjoint_from(a, b, budget, x, rest::Vararg{Any, N}) where {N}
+    budget = _disjoint_walk(a, b, 0, budget, x)
+    budget < 0 && return budget
+    return _each_disjoint_from(a, b, budget, rest...)
 end
 
 # A pointer is the only way an isbits value can refer to other memory. Generators may only
@@ -1096,74 +1119,102 @@ function _ptr_free_type(T)
     isprimitivetype(T) && return !(T <: Ptr || T <: Core.LLVMPtr)
     return all(_ptr_free_type, fieldtypes(T))
 end
-@generated _ptr_free_isbits(::Type{T}) where {T} = isbitstype(T) && _ptr_free_type(T)
+_ptr_free_isbits(T) = isconcretetype(T) && isbitstype(T) && _ptr_free_type(T)
 
-# The check of a value `val` of declared type `T`, `level` immutable values below the value
-# whose walk counts `depth`. A concrete immutable that holds references is checked inline
-# rather than passed to `_disjoint_from`: a call that inference leaves dynamic, as it may
-# for this recursion, would allocate a box for it. Other values are references or isbits, so
-# no call boxes them.
-function _value_walk_expr(T, val, level)
+# Statements that walk the value `val` of declared type `T`, `level` values below the value
+# the generated walk was called with. They decrement `budget` per value visited and return
+# -1 from the walk if it gives up, or `nothing` if `val` needs no check. A value of concrete
+# type is walked inline: passing an immutable that holds references to a call that
+# inference leaves dynamic, as it may for this recursion, would allocate a box for it. A
+# value of abstract type, or of a type that repeats on the current inline path (which keeps
+# recursive types from expanding exponentially), is walked by a call.
+function _walk_stmts(T, val, level, seen, nodes)
     if isconcretetype(T) && isbitstype(T)
-        return _ptr_free_type(T)
-    elseif isconcretetype(T) && !ismutabletype(T) && fieldcount(T) > 0
-        level < _MAX_WALK_DEPTH || return false
-        y = gensym(:field)
-        return :(
-            let $y = $val
-                $(_fields_walk_expr(T, y, level + 1))
-            end
-        )
-    else
-        return :(_disjoint_from(a, b, depth + $level, $val))
+        return _ptr_free_type(T) ? nothing : :(return -1)
     end
-end
-function _fields_walk_expr(T, val, level)
-    ex = :(true)
-    for i in fieldcount(T):-1:1
-        field = _value_walk_expr(fieldtype(T, i), :(getfield($val, $i)), level)
-        ex = :(isdefined($val, $i) && $field && $ex)
+    (T === String || T === Symbol || T === Module || T <: Type) && return nothing
+    level < _MAX_WALK_DEPTH || return :(return -1)
+    if !isconcretetype(T) || T in seen || nodes[] >= _MAX_INLINE_NODES
+        return _walk_call(val, level)
     end
-    return ex
-end
-
-function _disjoint_from(a, b, depth, x::Array)
-    _span_clear(a, b, _storage_span(x)) || return false
-    _ptr_free_isbits(eltype(x)) && return true
-    depth < _MAX_WALK_DEPTH || return false
-    return _elements_disjoint_from(a, b, depth + 1, x)
-end
-@generated function _elements_disjoint_from(a, b, depth, x)
-    check = _value_walk_expr(eltype(x), :(@inbounds x[i]), 0)
-    return quote
-        for i in eachindex(x)
-            isassigned(x, i) || return false
-            $check || return false
+    nodes[] += 1
+    seen = (seen..., T)
+    y = gensym(:value)
+    body = Expr(:block, :(budget -= 1), :(budget < 0 && return -1))
+    if T <: Array
+        push!(body.args, :(_span_clear(a, b, _storage_span($y)) || return -1))
+        if !_ptr_free_isbits(eltype(T))
+            i = gensym(:i)
+            el = _walk_stmts(eltype(T), :(@inbounds $y[$i]), level + 1, seen, nodes)
+            push!(
+                body.args, :(
+                    for $i in eachindex($y)
+                        isassigned($y, $i) || return -1
+                        $el
+                    end
+                )
+            )
         end
-        return true
+    elseif T <: Dict
+        for field in (:slots, :keys, :vals)
+            span = :(_storage_span(getfield($y, $(QuoteNode(field)))))
+            push!(body.args, :(_span_clear(a, b, $span) || return -1))
+        end
+        K, V = keytype(T), valtype(T)
+        if !(_ptr_free_isbits(K) && _ptr_free_isbits(V))
+            k, v = gensym(:key), gensym(:val)
+            kex = _walk_stmts(K, k, level + 1, seen, nodes)
+            vex = _walk_stmts(V, v, level + 1, seen, nodes)
+            push!(
+                body.args, :(
+                    for ($k, $v) in $y
+                        $kex
+                        $vex
+                    end
+                )
+            )
+        end
+    elseif fieldcount(T) == 0
+        # A value that is not isbits yet has no fields holds memory the walk cannot read,
+        # such as the elements of a `Core.SimpleVector`.
+        return :(return -1)
+    else
+        for i in 1:fieldcount(T)
+            FT = fieldtype(T, i)
+            _ptr_free_isbits(FT) && continue
+            # An `@atomic` field may be written concurrently; it is not read.
+            Base.isfieldatomic(T, i) && return :(return -1)
+            push!(body.args, :(isdefined($y, $i) || return -1))
+            fex = _walk_stmts(FT, :(getfield($y, $i)), level + 1, seen, nodes)
+            fex === nothing || push!(body.args, fex)
+        end
     end
-end
-function _disjoint_from(a, b, depth, d::Dict)
-    depth < _MAX_WALK_DEPTH || return false
-    _span_clear(a, b, _storage_span(getfield(d, :slots))) || return false
-    _span_clear(a, b, _storage_span(getfield(d, :keys))) || return false
-    _span_clear(a, b, _storage_span(getfield(d, :vals))) || return false
-    for (k, v) in d
-        _disjoint_from(a, b, depth + 1, k) || return false
-        _disjoint_from(a, b, depth + 1, v) || return false
-    end
-    return true
-end
-_disjoint_from(a, b, depth, ::Union{String, Symbol, Type, Module}) = true
-function _disjoint_from(a, b, depth, x)
-    T = typeof(x)
-    isbitstype(T) && return _ptr_free_isbits(T)
-    depth < _MAX_WALK_DEPTH || return false
-    return _fields_disjoint_from(a, b, depth + 1, x)
+    return :(
+        let $y = $val
+            $body
+        end
+    )
 end
 
-# Unrolled over the fields of a value. A `Memory` has a pointer field, so it is not proven.
-@generated _fields_disjoint_from(a, b, depth, x) = _fields_walk_expr(x, :x, 0)
+function _walk_call(val, level)
+    given, rest = gensym(:given), gensym(:rest)
+    return quote
+        $given = min(budget, $_MAX_HOP_BUDGET)
+        $rest = _disjoint_walk(a, b, depth + $level, $given, $val)::Int
+        $rest < 0 && return -1
+        budget -= $given - $rest
+    end
+end
+
+# The walk of `x`, starting `depth` values below an argument: the remaining budget, or -1.
+@generated function _disjoint_walk(a, b, depth, budget, x)
+    stmts = _walk_stmts(x, :x, 0, (), Ref(0))
+    return quote
+        depth < $_MAX_WALK_DEPTH || return -1
+        $stmts
+        return budget
+    end
+end
 
 # A copy with the same type as the buffer, so that the helpers are compiled for one output
 # type whichever path is taken.
