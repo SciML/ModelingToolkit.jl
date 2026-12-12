@@ -77,7 +77,7 @@ let
         sys, [x => 1, y => 0, D(x) => 0.0, g => 1], (0.0, 10.0), guesses = [λ => 0.0]
     )
     sol = solve(prob, Rodas5P())
-    @test SciMLBase.successful_retcode(sol)
+    @test ModelingToolkit.SciMLBase.successful_retcode(sol)
     @test sol[x^2 + y^2][end] < 1.1
 end
 
@@ -128,4 +128,23 @@ let
     @test maximum(abs.(ssol[p.y] .- csol[y])) < 1.0e-8
     # The constraint is respected along the whole trajectory.
     @test norm(ssol[p.x] .^ 2 + ssol[p.y] .^ 2 .- 1) < 1.0e-2
+end
+
+@testset "Rows of differentiated equations rewritten by exact linear tearing" begin
+    # The equations `x ~ 2a + 3b + k` and `y ~ 5a + 7b + k` are not integer-linear because
+    # of the parameter `k`, but their derivatives are. Their derivatives form a linear
+    # system in `D(a)` and `D(b)`, which the tearing algorithm rewrites in triangular form.
+    # The symbolic equations must be rewritten accordingly; at t = 0, the solution of
+    # [2 3; 5 7] [D(a); D(b)] = [-x; -y] is D(a) = 1, D(b) = -1.
+    @parameters k = 0.5
+    @variables x(t)=1.0 y(t)=2.0 a(t) b(t) c(t) d(t)
+    @named sys = System(
+        [D(x) ~ -x, D(y) ~ -y, x ~ 2a + 3b + k, y ~ 5a + 7b + k, D(a) ~ c, D(b) ~ d], t)
+    ssys = mtkcompile(sys)
+    prob = ODEProblem(ssys, [], (0.0, 1.0); guesses = [a => 0.0, b => 0.0])
+    sol = solve(prob, Rodas5P())
+    @test ModelingToolkit.SciMLBase.successful_retcode(sol)
+    @test sol[c][1] ≈ 1.0
+    @test sol[d][1] ≈ -1.0
+    @test sol[c] ≈ exp.(-sol.t) rtol = 1e-5
 end
