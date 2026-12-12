@@ -205,6 +205,12 @@ end
 # The helper calls anywhere in `ex`.
 count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(count_helpers_nested, ex.args; init = 0) : 0
 
+# The bytes that a call of a chunked function compiled with RuntimeGeneratedFunctions, with
+# `nhelpers` helper calls, may allocate when its inputs need no copy: none, except on Julia
+# 1.10, where each call of a helper compiled together with its caller boxes the arguments
+# that are not arrays, such as `MTKParameters` and the time (see `_compile_closed_calls`).
+rgf_chunk_allocation_bound(nhelpers) = VERSION >= v"1.11" ? 0 : 128 * nhelpers
+
 @testset "sparse Jacobian" begin
     jac_exprs(; kwargs...) = MTKB.generate_jacobian(sys; sparse = true, expression = Val{true}, kwargs...)
     oop_ref, iip_ref = jac_exprs(; chunk_size = 0)
@@ -396,9 +402,11 @@ Base.getindex(v::OpaqueVector, i::Int) = v.data[i]
             @test Base.invokelatest(f, copy(pattern), uarg, parg, 0.0) == disjoint
         end
         if chunk_sharing === :recompute
-            # The wrapper's own `(p, nothing)` call does not allocate either.
+            # The wrapper's own `(p, nothing)` call does not allocate either, beyond what
+            # Julia 1.10 allocates for calls between runtime-generated functions.
             Base.invokelatest(jac_allocations, gfw, disjoint, ustate, [0.7])
-            @test Base.invokelatest(jac_allocations, gfw, disjoint, ustate, [0.7]) == 0
+            @test Base.invokelatest(jac_allocations, gfw, disjoint, ustate, [0.7]) <=
+                rgf_chunk_allocation_bound(count_helpers_nested(ex))
         end
     end
 end
@@ -469,8 +477,12 @@ end
             @test scratch_allocations(f, J, s, ustate, ps) == 0
         else
             @test !(f isa MTKB._ScratchJacobian)
+            ex = MTKB.generate_jacobian(
+                psys; sparse = true, expression = Val{true}, chunk_size = 300, chunk_sharing
+            )[2]
+            @test count_helpers_nested(ex) > 1
             jac_allocations(f, J, ustate, ps)
-            @test jac_allocations(f, J, ustate, ps) == 0
+            @test jac_allocations(f, J, ustate, ps) <= rgf_chunk_allocation_bound(count_helpers_nested(ex))
         end
         # An array-valued constant whose memory is the stored values takes the copying path.
         J = copy(pattern)
@@ -1002,4 +1014,108 @@ end
     out = zeros(3)
     Base.invokelatest(f, out, [0.5, 0.5])
     @test out == [sin(0.5), cos(0.5), sin(0.5) * cos(0.5)]
+end
+
+# Whether `ex` calls a `RuntimeGeneratedFunction` in place of an anonymous function.
+calls_rgf(ex) = ex isa Expr &&
+    (Meta.isexpr(ex, :call) && ex.args[1] isa MTKB.RuntimeGeneratedFunction || any(calls_rgf, ex.args))
+
+@testset "runtime-generated functions compile closed helpers separately" begin
+    # RuntimeGeneratedFunctions makes closures opaque closures, which Julia 1.10 and 1.11
+    # compile for arguments of type `Any`. Anonymous functions that are called where they
+    # are defined and capture nothing become runtime-generated functions of their own.
+    compile(ex) = MTKB._compile_closed_calls(ex, MTKB, MTKB.CompilerOptions())
+    closed = :(
+        function (x, y)
+            (
+                function (x, y)
+                    local z = x + y
+                    z * y
+                end
+            )(x, 2y)
+        end
+    )
+    @test calls_rgf(compile(closed))
+    @test MTKB.eval_or_rgf(closed)(1.0, 2.0) == 20.0
+    # The helper may use the names of the enclosing arguments for its own arguments.
+    shadowed = :(
+        function (x)
+            y = 2x
+            (
+                function (y)
+                    y + 1
+                end
+            )(y)
+        end
+    )
+    @test calls_rgf(compile(shadowed))
+    @test MTKB.eval_or_rgf(shadowed)(3.0) == 7.0
+    # A helper that reads or assigns a local variable of the code around it stays a closure.
+    captures = :(
+        function (x)
+            k = 2x
+            (
+                function (a)
+                    a + k
+                end
+            )(x)
+        end
+    )
+    @test !calls_rgf(compile(captures))
+    @test MTKB.eval_or_rgf(captures)(3.0) == 9.0
+    assigns = :(
+        function (x)
+            local k
+            (
+                function (a)
+                    k = a
+                    nothing
+                end
+            )(x)
+        end
+    )
+    @test !calls_rgf(compile(assigns))
+    loop_variable = :(
+        function (x)
+            s = 0.0
+            for i in 1:2
+                s += (
+                    function (a)
+                        a * i
+                    end
+                )(x)
+            end
+            s
+        end
+    )
+    @test !calls_rgf(compile(loop_variable))
+    @test MTKB.eval_or_rgf(loop_variable)(2.0) == 6.0
+    # A closed helper inside a function that stays a closure is compiled separately too.
+    nested = :(
+        function (x)
+            k = 2x
+            (
+                function (a)
+                    b = a + k
+                    (
+                        function (c)
+                            c * c
+                        end
+                    )(b)
+                end
+            )(x)
+        end
+    )
+    compiled_nested = compile(nested)
+    @test calls_rgf(compiled_nested)
+    @test MTKB.eval_or_rgf(nested)(1.0) == 9.0
+
+    # The helpers of a chunked sparse Jacobian become separate runtime-generated functions.
+    f = MTKB.generate_jacobian(sys; sparse = true, expression = Val{false}, chunk_size = 300)[2]
+    @test calls_rgf(MTKB.RuntimeGeneratedFunctions.get_expression(f))
+    J = similar(MTKB.W_sparsity(sys), Float64)
+    reference = copy(J)
+    MTKB.generate_jacobian(sys; sparse = true, expression = Val{false}, chunk_size = 0)[2](reference, u, p, 0.0)
+    @test f(J, u, p, 0.0) === J
+    @test nonzeros(J) == nonzeros(reference)
 end

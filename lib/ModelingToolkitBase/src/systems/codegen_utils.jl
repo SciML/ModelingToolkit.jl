@@ -362,6 +362,11 @@ Given a function expression `expr`, return a callable version of it.
 - `compiler_options`: A [`CompilerOptions`](@ref) controlling LLVM optimization level,
   compilation mode, and type inference for the generated function.
   Non-default options are unsupported for scratch constructors when `eval_expression = true`.
+
+Without `eval_expression`, an anonymous function in `expr` that is called where it is
+defined and does not capture a local variable of the code around it, such as a helper of a
+chunked function, is compiled as a `RuntimeGeneratedFunction` of its own (see
+`_compile_closed_calls`).
 """
 function eval_or_rgf(
         expr::Expr; eval_expression = false, eval_module = @__MODULE__,
@@ -392,11 +397,155 @@ function eval_or_rgf(
     if eval_expression
         return eval_module.eval(expr)
     else
-        return drop_expr(RuntimeGeneratedFunction(eval_module, eval_module, expr))
+        return _compile_rgf(expr, eval_module, compiler_options)
     end
 end
 
 eval_or_rgf(::Nothing; kws...) = nothing
+
+# The `RuntimeGeneratedFunction` of the function expression `expr`, whose compiler options,
+# if any, are already applied (as metadata, or by the choice of `eval_module`).
+function _compile_rgf(expr::Expr, eval_module, compiler_options::CompilerOptions)
+    expr = _compile_closed_calls(expr, eval_module, compiler_options)
+    return drop_expr(RuntimeGeneratedFunction(eval_module, eval_module, expr))
+end
+
+"""
+    _compile_closed_calls(expr, eval_module, compiler_options)
+
+Return the function expression `expr` with each anonymous function that is called where it
+is defined, `(function (a, b, ...) ... end)(x, y, ...)` with plain argument names, replaced by
+a `RuntimeGeneratedFunction` of its own if it captures no local variable of the code around
+it. Generated code calls its helpers this way, such as the helpers of a chunked function
+(`_call_chunks`) and the function that fills the stored values of a sparse Jacobian.
+
+`RuntimeGeneratedFunctions` makes each closure in its body an opaque closure. On Julia 1.10
+and 1.11, an opaque closure that is not inlined is compiled for arguments of type `Any`, so
+every call in a large helper would be dynamically dispatched and allocate. A helper of its
+own is compiled for the types of its arguments, like any other function. On Julia 1.10, a
+call from a `RuntimeGeneratedFunction` into one that is compiled together with it still
+boxes its arguments that are not arrays (such as `MTKParameters` and the time), which
+allocates a few dozen bytes per helper call.
+
+A function captures a local variable only by its name, so one is taken as closed if no name
+in it other than its own arguments is a name that the code around it binds (its arguments,
+assigned names, `local` declarations, loop and `let` variables, and so on, outside other
+function definitions). This may keep a closure that captures nothing, which is still
+correct, but never compiles separately one that captures.
+"""
+function _compile_closed_calls(expr::Expr, eval_module, compiler_options::CompilerOptions)
+    Meta.isexpr(expr, (:function, :->), 2) || return expr
+    bound = _bound_names!(Set{Symbol}(), expr)
+    body = _compile_closed_calls(expr.args[2], bound, eval_module, compiler_options)
+    return Expr(expr.head, expr.args[1], body)
+end
+
+function _compile_closed_calls(ex, bound::Set{Symbol}, eval_module, compiler_options)
+    ex isa Expr || return ex
+    ex.head === :quote && return ex
+    if Meta.isexpr(ex, :call) && _is_plain_anonymous_function(ex.args[1])
+        f = ex.args[1]
+        if isdisjoint(_free_names(f), bound)
+            if _has_options(compiler_options) && _COMPILER_OPTIONS_SUPPORTED
+                f = _inject_compiler_options_meta(f, compiler_options)
+            end
+            callee = _compile_rgf(f, eval_module, compiler_options)
+            args = Any[_compile_closed_calls(a, bound, eval_module, compiler_options) for a in @view ex.args[2:end]]
+            return Expr(:call, callee, args...)
+        end
+    end
+    if Meta.isexpr(ex, (:function, :->), 2)
+        # A function that is kept as a closure may itself call closed functions; what they
+        # must not capture are the names bound around them, here and in this function.
+        inner = _bound_names!(copy(bound), ex)
+        body = _compile_closed_calls(ex.args[2], inner, eval_module, compiler_options)
+        return Expr(ex.head, ex.args[1], body)
+    end
+    return Expr(ex.head, Any[_compile_closed_calls(a, bound, eval_module, compiler_options) for a in ex.args]...)
+end
+
+function _is_plain_anonymous_function(f)
+    Meta.isexpr(f, :function, 2) || return false
+    signature = f.args[1]
+    return Meta.isexpr(signature, :tuple) && all(arg -> arg isa Symbol, signature.args)
+end
+
+# The names that a function expression `f` refers to, other than its own arguments.
+function _free_names(f::Expr)
+    names = _referenced_names!(Set{Symbol}(), f.args[2])
+    return setdiff!(names, f.args[1].args)
+end
+
+function _referenced_names!(names::Set{Symbol}, ex)
+    if ex isa Symbol
+        push!(names, ex)
+    elseif ex isa Expr && ex.head !== :quote
+        foreach(a -> _referenced_names!(names, a), ex.args)
+    end
+    return names
+end
+
+# Add to `names` the names that the function expression `f` binds in its own scope: its
+# arguments, and the names bound in its body outside the functions defined there.
+function _bound_names!(names::Set{Symbol}, f::Expr)
+    signature = f.args[1]
+    if Meta.isexpr(signature, :tuple)
+        foreach(a -> _bind_target!(names, a), signature.args)
+    else
+        _bind_target!(names, signature)
+    end
+    return _body_bound_names!(names, f.args[2])
+end
+
+function _body_bound_names!(names::Set{Symbol}, ex)
+    ex isa Expr || return names
+    if ex.head === :quote || Meta.isexpr(ex, (:function, :->), 2)
+        # A function binds its arguments and the names it assigns in a scope of its own;
+        # only a named one binds its name here.
+        if ex.head === :function && !Meta.isexpr(ex.args[1], :tuple)
+            _bind_target!(names, ex.args[1])
+        end
+        return names
+    elseif ex.head === :(=) || _is_update_assignment(ex.head)
+        _bind_target!(names, ex.args[1])
+        foreach(a -> _body_bound_names!(names, a), @view ex.args[2:end])
+        return names
+    elseif ex.head in (:local, :global)
+        foreach(a -> _bind_target!(names, a), ex.args)
+    elseif ex.head === :let && !isempty(ex.args)
+        bindings = ex.args[1]
+        if Meta.isexpr(bindings, :block)
+            foreach(a -> _bind_target!(names, a), bindings.args)
+        else
+            _bind_target!(names, bindings)
+        end
+    elseif ex.head === :try && length(ex.args) >= 2
+        _bind_target!(names, ex.args[2])
+    end
+    foreach(a -> _body_bound_names!(names, a), ex.args)
+    return names
+end
+
+# Updating assignments such as `a += b` and `a .= b`; comparisons are calls, not heads.
+_is_update_assignment(head::Symbol) = head !== :(=) && endswith(String(head), "=")
+
+# Add the names bound by the assignment target (or argument, or declaration) `lhs`.
+function _bind_target!(names::Set{Symbol}, lhs)
+    if lhs isa Symbol
+        push!(names, lhs)
+    elseif lhs isa Expr
+        if lhs.head in (:tuple, :parameters, :local, :global)
+            foreach(a -> _bind_target!(names, a), lhs.args)
+        elseif lhs.head in (:(::), :kw, :(=), :(...))
+            isempty(lhs.args) || _bind_target!(names, lhs.args[1])
+        elseif lhs.head in (:call, :where)
+            # A method definition `f(x) = ...` binds the name of its function.
+            isempty(lhs.args) || _bind_target!(names, lhs.args[1])
+        end
+        # Indexing and field targets, `a[i] = ...` and `a.b = ...`, bind no name.
+    end
+    return names
+end
 
 # Realize the generated constructor without eval: only function leaves become RGFs.
 # All other fields are literal constructor data, so this also works in the caller's world.
