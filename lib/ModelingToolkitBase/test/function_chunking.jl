@@ -565,6 +565,29 @@ end
     end
 end
 
+@testset "chunks write a copy of a view output with the view's type" begin
+    # A `SubArray` output and its copy have one type, so the helpers are compiled once.
+    out = view(zeros(n + 1), 1:n)
+    args = (u, p, 0.0)
+    @test only(Base.return_types(MTKB._chunk_output_target, typeof.((out, args)))) ===
+        typeof(out)
+    @test MTKB._chunk_output_target(out, args) === out
+    aliasing = (view(parent(out), 2:(n + 1)), p, 0.0)
+    target = MTKB._chunk_output_target(out, aliasing)
+    @test target !== out && typeof(target) === typeof(out) && target == out
+    for chunk_sharing in (:recompute, :scratch)
+        f = MTKB.eval_or_rgf(build_rhs(sys, rhss; chunk_size = 50, chunk_sharing)[2])
+        du = view(zeros(n + 1), 1:n)
+        @test Base.invokelatest(f, du, u, p, 0.0) === du
+        @test du == reference
+        buffer = zeros(n + 1)
+        buffer[2:(n + 1)] .= u
+        du = view(buffer, 1:n)
+        @test Base.invokelatest(f, du, view(buffer, 2:(n + 1)), p, 0.0) === du
+        @test du == reference
+    end
+end
+
 @testset "scratch sharing in a sparse Jacobian" begin
     @variables z(t)[1:4]
     @parameters gain

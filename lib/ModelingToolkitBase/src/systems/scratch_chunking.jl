@@ -6,7 +6,7 @@ Call as `f(out, args...)` to allocate scratch, or `f(out, scratch, args...)` to 
 The result equals that of the unchunked function for any arguments whose memory is
 reachable through their fields, even if the inputs, output and scratch share memory. If they
 provably do not (see `_chunk_inputs_disjoint`), the helpers write `out` and `scratch`
-directly; otherwise they write a copy of `out` and fresh scratch, and
+directly; otherwise they write a copy of `out` (of the same type) and fresh scratch, and
 `out` is stored after every input has been read. An `out` that is not an `Array` or a
 `SubArray` of one always takes the copying path. Global state, raw addresses held as
 integers and separate `mmap` views of the same file are not covered. Scratch must have at least
@@ -80,13 +80,19 @@ end
 # Helpers write `out` and `scratch` before later helpers read the inputs. Like the recompute
 # chunks (`_call_chunks`), they write the caller's buffers directly only if the inputs
 # provably share no memory with them (`_chunk_inputs_disjoint`); otherwise they write fresh
-# buffers and `out` is stored at the end, after every input has been read.
-function _run_scratch_chunks(helpers::Tuple, out, scratch, args::Vararg{Any, N}) where {N}
-    if _chunk_inputs_disjoint((out, scratch), args)
+# buffers and `out` is stored at the end, after every input has been read. The copy of `out`
+# has its type, so each helper is compiled for one output type. Scratch that the callable
+# allocated itself (`owned`) cannot alias anything and is reused.
+function _run_scratch_chunks(
+        helpers::Tuple, out, scratch, owned::Bool, args::Vararg{Any, N}
+    ) where {N}
+    known = _has_storage_root(typeof(out))
+    if known && _chunk_inputs_disjoint((out, scratch), args)
         _call_scratch_helpers(helpers, out, scratch, args...)
     else
-        target = copy(out)
-        _call_scratch_helpers(helpers, target, similar(scratch), args...)
+        target = known ? _same_type_copy(out) : copy(out)
+        fresh = owned ? scratch : similar(scratch)
+        _call_scratch_helpers(helpers, target, fresh, args...)
         copyto!(out, target)
     end
     return out
@@ -94,7 +100,7 @@ end
 
 function (f::_ScratchChunkedFunction{N})(out, args::Vararg{Any, N}) where {N}
     scratch = Vector{_scratch_eltype(f, args...)}(undef, scratch_length(f))
-    return _run_scratch_chunks(f.helpers, out, scratch, args...)
+    return _run_scratch_chunks(f.helpers, out, scratch, true, args...)
 end
 
 function (f::_ScratchChunkedFunction{N})(out, scratch, args::Vararg{Any, N}) where {N}
@@ -108,7 +114,7 @@ function (f::_ScratchChunkedFunction{N})(out, scratch, args::Vararg{Any, N}) whe
             "scratch element type must preserve the inferred computation types"
         )
     )
-    return _run_scratch_chunks(f.helpers, out, scratch, args...)
+    return _run_scratch_chunks(f.helpers, out, scratch, false, args...)
 end
 
 const _SCRATCH_CHUNK_ARGUMENT = :__mtk_scratch

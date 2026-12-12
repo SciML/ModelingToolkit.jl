@@ -1048,10 +1048,14 @@ function _chunk_inputs_disjoint(dests::Tuple, args::Tuple)
     return _each_disjoint_from(a, b, 0, args...)
 end
 
-# The `Array` whose memory a destination buffer writes, or `nothing` if it is not known.
+# The `Array` whose memory a destination buffer writes, or `nothing` if it is not known, and
+# whether that is known from the type of the buffer alone.
 _storage_root(x::Array) = x
 _storage_root(x::SubArray) = _storage_root(parent(x))
 _storage_root(x) = nothing
+_has_storage_root(::Type{<:Array}) = true
+_has_storage_root(::Type{<:SubArray{T, N, P}}) where {T, N, P} = _has_storage_root(P)
+_has_storage_root(::Type) = false
 
 _roots_known(::Tuple{Vararg{Array}}) = true
 _roots_known(_) = false
@@ -1161,10 +1165,19 @@ end
 # Unrolled over the fields of a value. A `Memory` has a pointer field, so it is not proven.
 @generated _fields_disjoint_from(a, b, depth, x) = _fields_walk_expr(x, :x, 0)
 
+# A copy with the same type as the buffer, so that the helpers are compiled for one output
+# type whichever path is taken.
+_same_type_copy(x::Array) = copy(x)
+function _same_type_copy(x::SubArray)
+    return typeof(x)(_same_type_copy(parent(x)), x.indices, x.offset1, x.stride1)
+end
+
 # The buffer a chunked in-place function writes into: `out` itself if no input can alias it,
-# otherwise a copy that is written back after all helpers have run.
+# otherwise a copy that is written back after all helpers have run. An `out` whose memory is
+# not known from its type is always copied, so the result has a single type.
 function _chunk_output_target(out, args::Tuple)
-    return _chunk_inputs_disjoint((out,), args) ? out : copy(out)
+    _has_storage_root(typeof(out)) || return copy(out)
+    return _chunk_inputs_disjoint((out,), args) ? out : _same_type_copy(out)
 end
 
 # Combine the helper functions `helpers` (generated anonymous `:function` expressions with the
@@ -1174,7 +1187,8 @@ end
 # share no memory with `out` (`_chunk_inputs_disjoint`), the in-place version therefore runs
 # the helpers on a copy of `out` and copies it back at the end, so that, like the unchunked
 # function, it reads every input value reachable through the fields of its arguments before
-# it stores into `out`. The helpers are called from one place, so each is compiled once.
+# it stores into `out`. The helpers are called from one place, with a target of one type
+# (`_chunk_output_target`), so each is compiled once.
 function _call_chunks(helpers::Vector{Expr}, iip::Bool)
     signature = helpers[1].args[1]
     all(arg -> arg isa Symbol, signature.args) || return nothing
