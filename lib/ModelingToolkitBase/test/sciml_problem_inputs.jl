@@ -300,3 +300,37 @@ end
         @test_warn replacement NonlinearProblem{false}(nlsys, [z => 2.0], [a => 3.0])
     end
 end
+
+@testset "Typed constructors accept raw parameter storage" begin
+    @variables x(t) z
+    @parameters a
+    eqs = [D(x) ~ a * x]
+    @mtkcompile tuplesys = System(eqs, t) split = false
+    @mtkcompile splitsys = System(eqs, t) split = true
+    buffer = ODEProblem(splitsys, [x => 2.0, a => 3.0], (0.0, 1.0)).p
+    @test buffer isa ModelingToolkitBase.MTKParameters
+
+    @testset "$ctor with $(nameof(typeof(p)))" for ctor in [
+                ODEProblem{true}, ODEProblem{true, SciMLBase.FullSpecialize},
+            ],
+            (sys, p) in [(tuplesys, (3.0,)), (splitsys, buffer)]
+
+        prob = ctor(sys, [2.0], (0.0, 1.0), p)
+        du = zeros(1)
+        prob.f(du, prob.u0, prob.p, 0.0)
+        @test du == [6.0]
+    end
+
+    @mtkcompile nlsys = System([0 ~ z^3 - a]) split = false
+    @testset "$ctor" for ctor in [NonlinearProblem{true}, NonlinearLeastSquaresProblem{true}]
+        prob = ctor(nlsys, [2.0], (3.0,))
+        resid = zeros(1)
+        prob.f(resid, prob.u0, prob.p)
+        @test resid == [5.0]
+    end
+
+    prob = SteadyStateProblem{true}(tuplesys, [2.0], (3.0,))
+    du = zeros(1)
+    prob.f(du, prob.u0, prob.p, 0.0)
+    @test du == [6.0]
+end

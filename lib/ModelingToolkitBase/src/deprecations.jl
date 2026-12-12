@@ -105,8 +105,7 @@ function _deprecated_varmap(vals, symbols, sys)
     vals === nothing && return Dict()
     vals isa AbstractDict && return vals
     vals isa AbstractArray{<:Pair} && return Dict(vals)
-    vals isa AbstractArray && return isempty(vals) ? Dict() : Dict(symbols(sys) .=> vals)
-    return vals
+    return isempty(vals) ? Dict() : Dict(symbols(sys) .=> vals)
 end
 
 # `ctor` is the constructor exactly as called, so its type parameters are preserved.
@@ -126,47 +125,62 @@ function _deprecated_problem(ctor, sys, u0, p, tspan...; kw...)
     return ctor(sys, op, tspan...; kw...)
 end
 
-for T in [
-        :ODEProblem, :DDEProblem, :SDEProblem, :SDDEProblem, :DAEProblem,
-        :BVProblem, :DiscreteProblem, :ImplicitDiscreteProblem,
+# Raw parameter storage, such as a tuple or `MTKParameters`, must match neither signature
+# so that it reaches the generic SciMLBase constructors.
+for (uType, pType) in [
+        (Union{Nothing, AbstractArray, AbstractDict}, Union{AbstractArray, AbstractDict}),
+        (Any, Union{Nothing, SciMLBase.NullParameters}),
     ]
-    @eval begin
-        function SciMLBase.$T(sys::System, u0, tspan, p; kw...)
-            return _deprecated_problem(SciMLBase.$T, sys, u0, p, tspan; kw...)
-        end
-        function SciMLBase.$T{iip}(sys::System, u0, tspan, p; kw...) where {iip}
-            return _deprecated_problem(SciMLBase.$T{iip}, sys, u0, p, tspan; kw...)
-        end
-        function SciMLBase.$T{iip, spec}(
-                sys::System, u0, tspan, p; kw...
-            ) where {iip, spec}
-            return _deprecated_problem(SciMLBase.$T{iip, spec}, sys, u0, p, tspan; kw...)
+    for T in [
+            :ODEProblem, :DDEProblem, :SDEProblem, :SDDEProblem, :DAEProblem,
+            :BVProblem, :DiscreteProblem, :ImplicitDiscreteProblem,
+        ]
+        @eval begin
+            function SciMLBase.$T(sys::System, u0::$uType, tspan, p::$pType; kw...)
+                return _deprecated_problem(SciMLBase.$T, sys, u0, p, tspan; kw...)
+            end
+            function SciMLBase.$T{iip}(
+                    sys::System, u0::$uType, tspan, p::$pType; kw...
+                ) where {iip}
+                return _deprecated_problem(SciMLBase.$T{iip}, sys, u0, p, tspan; kw...)
+            end
+            function SciMLBase.$T{iip, spec}(
+                    sys::System, u0::$uType, tspan, p::$pType; kw...
+                ) where {iip, spec}
+                return _deprecated_problem(
+                    SciMLBase.$T{iip, spec}, sys, u0, p, tspan; kw...
+                )
+            end
         end
     end
-end
 
-# SciMLBase also defines this fixed-specialization constructor for arbitrary functions.
-function SciMLBase.ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize}(
-        sys::System, u0, tspan, p; kw...
-    ) where {iip}
-    return _deprecated_problem(
-        ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize}, sys, u0, p, tspan; kw...
-    )
-end
+    # SciMLBase also defines this fixed-specialization constructor for arbitrary functions.
+    @eval function SciMLBase.ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize}(
+            sys::System, u0::$uType, tspan, p::$pType; kw...
+        ) where {iip}
+        return _deprecated_problem(
+            ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize}, sys, u0, p, tspan; kw...
+        )
+    end
 
-for T in [
-        :NonlinearProblem, :NonlinearLeastSquaresProblem,
-        :SCCNonlinearProblem, :OptimizationProblem, :SteadyStateProblem,
-    ]
-    @eval begin
-        function SciMLBase.$T(sys::System, u0, p; kw...)
-            return _deprecated_problem(SciMLBase.$T, sys, u0, p; kw...)
-        end
-        function SciMLBase.$T{iip}(sys::System, u0, p; kw...) where {iip}
-            return _deprecated_problem(SciMLBase.$T{iip}, sys, u0, p; kw...)
-        end
-        function SciMLBase.$T{iip, spec}(sys::System, u0, p; kw...) where {iip, spec}
-            return _deprecated_problem(SciMLBase.$T{iip, spec}, sys, u0, p; kw...)
+    for T in [
+            :NonlinearProblem, :NonlinearLeastSquaresProblem,
+            :SCCNonlinearProblem, :OptimizationProblem, :SteadyStateProblem,
+        ]
+        @eval begin
+            function SciMLBase.$T(sys::System, u0::$uType, p::$pType; kw...)
+                return _deprecated_problem(SciMLBase.$T, sys, u0, p; kw...)
+            end
+            function SciMLBase.$T{iip}(
+                    sys::System, u0::$uType, p::$pType; kw...
+                ) where {iip}
+                return _deprecated_problem(SciMLBase.$T{iip}, sys, u0, p; kw...)
+            end
+            function SciMLBase.$T{iip, spec}(
+                    sys::System, u0::$uType, p::$pType; kw...
+                ) where {iip, spec}
+                return _deprecated_problem(SciMLBase.$T{iip, spec}, sys, u0, p; kw...)
+            end
         end
     end
 end
