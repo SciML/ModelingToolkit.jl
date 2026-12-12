@@ -1,4 +1,4 @@
-using ModelingToolkitBase, Test, SparseArrays
+using ModelingToolkitBase, Test, SparseArrays, DataInterpolations
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 import ModelingToolkitBase as MTKB
 
@@ -285,8 +285,9 @@ Base.size(v::OpaqueVector) = (v.n,)
 Base.getindex(v::OpaqueVector, i::Int) = v.data[i]
 
 @testset "automatically chunked sparse Jacobian with inputs aliasing the stored values" begin
-    # Helpers write slices of `J.nzval` before later helpers read the state, so an aliased state
-    # is copied first and the result is that of the unchunked function, which reads first.
+    # Helpers write slices of `J.nzval` before later helpers read the state, so with an aliased
+    # state the helpers write a copy of the stored values, which is stored back after the last
+    # helper, and the result is that of the unchunked function, which reads first.
     nbig = 1500
     bigsys = ring_system(nbig; name = :aliasring)
     pbig = MTKB.MTKParameters(bigsys, [only(parameters(bigsys)) => 0.7])
@@ -307,13 +308,14 @@ Base.getindex(v::OpaqueVector, i::Int) = v.data[i]
     @test all(isfinite, nonzeros(separate))
     @test nonzeros(overlapping) == nonzeros(separate)
     @test rowvals(overlapping) == rowvals(separate) && overlapping.colptr == separate.colptr
-    # Unaliased arguments are not copied.
+    # With unaliased arguments the helpers write the stored values directly, without allocating.
     jac_allocations(f, J, u, p) = @allocated f(J, u, p, 0.0)
     Base.invokelatest(jac_allocations, iip, separate, separate_state, pbig)
     @test Base.invokelatest(jac_allocations, iip, separate, separate_state, pbig) == 0
 
-    # A tunable buffer that shares memory with the stored values is copied as well, in both
-    # chunking modes, while disjoint parameter buffers are passed through without allocating.
+    # A tunable buffer that shares memory with the stored values takes the same copying path,
+    # in both chunking modes, while with disjoint parameter buffers the helpers write the
+    # stored values directly, without allocating.
     SS = MTKB.SciMLStructures
     ustate = [0.2 * sin(i) for i in 1:nbig]
     scratch_allocations(f, J, s, u, p) = @allocated f(J, s, u, p, 0.0)
@@ -401,6 +403,168 @@ Base.getindex(v::OpaqueVector, i::Int) = v.data[i]
     end
 end
 
+# A ring whose right-hand side reads array-valued constants (stored as `Vector{Vector{Int}}`
+# and `Vector{Vector{Float64}}`) and nonnumeric interpolation and callable parameters.
+const RING_INTERPOLATION = LinearInterpolation([1.0, 2.0, 3.0], [0.0, 1.0, 2.0])
+function parameter_ring(n)
+    @variables x(t)[1:n]
+    @parameters k idx[1:2]::Int w[1:3] [tunable = false]
+    @parameters (interp::typeof(RING_INTERPOLATION))(..)
+    @parameters (callable::typeof(sin))(..)
+    eqs = [
+        D(x[i]) ~ k * w[1] * idx[1] * interp(t) * callable(t) *
+            (x[mod1(i + 1, n)] - 2x[i] + x[mod1(i - 1, n)])^2 / (1 + x[i]^2)
+            for i in 1:n
+    ]
+    sys = mtkcompile(System(eqs, t; name = :parameter_ring))
+    ps = MTKB.MTKParameters(
+        sys, [
+            k => 0.7, idx => [2, 3], w => [0.5, 1.0, 2.0],
+            interp => RING_INTERPOLATION, callable => sin,
+        ]
+    )
+    return sys, ps
+end
+
+@testset "chunked sparse Jacobian with array-valued, interpolation and callable parameters" begin
+    nring = 200
+    psys, ps = parameter_ring(nring)
+    @test any(b -> eltype(b) == Vector{Int}, ps.constant)
+    weights_buffer = findfirst(b -> eltype(b) == Vector{Float64}, ps.constant)
+    @test weights_buffer !== nothing
+    @test any(b -> eltype(b) <: LinearInterpolation, ps.nonnumeric)
+    @test any(b -> eltype(b) === typeof(sin), ps.nonnumeric)
+    pattern = similar(MTKB.W_sparsity(psys), Float64)
+    ustate = [0.2 * sin(i) for i in 1:nring]
+    unchunked = MTKB.generate_jacobian(
+        psys; sparse = true, expression = Val{false}, chunk_size = 0
+    )[2]
+    reference = copy(pattern)
+    unchunked(reference, ustate, ps, 0.0)
+    @test all(isfinite, nonzeros(reference))
+    @test MTKB._chunk_inputs_disjoint((nonzeros(reference),), (ustate, ps, 0.0))
+    jac_allocations(f, J, u, p) = @allocated f(J, u, p, 0.0)
+    scratch_allocations(f, J, s, u, p) = @allocated f(J, s, u, p, 0.0)
+    jac_allocations(unchunked, reference, ustate, ps)
+    @test jac_allocations(unchunked, reference, ustate, ps) == 0
+    for chunk_sharing in (:recompute, :scratch)
+        f = MTKB.generate_jacobian(
+            psys; sparse = true, expression = Val{false}, chunk_size = 300, chunk_sharing
+        )[2]
+        J = copy(pattern)
+        fill!(nonzeros(J), NaN)
+        @test f(J, ustate, ps, 0.0) === J
+        @test nonzeros(J) == nonzeros(reference)
+        if chunk_sharing === :scratch
+            @test f isa MTKB._ScratchJacobian && length(f.f.helpers) > 1
+            T = MTKB._scratch_eltype(f.f, ustate, ps, 0.0)
+            s = Vector{T}(undef, MTKB.scratch_length(f))
+            fill!(nonzeros(J), NaN)
+            @test f(J, s, ustate, ps, 0.0) === J
+            @test nonzeros(J) == nonzeros(reference)
+            scratch_allocations(f, J, s, ustate, ps)
+            @test scratch_allocations(f, J, s, ustate, ps) == 0
+        else
+            @test !(f isa MTKB._ScratchJacobian)
+            jac_allocations(f, J, ustate, ps)
+            @test jac_allocations(f, J, ustate, ps) == 0
+        end
+        # An array-valued constant whose memory is the stored values takes the copying path.
+        J = copy(pattern)
+        fill!(nonzeros(J), 0.0)
+        GC.@preserve J begin
+            stored = only(ps.constant[weights_buffer])
+            weights = unsafe_wrap(Array, pointer(nonzeros(J)), length(stored))
+            weights .= stored
+            constant = Base.setindex(ps.constant, [weights], weights_buffer)
+            aliased = MTKB.setproperties(ps, (; constant))
+            @test !MTKB._chunk_inputs_disjoint((nonzeros(J),), (ustate, aliased, 0.0))
+            @test f(J, ustate, aliased, 0.0) === J
+        end
+        @test nonzeros(J) == nonzeros(reference)
+    end
+end
+
+# Values for the structural disjointness proof.
+struct Holder{T}
+    x::T
+end
+mutable struct Cycle
+    next::Any
+end
+
+@testset "proof that chunk inputs are disjoint from the outputs" begin
+    disjoint = MTKB._chunk_inputs_disjoint
+    allocations(dests, args) = @allocated disjoint(dests, args)
+    d = zeros(10)
+    dests = (d,)
+    # A `RefValue` inside an immutable: its target is walked.
+    @test disjoint(dests, (Holder(Ref(1.0)),))
+    @test !disjoint(dests, (Holder(Ref(d)),))
+    # A `BitArray` is walked to its chunks.
+    @test disjoint(dests, (falses(5),))
+    chunks = zeros(UInt64, 1)
+    bits = falses(64)
+    bits.chunks = chunks
+    @test !disjoint((chunks,), (bits,))
+    # A `ReinterpretArray` of an aliasing `Array` is caught.
+    @test !disjoint(dests, (reinterpret(UInt64, d),))
+    @test disjoint(dests, (reinterpret(UInt64, zeros(3)),))
+    # An output that is a `SubArray` of a non-`Array` is never proven, and is written through
+    # a copy.
+    opaque = view(OpaqueVector(zeros(4), 4), 1:3)
+    @test !disjoint((opaque,), (zeros(3),))
+    @test MTKB._chunk_output_target(opaque, (zeros(3),)) !== opaque
+    # Views with a negative stride, as inputs or as the output.
+    @test !disjoint(dests, (view(d, 10:-1:1),))
+    @test disjoint(dests, (view(zeros(10), 10:-1:1),))
+    @test !disjoint((view(d, 10:-1:1),), (d,))
+    @test disjoint((view(d, 10:-1:1),), (zeros(10),))
+    # Zero-length arrays.
+    @test disjoint(dests, (Float64[], Vector{Float64}[]))
+    @test disjoint((Float64[],), (zeros(3),))
+    # Arrays of arrays: an element that is the output is caught, at any position.
+    @test disjoint(dests, ([zeros(2), zeros(3)],))
+    @test !disjoint(dests, ([zeros(2), d],))
+    GC.@preserve d begin
+        @test !disjoint(dests, ([zeros(2), unsafe_wrap(Array, pointer(d, 4), 2)],))
+    end
+    @test !disjoint(dests, (Vector{Vector{Float64}}(undef, 1),))
+    # A sparse matrix whose stored values are the output is caught.
+    nzval = zeros(2)
+    @test !disjoint((nzval,), (SparseMatrixCSC(2, 2, [1, 2, 3], [1, 2], nzval),))
+    @test disjoint((nzval,), (SparseMatrixCSC(2, 2, [1, 2, 3], [1, 2], zeros(2)),))
+    # Caches of `MTKParameters`, interpolations and callables.
+    cache = MTKB.DiffCacheAllocatorAPIWrapper(MTKB.DiffCache(zeros(3)))
+    @test disjoint(dests, (cache,))
+    @test !disjoint(dests, (MTKB.DiffCacheAllocatorAPIWrapper(MTKB.DiffCache(d)),))
+    nonnumeric = (Function[sin, cos], LinearInterpolation[RING_INTERPOLATION], [RING_INTERPOLATION])
+    @test disjoint(dests, nonnumeric)
+    @test !disjoint(dests, ([LinearInterpolation(d, collect(1.0:10.0))],))
+    @test !disjoint(dests, (Any[sin, d],))
+    @test !disjoint(dests, (Vector{Any}(undef, 1),))
+    # The output overlapping the scratch.
+    @test !disjoint((d, view(d, 3:4)), (1.0,))
+    @test disjoint((d, zeros(2)), (1.0,))
+    # Cycles and deep nesting are given up on.
+    cycle = Cycle(nothing)
+    cycle.next = cycle
+    @test !disjoint(dests, (cycle,))
+    nested = foldl((x, _) -> Holder(Any[x]), 1:20; init = 1.0)
+    @test !disjoint(dests, (nested,))
+    # Pointers are not followed.
+    @test !disjoint(dests, (pointer(zeros(2)),))
+    @test !disjoint(dests, (Holder(Ptr{Float64}(0)),))
+    # The walk of disjoint values allocates nothing.
+    for args in (
+            (Holder(Ref(1.0)),), (falses(5),), (reinterpret(UInt64, zeros(3)),),
+            ([zeros(2), zeros(3)],), (cache,), nonnumeric,
+        )
+        allocations(dests, args)
+        @test allocations(dests, args) == 0
+    end
+end
+
 @testset "scratch sharing in a sparse Jacobian" begin
     @variables z(t)[1:4]
     @parameters gain
@@ -479,7 +643,8 @@ end
         scratch_allocations(f, actual, scratch, u, case_params)
         @test scratch_allocations(f, actual, scratch, u, case_params) == 0
     end
-    # A state that aliases the stored values or the scratch is copied before the first helper.
+    # With a state that aliases the stored values or the scratch, the helpers write a copy of
+    # the stored values and fresh scratch, and the stored values are written back at the end.
     f = generate_and_call(model, similar(MTKB.W_sparsity(model), Float64), state, params)
     separate = similar(MTKB.W_sparsity(model), Float64)
     reference(separate, state, params, 0.0)

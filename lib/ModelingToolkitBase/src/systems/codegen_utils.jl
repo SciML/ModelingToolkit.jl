@@ -826,14 +826,18 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   reachable statements than `chunk_size` into helpers of about `chunk_size` statements. The
   statements of each slice are counted by a traversal of the IR from its elements.
   A chunked in-place function gives the same result as the unchunked one, which reads its
-  inputs before it stores the results, for any arguments, including inputs that share memory
-  with `out`. Its helpers write `out` directly only if the inputs provably share no memory
-  with it: `out` is an `Array` or a `SubArray` of one, and every input is built only from
-  `Array`s with pointer-free isbits elements, whose byte ranges do not meet that of `out`, and
-  immutable values (numbers, tuples, `MTKParameters`, array wrappers, ...). This costs a
-  range comparison per array and no allocation. Otherwise, for example for an input that
-  aliases `out` or one that contains a mutable object other than an `Array`, the helpers write
-  a copy of `out`, which is copied back once they have all run.
+  inputs before it stores the results, for any arguments whose memory is reachable through
+  their fields, including inputs that share memory with `out`. Its helpers write `out`
+  directly only if the inputs provably share no memory with it (`_chunk_inputs_disjoint`):
+  `out` is an `Array` or a `SubArray` of one, and walking the fields and array elements of
+  every input finds no array whose bytes meet those of `out`. This holds without allocating
+  for numbers, arrays, `MTKParameters` (including array-valued constants, interpolations and
+  other callables held as nonnumeric parameters, and `DiffCache` caches), tuples and array
+  wrappers. Otherwise, for example for an input that aliases `out`, the helpers write a copy
+  of `out`, which is copied back once they have all run. An `out` of another type, such as a
+  `ComponentArray`, always takes this copying path. Not covered: global state read by
+  registered functions, raw addresses held as integers, and separate `mmap` views of the same
+  file.
 - `chunk_sharing`: `:recompute` (default) recomputes shared work in each helper.
   `:scratch` computes shared real scalar values once and passes them through scratch. It does
   not split a function with explicit `outputidxs`, since its helpers reorder the writes.
@@ -1007,90 +1011,155 @@ end
 Whether the inputs `args` of a chunked in-place function provably share no memory with
 the buffers `dests` it writes (its output, and its scratch in scratch mode), nor do those
 buffers overlap each other. Only then may the helpers write `dests` directly. Otherwise the
-caller writes into fresh buffers and copies the output at the end, so no input value can
-be read after an earlier helper has overwritten it, whatever the argument types are.
+caller writes into fresh buffers and copies the output at the end, so no input value that is
+reachable through the fields of the arguments can be read after an earlier helper has
+overwritten it.
 
 The proof is structural and does not rely on `Base.dataids`, which wrappers need not
 forward:
 
-  - A buffer in `dests` must be an `Array`, or a `SubArray` of one, whose byte range is
-    known.
-  - An input `Array` with pointer-free isbits elements is disjoint if its byte range does
-    not intersect any buffer.
-  - Pointer-free isbits values (numbers, `nothing`, ...) and `String`s and `Symbol`s own no
-    writable memory.
-  - Any other immutable value (`Tuple`, `NamedTuple`, `SubArray`, `PermutedDimsArray`,
-    `MTKParameters`, closures, custom wrappers, ...) is disjoint if all its fields are.
+  - A buffer in `dests` must be an `Array`, or a `SubArray` of one; the byte range of that
+    `Array` is what the helpers may write.
+  - An input `Array` is disjoint if its byte range does not meet a buffer and, unless its
+    elements are pointer-free isbits values, if each element is assigned and disjoint.
+  - Pointer-free isbits values (numbers, `nothing`, ...) own no other memory. `String`s,
+    `Symbol`s, types and modules own no writable memory.
+  - A `Dict` is disjoint if its storage does not meet a buffer and its keys and values are
+    disjoint.
+  - Any other value (`Tuple`, `MTKParameters`, `SubArray`, `PermutedDimsArray`, `Ref`,
+    closures, interpolations, custom wrappers, ...) is disjoint if all its fields are
+    defined and disjoint. A mutable object's own fields are a separate allocation, never
+    part of an `Array`'s memory.
 
-Everything else is not proven disjoint and takes the copying path: mutable objects other
-than `Array`, `Array`s whose elements are not pointer-free isbits values (they can refer to
-other memory), and pointers. That path is correct for any input, because the inputs are not
-written until all helpers have run.
+The walk gives up, which takes the copying path, beyond the nesting depth
+`_MAX_WALK_DEPTH` (this also ends cycles), at pointers (`Ptr`, `Core.LLVMPtr`), at
+undefined fields and elements, and at a `Memory` reached directly. The copying path is correct
+for any input, because the inputs are not written until all helpers have run.
+
+Not covered, because it is not reachable through the fields of the arguments: global state
+read by registered functions, raw addresses held as integers, and separate `mmap` views of
+the same file.
 """
 function _chunk_inputs_disjoint(dests::Tuple, args::Tuple)
-    spans = map(_storage_span, dests)
-    _spans_known(spans) || return false
-    _dest_spans_disjoint(spans) || return false
-    return _all_disjoint_from(spans, args)
+    roots = map(_storage_root, dests)
+    _roots_known(roots) || return false
+    _dest_roots_disjoint(roots) || return false
+    a, b = _root_pair(roots)
+    return _each_disjoint_from(a, b, 0, args...)
 end
 
-# Byte range written through a destination buffer, or `nothing` if it is not known.
-function _storage_span(x::Array)
+# The `Array` whose memory a destination buffer writes, or `nothing` if it is not known.
+_storage_root(x::Array) = x
+_storage_root(x::SubArray) = _storage_root(parent(x))
+_storage_root(x) = nothing
+
+_roots_known(::Tuple{Vararg{Array}}) = true
+_roots_known(_) = false
+
+# The walk passes the destination arrays, which are heap objects, rather than isbits byte
+# ranges, so that dynamically dispatched calls over abstractly typed elements need no boxing.
+_root_pair(roots::Tuple{Array}) = (roots[1], nothing)
+_root_pair(roots::Tuple{Array, Array}) = roots
+
+_dest_roots_disjoint(::Tuple{Any}) = true
+_dest_roots_disjoint(r::Tuple{Any, Any}) = _span_clear(r[1], nothing, _storage_span(r[2]))
+
+# Byte range of the memory of an `Array` or a `Memory`.
+function _storage_span(x)
     start = UInt(pointer(x))
     return (start, start + UInt(sizeof(x)))
 end
-_storage_span(x::SubArray) = _storage_span(parent(x))
-_storage_span(x) = nothing
 
-_spans_known(::Tuple{Vararg{Tuple{UInt, UInt}}}) = true
-_spans_known(_) = false
-
-function _span_clear(spans, s)
-    for d in spans
-        s[2] <= d[1] || d[2] <= s[1] || return false
-    end
-    return true
+function _span_off(root, s)
+    r = _storage_span(root)
+    return s[2] <= r[1] || r[2] <= s[1]
 end
+_span_clear(a, b, s) = _span_off(a, s) && (b === nothing || _span_off(b, s))
 
-_dest_spans_disjoint(::Tuple{Any}) = true
-_dest_spans_disjoint(spans::Tuple{Any, Any}) = _span_clear((spans[1],), spans[2])
+# Deep or cyclic structures take the copying path.
+const _MAX_WALK_DEPTH = 16
 
 # Splat recursion rather than `all` with a closure, which can box over heterogeneous tuples.
 # `Vararg{Any, N}` makes Julia specialize on the remaining arguments instead of boxing them.
-_all_disjoint_from(spans, args::Tuple) = _each_disjoint_from(spans, args...)
-_each_disjoint_from(spans) = true
-function _each_disjoint_from(spans, x, rest::Vararg{Any, N}) where {N}
-    return _disjoint_from(spans, x) && _each_disjoint_from(spans, rest...)
+_each_disjoint_from(a, b, depth) = true
+function _each_disjoint_from(a, b, depth, x, rest::Vararg{Any, N}) where {N}
+    return _disjoint_from(a, b, depth, x) && _each_disjoint_from(a, b, depth, rest...)
 end
 
-function _disjoint_from(spans, x::Array)
-    return _ptr_free_isbits(eltype(x)) && _span_clear(spans, _storage_span(x))
+# A pointer is the only way an isbits value can refer to other memory. Generators may only
+# call functions defined before them.
+function _ptr_free_type(T)
+    isprimitivetype(T) && return !(T <: Ptr || T <: Core.LLVMPtr)
+    return all(_ptr_free_type, fieldtypes(T))
 end
-_disjoint_from(spans, ::Union{String, Symbol}) = true
-function _disjoint_from(spans, x)
-    T = typeof(x)
-    isbitstype(T) && return _ptr_free_isbits(T)
-    ismutabletype(T) && return false
-    return _fields_disjoint_from(spans, x)
-end
+@generated _ptr_free_isbits(::Type{T}) where {T} = isbitstype(T) && _ptr_free_type(T)
 
-# Unrolled over the fields of an immutable value. Recursion only enters immutable values,
-# which cannot form cycles, so it terminates.
-@generated function _fields_disjoint_from(spans, x)
+# The check of a value `val` of declared type `T`, `level` immutable values below the value
+# whose walk counts `depth`. A concrete immutable that holds references is checked inline
+# rather than passed to `_disjoint_from`: a call that inference leaves dynamic, as it may
+# for this recursion, would allocate a box for it. Other values are references or isbits, so
+# no call boxes them.
+function _value_walk_expr(T, val, level)
+    if isconcretetype(T) && isbitstype(T)
+        return _ptr_free_type(T)
+    elseif isconcretetype(T) && !ismutabletype(T) && fieldcount(T) > 0
+        level < _MAX_WALK_DEPTH || return false
+        y = gensym(:field)
+        return :(
+            let $y = $val
+                $(_fields_walk_expr(T, y, level + 1))
+            end
+        )
+    else
+        return :(_disjoint_from(a, b, depth + $level, $val))
+    end
+end
+function _fields_walk_expr(T, val, level)
     ex = :(true)
-    for i in fieldcount(x):-1:1
-        ex = :(isdefined(x, $i) && _disjoint_from(spans, getfield(x, $i)) && $ex)
+    for i in fieldcount(T):-1:1
+        field = _value_walk_expr(fieldtype(T, i), :(getfield($val, $i)), level)
+        ex = :(isdefined($val, $i) && $field && $ex)
     end
     return ex
 end
 
-# A pointer is the only way an isbits value can refer to other memory. The generator may
-# only call functions defined before it.
-function _ptr_free_type(T)
-    isprimitivetype(T) && return !(T <: Ptr)
-    return all(_ptr_free_type, fieldtypes(T))
+function _disjoint_from(a, b, depth, x::Array)
+    _span_clear(a, b, _storage_span(x)) || return false
+    _ptr_free_isbits(eltype(x)) && return true
+    depth < _MAX_WALK_DEPTH || return false
+    return _elements_disjoint_from(a, b, depth + 1, x)
 end
-@generated _ptr_free_isbits(::Type{T}) where {T} = isbitstype(T) && _ptr_free_type(T)
+@generated function _elements_disjoint_from(a, b, depth, x)
+    check = _value_walk_expr(eltype(x), :(@inbounds x[i]), 0)
+    return quote
+        for i in eachindex(x)
+            isassigned(x, i) || return false
+            $check || return false
+        end
+        return true
+    end
+end
+function _disjoint_from(a, b, depth, d::Dict)
+    depth < _MAX_WALK_DEPTH || return false
+    _span_clear(a, b, _storage_span(getfield(d, :slots))) || return false
+    _span_clear(a, b, _storage_span(getfield(d, :keys))) || return false
+    _span_clear(a, b, _storage_span(getfield(d, :vals))) || return false
+    for (k, v) in d
+        _disjoint_from(a, b, depth + 1, k) || return false
+        _disjoint_from(a, b, depth + 1, v) || return false
+    end
+    return true
+end
+_disjoint_from(a, b, depth, ::Union{String, Symbol, Type, Module}) = true
+function _disjoint_from(a, b, depth, x)
+    T = typeof(x)
+    isbitstype(T) && return _ptr_free_isbits(T)
+    depth < _MAX_WALK_DEPTH || return false
+    return _fields_disjoint_from(a, b, depth + 1, x)
+end
+
+# Unrolled over the fields of a value. A `Memory` has a pointer field, so it is not proven.
+@generated _fields_disjoint_from(a, b, depth, x) = _fields_walk_expr(x, :x, 0)
 
 # The buffer a chunked in-place function writes into: `out` itself if no input can alias it,
 # otherwise a copy that is written back after all helpers have run.
@@ -1104,8 +1173,8 @@ end
 # A helper writes its slice before later helpers read the inputs. Unless the inputs provably
 # share no memory with `out` (`_chunk_inputs_disjoint`), the in-place version therefore runs
 # the helpers on a copy of `out` and copies it back at the end, so that, like the unchunked
-# function, it reads all inputs before it stores into `out`. The helpers are called from one
-# place, so each is compiled once.
+# function, it reads every input value reachable through the fields of its arguments before
+# it stores into `out`. The helpers are called from one place, so each is compiled once.
 function _call_chunks(helpers::Vector{Expr}, iip::Bool)
     signature = helpers[1].args[1]
     all(arg -> arg isa Symbol, signature.args) || return nothing

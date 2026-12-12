@@ -123,6 +123,9 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     :promote_op,
     # Core: reconstructing generated parametric types.
     :apply_type,
+    # Core: the device pointer type, which the proof that chunk inputs are disjoint from the
+    # outputs does not follow, as it does not follow `Ptr`.
+    :LLVMPtr,
     # Base.Cartesian
     :poplinenum,
     # Base.Experimental
