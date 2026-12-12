@@ -77,7 +77,7 @@ let
         sys, [x => 1, y => 0, D(x) => 0.0, g => 1], (0.0, 10.0), guesses = [λ => 0.0]
     )
     sol = solve(prob, Rodas5P())
-    @test ModelingToolkit.SciMLBase.successful_retcode(sol)
+    @test SciMLBase.successful_retcode(sol)
     @test sol[x^2 + y^2][end] < 1.1
 end
 
@@ -143,7 +143,7 @@ end
     ssys = mtkcompile(sys)
     prob = ODEProblem(ssys, [], (0.0, 1.0); guesses = [a => 0.0, b => 0.0])
     sol = solve(prob, Rodas5P())
-    @test ModelingToolkit.SciMLBase.successful_retcode(sol)
+    @test SciMLBase.successful_retcode(sol)
     @test sol[c][1] ≈ 1.0
     @test sol[d][1] ≈ -1.0
     @test sol[c] ≈ exp.(-sol.t) rtol = 1e-5
