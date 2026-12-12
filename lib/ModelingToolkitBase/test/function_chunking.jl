@@ -1180,3 +1180,42 @@ calls_rgf(ex) = ex isa Expr &&
     @test f(J, u, p, 0.0) === J
     @test nonzeros(J) == nonzeros(reference)
 end
+
+@testset "rebuilding a chunked function gives the same compiled function" begin
+    # The generated expressions contain no `gensym`, so rebuilding the same chunked function
+    # gives an equal expression and the same `RuntimeGeneratedFunction` type, which is
+    # compiled once. (`expr_isequal` compares the literal data in the scratch constructor,
+    # such as its index vectors, by value, which `==` of expressions does not on every
+    # Julia version.)
+    first_rhs = build_rhs(sys, rhss; chunk_size = 50)
+    second_rhs = build_rhs(sys, rhss; chunk_size = 50)
+    @test count_helpers(first_rhs[2]) > 1
+    @test expr_isequal(first_rhs[2], second_rhs[2])
+    @test typeof(MTKB.eval_or_rgf(first_rhs[2])) === typeof(MTKB.eval_or_rgf(second_rhs[2]))
+    for chunk_sharing in (:recompute, :scratch)
+        jac(expression) = MTKB.generate_jacobian(
+            sys; sparse = true, expression, chunk_size = 300, chunk_sharing
+        )[2]
+        first_jac = jac(Val{true})
+        @test expr_isequal(first_jac, jac(Val{true}))
+        chunk_sharing === :recompute && @test count_helpers_nested(first_jac) > 1
+        @test typeof(jac(Val{false})) === typeof(jac(Val{false}))
+    end
+    # The local name of the chunk target avoids the names of the arguments and helpers.
+    plain = :(
+        function (out, x)
+            out
+        end
+    )
+    @test MTKB._chunk_target_name(:((out, x)), [plain]) === :__mtk_chunk_target
+    taken = :(
+        function (out, x)
+            __mtk_chunk_target = x
+            __mtk_chunk_target_1 = x
+            out
+        end
+    )
+    @test MTKB._chunk_target_name(:((out, x)), [taken]) === :__mtk_chunk_target_2
+    @test MTKB._chunk_target_name(:((__mtk_chunk_target, x)), Expr[]) ===
+        :__mtk_chunk_target_1
+end

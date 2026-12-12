@@ -1433,6 +1433,22 @@ function _chunk_output_target(out, args::Tuple)
     return _chunk_inputs_disjoint((out,), args) ? out : _same_type_copy(out)
 end
 
+# The local name of the buffer the helpers of a chunked in-place function write. It is fixed
+# rather than a `gensym`, so that building the same function twice gives equal expressions
+# and hence the same `RuntimeGeneratedFunction`, which is compiled once. If an argument or a
+# helper already uses the name, a numbered one that none uses is taken.
+function _chunk_target_name(signature, helpers)
+    used = _referenced_names!(Set{Symbol}(), signature)
+    foreach(helper -> _referenced_names!(used, helper), helpers)
+    name = :__mtk_chunk_target
+    i = 0
+    while name in used
+        i += 1
+        name = Symbol(:__mtk_chunk_target_, i)
+    end
+    return name
+end
+
 # Combine the helper functions `helpers` (generated anonymous `:function` expressions with the
 # same signature) into one function with that signature. The in-place version calls each
 # helper in turn and returns `out`, the out-of-place version `vcat`s the results of the helpers.
@@ -1449,7 +1465,7 @@ function _call_chunks(helpers::Vector{Expr}, iip::Bool)
     out = signature.args[1]
     target = out
     if iip
-        target = gensym(:chunk_target)
+        target = _chunk_target_name(signature, helpers)
         inputs = Expr(:tuple, signature.args[2:end]...)
         choose = GlobalRef(@__MODULE__, :_chunk_output_target)
         push!(body.args, :($target = $choose($out, $inputs)))
