@@ -541,6 +541,50 @@ end
     end
 end
 
+# A callable parameter that reads one entry of a lookup table.
+struct LookupTable
+    table::Dict{Symbol, Vector{Float64}}
+end
+(f::LookupTable)(x) = f.table[:scale][1] * x
+
+@testset "chunked sparse Jacobian with a large reserved lookup table" begin
+    nring = 40
+    @variables x(t)[1:nring]
+    @parameters (lookup::LookupTable)(..)
+    eqs = [
+        D(x[i]) ~ lookup(t) * (x[mod1(i + 1, nring)] - x[i])^2 / (1 + x[i]^2)
+            for i in 1:nring
+    ]
+    tsys = mtkcompile(System(eqs, t; name = :lookup_ring))
+    ustate = [0.2 * sin(i) for i in 1:nring]
+    pattern = similar(MTKB.W_sparsity(tsys), Float64)
+    unchunked = MTKB.generate_jacobian(
+        tsys; sparse = true, expression = Val{false}, chunk_size = 0
+    )[2]
+    for capacity in (4, 1 << 16)
+        table = sizehint!(Dict{Symbol, Vector{Float64}}(), capacity)
+        table[:scale] = [0.7]
+        ps = MTKB.MTKParameters(tsys, [lookup => LookupTable(table)])
+        reference = copy(pattern)
+        unchunked(reference, ustate, ps, 0.0)
+        @test all(isfinite, nonzeros(reference))
+        # Walking the table costs its slots: a small one is walked, a large reserved one
+        # with a single entry is declined and the inputs are not proven disjoint.
+        @test MTKB._walk_budget((nonzeros(reference),)) == MTKB._MIN_WALK_BUDGET
+        @test MTKB._chunk_inputs_disjoint((nonzeros(reference),), (ustate, ps, 0.0)) ==
+            (capacity == 4)
+        for chunk_sharing in (:recompute, :scratch)
+            f = MTKB.generate_jacobian(
+                tsys; sparse = true, expression = Val{false}, chunk_size = 10, chunk_sharing
+            )[2]
+            J = copy(pattern)
+            fill!(nonzeros(J), NaN)
+            @test f(J, ustate, ps, 0.0) === J
+            @test nonzeros(J) == nonzeros(reference)
+        end
+    end
+end
+
 # Values for the structural disjointness proof.
 struct Holder{T}
     x::T
@@ -673,8 +717,21 @@ end
             Dict{Symbol, Any}(Symbol(:k, i) => float(i) for i in 1:1000),
         )
         @test !disjoint(dests, (values,))
-        @test disjoint((zeros(2500),), (values,))
+        # A dictionary also costs its slots, empty or not.
+        slots = values isa Dict ? length(getfield(values, :slots)) : 0
+        @test disjoint((zeros(2500 + slots),), (values,))
     end
+    # A large reserved table with one entry costs its slots before its entries are walked,
+    # so it gives up under a small budget instead of scanning every empty slot.
+    reserved = sizehint!(Dict{Symbol, Vector{Float64}}(), 1 << 16)
+    reserved[:a] = zeros(2)
+    nslots = length(getfield(reserved, :slots))
+    @test nslots >= 1 << 16
+    @test !disjoint(dests, (reserved,))
+    @test !disjoint((zeros(nslots ÷ 2),), (reserved,))
+    @test disjoint((zeros(nslots + 16),), (reserved,))
+    # A table whose keys and values hold no references is not iterated, whatever its size.
+    @test disjoint(dests, (sizehint!(Dict{Int, Float64}(1 => 1.0), 1 << 16),))
     # The walk of disjoint values allocates nothing.
     for args in (
             (Holder(Ref(1.0)),), (falses(5),), (reinterpret(UInt64, zeros(3)),),

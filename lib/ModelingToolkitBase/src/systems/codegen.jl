@@ -556,7 +556,8 @@ $GENERATE_X_KWARGS
   arrays, `MTKParameters` (with array-valued, interpolation, callable or cache parameters)
   and wrappers of these. Otherwise they write a copy of the stored values that is copied
   back at the end; so do arguments with `#undef` array elements and arguments too large to
-  walk within a budget of about `nnz(J)` values. Global state, raw addresses held as
+  walk within a budget of about `nnz(J)` values (a `Dict` with references costs its number
+  of slots). Global state, raw addresses held as
   integers or wrapped by `unsafe_wrap`, and separate `mmap` views of the same file are not
   covered (see `BuildFunctionWrapperOptions`). If the caller gives `optimize`
   rules, the Jacobian is never split, since the rules are written for the whole sparse matrix.

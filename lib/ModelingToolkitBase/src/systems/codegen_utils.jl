@@ -994,7 +994,8 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   wrappers. Otherwise the helpers write a copy of `out`, which is copied back once they have
   all run: for an input that aliases `out`, an array with `#undef` elements, an `@atomic`
   field that may hold a reference, or inputs too large to walk within a budget of about
-  `length(out)` values (at least 256), which bounds the walk by the cost of the copy. An
+  `length(out)` values (at least 256; a `Dict` with references costs its number of slots),
+  which bounds the walk by the cost of the copy. An
   `out` of another type, such as a `ComponentArray`, always takes this copying path. Not
   covered: global state read by registered functions or held in modules, raw addresses held
   as integers or wrapped by `unsafe_wrap`, and separate `mmap` views of the same file.
@@ -1187,14 +1188,16 @@ forward:
     global state, the fields of a type and the globals of a module are not covered.
   - A `Dict` is disjoint if its storage does not meet a buffer and its keys and values are
     disjoint; with pointer-free isbits keys and values, only its storage is checked.
+    Walking its keys and values visits every slot of the table, empty or not, so it costs
+    the number of slots (`length(d.slots)`) of the budget, charged before the walk.
   - Any other value (`Tuple`, `MTKParameters`, `SubArray`, `PermutedDimsArray`, `Ref`,
     closures, interpolations, custom wrappers, ...) is disjoint if all its fields are
     defined and disjoint. The fields of a mutable object are stored in that object, which
     Julia never allocates inside an `Array`; an `Array` that `unsafe_wrap`s the address of an
     object is not covered.
 
-The walk gives up, which takes the copying path, when it has visited more values than the
-budget `_walk_budget(dests)` (at least `_MIN_WALK_BUDGET`, otherwise the length of the
+The walk gives up, which takes the copying path, when it has visited more values (or
+dictionary slots) than the budget `_walk_budget(dests)` (at least `_MIN_WALK_BUDGET`, otherwise the length of the
 buffers, which bounds the cost of the copying path), beyond the nesting depth
 `_MAX_WALK_DEPTH`, at pointers (`Ptr`, `Core.LLVMPtr`), at undefined fields and array
 elements, at `@atomic` fields that may hold references, at a `Memory` reached directly, and
@@ -1328,15 +1331,21 @@ function _walk_stmts(T, val, level, seen, nodes)
             k, v = gensym(:key), gensym(:val)
             kex = _walk_stmts(K, k, level + 1, seen, nodes)
             vex = _walk_stmts(V, v, level + 1, seen, nodes)
-            # Keys and values that need no check, such as `Symbol`s, need no loop.
-            kex === vex === nothing || push!(
-                body.args, :(
-                    for ($k, $v) in $y
-                        $kex
-                        $vex
-                    end
+            # Keys and values that need no check, such as `Symbol`s, need no loop. The loop
+            # visits every slot of the table, empty or not, so it costs the number of slots,
+            # charged before it runs: a large reserved table with few entries gives up.
+            if !(kex === vex === nothing)
+                nslots = :(length(getfield($y, :slots)))
+                push!(body.args, :(budget -= $nslots), :(budget < 0 && return -1))
+                push!(
+                    body.args, :(
+                        for ($k, $v) in $y
+                            $kex
+                            $vex
+                        end
+                    )
                 )
-            )
+            end
         end
     elseif fieldcount(T) == 0
         # A value that is not isbits yet has no fields holds memory the walk cannot read,
