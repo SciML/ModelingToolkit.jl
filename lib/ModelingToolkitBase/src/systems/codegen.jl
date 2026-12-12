@@ -635,11 +635,16 @@ function chunked_sparse_jacobian(
         opts.codegen.iip_config == (true, true) || return nothing
     end
     vals = SymbolicT[unwrap(val) for val in nonzeros(jac)]
+    # Ordinary sparse codegen writes the stored values in storage order whatever the
+    # `outputidxs` of the caller, so they are not destinations in the stored-value vector.
+    vals_codegen = setproperties(opts.codegen, (; outputidxs = nothing))
+    if scratch
+        vals_codegen = setproperties(vals_codegen, (; iip_config = (false, true)))
+    end
     chunked = build_function_wrapper(
         sys, vals, copy(args), BuildFunctionWrapperOptions(;
             u_arg = 1, chunk_size, chunk_sharing, require_chunking = true,
-            codegen_function_options = scratch ?
-                setproperties(opts.codegen, (; iip_config = (false, true))) : opts.codegen
+            codegen_function_options = vals_codegen
         )
     )
     chunked === nothing && return nothing

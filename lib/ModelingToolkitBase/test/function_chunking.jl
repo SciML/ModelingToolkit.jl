@@ -433,3 +433,48 @@ end
     ) === nothing
     @test names(MTKB; all = true, imported = true) == bindings
 end
+
+# fᵢ = xᵢ₊₁³ + sin(xᵢ) + xᵢ xᵢ₋₁: three stored values per column of the Jacobian.
+function cubic_ring(n; name = :cubic_ring)
+    @variables x(t)[1:n]
+    eqs = [D(x[i]) ~ x[mod1(i + 1, n)]^3 + sin(x[i]) + x[i] * x[mod1(i - 1, n)] for i in 1:n]
+    return mtkcompile(System(eqs, t; name))
+end
+
+@testset "sparse Jacobian chunks ignore outputidxs like ordinary sparse codegen" begin
+    ring8 = cubic_ring(8; name = :outputidxs_ring)
+    ring8_p = MTKB.MTKParameters(ring8, [])
+    state = [0.2i for i in 1:8]
+    outputidxs = reverse(1:24)
+    jac(; kwargs...) = MTKB.generate_jacobian(
+        ring8; sparse = true, expression = Val{false}, outputidxs, kwargs...
+    )
+    oop_ref, iip_ref = jac(; chunk_size = 0)
+    expected = oop_ref(state, ring8_p, 0.0)
+    @test nnz(expected) == 24
+    @test nonzeros(expected)[1] ≈ cos(0.2) + 1.6
+    for chunk_sharing in (:scratch, :recompute)
+        oop, iip = jac(; chunk_size = 2, chunk_sharing)
+        if chunk_sharing === :scratch
+            @test iip isa MTKB._ScratchJacobian
+            @test length(iip.f.helpers) > 1
+        else
+            @test count_helpers_nested(
+                MTKB.generate_jacobian(
+                    ring8; sparse = true, expression = Val{true}, outputidxs,
+                    chunk_size = 2, chunk_sharing
+                )[2]
+            ) > 1
+        end
+        J = similar(MTKB.W_sparsity(ring8), Float64)
+        fill!(nonzeros(J), NaN)
+        Jref = copy(J)
+        iip_ref(Jref, state, ring8_p, 0.0)
+        @test iip(J, state, ring8_p, 0.0) === J
+        @test nonzeros(J) == nonzeros(Jref) == nonzeros(expected)
+        @test rowvals(J) == rowvals(expected) && J.colptr == expected.colptr
+        J_oop = oop(state, ring8_p, 0.0)
+        @test rowvals(J_oop) == rowvals(expected) && J_oop.colptr == expected.colptr
+        @test nonzeros(J_oop) == nonzeros(expected)
+    end
+end
