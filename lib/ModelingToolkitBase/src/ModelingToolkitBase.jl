@@ -50,7 +50,7 @@ using SymbolicUtils: @syms, BS, IRStructure, SymReal, expand, getmetadata, popul
 import TermInterface
 import TermInterface: maketerm, metadata
 import SymbolicUtils.Code
-using SymbolicUtils.Code: Assignment, DestructuredArgs, Func, Let, MakeTuple, cse
+using SymbolicUtils.Code: Assignment, DestructuredArgs, Func, Let, MakeTuple
 import SymbolicUtils.Code: toexpr
 import DocStringExtensions
 using DocStringExtensions: FIELDS, METHODLIST, SIGNATURES, TYPEDEF, TYPEDFIELDS,

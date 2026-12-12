@@ -151,6 +151,13 @@ prob_sa = SDDEProblem(
 )
 @test prob_sa.u0 isa SVector{1, Float64}
 
+@parameters τp = 1.0
+@mtkcompile sys = System(
+    [D(x(t)) ~ a * x(t) + b * x(t - τp) + c + (α * x(t) + γ) * η], t
+)
+prob = SDDEProblem(sys, [x(t) => 1.0 + t], tspan; constant_lags = [τp])
+@test prob.constant_lags == [1.0]
+
 @parameters x(..) a
 
 function oscillator(; name, k = 1.0, τ = 0.01)
@@ -188,6 +195,7 @@ if @isdefined(ModelingToolkit)
 end
 sys = mtkcompile(coupledOsc)
 prob = DDEProblem(sys, [], (0.0, 10.0); constant_lags = [sys.osc1.τ, sys.osc2.τ])
+@test prob.constant_lags == [0.01, 0.04]
 sol = solve(prob, MethodOfSteps(@isdefined(ModelingToolkit) ? Tsit5() : Rodas5P()))
 obsfn = ModelingToolkitBase.build_explicit_observed_function(
     sys, [sys.osc1.delx, sys.osc2.delx]
