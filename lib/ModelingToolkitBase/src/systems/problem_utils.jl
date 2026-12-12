@@ -1075,6 +1075,8 @@ function (cp::CopyParamsByTemplate{IsRoot})(src) where {IsRoot}
             )
         else
             fb = cp.fallback_getter(src)
+            # A single batch that covers the whole output needs no copy
+            length(cp.template) == 1 && return reshape(__as_root_vector(fb), cp.size)
             reshape(
                 __as_root_vector(mapreduce(t -> __apply_root_template(src, t, fb), vcat, cp.template)),
                 cp.size
@@ -1113,11 +1115,21 @@ end
 
 @inline _static_buffer(bufs::Tuple, ::StaticBufferIndex{P, I}) where {P, I} = bufs[I]
 
+# Template entries that may share a `Union` vector. Enzyme fails on a `Union` vector that also
+# holds constant-buffer or observed-function entries (ModelingToolkit.jl#5362).
+const UnionSafeTemplate = Union{
+    ParameterIndex{SciMLStructures.Tunable, UnitRange{Int}},
+    ParameterIndex{SciMLStructures.Initials, UnitRange{Int}},
+    UnitRange{Int}, IndepVarTemplate, FallbackSlice,
+}
+
 Base.@nospecializeinfer function __specialize_templates(
         template::Vector{Any}, elem_types::Set{DataType}, despecialize::Bool = false
     )
     if !despecialize && length(template) <= 4
         return Tuple(template)
+    elseif length(elem_types) > 1 && !all(T -> T <: UnionSafeTemplate, elem_types)
+        return template
     elseif length(elem_types) <= 4
         return Vector{Union{collect(elem_types)...}}(template)
     else
@@ -1256,12 +1268,8 @@ function CopyParamsByTemplate(srcsys::AbstractSystem, syms::AbstractArray{Symbol
         template[i] isa Vector{SymbolicT} && push!(fallback_idxs, i)
     end
     fallback_getter = nothing
-    if length(fallback_idxs) == 1
-        i = fallback_idxs[1]
-        template[i] = cached_template_getu(srcsys, template[i]::Vector{SymbolicT}; kws...)
-        delete!(elem_types, Vector{SymbolicT})
-        push!(elem_types, typeof(template[i]))
-    elseif length(fallback_idxs) > 1
+    # A single batch also goes through `FallbackSlice`, which keeps the getter out of the template
+    if !isempty(fallback_idxs)
         all_fallback = SymbolicT[]
         for i in fallback_idxs
             append!(all_fallback, template[i]::Vector{SymbolicT})
@@ -1302,7 +1310,9 @@ function CopyParamsByTemplate(srcsys::AbstractSystem, syms::AbstractArray; despe
         push!(template, CopyParamsByTemplate(srcsys, sym; despecialize, kws...))
         push!(elem_types, typeof(template[end]))
     end
-    return CopyParamsByTemplate{false}(__specialize_templates(template, elem_types, despecialize), size(syms))
+    # One entry per buffer, like the buffer tuples of `MTKParameters`, so a tuple here does not
+    # make the type depend on the model size
+    return CopyParamsByTemplate{false}(__specialize_templates(template, elem_types), size(syms))
 end
 
 struct MTKParametersReconstructor{T, I, D, C, N}
@@ -3375,6 +3385,52 @@ function SciMLBase.detect_cycles(sys::AbstractSystem, varmap::Dict{Any, Any}, va
     return !isempty(cycles)
 end
 
+"""
+    build_bounds_isoutofdomain(sys)
+
+Compile the `bounds` metadata of `sys`'s unknowns into an `isoutofdomain`-style
+predicate `(u, p, t) -> Bool` that returns `true` when any bounded unknown leaves
+its `[lo, hi]` range in the proposed state `u`. Returns `nothing` if no enforceable
+bounds are found.
+
+The predicate checks real state entries with concrete real endpoints. Bounds on
+eliminated (observed) variables and non-concrete or non-real endpoints emit a warning.
+"""
+function build_bounds_isoutofdomain(sys)
+    idxs = Int[]
+    los = Real[]
+    his = Real[]
+    for (idx, v) in enumerate(flat_unknowns(sys))
+        lo, hi = map(Symbolics.value, getbounds(v))
+        if !(lo isa Real && hi isa Real)
+            @warn "Variable $v has symbolic bounds or non-real endpoints ($lo, $hi). Only concrete real bounds can be enforced."
+            continue
+        end
+        (isfinite(lo) || isfinite(hi)) || continue
+        push!(idxs, idx)
+        push!(los, lo)
+        push!(his, hi)
+    end
+    for eq in unique(eq -> eq.lhs, observed(sys))
+        v = eq.lhs
+        hasbounds(v) || continue
+        is_variable(sys, v) && continue
+        @warn "Variable $v declares `bounds` but was eliminated during simplification. Its bounds cannot be enforced via isoutofdomain."
+    end
+    isempty(idxs) && return nothing
+    idxs_t = Tuple(idxs)
+    los_t = Tuple(los)
+    his_t = Tuple(his)
+    return function (u, p, t)
+        for k in eachindex(idxs_t)
+            val = u[firstindex(u) + idxs_t[k] - 1]
+            val isa Real || continue
+            (val < los_t[k] || val > his_t[k]) && return true
+        end
+        return false
+    end
+end
+
 # The `Symbolics.CodegenFunctionOptions` passed to a problem that also apply to the code of
 # its events. The others describe the signature, output or memory of one function.
 const EVENT_CODEGEN_OPTIONS = Tuple(
@@ -3390,7 +3446,7 @@ function process_kwargs(
         sys::System, problem_type = nothing; expression = Val{false}, callback = nothing,
         eval_expression = false, eval_module = @__MODULE__,
         _skip_events = false, _skip_tstops = false, tspan = nothing,
-        affect_transform = nothing, kwargs...
+        affect_transform = nothing, enforce_bounds = false, kwargs...
     )
     # Read before `filter_kwargs`, which removes an `MTKVerbosity` value.
     mtk_verbosity = _problem_verbosity(kwargs)
@@ -3421,6 +3477,19 @@ function process_kwargs(
             )
             if tstops !== nothing
                 kwargs1 = merge(kwargs1, (; tstops))
+            end
+        end
+
+        if enforce_bounds && expression == Val{false}
+            bounds_isoutofdomain = build_bounds_isoutofdomain(sys)
+            if bounds_isoutofdomain !== nothing
+                caller_isoutofdomain = get(kwargs, :isoutofdomain, nothing)
+                isoutofdomain = if caller_isoutofdomain === nothing
+                    bounds_isoutofdomain
+                else
+                    (u, p, t) -> caller_isoutofdomain(u, p, t) || bounds_isoutofdomain(u, p, t)
+                end
+                kwargs = (; kwargs..., isoutofdomain)
             end
         end
     end

@@ -116,6 +116,11 @@ through the solve endpoint or an earlier explicit `stop_time`. An explicit `stop
 is passed to the FMU as a hard experiment limit. The FMU's native experiment stop time
 is undefined when `stop_time` is omitted or `NaN`.
 
+!!! compat "ModelingToolkit v11.49.0"
+
+    An omitted Co-Simulation `stop_time` stays undefined since v11.49.0. Earlier
+    releases passed the solve endpoint `tspan[2]` to the FMU as its stop time.
+
 Variable-step FMUs can take a shorter final step to the communication endpoint. If
 rounding would carry the native request past the endpoint, the native step is rounded
 down and the host publishes the sample at the scheduled time. Fixed-step FMUs take

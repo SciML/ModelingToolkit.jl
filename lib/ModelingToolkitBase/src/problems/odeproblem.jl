@@ -192,7 +192,16 @@ Base.@nospecializeinfer function _ode_problem(
     return maybe_codegen_scimlproblem(expression, ODEProblem{_iip}, args; kwargs...)
 end
 
-"""$(problem_docstring(SciMLBase.ODEProblem, ODEFunction, true))"""
+const ODE_BOUNDS_KWARGS = """
+- `enforce_bounds`: Defaults to `false`. With `true`, the problem supplies an
+  `isoutofdomain` predicate that rejects proposed states with real entries outside
+  their declared concrete real bounds. If a caller also supplies `isoutofdomain`,
+  either predicate can reject a state. This applies to solvers that use
+  `isoutofdomain` for adaptive step rejection. Expression construction
+  (`expression = Val{true}`) omits the runtime bounds predicate.
+"""
+
+"""$(problem_docstring(SciMLBase.ODEProblem, ODEFunction, true; extra_kwargs = ODE_BOUNDS_KWARGS))"""
 Base.@nospecializeinfer @fallback_iip_specialize function SciMLBase.ODEProblem{iip, spec}(
         sys::System, @nospecialize(op), tspan = default_tspan(sys);
         @nospecialize(callback = nothing), check_length = true, eval_expression = false,
