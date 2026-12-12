@@ -3,9 +3,11 @@
 
 In-place generated function with `N` input arguments and shared scalar scratch storage.
 Call as `f(out, args...)` to allocate scratch, or `f(out, scratch, args...)` to reuse it.
-The output and scratch must not share memory. An array input that `Base.mightalias` the
-output or scratch is copied before the first helper runs; aliasing hidden inside non-array
-inputs (such as `MTKParameters` buffers) is not detected. Scratch must have at least
+The output and scratch must not share memory. An input that `Base.mightalias` the output or
+scratch is copied before the first helper runs: an array as a whole, an `MTKParameters` by
+its overlapping buffers (`tunable`, `initials`, `discrete`, `constant`, `nonnumeric` and
+`caches`); see `_unalias_chunk_input`. Memory reached through the elements of a buffer, or
+through other non-array inputs, is not checked. Scratch must have at least
 `scratch_length(f)` elements and the element type inferred from the inputs and generated
 computation, independently of `eltype(out)`. The inference-only `type_probe` is never called.
 Homogeneous computations use their concrete scalar type. Mixed computations use a small
@@ -61,9 +63,11 @@ function _scratch_eltype(f::_ScratchChunkedFunction, args::Vararg{Any, N}) where
 end
 
 # Helpers write `out` and `scratch` before later helpers read the inputs. Like the recompute
-# chunks (`_call_chunks`), copy an array input that might share memory with either of them
-# first, so the result matches the unchunked function. Unaliased inputs are not copied.
-_unalias_scratch_input(out, scratch, x) = Base.unalias(scratch, Base.unalias(out, x))
+# chunks (`_call_chunks`), copy what might share memory with either of them first, so the
+# result matches the unchunked function. Unaliased inputs are not copied.
+function _unalias_scratch_input(out, scratch, x)
+    return _unalias_chunk_input(scratch, _unalias_chunk_input(out, x))
+end
 
 @generated function _run_scratch_chunks(helpers::F, out, scratch, args...) where {F <: Tuple}
     body = Expr(:block)

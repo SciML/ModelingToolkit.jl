@@ -826,12 +826,13 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   reachable statements than `chunk_size` into helpers of about `chunk_size` statements. The
   statements of each slice are counted by a traversal of the IR from its elements.
   A chunked in-place function writes each helper's slice directly into `out` before later
-  helpers read the inputs, so it first replaces each array input that `Base.mightalias` `out`
-  by a copy (`Base.unalias`). This keeps it equivalent to the unchunked function, which reads
-  its inputs before it stores the results, at the cost of one pointer comparison per argument
-  when nothing is aliased. Aliasing that `Base.dataids` cannot see, such as a parameter buffer
-  inside an `MTKParameters` object, is not detected, and such inputs must not share memory with
-  `out`.
+  helpers read the inputs, so it first copies what `Base.mightalias` `out`: an array input as a
+  whole (`Base.unalias`), and an `MTKParameters` input by its overlapping buffers (`tunable`,
+  `initials`, and the buffers of `discrete`, `constant`, `nonnumeric` and `caches`). This keeps
+  it equivalent to the unchunked function, which reads its inputs before it stores the results,
+  at the cost of one pointer comparison per array or buffer when nothing is aliased. Memory
+  reached through the elements of a buffer, through other non-array inputs, or that
+  `Base.dataids` cannot see is not checked, and such inputs must not share memory with `out`.
 - `chunk_sharing`: `:recompute` (default) recomputes shared work in each helper.
   `:scratch` computes shared real scalar values once and passes them through scratch.
   Scratch sharing pays off when the argument number types are uniform. With mixed
@@ -998,11 +999,43 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
     return ranges
 end
 
+"""
+    _unalias_chunk_input(dest, x)
+
+Return `x`, or a copy of the parts of `x` that `Base.mightalias` `dest`, for a chunked
+in-place function that writes `dest` before it has read all of `x`. An array is passed to
+`Base.unalias`. For an `MTKParameters`, every buffer that generated code reads (`tunable`,
+`initials`, and each buffer of `discrete`, `constant`, `nonnumeric` and `caches`) is checked,
+and only the overlapping ones are copied into a rebuilt object. Other inputs are returned as
+they are. Without overlap nothing is copied or allocated.
+
+Memory reached through the elements of a buffer, such as an array stored as a nonnumeric
+parameter, is not checked.
+"""
+_unalias_chunk_input(dest, x) = Base.unalias(dest, x)
+function _unalias_chunk_input(dest, p::MTKParameters)
+    buffers = (p.tunable, p.initials, p.discrete, p.constant, p.nonnumeric, p.caches)
+    _buffers_mightalias(dest, buffers) || return p
+    return MTKParameters(_unalias_buffers(dest, buffers)...)
+end
+
+# Recursion over the buffer tuples keeps both functions inferable for heterogeneous buffers.
+_buffers_mightalias(dest, x::AbstractArray) = Base.mightalias(dest, x)
+_buffers_mightalias(dest, x::Tuple) = _any_buffer_mightalias(dest, x...)
+_buffers_mightalias(dest, x) = false
+_any_buffer_mightalias(dest) = false
+function _any_buffer_mightalias(dest, x, rest...)
+    return _buffers_mightalias(dest, x) || _any_buffer_mightalias(dest, rest...)
+end
+
+_unalias_buffers(dest, x::Tuple) = map(Base.Fix1(_unalias_buffers, dest), x)
+_unalias_buffers(dest, x) = Base.unalias(dest, x)
+
 # Combine the helper functions `helpers` (generated anonymous `:function` expressions with the
 # same signature) into one function with that signature. The in-place version calls each
 # helper in turn and returns `out`, the out-of-place version `vcat`s the results of the helpers.
 # A helper writes its slice before later helpers read the inputs, so the in-place version first
-# replaces each array input that might share memory with `out` by a copy (`Base.unalias`). An
+# replaces each input that might share memory with `out` by a copy (`_unalias_chunk_input`). An
 # unchunked function reads its inputs before it stores the results, and this keeps the chunked
 # one equivalent to it. Inputs that do not alias `out` are passed through without a copy.
 function _call_chunks(helpers::Vector{Expr}, iip::Bool)
@@ -1011,8 +1044,9 @@ function _call_chunks(helpers::Vector{Expr}, iip::Bool)
     body = Expr(:block)
     if iip
         out = signature.args[1]
+        unalias = GlobalRef(@__MODULE__, :_unalias_chunk_input)
         for arg in @view signature.args[2:end]
-            push!(body.args, :($arg = $(GlobalRef(Base, :unalias))($out, $arg)))
+            push!(body.args, :($arg = $unalias($out, $arg)))
         end
     end
     results = Expr(:call, :vcat)

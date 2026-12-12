@@ -270,7 +270,7 @@ count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(co
     @test dense(; chunk_size = 300) == dense(; chunk_size = 0)
 end
 
-@testset "automatically chunked sparse Jacobian with a state aliasing the stored values" begin
+@testset "automatically chunked sparse Jacobian with inputs aliasing the stored values" begin
     # Helpers write slices of `J.nzval` before later helpers read the state, so an aliased state
     # is copied first and the result is that of the unchunked function, which reads first.
     nbig = 1500
@@ -297,6 +297,50 @@ end
     jac_allocations(f, J, u, p) = @allocated f(J, u, p, 0.0)
     Base.invokelatest(jac_allocations, iip, separate, separate_state, pbig)
     @test Base.invokelatest(jac_allocations, iip, separate, separate_state, pbig) == 0
+
+    # A tunable buffer that shares memory with the stored values is copied as well, in both
+    # chunking modes, while disjoint parameter buffers are passed through without allocating.
+    SS = MTKB.SciMLStructures
+    ustate = [0.2 * sin(i) for i in 1:nbig]
+    scratch_allocations(f, J, s, u, p) = @allocated f(J, s, u, p, 0.0)
+    for chunk_sharing in (:recompute, :scratch)
+        ex = MTKB.generate_jacobian(
+            bigsys; sparse = true, expression = Val{true}, chunk_sharing
+        )[2]
+        if chunk_sharing === :scratch
+            @test MTKB._is_scratch_constructor(ex)
+            f = MTKB.eval_or_rgf(ex)
+            @test length(f.f.helpers) > 1
+        else
+            @test count_helpers_nested(ex) > 1
+            f = iip
+        end
+        disjoint = copy(pattern)
+        fill!(nonzeros(disjoint), NaN)
+        @test Base.invokelatest(f, disjoint, ustate, pbig, 0.0) === disjoint
+        @test all(isfinite, nonzeros(disjoint))
+        shared = copy(pattern)
+        fill!(nonzeros(shared), 0.0)
+        nonzeros(shared)[1] = 0.7
+        pshared = SS.replace(SS.Tunable(), pbig, view(nonzeros(shared), 1:1))
+        @test Base.invokelatest(f, shared, ustate, pshared, 0.0) === shared
+        @test nonzeros(shared) == nonzeros(disjoint)
+        @test rowvals(shared) == rowvals(disjoint) && shared.colptr == disjoint.colptr
+        # Disjoint buffers, including a tunable view of other memory, are not copied.
+        pview = SS.replace(SS.Tunable(), pbig, view([0.7], 1:1))
+        for params in (pbig, pview)
+            if chunk_sharing === :scratch
+                T = MTKB._scratch_eltype(f.f, ustate, params, 0.0)
+                s = Vector{T}(undef, MTKB.scratch_length(f))
+                Base.invokelatest(scratch_allocations, f, disjoint, s, ustate, params)
+                @test Base.invokelatest(scratch_allocations, f, disjoint, s, ustate, params) == 0
+            else
+                Base.invokelatest(jac_allocations, f, disjoint, ustate, params)
+                @test Base.invokelatest(jac_allocations, f, disjoint, ustate, params) == 0
+            end
+            @test Base.invokelatest(f, copy(pattern), ustate, params, 0.0) == disjoint
+        end
+    end
 end
 
 @testset "scratch sharing in a sparse Jacobian" begin
