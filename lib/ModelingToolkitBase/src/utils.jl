@@ -1600,6 +1600,8 @@ function subexpressions_not_involving_vars!(
     # `setdiff(reachable_nodes, unbanned_subexprs)`. All of `setdiff!`, the subsequent
     # `filter!`, and then populating `state` will iterate over `unbanned_subexprs`. We
     # might as well combine this into one loop.
+    reserved = nothing
+    cache_id = length(state)
     for node in unbanned_subexprs
         nbors = Graphs.inneighbors(ir.dependency_graph, node)
         is_valid_node = false
@@ -1613,11 +1615,26 @@ function subexpressions_not_involving_vars!(
 
         expr = ir[node]
         haskey(state, expr) && continue
-        anon_sym = Symbolics.SSym(
-            Symbol(:__cached_, length(state));
-            type = SU.symtype(expr), shape = SU.shape(expr)
-        )
-        state[expr] = anon_sym
+        # A free loop index cannot be evaluated outside its ArrayOp.
+        SU.query(is_arrayop_index, expr; recurse = !SU.isarrayop) && continue
+        while true
+            anon_sym = Symbolics.SSym(
+                Symbol(:__cached_, cache_id);
+                type = SU.symtype(expr), shape = SU.shape(expr)
+            )
+            cache_id += 1
+            # The shared IR includes old cache entries. Reserve only model symbols,
+            # including parameters inside atomic reads such as x[k].
+            if haskey(ir.weak_definitions, anon_sym)
+                if reserved === nothing
+                    reserved = Set{SymbolicT}()
+                    SU.search_variables!(reserved, exprs; is_atomic = SU.issym)
+                end
+                anon_sym in reserved && continue
+            end
+            state[expr] = anon_sym
+            break
+        end
     end
     return
 end
