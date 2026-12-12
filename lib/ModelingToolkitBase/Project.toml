@@ -1,7 +1,7 @@
 name = "ModelingToolkitBase"
 uuid = "7771a370-6774-4173-bd38-47e70ca0b839"
 authors = ["Yingbo Ma <mayingbo5@gmail.com>", "Chris Rackauckas <accounts@chrisrackauckas.com> and contributors"]
-version = "1.82.0"
+version = "1.84.0"
 
 [deps]
 ADTypes = "47edcb42-4c32-4615-8424-f2b9edc5f35b"
@@ -205,7 +205,7 @@ StochasticDiffEq = "7"
 Sundials = "6.5"
 SymbolicIndexingInterface = "0.3.47"
 SymbolicUtils = "4.55"
-Symbolics = "7.47"
+Symbolics = "7.52"
 TermInterface = "2"
 Test = "1"
 Tracker = "0.2.30"
