@@ -228,7 +228,8 @@ Return ordinary out-of-place source and a constructor expression for an in-place
 `_ScratchChunkedFunction`, or `nothing` when chunking is inapplicable. Its two call
 signatures are `(out, args...)` and `(out, scratch, args...)`; the former allocates a
 vector whose element type is inferred from the inputs and computation. The output and
-scratch must not share memory; array inputs aliasing either are copied before use.
+scratch must not share memory; inputs aliasing either are copied before use. Explicit
+`outputidxs` are not supported and also lead to `nothing`.
 
 Only real, non-integer scalar intermediates cross helper boundaries through scratch.
 Other intermediates are recomputed, preserving integer indices, booleans, and objects.
@@ -244,6 +245,11 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
     # need allocator-aware codegen and are deliberately left to the ordinary path.
     expr isa Array || return nothing
     any(x -> x isa AbstractArray || x isa Tuple, expr) && return nothing
+    # Helpers group the writes by chunk, which reorders them. Explicit indices can address
+    # one element more than once, even when they differ (`1` and `CartesianIndex(1)`), so
+    # only the distinct storage-order destinations are supported. The sparse Jacobian
+    # adapter passes `nothing`.
+    codegen_options.outputidxs === nothing || return nothing
 
     # The caller optimizes the complete DAG before choosing helper boundaries.
     # Helpers consume the optimized indices directly, without rebuilding terms.
@@ -294,13 +300,10 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
 
     outputs = [Int32[] for _ in 1:nchunks]
     output_indices = [Any[] for _ in 1:nchunks]
-    indices = codegen_options.outputidxs
-    indices === nothing && (indices = eachindex(expr))
-    length(indices) <= length(roots) || return nothing
-    # Writes are grouped by the helper that computes their root, which reorders them. Only
-    # distinct destinations make the order irrelevant; a repeated one needs its last write.
-    allunique(indices) || return nothing
-    for (i, output_index) in enumerate(indices)
+    # Writes are grouped by the helper that computes their root, which reorders them. The
+    # destinations `eachindex(expr)` are distinct (explicit `outputidxs` were declined above),
+    # so the order does not matter.
+    for (i, output_index) in enumerate(eachindex(expr))
         codegen_options.skipzeros && _iszero(expr[i]) && continue
         root = roots[i]
         push!(outputs[chunks[root]], root)

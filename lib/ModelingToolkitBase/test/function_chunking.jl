@@ -550,31 +550,42 @@ end
     end
 end
 
-@testset "scratch chunks keep the last write to a repeated output index" begin
+@testset "scratch chunks decline explicit output indices, keeping the last write" begin
     @variables w[1:2]
     wsys = mtkcompile(System([0 ~ w[1] - 1, 0 ~ w[2] - 2]; name = :repeated_outputs))
     ws = MTKB.unwrap.(collect(w))
     s, c = sin(ws[1]), cos(ws[2])
-    function scratch_iip(exprs, outputidxs)
+    function wrapper_iip(exprs, outputidxs; chunk_size = 1)
         return MTKB.build_function_wrapper(
-            wsys, exprs, ws; u_arg = 1, wrap_mtkparameters = false, chunk_size = 1,
+            wsys, exprs, ws; u_arg = 1, wrap_mtkparameters = false, chunk_size,
             chunk_sharing = :scratch, outputidxs
         )[2]
     end
-    # The same symbolic root is written first and last, with a different one in between.
-    for (outputidxs, expected) in (([1, 1, 1], [sin(0.5)]), ([1, 2, 1], [sin(0.5), cos(0.5)]))
-        iip = scratch_iip([s, c, s], outputidxs)
+    # Helpers would group the writes by chunk. A root written first and last with another
+    # in between, and distinct entries addressing the same element (`1` and
+    # `CartesianIndex(1)`), need the order of the writes; distinct ones are declined too.
+    cases = (
+        ([s, c, s], [1, 1, 1], [0.5, 0.5], [sin(0.5)]),
+        ([s, c, s], [1, 2, 1], [0.5, 0.5], [sin(0.5), cos(0.5)]),
+        ([s, s, c, s], Any[3, 2, CartesianIndex(1), 1], [0.5, 0.2], fill(sin(0.5), 3)),
+        ([s, c, s * c], [3, 1, 2], [0.5, 0.5], [cos(0.5), sin(0.5) * cos(0.5), sin(0.5)]),
+    )
+    for (exprs, outputidxs, x, expected) in cases
+        iip = wrapper_iip(exprs, outputidxs)
         @test !MTKB._is_scratch_constructor(iip)
         out = zeros(length(expected))
-        run_expr(iip, out, [0.5, 0.5])
+        run_expr(iip, out, x)
         @test out == expected
+        ordinary = zeros(length(expected))
+        run_expr(wrapper_iip(exprs, outputidxs; chunk_size = 0), ordinary, x)
+        @test out == ordinary
     end
-    # Distinct explicit indices are still written through scratch helpers.
-    iip = scratch_iip([s, c, s * c], [3, 1, 2])
+    # Without explicit indices, the outputs are still written through scratch helpers.
+    iip = wrapper_iip([s, c, s * c], nothing)
     @test MTKB._is_scratch_constructor(iip)
     f = eval(iip)
     @test length(f.helpers) > 1
     out = zeros(3)
     Base.invokelatest(f, out, [0.5, 0.5])
-    @test out == [cos(0.5), sin(0.5) * cos(0.5), sin(0.5)]
+    @test out == [sin(0.5), cos(0.5), sin(0.5) * cos(0.5)]
 end

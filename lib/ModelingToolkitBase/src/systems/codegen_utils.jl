@@ -834,7 +834,8 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   reached through the elements of a buffer, through other non-array inputs, or that
   `Base.dataids` cannot see is not checked, and such inputs must not share memory with `out`.
 - `chunk_sharing`: `:recompute` (default) recomputes shared work in each helper.
-  `:scratch` computes shared real scalar values once and passes them through scratch.
+  `:scratch` computes shared real scalar values once and passes them through scratch. It does
+  not split a function with explicit `outputidxs`, since its helpers reorder the writes.
   Scratch sharing pays off when the argument number types are uniform. With mixed
   number types, union-typed helpers compile and run slower, so `:recompute` may be better.
   The in-place callable also accepts `(out, scratch, args...)` to reuse storage; use
