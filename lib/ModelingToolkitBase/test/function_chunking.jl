@@ -676,6 +676,26 @@ end
     aliasing = (view(parent(out), 2:(n + 1)), p, 0.0)
     target = MTKB._chunk_output_target(out, aliasing)
     @test target !== out && typeof(target) === typeof(out) && target == out
+    # The copy holds only the viewed elements, for the common index types.
+    @test length(parent(target)) == n
+    v = collect(1.0:10.0)
+    M = reshape(collect(1.0:20.0), 4, 5)
+    for x in (
+            view(v, 2:4), view(M, :, 2), view(M, 2:3, 1:2), view(v, 10:-2:1),
+            view(v, [3, 1, 2]), view(M, 2, :), view(v, Base.OneTo(3)),
+        )
+        c = MTKB._same_type_copy(x)
+        @test typeof(c) === typeof(x) && c == x
+        @test length(parent(c)) == length(x) && !Base.mightalias(c, x)
+    end
+    # Other index types keep their indices into a parent of the original size.
+    offset = view(v, Base.IdentityUnitRange(2:3))
+    c = MTKB._same_type_copy(offset)
+    @test typeof(c) === typeof(offset) && c == offset && length(parent(c)) == length(v)
+    copy_allocations(x) = @allocated MTKB._same_type_copy(x)
+    small_view = view(zeros(10^6), 1:10)
+    copy_allocations(small_view)
+    @test copy_allocations(small_view) < 1000
     for chunk_sharing in (:recompute, :scratch)
         f = MTKB.eval_or_rgf(build_rhs(sys, rhss; chunk_size = 50, chunk_sharing)[2])
         du = view(zeros(n + 1), 1:n)

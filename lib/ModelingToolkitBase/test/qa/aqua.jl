@@ -129,6 +129,8 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     # Base: the proof that chunk inputs are disjoint from the outputs does not read
     # `@atomic` fields.
     :isfieldatomic,
+    # Base: chunk outputs that are views indexed by slices are copied with their type.
+    :Slice,
     # Base.Cartesian
     :poplinenum,
     # Base.Experimental

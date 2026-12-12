@@ -1216,12 +1216,35 @@ end
     end
 end
 
-# A copy with the same type as the buffer, so that the helpers are compiled for one output
-# type whichever path is taken.
+# A copy of a buffer with its type, so that the helpers are compiled for one output type
+# whichever path is taken. A `SubArray` is copied into a new parent that holds only its
+# elements, if its index types allow it (integers, unit and step ranges, slices of `OneTo`
+# and integer vectors). Otherwise it keeps its indices into an uninitialised parent of the
+# original size: one allocation of that size, of which only the viewed elements are written.
 _same_type_copy(x::Array) = copy(x)
 function _same_type_copy(x::SubArray)
-    return typeof(x)(_same_type_copy(parent(x)), x.indices, x.offset1, x.stride1)
+    y = _compact_view(x)
+    if !(y isa typeof(x))
+        y = typeof(x)(similar(parent(x)), x.indices, x.offset1, x.stride1)
+    end
+    copyto!(y, x)
+    return y
 end
+function _compact_view(x::SubArray)
+    indices = map(_compact_index, x.indices)
+    any(isnothing, indices) && return nothing
+    extents = map(i -> i isa Integer ? 1 : length(i), x.indices)
+    N = ndims(parent(x))
+    dims = ntuple(k -> k <= length(extents) ? extents[k] : 1, Val(N))
+    return view(similar(parent(x), dims), indices...)
+end
+_compact_index(i::Integer) = one(i)
+_compact_index(i::Base.OneTo) = typeof(i)(length(i))
+_compact_index(i::UnitRange) = typeof(i)(1, length(i))
+_compact_index(i::StepRange) = typeof(i)(1, 1, length(i))
+_compact_index(i::Base.Slice{<:Base.OneTo}) = typeof(i)(_compact_index(i.indices))
+_compact_index(i::Vector{<:Integer}) = typeof(i)(1:length(i))
+_compact_index(i) = nothing
 
 # The buffer a chunked in-place function writes into: `out` itself if no input can alias it,
 # otherwise a copy that is written back after all helpers have run. An `out` whose memory is
