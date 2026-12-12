@@ -99,7 +99,7 @@ function _run_scratch_chunks(
         target = known ? _same_type_copy(out) : copy(out)
         fresh = owned ? scratch : similar(scratch)
         _call_scratch_helpers(helpers, target, fresh, args...)
-        copyto!(out, target)
+        _copy_back!(out, target)
     end
     return out
 end

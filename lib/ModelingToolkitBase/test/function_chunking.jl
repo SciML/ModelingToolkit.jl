@@ -1219,3 +1219,59 @@ end
     @test MTKB._chunk_target_name(:((__mtk_chunk_target, x)), Expr[]) ===
         :__mtk_chunk_target_1
 end
+
+@testset "an undefined output that shares memory with the inputs" begin
+    # Nonoverlapping views of one `Vector{BigFloat}`: the output view is undefined and the
+    # state view after it is assigned. The proof compares their common parent, so the helpers
+    # write a copy of the output, which must neither read its undefined elements nor define
+    # those that no helper writes.
+    nbig = 3
+    ring = ring_system(nbig; name = :bigfloat_ring)
+    ring_rhss = Any[eq.rhs for eq in equations(ring)]
+    # An exact zero, which `skipzeros` leaves unwritten (as a symbolic constant, since raw
+    # numbers among the outputs are not split into helpers).
+    push!(ring_rhss, MTKB.Symbolics.SConst(0))
+    nout = length(ring_rhss)
+    ps = MTKB.MTKParameters(ring, [only(parameters(ring)) => 0.7])
+    ustate = BigFloat[0.1, 0.2, 0.3]
+    codegen(skipzeros) = MTKB.Symbolics.CodegenFunctionOptions(; skipzeros)
+    reference = Vector{BigFloat}(undef, nout)
+    run_expr(
+        build_rhs(ring, ring_rhss; chunk_size = 0, codegen_function_options = codegen(true))[2],
+        reference, ustate, ps, 0.0
+    )
+    @test !isassigned(reference, nout)
+    for chunk_sharing in (:recompute, :scratch), skipzeros in (false, true)
+        ex = build_rhs(
+            ring, ring_rhss;
+            chunk_size = 1, chunk_sharing, codegen_function_options = codegen(skipzeros)
+        )[2]
+        if chunk_sharing === :scratch
+            @test MTKB._is_scratch_constructor(ex)
+        else
+            @test count_helpers(ex) > 1
+        end
+        f = MTKB.eval_or_rgf(ex)
+        buf = Vector{BigFloat}(undef, nout + nbig)
+        buf[(nout + 1):end] .= ustate
+        out = view(buf, 1:nout)
+        state = view(buf, (nout + 1):(nout + nbig))
+        @test !MTKB._chunk_inputs_disjoint((out,), (state, ps, 0.0))
+        @test Base.invokelatest(f, out, state, ps, 0.0) === out
+        @test out[1:nbig] == reference[1:nbig]
+        @test isassigned(out, nout) == !skipzeros
+        skipzeros || @test iszero(out[nout])
+        @test buf[(nout + 1):end] == ustate
+    end
+    # The copy of a view keeps its undefined elements, and the copy back stores only the
+    # defined ones.
+    partial = Vector{BigFloat}(undef, 4)
+    partial[2] = 2
+    copied = MTKB._same_type_copy(view(partial, 1:3))
+    @test typeof(copied) === typeof(view(partial, 1:3))
+    @test !isassigned(copied, 1) && copied[2] == 2 && !isassigned(copied, 3)
+    copied[3] = 3
+    dest = Vector{BigFloat}(undef, 3)
+    @test MTKB._copy_back!(dest, copied) === dest
+    @test !isassigned(dest, 1) && dest[2] == 2 && dest[3] == 3
+end

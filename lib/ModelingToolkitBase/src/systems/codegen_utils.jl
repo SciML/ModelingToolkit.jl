@@ -992,7 +992,7 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   for numbers, arrays, `MTKParameters` (including array-valued constants, interpolations and
   other callables held as nonnumeric parameters, and `DiffCache` caches), tuples and array
   wrappers. Otherwise the helpers write a copy of `out`, which is copied back once they have
-  all run: for an input that aliases `out`, an array with `#undef` elements, an `@atomic`
+  all run (undefined elements of `out` that they do not write stay undefined): for an input that aliases `out`, an array with `#undef` elements, an `@atomic`
   field that may hold a reference, or inputs too large to walk within a budget of about
   `length(out)` values (at least 256; a `Dict` with references costs its number of slots),
   which bounds the walk by the cost of the copy. An
@@ -1396,12 +1396,36 @@ end
 # elements, if its index types allow it (integers, unit and step ranges, slices of `OneTo`
 # and integer vectors). Otherwise it keeps its indices into an uninitialised parent of the
 # type and size of the original one, a view itself if that is a view: one allocation of that
-# size, of which only the viewed elements are written.
+# size, of which only the viewed elements are written. Undefined elements (`#undef`) of a
+# buffer of references stay undefined in the copy, as `copy` keeps them for an `Array`; a
+# buffer of isbits values is copied in bulk.
 _same_type_copy(x::Array) = copy(x)
 function _same_type_copy(x::SubArray)
     y = _same_type_similar(x)
-    copyto!(y, x)
+    _store_assigned!(y, x)
     return y
+end
+
+# Store the elements of `src` into `dest`, which has its shape, leaving the elements of
+# `dest` whose counterparts in `src` are undefined as they are.
+function _store_assigned!(dest, src)
+    if isbitstype(eltype(src))
+        copyto!(dest, src)
+    else
+        for (i, j) in zip(eachindex(dest), eachindex(src))
+            isassigned(src, j) && (dest[i] = src[j])
+        end
+    end
+    return dest
+end
+
+# Store into `out` what the helpers of a chunked in-place function wrote into `target`, unless
+# they wrote `out` itself. `target` is a copy of `out` (`_chunk_output_target`), so elements
+# that are undefined in `target` were undefined in `out` and were not written: they stay
+# undefined in `out` rather than being read.
+function _copy_back!(out, target)
+    target === out || _store_assigned!(out, target)
+    return out
 end
 _same_type_similar(x::Array) = similar(x)
 function _same_type_similar(x::SubArray)
@@ -1477,8 +1501,8 @@ function _call_chunks(helpers::Vector{Expr}, iip::Bool)
         push!(iip ? body.args : results.args, call)
     end
     if iip
-        copyback = GlobalRef(Base, :copyto!)
-        push!(body.args, :($target === $out || $copyback($out, $target)), out)
+        copyback = GlobalRef(@__MODULE__, :_copy_back!)
+        push!(body.args, :($copyback($out, $target)), out)
     else
         push!(body.args, results)
     end
