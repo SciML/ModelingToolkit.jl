@@ -1275,3 +1275,79 @@ end
     @test MTKB._copy_back!(dest, copied) === dest
     @test !isassigned(dest, 1) && dest[2] == 2 && dest[3] == 3
 end
+
+@testset "scratch chunks keep the last write to a repeated output element" begin
+    # Scratch helpers group the writes by the helper that computes each value. An output
+    # view that maps several positions to one element is staged and stored in output order,
+    # so the last position wins, as in the unchunked function.
+    @variables x(t)[1:3]
+    rsys = mtkcompile(
+        System(
+            [D(x[1]) ~ sin(x[1]), D(x[2]) ~ cos(x[2]), D(x[3]) ~ x[3] * cos(x[1])], t;
+            name = :repeated_slot
+        )
+    )
+    rp = MTKB.MTKParameters(rsys, Dict())
+    ustate = [0.5, 0.2, 0.3]
+    pattern = similar(MTKB.W_sparsity(rsys), Float64)
+    nvals = nnz(pattern)
+    reference = copy(pattern)
+    MTKB.generate_jacobian(rsys; sparse = true, expression = Val{false}, chunk_size = 0)[2](
+        reference, ustate, rp, 0.0
+    )
+    @test nvals == 4 && nonzeros(reference)[end] == cos(0.5)
+    for chunk_sharing in (:recompute, :scratch)
+        f = MTKB.generate_jacobian(
+            rsys; sparse = true, expression = Val{false}, chunk_size = 1, chunk_sharing
+        )[2]
+        if chunk_sharing === :scratch
+            @test f isa MTKB._ScratchJacobian && length(f.f.helpers) > 1
+        end
+        backing = [NaN]
+        repeated = (; nzval = view(backing, fill(1, nvals)))
+        @test f(repeated, ustate, rp, 0.0) === repeated
+        @test backing[1] == cos(0.5)
+        # Distinct positions through an index vector are stored as usual.
+        backing = fill(NaN, nvals + 1)
+        reversed = (; nzval = view(backing, collect(nvals:-1:1)))
+        @test f(reversed, ustate, rp, 0.0) === reversed
+        @test reversed.nzval == nonzeros(reference) && isnan(backing[end])
+    end
+
+    # A skipped zero writes nothing, so the last written position that shares the element
+    # wins, and an element only skipped positions map to keeps its value.
+    rhss = Any[sin(x[1]), cos(x[2]), x[3] * cos(x[1]), MTKB.Symbolics.SConst(0)]
+    rhss = map(MTKB.Symbolics.unwrap, rhss)
+    codegen = MTKB.Symbolics.CodegenFunctionOptions(; skipzeros = true)
+    unchunked = MTKB.eval_or_rgf(
+        build_rhs(rsys, rhss; chunk_size = 0, codegen_function_options = codegen)[2]
+    )
+    scratch = build_rhs(
+        rsys, rhss; chunk_size = 1, chunk_sharing = :scratch, codegen_function_options = codegen
+    )[2]
+    @test MTKB._is_scratch_constructor(scratch)
+    scratch = MTKB.eval_or_rgf(scratch)
+    @test scratch.skipped == [4]
+    for indices in ([1, 1, 1, 1], [1, 2, 2, 1], [2, 2, 2, 1])
+        expected = [-1.0, -2.0]
+        Base.invokelatest(unchunked, view(expected, indices), ustate, rp, 0.0)
+        actual = [-1.0, -2.0]
+        Base.invokelatest(scratch, view(actual, indices), ustate, rp, 0.0)
+        @test actual == expected
+    end
+
+    # Which outputs are written directly, and how the others are staged.
+    @test MTKB._has_distinct_slots(typeof(zeros(3)))
+    @test MTKB._has_distinct_slots(typeof(view(zeros(3, 3), 2, 1:2:3)))
+    @test MTKB._has_distinct_slots(typeof(view(view(zeros(4), 2:4), :)))
+    @test !MTKB._has_distinct_slots(typeof(view(zeros(3), [1, 1])))
+    @test !MTKB._has_distinct_slots(typeof(view(zeros(3), CartesianIndex.(1:2))))
+    staged = MTKB._staging_buffer(view(zeros(3), [3, 3, 1]))
+    @test typeof(staged) === typeof(view(zeros(3), [3, 3, 1])) && parent(staged) isa Vector
+    @test length(parent(staged)) == 3 && staged.indices[1] == 1:3
+    @test MTKB._staging_buffer(view(zeros(3), CartesianIndex.(1:2))) isa Vector{Float64}
+    dest = [0.0, 0.0]
+    @test MTKB._commit_outputs!(view(dest, [1, 2, 1]), [1.0, 2.0, 3.0], [3]) == [1.0, 2.0, 1.0]
+    @test dest == [1.0, 2.0]
+    @test MTKB._commit_outputs!(view(dest, [1, 2, 1]), [4.0, 5.0, 6.0], Int[]) == [6.0, 5.0, 6.0]
+end
