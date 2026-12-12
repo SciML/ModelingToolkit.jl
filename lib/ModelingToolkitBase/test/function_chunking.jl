@@ -478,3 +478,30 @@ end
         @test nonzeros(J_oop) == nonzeros(expected)
     end
 end
+
+@testset "optimize rules of a sparse Jacobian see the whole matrix in place and out of place" begin
+    ring8 = cubic_ring(8; name = :optimize_ring)
+    ring8_p = MTKB.MTKParameters(ring8, [])
+    state = [0.2i for i in 1:8]
+    # Doubles a sparse matrix, and leaves anything else, such as its stored-value vector, alone.
+    detect(ir, expr) = expr isa SparseMatrixCSC ? true : nothing
+    function double(ir, expr, _)
+        vals = Any[2 * v for v in nonzeros(expr)]
+        return ir, SparseMatrixCSC(size(expr)..., copy(expr.colptr), copy(rowvals(expr)), vals)
+    end
+    rule = MTKB.SU.Code.OptimizationRule("double_sparse", detect, double, 0)
+    plain = MTKB.generate_jacobian(ring8; sparse = true, expression = Val{false}, chunk_size = 0)[1]
+    expected = 2 .* plain(state, ring8_p, 0.0)
+    for chunk_sharing in (:scratch, :recompute), chunk_size in (2, -1)
+        kwargs = (; sparse = true, chunk_size, chunk_sharing, optimize = [rule])
+        iip_expr = MTKB.generate_jacobian(ring8; expression = Val{true}, kwargs...)[2]
+        @test !MTKB._is_scratch_constructor(iip_expr)
+        @test count_helpers_nested(iip_expr) == 0
+        oop, iip = MTKB.generate_jacobian(ring8; expression = Val{false}, kwargs...)
+        J = similar(MTKB.W_sparsity(ring8), Float64)
+        fill!(nonzeros(J), NaN)
+        @test iip(J, state, ring8_p, 0.0) === J
+        @test J == expected
+        @test oop(state, ring8_p, 0.0) == expected
+    end
+end

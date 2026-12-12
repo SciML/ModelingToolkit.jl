@@ -552,7 +552,8 @@ $GENERATE_X_KWARGS
   when an array argument shares memory with the Jacobian (for example a state that is a view
   of `J.nzval`): such arguments, as found by `Base.mightalias`, are copied before the first
   helper runs. Memory shared through a non-array argument, such as a buffer of an
-  `MTKParameters` object, is not detected and must be avoided.
+  `MTKParameters` object, is not detected and must be avoided. If the caller gives `optimize`
+  rules, the Jacobian is never split, since the rules are written for the whole sparse matrix.
 - `chunk_sharing`: `:recompute` (default) or `:scratch`; see `BuildFunctionWrapperOptions`.
 - `checkbounds`: Whether to check correctness of indices at runtime if `sparse`.
   Also forwarded to `build_function_wrapper`.
@@ -617,7 +618,9 @@ storage order. `:recompute` partitions output slices and recomputes their shared
 `:scratch` partitions the optimized IR and shares real intermediates through scratch.
 The scratch callable also accepts `(out, scratch, args...)`. When enabled by
 `iip_config[1]`, the out-of-place function is the ordinary whole function and is only
-compiled if called; otherwise it is an unimplemented stub.
+compiled if called; otherwise it is an unimplemented stub. If the caller gives `optimize`
+rules, nothing is chunked in either mode: the rules are written for the whole sparse matrix,
+so the in-place and out-of-place functions both apply them to it.
 """
 function chunked_sparse_jacobian(
         sys::System, jac::SparseMatrixCSC, args::Vector{Any},
@@ -625,9 +628,10 @@ function chunked_sparse_jacobian(
     )
     chunk_size == 0 && return nothing
     scratch = chunk_sharing === :scratch
-    # Recompute helpers cannot apply rules written for the whole sparse matrix.
-    # Scratch mode optimizes the complete nonzero IR before partitioning.
-    scratch || opts.codegen.optimize === nothing || return nothing
+    # Rules of the caller are written for the whole sparse matrix, which is what the ordinary
+    # and out-of-place functions give them. Neither mode passes it to its helpers (scratch
+    # mode would give the stored-value vector), so the whole sparse evaluator is used.
+    opts.codegen.optimize === nothing || return nothing
     if scratch
         opts.codegen.iip_config[2] || return nothing
     else
