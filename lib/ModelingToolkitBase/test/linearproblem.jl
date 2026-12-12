@@ -198,6 +198,14 @@ end
     @test_throws ModelingToolkitBase.NotAffineError ModelingToolkitBase.calculate_A_b(sys)
 end
 
+@testset "Unknown array indexed by a parameter" begin
+    @variables x[1:3]
+    @parameters k::Int = 1
+    @named sys = System([0 ~ 3x[1] - x[k] - 1, 0 ~ 2x[2] - 4, 0 ~ 2x[3] - 2], collect(x), [k])
+    sys = complete(sys)
+    @test_throws ModelingToolkitBase.NotAffineError ModelingToolkitBase.calculate_A_b(sys)
+end
+
 @testset "Unscalarized array observed in `A`" begin
     @variables x[1:2] y z[1:2]
     @parameters (f::Any)(..)

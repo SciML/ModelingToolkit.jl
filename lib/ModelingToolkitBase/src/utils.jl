@@ -1581,9 +1581,11 @@ function subexpressions_not_involving_vars!(
             # If an `inneighbor` is atomic, it means `ir[i]` is an array variable and
             # the neighbor is a scalarized element. We want to cache specific parts of
             # symbolic arrays that are unbanned, and only ban usages of the full symbolic
-            # array.
+            # array. An element with a non-constant index (`x[k]`) can be any element, so
+            # it uses the full array.
             return Iterators.filter(
-                j -> j in unbanned_subexprs && !SU.default_is_atomic(ir[j]),
+                j -> j in unbanned_subexprs &&
+                    (!SU.default_is_atomic(ir[j]) || is_symbolically_indexed(ir[j])),
                 Graphs.inneighbors(graph, i)
             )
         end
@@ -1938,6 +1940,93 @@ function has_const_int_indices(x::SymbolicT)
         _ => return false
     end
 end
+
+# SymbolicUtils excludes the internal ArrayOp index symbol from atomic variables.
+function is_arrayop_index(x::SymbolicT)
+    return Moshi.Match.@match x begin
+        BSImpl.Term(; f, args) && if f === getindex end => begin
+            array = first(args)
+            SU.issym(array) && !SU.default_is_atomic(array) &&
+                SU.symtype(array) === Vector{Int} && SU.shape(array) == SU.Unknown(1)
+        end
+        _ => false
+    end
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Check if `x` is an element of an array indexed by at least one non-constant index, such
+as `x[k]` for a parameter `k`.
+"""
+function is_symbolically_indexed(x::SymbolicT)
+    return Moshi.Match.@match x begin
+        BSImpl.Term(; f, args) && if f === getindex end =>
+            any(i -> !SU.isconst(i) && !is_arrayop_index(i), Iterators.drop(args, 1))
+        BSImpl.ArrayOp(; term) && if term isa SymbolicT end => is_symbolically_indexed(term)
+        _ => false
+    end
+end
+
+"""
+    $TYPEDSIGNATURES
+
+`A[I...]`, checked against the bounds of `A` even inside `@inbounds`. Generated functions
+run under `@inbounds`, so `x[k]` with a non-constant `k` is read through this.
+"""
+function getindex_checked(A, I...)
+    checkbounds(A, I...)
+    return @inbounds A[I...]
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Guard runtime indices in `expr`. Set `checkbounds[]` when an array loop needs its original indexing expression for lowering.
+"""
+function check_symbolic_indices(expr, checkbounds)
+    indexed = Set{SymbolicT}()
+    search_symbolically_indexed!(indexed, expr)
+    filter!(is_symbolically_indexed, indexed)
+    isempty(indexed) && return expr
+    rules = Dict{SymbolicT, SymbolicT}()
+    for v in indexed
+        args = arguments(v)
+        # ArrayOp lowering infers its loop ranges and offsets from getindex calls.
+        if any(i -> SU.query(is_arrayop_index, i), Iterators.drop(args, 1))
+            checkbounds[] = true
+            continue
+        end
+        checked_args = map(Base.Fix2(check_symbolic_indices, checkbounds), args)
+        rules[v] = STerm(
+            getindex_checked, SArgsT(checked_args); type = SU.symtype(v), shape = SU.shape(v)
+        )
+    end
+    return isempty(rules) ? expr : SU.substitute(expr, rules; fold = Val(false))
+end
+
+function check_symbolic_indices(assignment::Assignment, checkbounds)
+    rhs = check_symbolic_indices(assignment.rhs, checkbounds)
+    return rhs === assignment.rhs ? assignment : Assignment(assignment.lhs, rhs)
+end
+
+function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::SymbolicT)
+    return SU.search_variables!(buf, expr; is_atomic = is_symbolically_indexed)
+end
+function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::Union{Num, Symbolics.Arr})
+    return search_symbolically_indexed!(buf, unwrap(expr))
+end
+function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::Union{AbstractArray, Tuple})
+    return foreach(Base.Fix1(search_symbolically_indexed!, buf), expr)
+end
+function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::SparseArrays.AbstractSparseArray)
+    return search_symbolically_indexed!(buf, SparseArrays.nonzeros(expr))
+end
+function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::Equation)
+    search_symbolically_indexed!(buf, expr.lhs)
+    return search_symbolically_indexed!(buf, expr.rhs)
+end
+search_symbolically_indexed!(buf::Set{SymbolicT}, expr) = nothing
 
 """
     $TYPEDSIGNATURES

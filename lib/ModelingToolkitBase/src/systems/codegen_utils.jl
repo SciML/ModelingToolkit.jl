@@ -1070,6 +1070,9 @@ Base.@nospecializeinfer function build_function_wrapper(
     pref = has_preface(sys) ? preface(sys) : nothing
     expr = ir_info.obs_subber(expr)
     expr = lower_codegen_record_arguments(ir, expr, args, extra_assignments, pref, ir_info.obs_subber)
+    checkbounds = Ref(opts.codegen.checkbounds)
+    check_indices = Base.Fix2(check_symbolic_indices, checkbounds)
+    expr = check_indices(expr)
     stmts = SU.IRStructureSearchBuffer(ir, Set{SymbolicT}())
     SU.search_variables!(stmts, expr; is_atomic = Returns(true))
     for subexpr in stmts
@@ -1124,7 +1127,8 @@ Base.@nospecializeinfer function build_function_wrapper(
         # any `cachesyms` the caller appended to the parameter slice (cachesyms are always a
         # suffix). When it is `-1` (unspecified) the whole slice is parameters (no cachesym
         # tail). The cache always stores the PARAM-ONLY decomposition (shared, propagated to
-        # SCC subsystems); the per-call cachesym tail is decomposed fresh and merged below.
+        # SCC subsystems); the per-call cachesym tail is decomposed below with the other
+        # arguments.
         pbuf_end = n_param_buffers == -1 ? p_end : (p_start + n_param_buffers - 1)
         cached = check_mutable_cache(sys, ParameterArrayAssignments, ParameterArrayAssignments, nothing)
         if cached isa ParameterArrayAssignments
@@ -1133,31 +1137,19 @@ Base.@nospecializeinfer function build_function_wrapper(
             param_var_to_arridxs = compute_array_variable_buffer_idxs(args[p_start:pbuf_end])
             store_to_mutable_cache!(sys, ParameterArrayAssignments, ParameterArrayAssignments(param_var_to_arridxs))
         end
-        # Merge the cachesym tail, shifting its slice-relative buffer indices past the
-        # parameter buffers. cachesyms are prior-SCC unknowns / CSE temporaries -- never array
-        # parameters -- so their array-variable keyset is disjoint from the params'. The
-        # merged dict is identical to decomposing the whole `args[p_start:p_end]` slice.
-        if pbuf_end < p_end
-            merged = copy(param_var_to_arridxs)
-            tail = compute_array_variable_buffer_idxs(
-                args[(pbuf_end + 1):p_end]; ignore_vars = keys(merged)
-            )
-            shift = pbuf_end - p_start + 1
-            for (arrvar, idxs) in tail
-                merged[arrvar] = [(i + shift, j) for (i, j) in idxs]
-            end
-            param_var_to_arridxs = merged
-        end
         append!(
             assignments, array_variable_buffer_idxs_to_assignments(
                 param_var_to_arridxs; buffer_offset = p_start - 1, filter_vars = required_arrvars
             )
         )
-        other_assigns = array_variable_assignments(args...; ignore_vars = keys(param_var_to_arridxs), filter_vars = required_arrvars, argument_name = u_argument_name, ignore_arg_idxs = p_start:p_end)
+        # The cachesym tail holds prior-SCC unknowns and CSE temporaries, never array
+        # parameters. It is decomposed with the other arguments, since an array variable
+        # can have some elements in the cachesyms and the rest in the unknowns.
+        other_assigns = array_variable_assignments(args...; ignore_vars = keys(param_var_to_arridxs), filter_vars = required_arrvars, argument_name = u_argument_name, ignore_arg_idxs = p_start:pbuf_end)
         append!(assignments, other_assigns)
     end
 
-    append!(assignments, extra_assignments)
+    append!(assignments, Iterators.map(check_indices, extra_assignments))
 
     for (i, arg) in enumerate(args)
         # Make sure to use the proper names for arguments
@@ -1191,7 +1183,7 @@ Base.@nospecializeinfer function build_function_wrapper(
 
     # add preface assignments
     if pref !== nothing
-        append!(assignments, pref)
+        append!(assignments, Iterators.map(check_indices, pref))
     end
 
     wrap_code = opts.codegen.wrap_code .∘ wrap_assignments(false, assignments)
@@ -1212,11 +1204,11 @@ Base.@nospecializeinfer function build_function_wrapper(
 
     optimize = resolve_optimize_option(opts.codegen.optimize)
     # Write the wrapper-derived code-generation options (the composed `wrap_code`, the
-    # `output_type`-derived `similarto`, and the resolved `optimize`) into the nested
-    # `CodegenFunctionOptions`. `setproperties` overrides only these fields and preserves the
-    # rest (`nanmath`, `checkbounds`, `iip_config`, ...), so `codegen_function` still sees a
+    # `output_type`-derived `similarto`, the resolved `optimize`, and any array loop bounds
+    # requirement) into the nested `CodegenFunctionOptions`. `setproperties` preserves the
+    # other options, so `codegen_function` still sees a
     # single concrete `CodegenFunctionOptions` type and is compiled once.
-    codegen_options = setproperties(opts.codegen, (; wrap_code, similarto, optimize))
+    codegen_options = setproperties(opts.codegen, (; wrap_code, similarto, optimize, checkbounds = checkbounds[]))
     return Symbolics.codegen_function(ir, expr, args, codegen_options)
 end
 

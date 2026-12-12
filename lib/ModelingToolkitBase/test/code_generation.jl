@@ -3,7 +3,8 @@ using SciMLBase
 using SciMLStructures
 using SparseArrays
 using SymbolicUtils: unwrap, iscall, operation
-using ModelingToolkitBase: t_nounits as t, D_nounits as D
+using SymbolicUtils.Code: Assignment
+using ModelingToolkitBase: t_nounits as t, D_nounits as D, @arrayop
 using Test
 import Symbolics
 
@@ -448,6 +449,10 @@ end
     @test sol[x[1]][end] ≈ exp(-1)
     @test sol[y][end] ≈ exp(-1)
 
+    for kval in (0, 4)
+        @test_throws BoundsError prob.f(prob.u0, remake(prob; p = [k => kval]).p, 0.0)
+    end
+
     @mtkcompile sys = System(
         [D(x[1]) ~ -x[1], D(x[2]) ~ -x[2], D(x[3]) ~ -x[3]], t, [x], [k];
         discrete_events = [[0.5] => [x[1] ~ Pre(x[k])]]
@@ -456,4 +461,121 @@ end
     sol = solve(prob, Tsit5(); reltol = 1.0e-10, abstol = 1.0e-10)
     @test SciMLBase.successful_retcode(sol)
     @test sol[x[1]][end] ≈ exp(-1) / 2
+end
+
+@testset "Bounds checks on nested symbolic indices" begin
+    @variables x(t)[1:3]
+    @parameters k::Int ix[1:2]::Int
+    sys = complete(System(Equation[], t, collect(x), [k, ix]; name = :sys))
+    u = [1.0, 2.0, 3.0]
+    for (expr, expected) in ((x[ix[k]], 2.0), (x[1 + mod(ix[k], 3)], 3.0))
+        f = generate_custom_function(sys, expr; expression = Val(false))
+        p = MTKParameters(sys, [k => 2, ix => [1, 2]])
+        @test f(u, p, 0.0) == expected
+        for k_bad in (0, 3)
+            p = MTKParameters(sys, [k => k_bad, ix => [1, 2]])
+            @test_throws BoundsError f(u, p, 0.0)
+        end
+    end
+    f = generate_custom_function(sys, x[ix[k]]; expression = Val(false))
+    for ix_bad in (0, 4)
+        p = MTKParameters(sys, [k => 2, ix => [1, ix_bad]])
+        @test_throws BoundsError f(u, p, 0.0)
+    end
+end
+
+@testset "Bounds checks in symbolic preface assignments" begin
+    @variables x(t)[1:3] tmp
+    @parameters k::Int j::Int
+    preface = [Assignment(unwrap(tmp), unwrap(x[k]))]
+    sys = complete(System(Equation[], t, collect(x), [k, j]; name = :sys, preface))
+    f = generate_custom_function(sys, tmp + x[j]; expression = Val(false))
+    u = [1.0, 2.0, 3.0]
+    @test f(u, MTKParameters(sys, [k => 1, j => 2]), 0.0) == 3.0
+    for k_bad in (0, 4)
+        p = MTKParameters(sys, [k => k_bad, j => 2])
+        @test_throws BoundsError f(u, p, 0.0)
+    end
+end
+
+@testset "Bounds checks in wrapped observed expressions" begin
+    @variables x(t)[1:3] y(t)
+    @parameters k::Int ix[1:2]::Int
+    # The outer index is always valid, so only checking it cannot catch a bad k.
+    sys = complete(
+        System(
+            Equation[], t, collect(x), [k, ix];
+            observed = [y ~ x[1 + mod(ix[k], 3)]], name = :sys
+        )
+    )
+    f = generate_custom_function(sys, y; expression = Val(false))
+    g, g! = generate_custom_function(sys, sparse([1, 2], [1, 2], [y, x[2]]); expression = Val(false))
+    u = [3.0, 5.0, 9.0]
+    p = MTKParameters(sys, [k => 2, ix => [1, 2]])
+    @test f(u, p, 0.0) == 9.0
+    expected = sparse([1, 2], [1, 2], [9.0, 5.0])
+    @test g(u, p, 0.0) == expected
+    dest = copy(expected)
+    fill!(nonzeros(dest), 0.0)
+    g!(dest, u, p, 0.0)
+    @test dest == expected
+    for k_bad in (0, 3)
+        p = MTKParameters(sys, [k => k_bad, ix => [1, 2]])
+        @test_throws BoundsError f(u, p, 0.0)
+        @test_throws BoundsError g(u, p, 0.0)
+        @test_throws BoundsError g!(dest, u, p, 0.0)
+    end
+end
+
+@testset "Bounds checks on runtime slice indices" begin
+    @variables x(t)[1:2, 1:3]
+    @parameters k::Int
+    # Keep the unchecked baseline reads inside the backing allocation.
+    u = view([0.0, 0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 0.0, 0.0], 3:8)
+    raw_x, raw_k = unwrap(x), unwrap(k)
+    runtime_loop = @arrayop (i,) raw_x[identity(raw_k), i]
+    fixed_loop = @arrayop (i,) raw_x[1, i]
+    rows = ([1.0, 4.0, 16.0], [2.0, 8.0, 32.0])
+    columns = ([1.0, 2.0], [4.0, 8.0], [16.0, 32.0])
+    for split in (true, false)
+        sys = complete(System(Equation[], t, collect(vec(x)), [k]; name = :sys); split)
+        parameters_for(i) = split ? MTKParameters(sys, [k => i]) : [i]
+        # The termless array loop accumulates into its output buffer.
+        for (expr, expected, initial) in (
+                (x[k, :], rows, NaN), (x[:, k], columns, NaN),
+                (Symbolics.wrap(x[:, k]), columns, NaN), (Symbolics.wrap(runtime_loop), rows, 0.0),
+            )
+            f, f! = generate_custom_function(sys, expr; expression = Val(false))
+            dest = similar(first(expected))
+            for (i, values) in enumerate(expected)
+                p = parameters_for(i)
+                @test f(u, p, 0.0) == values
+                f!(fill!(dest, initial), u, p, 0.0)
+                @test dest == values
+            end
+            for i in (0, length(expected) + 1)
+                p = parameters_for(i)
+                @test_throws BoundsError f(u, p, 0.0)
+                @test_throws BoundsError f!(dest, u, p, 0.0)
+            end
+        end
+        for expr in (sum(x[k, :]), Symbolics.wrap(sum(runtime_loop)))
+            f = generate_custom_function(sys, expr; expression = Val(false))
+            @test f(u, parameters_for(1), 0.0) == 21.0
+            @test f(u, parameters_for(2), 0.0) == 42.0
+            for i in (0, 3)
+                @test_throws BoundsError f(u, parameters_for(i), 0.0)
+            end
+        end
+        f = generate_custom_function(sys, Symbolics.wrap(sum(fixed_loop)); expression = Val(false))
+        @test f(u, parameters_for(1), 0.0) == 21.0
+    end
+
+    # A shaped parameter can share the internal loop index name.
+    @parameters var"𝑖ᵢₓ"[1:2]::Int
+    indices = var"𝑖ᵢₓ"
+    sys = complete(System(Equation[], t, collect(vec(x)), [indices]; name = :sys))
+    f = generate_custom_function(sys, sum(x[indices[1], :]); expression = Val(false))
+    @test f(u, MTKParameters(sys, [indices => [2, 1]]), 0.0) == 42.0
+    @test_throws BoundsError f(u, MTKParameters(sys, [indices => [3, 1]]), 0.0)
 end
