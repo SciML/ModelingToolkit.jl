@@ -1005,6 +1005,32 @@ end
 
 const AnyInterval{T} = DomainSets.Interval{A, B, T} where {A, B}
 
+function integral_endpoints(integral::Integral)
+    domain = integral.domain.domain
+    if domain isa AnyInterval{Num}
+        return unwrap.(IntervalSets.endpoints(domain))
+    elseif domain isa AnyInterval{SymbolicT}
+        return IntervalSets.endpoints(domain)
+    elseif domain isa AnyInterval
+        return (COMMON_NOTHING, COMMON_NOTHING)
+    else
+        throw(
+            ArgumentError(
+                """
+                ModelingToolkit does not support nonstandard intervals. Only \
+                `DomainSets.Interval` is supported.
+                """
+            )
+        )
+    end
+end
+
+function collect_integral_bounds!(unknowns, parameters, integral::Integral, iv, op; depth)
+    lo, hi = integral_endpoints(integral)
+    collect_vars!(unknowns, parameters, lo, iv, op; depth)
+    return collect_vars!(unknowns, parameters, hi, iv, op; depth)
+end
+
 """
     $(TYPEDSIGNATURES)
 
@@ -1020,32 +1046,15 @@ can be checked using `check_scope_depth`.
 This function should return `nothing`.
 """
 function collect_vars!(unknowns::OrderedSet{SymbolicT}, parameters::OrderedSet{SymbolicT}, expr::SymbolicT, iv::Union{SymbolicT, Nothing}, ::Type{op} = SU.Operator; depth = 0) where {op}
+    return _collect_vars!(unknowns, parameters, expr, iv, op; depth, integral_bounds = true)
+end
+
+function _collect_vars!(unknowns::OrderedSet{SymbolicT}, parameters::OrderedSet{SymbolicT}, expr::SymbolicT, iv::Union{SymbolicT, Nothing}, ::Type{op}; depth, integral_bounds::Bool) where {op}
     Moshi.Match.@match expr begin
         BSImpl.Const() => return
         BSImpl.Sym() => return collect_var!(unknowns, parameters, expr, iv; depth)
-        BSImpl.Term(; f) && if f isa Integral end => begin
-            # Handle Integral operators at expression level - discover parameters in domain bounds
-            # This must be done here since search_variables! returns leaf variables, not the Integral term
-            domain = f.domain.domain
-            if domain isa AnyInterval{Num}
-                lo, hi = unwrap.(IntervalSets.endpoints(domain))
-            elseif domain isa AnyInterval{SymbolicT}
-                lo, hi = IntervalSets.endpoints(domain)
-            elseif domain isa AnyInterval
-                lo = hi = COMMON_NOTHING
-            else
-                throw(
-                    ArgumentError(
-                        """
-                        ModelingToolkit does not support nonstandard intervals. Only \
-                        `DomainSets.Interval` is supported.
-                        """
-                    )
-                )
-            end
-            collect_vars!(unknowns, parameters, lo, iv, op; depth)
-            collect_vars!(unknowns, parameters, hi, iv, op; depth)
-        end
+        BSImpl.Term(; f) && if integral_bounds && f isa Integral end =>
+            collect_integral_bounds!(unknowns, parameters, f, iv, op; depth)
         _ => nothing
     end
     vars = OrderedSet{SymbolicT}()
@@ -1089,9 +1098,95 @@ function collect_vars!(unknowns::OrderedSet{SymbolicT}, parameters::OrderedSet{S
                     _ => collect_var!(unknowns, parameters, f(iv), iv; depth)
                 end
                 # Also discover parameters used in the time argument
-                collect_vars!(unknowns, parameters, args[1], iv, op; depth)
+                _collect_vars!(unknowns, parameters, args[1], iv, op; depth, integral_bounds)
             end
             _ => collect_var!(unknowns, parameters, var, iv; depth)
+        end
+    end
+    return nothing
+end
+
+function collect_nested_integral_bounds!(unknowns, parameters, expr, iv, seen_integrals; depth)
+    integrals = Base.IdSet{SymbolicT}()
+    SU.search_variables!(integrals, expr; is_atomic = OnlyOperatorIsAtomic{Integral}())
+    for integral in integrals
+        integral in seen_integrals && continue
+        push!(seen_integrals, integral)
+        for endpoint in integral_endpoints(operation(integral))
+            _collect_expression_vars!(unknowns, parameters, endpoint, iv, seen_integrals; depth)
+        end
+        collect_nested_integral_bounds!(
+            unknowns, parameters, only(arguments(integral)), iv, seen_integrals; depth
+        )
+    end
+    return nothing
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Collect variables from a symbolic expression into `unknowns` and `parameters`, which
+are ordered sets of `SymbolicUtils.BasicSymbolic{SymbolicUtils.SymReal}`. Use `nothing`
+for `iv` in a time-independent expression, or pass `Symbolics.unwrap(t)` for an
+independent variable declared with `@independent_variables t`.
+
+Collection includes symbolic interval endpoints of integrals, including integrals nested
+within an expression. It visits both components of a `Complex{Num}` and each element of a
+concrete array. The `depth` keyword controls how variable scopes are resolved. Returns
+`nothing` after populating the sets.
+
+```julia
+using ModelingToolkitBase: @independent_variables, @parameters, collect_expression_vars!
+using OrderedCollections: OrderedSet
+using SymbolicUtils: BasicSymbolic, SymReal
+import Symbolics
+using Symbolics: @variables
+
+@variables a
+@parameters p
+unknowns = OrderedSet{BasicSymbolic{SymReal}}()
+parameters = OrderedSet{BasicSymbolic{SymReal}}()
+collect_expression_vars!(unknowns, parameters, a + p, nothing)
+@assert isequal(only(unknowns), Symbolics.unwrap(a))
+@assert isequal(only(parameters), Symbolics.unwrap(p))
+
+@independent_variables t
+@variables x(t)
+empty!(unknowns)
+empty!(parameters)
+collect_expression_vars!(unknowns, parameters, x + p * t, Symbolics.unwrap(t))
+@assert isequal(only(unknowns), Symbolics.unwrap(x))
+@assert isequal(only(parameters), Symbolics.unwrap(p))
+```
+"""
+function collect_expression_vars!(
+        unknowns::OrderedSet{BasicSymbolic{SymReal}}, parameters::OrderedSet{BasicSymbolic{SymReal}},
+        expr, iv::Union{BasicSymbolic{SymReal}, Nothing}; depth = 0
+    )
+    return _collect_expression_vars!(
+        unknowns, parameters, expr, iv, Base.IdSet{SymbolicT}(); depth
+    )
+end
+
+function _collect_expression_vars!(unknowns, parameters, expr, iv, seen_integrals; depth)
+    if expr isa Complex{Num}
+        _collect_expression_vars!(unknowns, parameters, real(expr), iv, seen_integrals; depth)
+        _collect_expression_vars!(unknowns, parameters, imag(expr), iv, seen_integrals; depth)
+    elseif expr isa AbstractArray && !(expr isa Arr)
+        for element in expr
+            _collect_expression_vars!(unknowns, parameters, element, iv, seen_integrals; depth)
+        end
+    else
+        ex = unwrap(expr)
+        if ex isa SymbolicT
+            _collect_vars!(
+                unknowns, parameters, ex, iv, SU.Operator; depth, integral_bounds = false
+            )
+            collect_nested_integral_bounds!(
+                unknowns, parameters, ex, iv, seen_integrals; depth
+            )
+        else
+            collect_vars!(unknowns, parameters, expr, iv; depth)
         end
     end
     return nothing
