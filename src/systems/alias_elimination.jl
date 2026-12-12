@@ -219,8 +219,6 @@ function __substitute_and_update_incidence!(
     ir = get_irstructure(sys)
     subber = SU.IRSubstituter{true}(ir, subrules)
     new_vars = SU.IRStructureSearchBuffer(ir, Set{SymbolicT}())
-    # `x[k]` with a non-constant index is atomic, but it uses every element of `x`
-    indexed_arrs = Set{SymbolicT}()
     for e in eqs_to_substitute
         olde = eqs[e]
         # Double substitute to handle unscalarized array variables. First one
@@ -234,17 +232,13 @@ function __substitute_and_update_incidence!(
         # introduces new vars, so the new incidence is a subset of the old —
         # prune the row to entries actually present in the simplified RHS.
         empty!(new_vars)
-        SU.search_variables!(new_vars, eqs[e])
-        empty!(indexed_arrs)
-        for v in new_vars
-            MTKBase.is_symbolically_indexed(v) && push!(indexed_arrs, arguments(v)[1])
-        end
+        # A runtime index can read any element, so keep the parent array in the row.
+        SU.search_variables!(
+            new_vars, eqs[e];
+            is_atomic = v -> SU.default_is_atomic(v) && !MTKBase.is_symbolically_indexed(v)
+        )
         new_row = filter(
-            v_idx -> begin
-                v = fullvars[v_idx]
-                arr = split_indexed_var(v)[1]
-                v in new_vars || arr in new_vars || arr in indexed_arrs
-            end,
+            v_idx -> fullvars[v_idx] in new_vars || split_indexed_var(fullvars[v_idx])[1] in new_vars,
             𝑠neighbors(graph, e)
         )
         BipartiteGraphs.set_neighbors!(graph, e, new_row)

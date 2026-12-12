@@ -807,12 +807,13 @@ end
 include("scc_two_blocks_regression.jl")
 
 @testset "Array unknowns indexed by a parameter" begin
-    @variables x[1:3] y w
+    @variables x[1:3] __cached_0 w
+    y = __cached_0 # A model variable can have the same name as a cache entry.
     @parameters k::Int = 1
-    # `x[2]` and `x[3]` also appear directly, so their blocks come first
+    # A direct read of `x[2]` must leave it available to reconstruct `x` for `x[k]`.
     @mtkcompile sys = System(
         [
-            0 ~ x[1]^3 + x[1] - x[k] / 2 - (x[2] + x[3]) / 10,
+            0 ~ x[1]^3 + x[1] - x[k] / 2 + x[2] - x[3],
             0 ~ x[2]^3 + x[2] - 10, 0 ~ x[3]^3 + x[3] - 2,
         ]
     )
@@ -821,7 +822,7 @@ include("scc_two_blocks_regression.jl")
         sol = solve(remake(prob; p = [k => kval]))
         @test SciMLBase.successful_retcode(sol)
         @test sol[x[2:3]] ≈ [2.0, 1.0]
-        @test sol[x[1]]^3 + sol[x[1]] ≈ sol[x[kval]] / 2 + 0.3 atol = 1.0e-12
+        @test sol[x[1]]^3 + sol[x[1]] ≈ sol[x[kval]] / 2 - 1 atol = 1.0e-12
     end
 
     @mtkcompile sys = System(
@@ -895,6 +896,74 @@ include("scc_two_blocks_regression.jl")
             @test SciMLBase.successful_retcode(sol)
             @test sol[z[1]][end] ≈ z1 rtol = 1.0e-8
         end
+    end
+end
+
+@testset "Cache entries cannot shadow an index parameter" begin
+    @variables x[1:3]
+    @parameters __cached_0::Int = 1 p::Int = 2
+    @mtkcompile sys = System(
+        [0 ~ 3x[1] - x[__cached_0] + p, 0 ~ x[2]^3 + x[2] - 10, 0 ~ x[3]^3 + x[3] - 30]
+    )
+    prob = SCCNonlinearProblem(sys, [x => ones(3)])
+    for (k, expected) in enumerate((-1.0, 0.0, 1 / 3))
+        sol = solve(remake(prob; p = [__cached_0 => k]))
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x] ≈ [expected, 2.0, 3.0]
+    end
+end
+
+@testset "A loop index stays local to its array reduction" begin
+    @variables x[1:2, 1:1]
+    @parameters k::Int = 1
+    u, idx = unwrap(x), unwrap(k)
+    row_sum = Symbolics.wrap(sum(SymbolicUtils.@arrayop (i,) u[identity(idx), i]))
+    @mtkcompile sys = System([0 ~ 3x[1, 1] - row_sum - 1, 0 ~ x[2, 1]^3 + x[2, 1] - 10])
+    prob = SCCNonlinearProblem(sys, [x => ones(2, 1)])
+    for i in 1:2
+        sol = solve(remake(prob; p = [k => i]), Broyden())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x[1, 1]] ≈ i / 2
+    end
+end
+
+@testset "Coupled arrays indexed by a parameter" begin
+    @parameters k::Int = 1
+    for n in 1:2
+        @variables x[1:n] y[1:n]
+        eqs = [0 ~ 3x[1] - y[k] - 1, 0 ~ 3y[1] - x[k] - 2]
+        if n == 2
+            append!(eqs, [x[2] ~ 2, y[2] ~ 3])
+        end
+        @mtkcompile sys = System(eqs)
+        for constructor in (SCCNonlinearProblem, NonlinearProblem)
+            prob = constructor(sys, [x => ones(n), y => ones(n)])
+            for idx in 1:n
+                sol = solve(remake(prob; p = [k => idx]); abstol = 1.0e-11, reltol = 1.0e-11)
+                expected = idx == 1 ? [5 / 8, 7 / 8] : [4 / 3, 4 / 3]
+                @test SciMLBase.successful_retcode(sol)
+                @test [sol[x[1]], sol[y[1]]] ≈ expected atol = 1.0e-10
+            end
+        end
+    end
+
+    @variables x(t)[1:2] y(t)[1:2] a(t)
+    @mtkcompile sys = System(
+        [
+            D(a) ~ -a, 0 ~ 3x[1] - y[k] - a, 0 ~ 3y[1] - x[k] - 2a,
+            x[2] ~ 2, y[2] ~ 3,
+        ], t
+    )
+    prob = ODEProblem(sys, [a => 1.0], (0.0, 1.0); guesses = [x => ones(2), y => ones(2)])
+    for idx in 1:2
+        sol = solve(remake(prob; p = [k => idx]), Rodas5P(); abstol = 1.0e-10, reltol = 1.0e-10)
+        @test SciMLBase.successful_retcode(sol)
+        times = [sol.t; (sol.t[1:(end - 1)] .+ sol.t[2:end]) ./ 2]
+        a_exact = exp.(-times)
+        x_exact = idx == 1 ? 5 .* a_exact ./ 8 : (3 .+ a_exact) ./ 3
+        y_exact = idx == 1 ? 7 .* a_exact ./ 8 : (2 .+ 2 .* a_exact) ./ 3
+        @test maximum(abs, sol(times; idxs = x[1]).u .- x_exact) < 1.0e-8
+        @test maximum(abs, sol(times; idxs = y[1]).u .- y_exact) < 1.0e-8
     end
 end
 
