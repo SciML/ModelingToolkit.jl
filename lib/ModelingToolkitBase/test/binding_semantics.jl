@@ -188,6 +188,17 @@ end
     end
 end
 
+@testset "`defsdict` without a system context" begin
+    @variables x(t)
+    @parameters p
+    res = ModelingToolkitBase.defsdict(Dict{Any, Any}(x => 1.0, p => 2))
+    @test res isa ModelingToolkitBase.SymmapT
+    @test isequal(res[unwrap(x)], SConst(1.0))
+    @test isequal(res[unwrap(p)], SConst(2))
+    @test isempty(ModelingToolkitBase.defsdict(Any[]))
+    @test_throws ArgumentError ModelingToolkitBase.defsdict(Dict{Any, Any}(:x => 1.0))
+end
+
 @testset "A canonical initial conditions map is stored without copying" begin
     @variables x(t)
     @parameters p d

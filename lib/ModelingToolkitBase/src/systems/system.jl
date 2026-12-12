@@ -470,6 +470,9 @@ function unwrap_vars(vars::AbstractArray)
     return result
 end
 
+defsdict(x) = defsdict(x, Dict{Symbol, SymbolicT}(), System[])
+defsdict(x::SymmapT) = x
+defsdict(x::Vector{Any}) = isempty(x) ? SymmapT() : defsdict(Dict(x))
 defsdict(x::SymmapT, ::Dict{Symbol, SymbolicT}, ::Vector{System}) = x
 function defsdict(
         x::Vector{Any}, var_to_name::Dict{Symbol, SymbolicT}, systems::Vector{System}
