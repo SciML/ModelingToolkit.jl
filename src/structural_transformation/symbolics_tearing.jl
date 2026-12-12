@@ -124,18 +124,17 @@ function apply_linear_rewrites!(state::TearingState, extras)
     (rewrites === nothing || isempty(rewrites)) && return state
     eqs = equations(state)
     mm = state.mm
-    mm_row_of = mm === nothing ? nothing :
-        Dict{Int, Int}(e => i for (i, e) in enumerate(mm.nzrows))
     add_buffer = SymbolicT[]
     for (ieq, cols, coeffs) in rewrites
         rhs = ModelingToolkit.build_expr_from_coeffs_vars!(add_buffer, coeffs, cols, state.fullvars)
         eqs[ieq] = Symbolics.COMMON_ZERO ~ rhs
         # A tearing algorithm may rewrite a copy of `mm` (see `LinearBlockTearing`); the
         # row of `state.mm` must agree with the equation.
-        i = mm_row_of === nothing ? nothing : get(mm_row_of, ieq, nothing)
-        if i !== nothing
-            mm.row_cols[i] = copy(cols)
-            mm.row_vals[i] = copy(coeffs)
+        mm === nothing && continue
+        i = searchsortedfirst(mm.nzrows, ieq)
+        if i <= length(mm.nzrows) && mm.nzrows[i] == ieq
+            mm.row_cols[i] = collect(cols)
+            mm.row_vals[i] = collect(coeffs)
         end
     end
     return state

@@ -46,7 +46,7 @@ sum(cf * fullvars[v] for (cf, v) in zip(coeffs, vars))
 `add_buffer` is a temporary buffer to avoid allocations.
 """
 function build_expr_from_coeffs_vars!(
-        add_buffer::Vector{SymbolicT}, coeffs::Vector, vars::Vector{Int},
+        add_buffer::Vector{SymbolicT}, coeffs::AbstractVector, vars::AbstractVector{Int},
         fullvars::Vector{SymbolicT}
     )
     resize!(add_buffer, length(coeffs))
@@ -59,10 +59,14 @@ end
 """
     $TYPEDSIGNATURES
 
-Convenience wrapper for `find_perfect_aliases!`.
+Convenience wrapper for `find_perfect_aliases!`. Return the maps of the old to the new
+indices of the equations and variables, and the aliases as signed linear combinations, for
+remapping the integer-linear subsystem with `StateSelection.get_new_mm`; the aliases are
+`nothing` with `return_aliases = false`.
 """
 function eliminate_perfect_aliases!(
-        state::TearingState; verbose::MTKVerbosity = MTKVerbosity()
+        state::TearingState; verbose::MTKVerbosity = MTKVerbosity(),
+        return_aliases::Bool = true
     )
     StateSelection.complete!(state.structure)
     eqs_to_rm = Int[]
@@ -73,6 +77,7 @@ function eliminate_perfect_aliases!(
     old_to_new_eq, old_to_new_var = StateSelection.rm_eqs_vars!(
         state, eqs_to_rm, vars_to_rm; eqs_sorted_and_uniqued = true
     )
+    return_aliases || return old_to_new_eq, old_to_new_var, nothing
     # A variable can be aliased to the negative of another, `x ~ -y`. The rows of `mm` must
     # be remapped with the sign, as the equations are.
     signed_aliases = Dict{Int, SparseArrays.SparseVector{Int, Int}}(
