@@ -353,6 +353,11 @@ function _all_ts_idxs!(ts_idxs, ::ScalarSymbolic, sys, sym::Symbol)
         push!(ts_idxs, timeseries_parameter_index(sys, sym).timeseries_idx)
     end
 end
+# A record wrapper holds the symbolic rather than being one, so `search_variables!`
+# finds nothing in it. Unwrap before the generic method walks it.
+function _all_ts_idxs!(ts_idxs, st::ScalarSymbolic, sys, sym::Symbolics.SymStruct)
+    return _all_ts_idxs!(ts_idxs, st, sys, unwrap(sym))
+end
 function _all_ts_idxs!(ts_idxs, ::NotSymbolic, sys, sym::AbstractArray)
     for s in sym
         _all_ts_idxs!(ts_idxs, sys, s)
@@ -946,6 +951,8 @@ const SYS_PROPS = [
     :domain
     :ivs
     :dvs
+    :analytic
+    :analytic_func
     :connector_type
     :preface
     :initializesystem

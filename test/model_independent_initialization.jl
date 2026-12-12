@@ -91,3 +91,53 @@ end
     prob = ODEProblem(sys, op, (0.0, 1.0))
     @test getter(prob) ≈ [1.0, 11.0, 2.0, 12.0, 3.0, 21.0, 22.0]
 end
+
+@testset "Template vectors hold no Union that Enzyme cannot compile" begin
+    # Enzyme cannot compile a loop over such a vector (ModelingToolkit.jl#5362).
+    @parameters c = 2.0 n::Int = 2 flag::Bool = true
+    @variables x(t) = 1.0 y(t) z(t)
+    sys = mtkcompile(
+        System(
+            [D(x) ~ -c * n * ifelse(flag, 1.0, 2.0) * x, D(y) ~ -y, D(z) ~ -z], t;
+            name = :template_union, initial_conditions = [y => 2c, z => n]
+        )
+    )
+    mixed = Union{
+        ModelingToolkitBase.ObservedWrapper, ModelingToolkitBase.StaticBufferIndex,
+        ModelingToolkitBase.CopyParamsByTemplate,
+    }
+    for spec in (SciMLBase.AutoDespecialize, SciMLBase.AutoSpecialize)
+        prob = ODEProblem{true, spec}(sys, [], (0.0, 1.0))
+        idata = prob.f.initialization_data
+        templates = (
+            idata.initializeprobmap.map.observed.template,
+            idata.metadata.oop_reconstruct_u0_p.pgetter.consts_fn.inner.template,
+        )
+        for template in templates
+            T = eltype(template)
+            @test !(template isa AbstractVector && T isa Union && typeintersect(T, mixed) !== Union{})
+        end
+        @test prob[sys.x] == 1.0
+        @test prob[sys.y] == 4.0
+        @test prob[sys.z] == 2.0
+    end
+end
+
+@testset "CopyParamsByTemplate returns a single observed batch without copying it" begin
+    @parameters c = 2.0
+    @variables x(t) = 1.0 y(t)[1:64]
+    sys = mtkcompile(System([D(x) ~ -c * x; [y[i] ~ i * c * x + i for i in 1:64]], t; name = :one_batch))
+    syms = ModelingToolkitBase.SymbolicT[ModelingToolkitBase.unwrap(y[i]) for i in 1:64]
+    prob = ODEProblem(sys, [], (0.0, 1.0))
+    # Measured inside a function so only the call is counted
+    allocs(getter, prob) = @allocated getter(prob)
+    for despecialize in (true, false)
+        getter = ModelingToolkitBase.CopyParamsByTemplate(
+            sys, syms; despecialize, eval_expression = false, eval_module = ModelingToolkitBase
+        )
+        @test getter(prob) == [3.0i for i in 1:64]
+        allocs(getter, prob)
+        allocs(getter.fallback_getter, prob)
+        @test allocs(getter, prob) < allocs(getter.fallback_getter, prob) + sizeof(getter(prob))
+    end
+end
