@@ -372,11 +372,15 @@ function find_perfect_aliases!(
         target = pick_alias_target(state, group_vars, irreducibles, verbose)
         group_target[root] = target
         target_p = parity[target]
+        # An irreducible target is picked regardless of priority, so the surviving variables
+        # take on the highest positive priority found in their group.
+        group_priority = maximum(Base.Fix1(getindex, state_priorities), group_vars)
         for v in group_vars
             # In consistent groups, irreducible vars other than the target stay as unknowns.
             # All other non-target vars (including those with positive state_priority) are
             # eliminated in favour of the highest-priority target.
             if is_irreducible_v(v) || v == target
+                group_priority > 0 && (state_priorities[v] = group_priority)
                 state.always_present[v] = true
                 continue
             end

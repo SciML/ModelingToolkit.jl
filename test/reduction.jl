@@ -400,6 +400,26 @@ end
     @test !any(isequal(unwrap(x)), state.fullvars)
 end
 
+@testset "irreducible variables take on the state priority of their aliases" begin
+    @variables x(t) [irreducible = true] y(t) λ(t) a(t) b(t) [irreducible = true]
+    circle = [D(x) ~ λ * x - y, D(y) ~ λ * y + x, x^2 + y^2 ~ 1]
+    differential_lhs(sys) = only(
+        eq.lhs for eq in equations(sys) if ModelingToolkit.isdiffeq(eq)
+    )
+    @testset "alias $alias ~ $sgn * x" for alias in (a, b), sgn in (1, -1)
+        @named sys = System(
+            [circle; alias ~ sgn * x], t, [x, y, λ, alias], [];
+            state_priorities = [alias => 10, y => 5]
+        )
+        @test isequal(differential_lhs(mtkcompile(sys)), D(x))
+        @named sys = System(
+            [circle; alias ~ sgn * x], t, [x, y, λ, alias], [];
+            state_priorities = [alias => 5, y => 10]
+        )
+        @test isequal(differential_lhs(mtkcompile(sys)), D(y))
+    end
+end
+
 @testset "warning is emitted when state_priority is tied across alias group" begin
     # x appears in two equations (D(x) ~ -x and x ~ y), y in one (x ~ y),
     # so the equation-count heuristic picks x as target — but the priority tie
