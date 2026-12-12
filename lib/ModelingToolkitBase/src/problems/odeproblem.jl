@@ -159,6 +159,88 @@ function SciMLBase.ODEFunction{iip, spec}(
     return odefn
 end
 
+function ode_operating_point_preprocess(sys, op)
+    normalize_keys = Base.Fix1(normalize_ode_observed_keys, sys)
+    return operating_point_preprocess(sys, op; normalize_keys)
+end
+
+function normalize_ode_observed_keys(sys, op)
+    op === nothing && return op
+    obs = observed(sys)
+    isempty(obs) && return op
+
+    observed_keys = Set(eq.lhs for eq in obs)
+    symbol_index = Ref{Union{Nothing, Dict{Symbol, SymbolicT}}}(
+        is_split(sys) ? get_index_cache(sys).symbol_to_variable : nothing
+    )
+    namespace_map = get_namespace_map(sys)
+    observed_array_aliases = Ref{Union{Nothing, Set{SymbolicT}}}(nothing)
+    canonical_keys = Ref{Union{Nothing, AtomicArraySet{Dict{SymbolicT, Nothing}}}}(nothing)
+
+    return Iterators.map(op) do (key, value)
+        k = recursive_unwrap(key)
+        if k isa Symbol
+            index = symbol_index[]
+            if index === nothing
+                index = Dict{Symbol, SymbolicT}()
+                for sym in all_symbols(sys)
+                    hasname(sym) || continue
+                    target = iscall(sym) && operation(sym) === getindex ? first(arguments(sym)) : sym
+                    get!(index, getname(sym), target)
+                end
+                symbol_index[] = index
+            end
+            resolved = get(index, k, nothing)
+            return (resolved in observed_keys ? resolved : key) => value
+        end
+        k isa SymbolicT || return key => value
+
+        root, indexed = split_indexed_var(k)
+        if indexed
+            k in observed_keys && return key => value
+            # A scalarized sibling state can shadow the root alias in the
+            # namespace map. Derive aliases from the observations themselves.
+            aliases = observed_array_aliases[]
+            if aliases === nothing
+                aliases = Set{SymbolicT}()
+                for observed_key in observed_keys
+                    observed_root, _ = split_indexed_var(observed_key)
+                    Symbolics.isarraysymbolic(observed_root) || continue
+                    alias = renamespace(sys, observed_root)
+                    isequal(alias, observed_root) || push!(aliases, alias)
+                end
+                setdiff!(aliases, observed_keys)
+                observed_array_aliases[] = aliases
+            end
+            root in aliases || return key => value
+
+            # A scalarized state only claims its own element. A declared array
+            # claims its elements through the root.
+            matches_array_or_element = sym -> isequal(sym, k) || isequal(sym, root)
+            if any(matches_array_or_element, unknowns(sys)) ||
+                    any(matches_array_or_element, parameter_symbols(sys)) ||
+                    any(matches_array_or_element, bound_parameters(sys))
+                return key => value
+            end
+            throw(
+                ArgumentError(
+                    "Cannot use an alias for an indexed observation in initial conditions. Use the canonical observation element, assign the whole observed array, or assign the underlying unknowns."
+                )
+            )
+        end
+
+        k in observed_keys && return k => value
+        resolved = get(namespace_map, k, nothing)
+        resolved in observed_keys || return key => value
+        keys = canonical_keys[]
+        if keys === nothing
+            keys = as_atomic_array_set(all_symbols(sys))
+            canonical_keys[] = keys
+        end
+        return (contains_possibly_indexed_element(keys, k) ? key : resolved) => value
+    end
+end
+
 Base.@nospecializeinfer function _ode_problem(
         ::Type{ODEProblem{iip, spec}}, sys::System, @nospecialize(op), tspan;
         @nospecialize(callback = nothing), check_length = true, eval_expression = false,
@@ -169,17 +251,19 @@ Base.@nospecializeinfer function _ode_problem(
     check_compatibility && check_compatible_system(ODEProblem, sys)
 
     _iip = resolve_iip(iip, op)
+    opts, function_kwargs = _scimlproblem_options(
+        sys; t = tspan !== nothing ? tspan[1] : tspan, check_length, eval_expression,
+        eval_module, expression, check_compatibility, kwargs...
+    )
     if _iip === true
         f, u0, p = process_SciMLProblem(
-            ODEFunction{true, spec}, sys, op;
-            t = tspan !== nothing ? tspan[1] : tspan, check_length, eval_expression,
-            eval_module, expression, check_compatibility, kwargs...
+            ODEFunction{true, spec}, sys, op, opts, ode_operating_point_preprocess;
+            function_kwargs...
         )
     else
         f, u0, p = process_SciMLProblem(
-            ODEFunction{false, spec}, sys, op;
-            t = tspan !== nothing ? tspan[1] : tspan, check_length, eval_expression,
-            eval_module, expression, check_compatibility, kwargs...
+            ODEFunction{false, spec}, sys, op, opts, ode_operating_point_preprocess;
+            function_kwargs...
         )
     end
 

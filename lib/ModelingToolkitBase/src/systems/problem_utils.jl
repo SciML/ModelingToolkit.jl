@@ -2140,17 +2140,24 @@ end
 
 abstract type ProblemConstructionHook end
 
-function operating_point_preprocess(sys::AbstractSystem, op; name = "operating_point")
-    if op !== nothing && !(eltype(op) <: Pair) && !isempty(op)
-        throw(
-            ArgumentError(
-                """
-                The $name passed to the problem constructor must be a symbolic map.
-                """
+function operating_point_preprocess(
+        sys::AbstractSystem, op; name = "operating_point", normalize_keys = identity
+    )
+    if op !== nothing && !(eltype(op) <: Pair)
+        # Empty inputs can lack a pair element type. Check them without restarting
+        # the iterator when building the dictionary.
+        for _ in op
+            throw(
+                ArgumentError(
+                    """
+                    The $name passed to the problem constructor must be a symbolic map.
+                    """
+                )
             )
-        )
+        end
+        op = nothing
     end
-    op = recursive_unwrap(anydict(op))
+    op = recursive_unwrap(anydict(normalize_keys(op)))
     symbols_to_symbolics!(sys, op)
     convert_to_declared_types!(op; name)
     return op
@@ -2789,10 +2796,11 @@ are in the keyword-based method.
 """
 Base.@nospecializeinfer function process_SciMLProblem(
         @nospecialize(constructor), sys::AbstractSystem, @nospecialize(op),
-        opts::SciMLProblemOptions; kwargs...
+        opts::SciMLProblemOptions,
+        preprocess_operating_point::Function = operating_point_preprocess; kwargs...
     )
     u0Type = pType = typeof(op)
-    op = operating_point_preprocess(sys, op)
+    op = preprocess_operating_point(sys, op)
     floatT = calculate_float_type(op, u0Type)
     u0_eltype = something(opts.u0_eltype, floatT)
     u0_constructor = get_u0_constructor(opts.u0_constructor, u0Type, floatT, opts.symbolic_u0)

@@ -6,6 +6,7 @@ include("shared/mtktestset.jl")
 @safetestset "Residual slice initialization with algebraic unknown" include("residual_slice_initialization.jl")
 @mtktestset("InitializationSystem Test", "initializationsystem.jl")
 @mtktestset("Initial Values Test", "initial_values.jl")
+@safetestset "Observed initial conditions" include("observed_initial_conditions.jl")
 @safetestset "Homotopy initialization (SCC bypass)" include("homotopy_initialization_scc.jl")
 
 @safetestset "Model-independent initialization data" include("model_independent_initialization.jl")
