@@ -1335,7 +1335,10 @@ function discover_maybe_zeros(sys::System)
         AADSubWrapper(defs); maxiters = clamp(length(defs), 10, 1000), warn_maxiters = false
     )
     mbzs = copy(maybe_zeros(sys))
-    for k in [parameters(sys); unknowns(sys)]
+    # Bound parameters (e.g. `ns => n`) need not appear in `parameters(sys)`
+    # once the system is completed, yet they can still end up in denominators
+    # during simplification, so also check the keys of `bindings(sys)`.
+    for k in Iterators.flatten((parameters(sys), unknowns(sys), keys(defs)))
         is_variable_numeric(k) || continue
         sh = SU.shape(k)
         sh isa SU.ShapeVecT || continue
