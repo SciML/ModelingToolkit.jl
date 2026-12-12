@@ -825,9 +825,13 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   subexpressions; `0` (the default) never splits; a positive value splits any function with more
   reachable statements than `chunk_size` into helpers of about `chunk_size` statements. The
   statements of each slice are counted by a traversal of the IR from its elements.
-  A chunked in-place function writes each helper's slice directly into `out`, so enabling this
-  requires that `out` does not alias any input (an unchunked function happens to tolerate this
-  only incidentally).
+  A chunked in-place function writes each helper's slice directly into `out` before later
+  helpers read the inputs, so it first replaces each array input that `Base.mightalias` `out`
+  by a copy (`Base.unalias`). This keeps it equivalent to the unchunked function, which reads
+  its inputs before it stores the results, at the cost of one pointer comparison per argument
+  when nothing is aliased. Aliasing that `Base.dataids` cannot see, such as a parameter buffer
+  inside an `MTKParameters` object, is not detected, and such inputs must not share memory with
+  `out`.
 - `chunk_sharing`: `:recompute` (default) recomputes shared work in each helper.
   `:scratch` computes shared real scalar values once and passes them through scratch.
   Scratch sharing pays off when the argument number types are uniform. With mixed
@@ -997,10 +1001,20 @@ end
 # Combine the helper functions `helpers` (generated anonymous `:function` expressions with the
 # same signature) into one function with that signature. The in-place version calls each
 # helper in turn and returns `out`, the out-of-place version `vcat`s the results of the helpers.
+# A helper writes its slice before later helpers read the inputs, so the in-place version first
+# replaces each array input that might share memory with `out` by a copy (`Base.unalias`). An
+# unchunked function reads its inputs before it stores the results, and this keeps the chunked
+# one equivalent to it. Inputs that do not alias `out` are passed through without a copy.
 function _call_chunks(helpers::Vector{Expr}, iip::Bool)
     signature = helpers[1].args[1]
     all(arg -> arg isa Symbol, signature.args) || return nothing
     body = Expr(:block)
+    if iip
+        out = signature.args[1]
+        for arg in @view signature.args[2:end]
+            push!(body.args, :($arg = $(GlobalRef(Base, :unalias))($out, $arg)))
+        end
+    end
     results = Expr(:call, :vcat)
     for helper in helpers
         call = Expr(:call, helper)
@@ -1138,7 +1152,7 @@ Base.@nospecializeinfer function build_function_wrapper(
 
     # A very large function is split into helpers that each fill a slice of the output, decided
     # here from the reachable statements, before any of the work below is done on the whole
-    # function. The chunked in-place function requires that `out` does not alias any input.
+    # function. The chunked in-place function copies array inputs that alias `out` first.
     if opts.chunk_sharing === :recompute && chunk_size != 0 && opts.codegen.iip_config == (true, true) && !wrap_delays &&
             !create_bindings && isempty(compress_args) && isempty(extra_assignments) &&
             pref === nothing &&

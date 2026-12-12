@@ -409,9 +409,10 @@ function generate_rhs(
         # Older Symbolics versions lack the option and keep the scalarized form.
         codegen_opts = setproperties(codegen_opts, (; scalarize_single_element_regions = false))
     end
-    # Very large right-hand sides are chunked automatically. This is sound because in-place
-    # SciML functions are called with an `out` (`du`) that is distinct from `u` and `p`, as the
-    # SciMLBase in-place function documentation states for `f(du, u, p, t)`.
+    # Very large right-hand sides are chunked automatically. In-place SciML functions are called
+    # with an `out` (`du`) that is distinct from `u` and `p`, as the SciMLBase in-place function
+    # documentation states for `f(du, u, p, t)`; an array input that aliases `du` regardless is
+    # copied before the first helper runs (see `_call_chunks`).
     res = build_function_wrapper(
         sys, rhss, collect(Any, args), BuildFunctionWrapperOptions(;
             p_start, extra_assignments, u_arg, n_param_buffers, p_end_kw...,
@@ -547,8 +548,11 @@ $GENERATE_X_KWARGS
 - `chunk_size`: If `sparse`, how the in-place function is split into helper functions that
   each fill a slice of the stored values. The default, `-1`, splits very large Jacobians
   automatically. `0` never splits. A positive value is the number of symbolic statements
-  to aim for in each helper. A split function requires that the Jacobian it writes to does
-  not share memory with any of its other arguments.
+  to aim for in each helper. A split function gives the same stored values as an unsplit one
+  when an array argument shares memory with the Jacobian (for example a state that is a view
+  of `J.nzval`): such arguments, as found by `Base.mightalias`, are copied before the first
+  helper runs. Memory shared through a non-array argument, such as a buffer of an
+  `MTKParameters` object, is not detected and must be avoided.
 - `chunk_sharing`: `:recompute` (default) or `:scratch`; see `BuildFunctionWrapperOptions`.
 - `checkbounds`: Whether to check correctness of indices at runtime if `sparse`.
   Also forwarded to `build_function_wrapper`.

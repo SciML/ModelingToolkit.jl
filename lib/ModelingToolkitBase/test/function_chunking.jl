@@ -116,19 +116,18 @@ end
     @test du_prob == expected
 end
 
-@testset "aliased output still works without chunking; chunked with separate buffers is bitwise equal" begin
+@testset "aliased output gives the same result with and without chunking" begin
     @variables y(t)[1:4]
     ring = mtkcompile(System([D(y[i]) ~ y[mod1(i + 1, 4)]^2 for i in 1:4], t; name = :small))
     ring_rhss = [eq.rhs for eq in equations(ring)]
     ring_p = MTKB.MTKParameters(ring, [])
-    for kwargs in ((;), (; chunk_size = 0))
-        iip = build_rhs(ring, ring_rhss; kwargs...)[2]
+    chunked = build_rhs(ring, ring_rhss; chunk_size = 1)[2]
+    @test expect_chunked(chunked)
+    for iip in (build_rhs(ring, ring_rhss)[2], build_rhs(ring, ring_rhss; chunk_size = 0)[2], chunked)
         buffer = [1.0, 2.0, 3.0, 4.0]
         @test run_expr(iip, buffer, buffer, ring_p, 0.0) === buffer
         @test buffer == [4.0, 9.0, 16.0, 1.0]
     end
-    chunked = build_rhs(ring, ring_rhss; chunk_size = 1)[2]
-    @test expect_chunked(chunked)
     out = zeros(4)
     @test run_expr(chunked, out, [1.0, 2.0, 3.0, 4.0], ring_p, 0.0) === out
     @test out == [4.0, 9.0, 16.0, 1.0]
@@ -271,6 +270,35 @@ count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(co
     @test dense(; chunk_size = 300) == dense(; chunk_size = 0)
 end
 
+@testset "automatically chunked sparse Jacobian with a state aliasing the stored values" begin
+    # Helpers write slices of `J.nzval` before later helpers read the state, so an aliased state
+    # is copied first and the result is that of the unchunked function, which reads first.
+    nbig = 1500
+    bigsys = ring_system(nbig; name = :aliasring)
+    pbig = MTKB.MTKParameters(bigsys, [only(parameters(bigsys)) => 0.7])
+    iip_expr = MTKB.generate_jacobian(bigsys; sparse = true, expression = Val{true})[2]
+    @test count_helpers_nested(iip_expr) > 1
+    iip = eval(iip_expr)
+    pattern = similar(MTKB.W_sparsity(bigsys), Float64)
+    @test nnz(pattern) > nbig
+    overlapping = copy(pattern)
+    fill!(nonzeros(overlapping), 0.0)
+    state = view(nonzeros(overlapping), 1:nbig)
+    state .= range(-1.0, 1.0; length = nbig)
+    separate = copy(pattern)
+    fill!(nonzeros(separate), NaN)
+    separate_state = collect(state)
+    @test Base.invokelatest(iip, separate, separate_state, pbig, 0.0) === separate
+    @test Base.invokelatest(iip, overlapping, state, pbig, 0.0) === overlapping
+    @test all(isfinite, nonzeros(separate))
+    @test nonzeros(overlapping) == nonzeros(separate)
+    @test rowvals(overlapping) == rowvals(separate) && overlapping.colptr == separate.colptr
+    # Unaliased arguments are not copied.
+    jac_allocations(f, J, u, p) = @allocated f(J, u, p, 0.0)
+    Base.invokelatest(jac_allocations, iip, separate, separate_state, pbig)
+    @test Base.invokelatest(jac_allocations, iip, separate, separate_state, pbig) == 0
+end
+
 @testset "scratch sharing in a sparse Jacobian" begin
     @variables z(t)[1:4]
     @parameters gain
@@ -349,6 +377,23 @@ end
         scratch_allocations(f, actual, scratch, u, case_params)
         @test scratch_allocations(f, actual, scratch, u, case_params) == 0
     end
+    # A state that aliases the stored values or the scratch is copied before the first helper.
+    f = generate_and_call(model, similar(MTKB.W_sparsity(model), Float64), state, params)
+    separate = similar(MTKB.W_sparsity(model), Float64)
+    reference(separate, state, params, 0.0)
+    overlapping = similar(separate)
+    aliased_state = view(nonzeros(overlapping), 1:length(state))
+    aliased_state .= state
+    @test f(overlapping, aliased_state, params, 0.0) === overlapping
+    @test nonzeros(overlapping) == nonzeros(separate)
+    nslots = MTKB.scratch_length(f)
+    shared = Vector{Float64}(undef, max(nslots, length(state)))
+    scratch_state = view(shared, 1:length(state))
+    scratch_state .= state
+    actual = similar(separate)
+    @test f(actual, shared, scratch_state, params, 0.0) === actual
+    @test nonzeros(actual) == nonzeros(separate)
+    @test_throws ArgumentError f(actual, nonzeros(actual), state, params, 0.0)
     oop, iip = MTKB.generate_jacobian(
         model; sparse = true, chunk_size = 2,
         chunk_sharing = :scratch, expression = Val{false}, iip_config = (false, true)
