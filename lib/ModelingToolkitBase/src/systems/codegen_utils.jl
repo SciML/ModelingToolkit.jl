@@ -1070,9 +1070,6 @@ Base.@nospecializeinfer function build_function_wrapper(
     pref = has_preface(sys) ? preface(sys) : nothing
     expr = ir_info.obs_subber(expr)
     expr = lower_codegen_record_arguments(ir, expr, args, extra_assignments, pref, ir_info.obs_subber)
-    checkbounds = Ref(opts.codegen.checkbounds)
-    check_indices = Base.Fix2(check_symbolic_indices, checkbounds)
-    expr = check_indices(expr)
     stmts = SU.IRStructureSearchBuffer(ir, Set{SymbolicT}())
     SU.search_variables!(stmts, expr; is_atomic = Returns(true))
     for subexpr in stmts
@@ -1119,6 +1116,14 @@ Base.@nospecializeinfer function build_function_wrapper(
     search_buffer = SU.IRStructureSearchBuffer(ir, required_arrvars)
     SU.search_variables!(search_buffer, expr; is_atomic = find_arrvars_is_atomic, recurse = find_arrvars_recurse)
 
+    for assignment in Iterators.flatten((extra_assignments, something(pref, ())))
+        assignment isa Assignment || continue
+        SU.search_variables!(
+            search_buffer, assignment.rhs;
+            is_atomic = find_arrvars_is_atomic, recurse = find_arrvars_recurse
+        )
+    end
+
     # assignments for reconstructing scalarized array symbolics
     if non_standard_param_layout
         append!(assignments, array_variable_assignments(args...; filter_vars = required_arrvars, argument_name = u_argument_name))
@@ -1149,7 +1154,7 @@ Base.@nospecializeinfer function build_function_wrapper(
         append!(assignments, other_assigns)
     end
 
-    append!(assignments, Iterators.map(check_indices, extra_assignments))
+    append!(assignments, extra_assignments)
 
     for (i, arg) in enumerate(args)
         # Make sure to use the proper names for arguments
@@ -1183,7 +1188,7 @@ Base.@nospecializeinfer function build_function_wrapper(
 
     # add preface assignments
     if pref !== nothing
-        append!(assignments, Iterators.map(check_indices, pref))
+        append!(assignments, pref)
     end
 
     wrap_code = opts.codegen.wrap_code .∘ wrap_assignments(false, assignments)
@@ -1203,12 +1208,10 @@ Base.@nospecializeinfer function build_function_wrapper(
     end
 
     optimize = resolve_optimize_option(opts.codegen.optimize)
-    # Write the wrapper-derived code-generation options (the composed `wrap_code`, the
-    # `output_type`-derived `similarto`, the resolved `optimize`, and any array loop bounds
-    # requirement) into the nested `CodegenFunctionOptions`. `setproperties` preserves the
-    # other options, so `codegen_function` still sees a
-    # single concrete `CodegenFunctionOptions` type and is compiled once.
-    codegen_options = setproperties(opts.codegen, (; wrap_code, similarto, optimize, checkbounds = checkbounds[]))
+    # Keep getindex intact for array loop lowering. A runtime index must be checked
+    # even if it occurs only in a generated assignment.
+    checkbounds = opts.codegen.checkbounds || any(is_symbolically_indexed, ir.symbols)
+    codegen_options = setproperties(opts.codegen, (; wrap_code, similarto, optimize, checkbounds))
     return Symbolics.codegen_function(ir, expr, args, codegen_options)
 end
 

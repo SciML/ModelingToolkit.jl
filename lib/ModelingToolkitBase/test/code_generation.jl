@@ -490,11 +490,14 @@ end
     preface = [Assignment(unwrap(tmp), unwrap(x[k]))]
     sys = complete(System(Equation[], t, collect(x), [k, j]; name = :sys, preface))
     f = generate_custom_function(sys, tmp + x[j]; expression = Val(false))
+    g = generate_custom_function(sys, tmp + 1; expression = Val(false))
     u = [1.0, 2.0, 3.0]
     @test f(u, MTKParameters(sys, [k => 1, j => 2]), 0.0) == 3.0
+    @test g(u, MTKParameters(sys, [k => 3, j => 2]), 0.0) == 4.0
     for k_bad in (0, 4)
         p = MTKParameters(sys, [k => k_bad, j => 2])
         @test_throws BoundsError f(u, p, 0.0)
+        @test_throws BoundsError g(u, p, 0.0)
     end
 end
 

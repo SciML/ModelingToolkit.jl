@@ -1964,6 +1964,14 @@ function is_arrayop_index(x::SymbolicT)
     end
 end
 
+# An index computed only from a loop variable, such as 4 - i, is fixed.
+function is_runtime_index(idx::SymbolicT)
+    return SU.query(
+        u -> SU.issym(u) || (iscall(u) && operation(u) isa SymbolicT), idx;
+        recurse = !is_arrayop_index
+    )
+end
+
 """
     $TYPEDSIGNATURES
 
@@ -1978,66 +1986,6 @@ function is_symbolically_indexed(x::SymbolicT)
         _ => false
     end
 end
-
-"""
-    $TYPEDSIGNATURES
-
-`A[I...]`, checked against the bounds of `A` even inside `@inbounds`. Generated functions
-run under `@inbounds`, so `x[k]` with a non-constant `k` is read through this.
-"""
-function getindex_checked(A, I...)
-    checkbounds(A, I...)
-    return @inbounds A[I...]
-end
-
-"""
-    $TYPEDSIGNATURES
-
-Guard runtime indices in `expr`. Set `checkbounds[]` when an array loop needs its original indexing expression for lowering.
-"""
-function check_symbolic_indices(expr, checkbounds)
-    indexed = Set{SymbolicT}()
-    search_symbolically_indexed!(indexed, expr)
-    filter!(is_symbolically_indexed, indexed)
-    isempty(indexed) && return expr
-    rules = Dict{SymbolicT, SymbolicT}()
-    for v in indexed
-        args = arguments(v)
-        # ArrayOp lowering infers its loop ranges and offsets from getindex calls.
-        if any(i -> SU.query(is_arrayop_index, i), Iterators.drop(args, 1))
-            checkbounds[] = true
-            continue
-        end
-        checked_args = map(Base.Fix2(check_symbolic_indices, checkbounds), args)
-        rules[v] = STerm(
-            getindex_checked, SArgsT(checked_args); type = SU.symtype(v), shape = SU.shape(v)
-        )
-    end
-    return isempty(rules) ? expr : SU.substitute(expr, rules; fold = Val(false))
-end
-
-function check_symbolic_indices(assignment::Assignment, checkbounds)
-    rhs = check_symbolic_indices(assignment.rhs, checkbounds)
-    return rhs === assignment.rhs ? assignment : Assignment(assignment.lhs, rhs)
-end
-
-function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::SymbolicT)
-    return SU.search_variables!(buf, expr; is_atomic = is_symbolically_indexed)
-end
-function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::Union{Num, Symbolics.Arr})
-    return search_symbolically_indexed!(buf, unwrap(expr))
-end
-function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::Union{AbstractArray, Tuple})
-    return foreach(Base.Fix1(search_symbolically_indexed!, buf), expr)
-end
-function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::SparseArrays.AbstractSparseArray)
-    return search_symbolically_indexed!(buf, SparseArrays.nonzeros(expr))
-end
-function search_symbolically_indexed!(buf::Set{SymbolicT}, expr::Equation)
-    search_symbolically_indexed!(buf, expr.lhs)
-    return search_symbolically_indexed!(buf, expr.rhs)
-end
-search_symbolically_indexed!(buf::Set{SymbolicT}, expr) = nothing
 
 """
     $TYPEDSIGNATURES

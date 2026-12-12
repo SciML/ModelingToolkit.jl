@@ -2335,26 +2335,18 @@ function calculate_A_b(sys::System; sparse = false, throw = true)
     b = Vector{SymbolicT}(undef, length(rhss))
     query_predicate = in(Set{SymbolicT}(dvs))
     ir = get_irstructure(sys)
-    # `x[k]` with a non-constant index can be any element of `x`, so a residual that
-    # indexes an array of unknowns this way is not affine in them. This is checked before
-    # the expansion, which cannot index `x` with a symbolic `k`.
+    # Linear expansion cannot determine which unknown a runtime index selects.
     dvs_and_arrs = Set{SymbolicT}(dvs)
     for var in dvs
         push!(dvs_and_arrs, split_indexed_var(var)[1])
     end
     indexed = Set{SymbolicT}()
-    arr_vars = Set{SymbolicT}()
     for (i, resid) in enumerate(rhss)
         empty!(indexed)
-        search_symbolically_indexed!(indexed, resid)
+        SU.search_variables!(indexed, resid; is_atomic = is_symbolically_indexed)
         for v in indexed
-            is_symbolically_indexed(v) || continue
-            empty!(arr_vars)
-            SU.search_variables!(
-                arr_vars, arguments(v)[1];
-                is_atomic = u -> SU.default_is_atomic(u) && !is_symbolically_indexed(u)
-            )
-            any(in(dvs_and_arrs), arr_vars) || continue
+            SU.query(in(dvs_and_arrs), arguments(v)[1]) || continue
+            any(is_runtime_index, Iterators.drop(arguments(v), 1)) || continue
             err = NotAffineError(fulleqs[i].rhs, v)
             store_to_mutable_cache!(sys, CachedLinearAb, err)
             throw || return nothing

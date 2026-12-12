@@ -6,6 +6,7 @@ using SparseArrays
 using Test
 using ModelingToolkitBase: t_nounits as t, D_nounits as D, SystemCompatibilityError
 import SymbolicUtils as SU
+import Symbolics
 
 @testset "Rejects non-affine systems" begin
     @variables x y
@@ -201,9 +202,22 @@ end
 @testset "Unknown array indexed by a parameter" begin
     @variables x[1:3]
     @parameters k::Int = 1
-    @named sys = System([0 ~ 3x[1] - x[k] - 1, 0 ~ 2x[2] - 4, 0 ~ 2x[3] - 2], collect(x), [k])
-    sys = complete(sys)
-    @test_throws ModelingToolkitBase.NotAffineError ModelingToolkitBase.calculate_A_b(sys)
+    @parameters g(::Int)::Int
+    for (index, param) in ((k, k), (g(1), g))
+        eqs = [0 ~ 3x[1] - x[index] - 1, 0 ~ 2x[2] - 4, 0 ~ 2x[3] - 2]
+        @named sys = System(eqs, collect(x), [param])
+        @test_throws ModelingToolkitBase.NotAffineError ModelingToolkitBase.calculate_A_b(complete(sys))
+    end
+end
+
+@testset "Fixed array loop indices stay linear" begin
+    @variables x[1:3]
+    u = SU.unwrap(x)
+    reversed = Symbolics.wrap(sum(SU.@arrayop (i,) u[4 - i]))
+    eqs = [0 ~ 1 - 3x[1] + reversed, 0 ~ 4 - x[2], 0 ~ 2 - x[3]]
+    @named sys = System(eqs, collect(x), [])
+    prob = LinearProblem(complete(sys), nothing)
+    @test prob.A == [2 -1 -1; 0 1 0; 0 0 1]
 end
 
 @testset "Unscalarized array observed in `A`" begin
