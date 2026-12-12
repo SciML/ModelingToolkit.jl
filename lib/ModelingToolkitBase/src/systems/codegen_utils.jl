@@ -363,10 +363,10 @@ Given a function expression `expr`, return a callable version of it.
   compilation mode, and type inference for the generated function.
   Non-default options are unsupported for scratch constructors when `eval_expression = true`.
 
-Without `eval_expression`, an anonymous function in `expr` that is called where it is
-defined and does not capture a local variable of the code around it, such as a helper of a
-chunked function, is compiled as a `RuntimeGeneratedFunction` of its own (see
-`_compile_closed_calls`).
+Without `eval_expression`, on Julia versions before 1.12, an anonymous function in `expr`
+that is called where it is defined and does not capture a local variable of the code around
+it, such as a helper of a chunked function, is compiled as a `RuntimeGeneratedFunction` of
+its own (see `_compile_closed_calls`).
 """
 function eval_or_rgf(
         expr::Expr; eval_expression = false, eval_module = @__MODULE__,
@@ -403,10 +403,15 @@ end
 
 eval_or_rgf(::Nothing; kws...) = nothing
 
+# Whether `eval_or_rgf` compiles closed helpers separately (see `_compile_closed_calls`).
+const _SEPARATE_CLOSED_CALLS = VERSION < v"1.12"
+
 # The `RuntimeGeneratedFunction` of the function expression `expr`, whose compiler options,
 # if any, are already applied (as metadata, or by the choice of `eval_module`).
 function _compile_rgf(expr::Expr, eval_module, compiler_options::CompilerOptions)
-    expr = _compile_closed_calls(expr, eval_module, compiler_options)
+    if _SEPARATE_CLOSED_CALLS
+        expr = _compile_closed_calls(expr, eval_module, compiler_options)
+    end
     return drop_expr(RuntimeGeneratedFunction(eval_module, eval_module, expr))
 end
 
@@ -422,10 +427,14 @@ it. Generated code calls its helpers this way, such as the helpers of a chunked 
 `RuntimeGeneratedFunctions` makes each closure in its body an opaque closure. On Julia 1.10
 and 1.11, an opaque closure that is not inlined is compiled for arguments of type `Any`, so
 every call in a large helper would be dynamically dispatched and allocate. A helper of its
-own is compiled for the types of its arguments, like any other function. On Julia 1.10, a
-call from a `RuntimeGeneratedFunction` into one that is compiled together with it still
-boxes its arguments that are not arrays (such as `MTKParameters` and the time), which
-allocates a few dozen bytes per helper call.
+own is compiled for the types of its arguments, like any other function, so `eval_or_rgf`
+does this on those versions (`_SEPARATE_CLOSED_CALLS`). A call from a
+`RuntimeGeneratedFunction` into one compiled together with it may still box its arguments
+that are not arrays (such as `MTKParameters` and the time): on Julia 1.10 always, on later
+versions when the caller is itself called from a `RuntimeGeneratedFunction`, as the helpers
+of a sparse Jacobian are. This allocates a few dozen bytes per helper call. From Julia
+1.12, opaque closures are compiled for the types of their arguments and allocate nothing,
+so the helpers are left as they are.
 
 A function captures a local variable only by its name, so one is taken as closed if no name
 in it other than its own arguments is a name that the code around it binds (its arguments,

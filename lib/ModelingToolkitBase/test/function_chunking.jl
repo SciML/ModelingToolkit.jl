@@ -206,10 +206,11 @@ end
 count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(count_helpers_nested, ex.args; init = 0) : 0
 
 # The bytes that a call of a chunked function compiled with RuntimeGeneratedFunctions, with
-# `nhelpers` helper calls, may allocate when its inputs need no copy: none, except on Julia
-# 1.10, where each call of a helper compiled together with its caller boxes the arguments
-# that are not arrays, such as `MTKParameters` and the time (see `_compile_closed_calls`).
-rgf_chunk_allocation_bound(nhelpers) = VERSION >= v"1.11" ? 0 : 128 * nhelpers
+# `nhelpers` helper calls, may allocate when its inputs need no copy: none, except before
+# Julia 1.12, where the helpers are runtime-generated functions of their own and a call of
+# one compiled together with its caller may box the arguments that are not arrays, such as
+# `MTKParameters` and the time (see `_compile_closed_calls`).
+rgf_chunk_allocation_bound(nhelpers) = MTKB._SEPARATE_CLOSED_CALLS ? 128 * nhelpers : 0
 
 @testset "sparse Jacobian" begin
     jac_exprs(; kwargs...) = MTKB.generate_jacobian(sys; sparse = true, expression = Val{true}, kwargs...)
@@ -403,7 +404,7 @@ Base.getindex(v::OpaqueVector, i::Int) = v.data[i]
         end
         if chunk_sharing === :recompute
             # The wrapper's own `(p, nothing)` call does not allocate either, beyond what
-            # Julia 1.10 allocates for calls between runtime-generated functions.
+            # calls between runtime-generated functions allocate before Julia 1.12.
             Base.invokelatest(jac_allocations, gfw, disjoint, ustate, [0.7])
             @test Base.invokelatest(jac_allocations, gfw, disjoint, ustate, [0.7]) <=
                 rgf_chunk_allocation_bound(count_helpers_nested(ex))
@@ -1022,8 +1023,10 @@ calls_rgf(ex) = ex isa Expr &&
 
 @testset "runtime-generated functions compile closed helpers separately" begin
     # RuntimeGeneratedFunctions makes closures opaque closures, which Julia 1.10 and 1.11
-    # compile for arguments of type `Any`. Anonymous functions that are called where they
-    # are defined and capture nothing become runtime-generated functions of their own.
+    # compile for arguments of type `Any`. On those versions, anonymous functions that are
+    # called where they are defined and capture nothing become runtime-generated functions
+    # of their own.
+    @test MTKB._SEPARATE_CLOSED_CALLS == (VERSION < v"1.12")
     compile(ex) = MTKB._compile_closed_calls(ex, MTKB, MTKB.CompilerOptions())
     closed = :(
         function (x, y)
@@ -1110,9 +1113,10 @@ calls_rgf(ex) = ex isa Expr &&
     @test calls_rgf(compiled_nested)
     @test MTKB.eval_or_rgf(nested)(1.0) == 9.0
 
-    # The helpers of a chunked sparse Jacobian become separate runtime-generated functions.
+    # There, the helpers of a chunked sparse Jacobian become separate runtime-generated
+    # functions; later versions keep them as opaque closures.
     f = MTKB.generate_jacobian(sys; sparse = true, expression = Val{false}, chunk_size = 300)[2]
-    @test calls_rgf(MTKB.RuntimeGeneratedFunctions.get_expression(f))
+    @test calls_rgf(MTKB.RuntimeGeneratedFunctions.get_expression(f)) == MTKB._SEPARATE_CLOSED_CALLS
     J = similar(MTKB.W_sparsity(sys), Float64)
     reference = copy(J)
     MTKB.generate_jacobian(sys; sparse = true, expression = Val{false}, chunk_size = 0)[2](reference, u, p, 0.0)
