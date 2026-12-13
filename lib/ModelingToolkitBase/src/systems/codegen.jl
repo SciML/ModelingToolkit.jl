@@ -2246,10 +2246,15 @@ Base.@nospecializeinfer function build_explicit_observed_function(
         known_disturbance_inputs = (known_disturbance_inputs,)
     end
     rps::ReorderedParametersT = reorder_parameters(sys, ps)
-    iv = if is_time_dependent(sys) && !force_time_independent
-        (get_iv(sys),)
-    else
-        ()
+    extra_assignments = Assignment[]
+    iv = ()
+    if is_time_dependent(sys)
+        if force_time_independent
+            # Match the time binding in steady-state initialization.
+            push!(extra_assignments, Assignment(get_iv(sys), Symbolics.COMMON_ZERO))
+        else
+            iv = (get_iv(sys),)
+        end
     end
     args = (dvs..., inputs..., rps..., iv..., known_disturbance_inputs...)
     p_start = length(dvs) + length(inputs) + 1
@@ -2257,7 +2262,7 @@ Base.@nospecializeinfer function build_explicit_observed_function(
     fns = build_function_wrapper(
         sys, ts, collect(Any, args), BuildFunctionWrapperOptions(;
             p_start, p_end,
-            output_type, wrap_delays, codegen_function_options = opts.codegen
+            output_type, wrap_delays, extra_assignments, codegen_function_options = opts.codegen
         )
     )::NTuple{2, Expr}
     if expression === Val{true}

@@ -670,6 +670,24 @@ end
     end
 end
 
+@testset "SteadyStateProblem with an inlined linear derivative SCC" begin
+    @variables x(t) = 0.5 y(t) = 0.5
+    @named model = System(
+        [
+            (2 + x) * D(x) + x * D(y) ~ 1 - x,
+            y * D(x) + (2 + y) * D(y) ~ 1 - y,
+        ], t
+    )
+    alg = ModelingToolkit.StructuralTransformations.DefaultReassembleAlgorithm(;
+        inline_linear_sccs = true, analytical_linear_scc_limit = 1
+    )
+    sys = mtkcompile(model; reassemble_alg = alg)
+    sol = solve(SteadyStateProblem(sys, []), TrustRegion())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[x] ≈ 1.0
+    @test sol[y] ≈ 1.0
+end
+
 @testset "SteadyStateProblem SCC lowering: connectors, array unknowns and `Initial` values" begin
     # The lowering compiles `NonlinearSystem` of the unexpanded model, so the outer stream
     # connectors of `Wrapper` must keep their connector type.
