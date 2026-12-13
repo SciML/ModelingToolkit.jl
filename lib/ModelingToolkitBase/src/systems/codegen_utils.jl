@@ -980,7 +980,9 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   of the output, and the generated in-place function calls them in turn while the out-of-place
   function `vcat`s their results. `-1` does this automatically, into helpers reaching about
   $DEFAULT_CHUNK_SIZE statements each, unless the helpers would recompute too many shared
-  subexpressions; `0` (the default) never splits; a positive value splits any function with more
+  subexpressions, or more than one of them would call the same callable parameter or function
+  of another package (such as one registered with `@register_symbolic`), whose cost is not
+  known; `0` (the default) never splits; a positive value splits any function with more
   reachable statements than `chunk_size` into helpers of about `chunk_size` statements. The
   statements of each slice are counted by a traversal of the IR from its elements.
   A chunked in-place function gives the same result as the unchunked one, which reads its
@@ -1146,6 +1148,8 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
     start = 1
     empty!(reachable)
     fill!(visited, false)
+    # The slice whose helper first reaches each opaque call (automatic mode only).
+    opaque_owner = auto ? zeros(Int32, nverts) : Int32[]
     for (i, idx) in enumerate(idxs)
         if !visited[idx]
             SU.get_reachability!(reachable, ir, idx; visited)
@@ -1155,6 +1159,15 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
         if length(reachable) >= target || i == length(idxs)
             push!(ranges, start:i)
             chunked += length(reachable)
+            if auto
+                slice = Int32(length(ranges))
+                for node in reachable
+                    _is_opaque_call(ir[node]) || continue
+                    # Each helper reaching a call evaluates it once more.
+                    opaque_owner[node] == 0 || return nothing
+                    opaque_owner[node] = slice
+                end
+            end
             start = i + 1
             empty!(reachable)
             fill!(visited, false)
@@ -1164,6 +1177,27 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
     # Helpers recompute the statements shared between slices.
     auto && chunked > DEFAULT_MAX_CHUNK_DUPLICATION * total && return nothing
     return ranges
+end
+
+# The modules whose functions the chunking heuristic counts as ordinary statements: Julia and
+# the math and symbolic packages that generated code calls.
+const _TRANSPARENT_CALL_MODULES = (
+    :Base, :Core, :LinearAlgebra, :NaNMath, :SpecialFunctions, :SymbolicUtils, :Symbolics,
+    :ModelingToolkitBase,
+)
+
+# Whether the statement `x` calls a function whose cost the chunking heuristic cannot see, which
+# automatic recompute chunking must not evaluate in more than one helper: a callable parameter,
+# or a function of another module, such as one registered with `@register_symbolic`. Each
+# counts as one statement however expensive it is, so splitting could otherwise evaluate a
+# shared forcing function in every helper. A dependent variable such as `x(t)` is a call of a
+# symbolic function but an input of the generated code.
+function _is_opaque_call(x::SymbolicT)
+    iscall(x) || return false
+    f = operation(x)
+    f isa SymbolicT && return isparameter(f)
+    owner = parentmodule(f isa Type ? f : typeof(f))
+    return !(nameof(Base.moduleroot(owner)) in _TRANSPARENT_CALL_MODULES)
 end
 
 """

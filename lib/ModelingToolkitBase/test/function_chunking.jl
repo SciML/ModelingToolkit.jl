@@ -1351,3 +1351,88 @@ end
     @test dest == [1.0, 2.0]
     @test MTKB._commit_outputs!(view(dest, [1, 2, 1]), [4.0, 5.0, 6.0], Int[]) == [6.0, 5.0, 6.0]
 end
+
+# A forcing coefficient given as a callable parameter and as a registered function, each
+# counting its calls.
+mutable struct CountedForcing
+    calls::Int
+end
+function (f::CountedForcing)(x)
+    f.calls += 1
+    return sin(x) + 2
+end
+const REGISTERED_FORCING_CALLS = Ref(0)
+function registered_forcing(x)
+    REGISTERED_FORCING_CALLS[] += 1
+    return cos(x) + 2
+end
+@register_symbolic registered_forcing(x)
+
+@testset "automatic recompute chunking does not repeat a shared opaque call" begin
+    # Every equation of the ring reads one forcing coefficient. Splitting the Jacobian into
+    # helpers would evaluate it once per helper, so automatic mode leaves it whole; the
+    # arithmetic ring of the same size is still split ("automatically chunked sparse Jacobian
+    # with inputs aliasing the stored values").
+    nring = 1500
+    @variables x(t)[1:nring]
+    @parameters k (forcing::CountedForcing)(..)
+    ustate = [0.2 * sin(i) for i in 1:nring]
+    for registered in (false, true)
+        c = registered ? registered_forcing(t) : forcing(t)
+        eqs = [
+            D(x[i]) ~ k * c * (x[mod1(i + 1, nring)] - 2x[i] + x[mod1(i - 1, nring)])^2 /
+                (1 + x[i]^2)
+                for i in 1:nring
+        ]
+        fsys = mtkcompile(System(eqs, t; name = :forced_ring))
+        counted = CountedForcing(0)
+        named(name) = only(filter(p -> MTKB.getname(p) === name, parameters(fsys)))
+        ps = MTKB.MTKParameters(
+            fsys, registered ? [named(:k) => 0.7] :
+                [named(:k) => 0.7, named(:forcing) => counted]
+        )
+        ncalls() = registered ? REGISTERED_FORCING_CALLS[] : counted.calls
+        pattern = similar(MTKB.W_sparsity(fsys), Float64)
+        reference = copy(pattern)
+        MTKB.generate_jacobian(fsys; sparse = true, expression = Val{false}, chunk_size = 0)[2](
+            reference, ustate, ps, 0.3
+        )
+        @test all(isfinite, nonzeros(reference))
+        ex = MTKB.generate_jacobian(fsys; sparse = true, expression = Val{true})[2]
+        @test count_helpers_nested(ex) == 0
+        f = MTKB.generate_jacobian(fsys; sparse = true, expression = Val{false})[2]
+        J = copy(pattern)
+        f(J, ustate, ps, 0.3)
+        before = ncalls()
+        f(J, ustate, ps, 0.3)
+        @test ncalls() - before == 1
+        @test nonzeros(J) == nonzeros(reference)
+        # An explicit chunk size still splits it, recomputing the coefficient in each helper,
+        # and scratch sharing evaluates it once.
+        f = MTKB.generate_jacobian(fsys; sparse = true, expression = Val{false}, chunk_size = 2000)[2]
+        f(J, ustate, ps, 0.3)
+        before = ncalls()
+        f(J, ustate, ps, 0.3)
+        @test ncalls() - before > 1
+        @test nonzeros(J) == nonzeros(reference)
+        f = MTKB.generate_jacobian(
+            fsys; sparse = true, expression = Val{false}, chunk_sharing = :scratch
+        )[2]
+        @test f isa MTKB._ScratchJacobian && length(f.f.helpers) > 1
+        f(J, ustate, ps, 0.3)
+        before = ncalls()
+        f(J, ustate, ps, 0.3)
+        @test ncalls() - before == 1
+        @test nonzeros(J) == nonzeros(reference)
+    end
+
+    # Which calls are opaque: callable parameters and functions of other modules, not Julia
+    # math or the dependent variables of the system.
+    @variables z(t)
+    @test MTKB._is_opaque_call(MTKB.unwrap(forcing(t)))
+    @test MTKB._is_opaque_call(MTKB.unwrap(registered_forcing(t)))
+    @test !MTKB._is_opaque_call(MTKB.unwrap(sin(z) * z))
+    @test !MTKB._is_opaque_call(MTKB.unwrap(exp(z)))
+    @test !MTKB._is_opaque_call(MTKB.unwrap(z))
+    @test !MTKB._is_opaque_call(MTKB.unwrap(x[1]))
+end
