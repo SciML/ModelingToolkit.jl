@@ -1404,6 +1404,26 @@ function _copy_back!(out, target)
     target === out || _store_assigned!(out, target)
     return out
 end
+
+# As `_copy_back!(out, target)`, but the increasing positions `skipped` (zeros skipped by
+# `skipzeros`) were not written by any helper and are not stored: they hold the values `out`
+# had when it was copied, which must not overwrite a value an earlier position stored into
+# an element of `out` that they share (a view with repeated indices).
+function _copy_back!(out, target, skipped::Vector{Int})
+    target === out && return out
+    isempty(skipped) && return _copy_back!(out, target)
+    next = 1
+    for (k, (i, j)) in enumerate(zip(eachindex(out), eachindex(target)))
+        if next <= length(skipped) && skipped[next] == k
+            next += 1
+            continue
+        end
+        if isbitstype(eltype(target)) || isassigned(target, j)
+            out[i] = target[j]
+        end
+    end
+    return out
+end
 _same_type_similar(x::Array) = similar(x)
 function _same_type_similar(x::SubArray)
     y = _compact_view(x)
@@ -1459,8 +1479,10 @@ end
 # function, it reads every input value reachable through the fields of its arguments before
 # it stores into `out`. The helpers are called from one place, with a target of one type
 # (`_chunk_output_target`), so each is compiled once. The helpers are marked (`_mark_helper`)
-# so that `eval_or_rgf` may compile them separately.
-function _call_chunks(helpers::Vector{Expr}, iip::Bool)
+# so that `eval_or_rgf` may compile them separately. `skipped` are the increasing output
+# positions that no helper writes (zeros skipped by `skipzeros`), which the copy back of the
+# in-place version does not store.
+function _call_chunks(helpers::Vector{Expr}, iip::Bool, skipped::Vector{Int} = Int[])
     signature = helpers[1].args[1]
     all(arg -> arg isa Symbol, signature.args) || return nothing
     body = Expr(:block)
@@ -1479,8 +1501,9 @@ function _call_chunks(helpers::Vector{Expr}, iip::Bool)
         push!(iip ? body.args : results.args, call)
     end
     if iip
-        copyback = GlobalRef(@__MODULE__, :_copy_back!)
-        push!(body.args, :($copyback($out, $target)), out)
+        copyback = Expr(:call, GlobalRef(@__MODULE__, :_copy_back!), out, target)
+        isempty(skipped) || push!(copyback.args, skipped)
+        push!(body.args, copyback, out)
     else
         push!(body.args, results)
     end
@@ -1511,7 +1534,15 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
         vcat_oop && push!(oop_helpers, oop)
         push!(iip_helpers, iip)
     end
-    iip = _call_chunks(iip_helpers, true)
+    # The helpers write no zero with `skipzeros`, as the unchunked function does not, so the
+    # copy back must not store those positions either.
+    skipped = Int[]
+    if opts.codegen.skipzeros
+        for (i, x) in enumerate(expr)
+            _iszero(x) && push!(skipped, i)
+        end
+    end
+    iip = _call_chunks(iip_helpers, true, skipped)
     iip === nothing && return nothing
     if vcat_oop
         oop = _call_chunks(oop_helpers, false)

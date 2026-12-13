@@ -1438,3 +1438,66 @@ end
     @test !MTKB._is_opaque_call(MTKB.unwrap(z))
     @test !MTKB._is_opaque_call(MTKB.unwrap(x[1]))
 end
+
+@testset "copied chunk outputs keep the last write over skipped zeros" begin
+    # The sparse pattern of the Jacobian holds the diagonal, whose entries are zeros that
+    # `skipzeros` does not write, the last one last. All stored values map to one element next to
+    # the state in one array, so recompute chunks write a copy of the stored values. Storing
+    # it back must not let the unwritten last position overwrite the last written value.
+    @variables x(t)[1:3]
+    ssys = mtkcompile(System([D(x[i]) ~ sin(x[mod1(i + 1, 3)]) for i in 1:3], t; name = :sinring))
+    sp = MTKB.MTKParameters(ssys, Dict())
+    pattern = similar(MTKB.W_sparsity(ssys), Float64)
+    ustate = [0.5, 0.2, 0.3]
+    nvals = nnz(pattern)
+    @test nvals == 6
+    reference = copy(pattern)
+    fill!(nonzeros(reference), 0.0)
+    MTKB.generate_jacobian(
+        ssys; sparse = true, expression = Val{false}, chunk_size = 0, skipzeros = true,
+        checkbounds = false
+    )[2](reference, ustate, sp, 0.0)
+    # The diagonal zeros are positions 1, 4 and 6.
+    @test nonzeros(reference) == [0.0, cos(0.5), cos(0.2), 0.0, cos(0.3), 0.0]
+    for chunk_sharing in (:recompute, :scratch), shared in (true, false)
+        f = MTKB.generate_jacobian(
+            ssys; sparse = true, expression = Val{false}, chunk_size = 1, chunk_sharing,
+            skipzeros = true, checkbounds = false
+        )[2]
+        backing = [-1.0; ustate]
+        dest = (; nzval = view(backing, fill(1, nvals)))
+        u = shared ? view(backing, 2:4) : copy(ustate)
+        @test !shared || !MTKB._chunk_inputs_disjoint((dest.nzval,), (u, sp, 0.0))
+        @test f(dest, u, sp, 0.0) === dest
+        @test backing[1] == cos(0.3)
+        # Distinct positions keep the unwritten zero positions as they were.
+        backing = fill(-1.0, nvals)
+        dest = (; nzval = view(backing, collect(1:nvals)))
+        @test f(dest, copy(ustate), sp, 0.0) === dest
+        @test backing[[2, 3, 5]] == nonzeros(reference)[[2, 3, 5]]
+        @test backing[[1, 4, 6]] == [-1.0, -1.0, -1.0]
+    end
+    ex = MTKB.generate_jacobian(
+        ssys; sparse = true, expression = Val{true}, chunk_size = 1, skipzeros = true,
+        checkbounds = false
+    )[2]
+    copybacks = Any[]
+    walk(e) = e isa Expr && (
+        Meta.isexpr(e, :call) && e.args[1] == GlobalRef(MTKB, :_copy_back!) ?
+            push!(copybacks, e) : foreach(walk, e.args)
+    )
+    walk(ex)
+    @test length(copybacks) == 1 && only(copybacks).args[end] == [1, 4, 6]
+
+    # The copy back skips the given positions, in order, and leaves undefined ones undefined.
+    out = [0.0, 0.0]
+    @test MTKB._copy_back!(view(out, [1, 2, 1]), [1.0, 2.0, 3.0], [3]) == [1.0, 2.0, 1.0]
+    @test out == [1.0, 2.0]
+    @test MTKB._copy_back!(view(out, [1, 2, 1]), [4.0, 5.0, 6.0], Int[]) == [6.0, 5.0, 6.0]
+    big = Vector{BigFloat}(undef, 3)
+    staged = Vector{BigFloat}(undef, 3)
+    staged[1] = 1
+    staged[3] = 3
+    MTKB._copy_back!(big, staged, [3])
+    @test big[1] == 1 && !isassigned(big, 2) && !isassigned(big, 3)
+end
