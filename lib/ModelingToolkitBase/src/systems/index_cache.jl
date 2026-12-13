@@ -28,7 +28,36 @@ struct DiscreteIndex
     idx_in_clock::Int
 end
 
-const MaybeUnknownArrayIndexT = Union{Int, UnitRange{Int}, AbstractArray{Int}}
+"""
+    $(TYPEDEF)
+
+The index of a record unknown: its leaves' indices in [`record_leaves`](@ref) order, plus
+the root they belong to. Indexing a state vector with it assembles the record, assigning
+scatters the fields back over the leaves. A record is thus an ordinary variable whose
+index knows how to rebuild it, the way an array variable's index is a range.
+"""
+struct RecordIndex
+    root::SymbolicT
+    idxs::Vector{Int}
+end
+
+Base.hash(ri::RecordIndex, h::UInt) = hash(ri.idxs, hash(ri.root, h))
+Base.isequal(a::RecordIndex, b::RecordIndex) = isequal(a.root, b.root) && a.idxs == b.idxs
+Base.:(==)(a::RecordIndex, b::RecordIndex) = isequal(a, b)
+
+function Base.getindex(u::AbstractVector, ri::RecordIndex)
+    return record_node_value(ri.root, ri.root, u[ri.idxs])
+end
+
+function Base.setindex!(u::AbstractVector, val, ri::RecordIndex)
+    cval = BSImpl.Const{VartypeT}(val)
+    for (i, leaf) in enumerate(record_leaves(ri.root))
+        u[ri.idxs[i]] = unwrap_const(record_leaf_entry(leaf, ri.root, cval))
+    end
+    return val
+end
+
+const MaybeUnknownArrayIndexT = Union{Int, UnitRange{Int}, AbstractArray{Int}, RecordIndex}
 const MaybeArrayIndexT = Union{Int, UnitRange{Int}, Base.ReshapedArray{Int, N, UnitRange{Int}} where {N}}
 const ParamIndexMap = Dict{SymbolicT, Tuple{Int, Int}}
 const NonnumericMap = Dict{SymbolicT, Tuple{Int, Int}}
@@ -116,8 +145,8 @@ function IndexCache(sys::AbstractSystem)
             unk_idxs[arrsym] = idxs
             unk_idxs[rsym] = idxs
         end
-        # record whose leaves are all unknowns maps to their indices, so
-        # `is_variable` resolves it. Every ancestor is registered, so nested fields work.
+        # A record whose leaves are all unknowns gets a `RecordIndex`, so it indexes and
+        # assigns as one value. Every ancestor is registered, so nested fields work too.
         found_record_syms = Set{SymbolicT}()
         for sym in unks
             is_symstruct_field(sym) || continue
@@ -147,8 +176,9 @@ function IndexCache(sys::AbstractSystem)
                     idxs[i] = leafidx
                 end
                 valid_record || continue
-                unk_idxs[node] = idxs
-                unk_idxs[renamespace(sys, node)] = idxs
+                ridx = RecordIndex(node, idxs)
+                unk_idxs[node] = ridx
+                unk_idxs[renamespace(sys, node)] = ridx
             end
         end
     end
@@ -636,18 +666,19 @@ function SymbolicIndexingInterface.parameter_index(ic::IndexCache, sym::Symbolic
         ParameterIndex(NONNUMERIC_PORTION, idx, validate_size)
     elseif (idx = check_index_map(ic.caches_idx, sym)) !== nothing
         ParameterIndex(SciMLStructures.Caches(), idx, validate_size)
-    elseif iscall(sym) && operation(sym) == getindex
-        args = arguments(sym)
-        pidx = parameter_index(ic, args[1])
+    elseif (elem = split_indexed_var_indices(sym)) !== nothing
+        # `p[i]` or an operator-wrapped element such as `Sample(clk)(x[i])`
+        arr, idxs = elem
+        pidx = parameter_index(ic, arr)
         pidx === nothing && return nothing
         if pidx.portion == SciMLStructures.Tunable()
             ParameterIndex(
                 pidx.portion,
-                Origin(first.(axes((args[1]))))(reshape(pidx.idx, size(args[1])))[value.(args[2:end])...],
+                Origin(first.(axes(arr)))(reshape(pidx.idx, size(arr)))[value.(idxs)...],
                 pidx.validate_size
             )
         else
-            ParameterIndex(pidx.portion, (pidx.idx..., value.(args[2:end])...), pidx.validate_size)
+            ParameterIndex(pidx.portion, (pidx.idx..., value.(idxs)...), pidx.validate_size)
         end
     end
 end
@@ -668,12 +699,14 @@ function SymbolicIndexingInterface.timeseries_parameter_index(ic::IndexCache, sy
     idx = check_index_map(ic.discrete_idx, sym)
     idx === nothing ||
         return ParameterTimeseriesIndex(idx.clock_idx, (idx.buffer_idx, idx.idx_in_clock))
-    iscall(sym) && operation(sym) == getindex || return nothing
-    args = arguments(sym)
-    idx = timeseries_parameter_index(ic, args[1])
+    sym isa SymbolicT || return nothing
+    elem = split_indexed_var_indices(sym)
+    elem === nothing && return nothing
+    arr, idxs = elem
+    idx = timeseries_parameter_index(ic, arr)
     idx === nothing && return nothing
     return ParameterTimeseriesIndex(
-        idx.timeseries_idx, (idx.parameter_idx..., value.(args[2:end])...)
+        idx.timeseries_idx, (idx.parameter_idx..., value.(idxs)...)
     )
 end
 

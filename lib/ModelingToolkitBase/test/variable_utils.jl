@@ -318,6 +318,21 @@ end
     end
 end
 
+@testset "`AtomicArrayDictSubstitutionWrapper` does not scan array values that are calls" begin
+    function lookup(n)
+        @parameters A[1:n, 1:n] B[1:n, 1:n] C[1:n, 1:n]
+        dd = ModelingToolkitBase.AtomicArrayDict{ModelingToolkitBase.SymbolicT}()
+        dd[value(C)] = value(A * B)
+        wrapper = ModelingToolkitBase.AtomicArrayDictSubstitutionWrapper(dd)
+        res = @timed get(wrapper, value(C), nothing)
+        return res.value === dd[value(C)], res.bytes
+    end
+    lookup(2)
+    found, bytes = lookup(300)
+    @test found
+    @test bytes < 10^6
+end
+
 @testset "`shift2term` on an already-shifted array variable" begin
     @independent_variables tt
     @variables arr(tt)[1:2]
@@ -353,4 +368,38 @@ end
             @test isequal(dd[arr][dims...], Const(initial))
         end
     end
+end
+
+@testset "`collect_vars!` searches expressions in operator arguments" begin
+    using ModelingToolkitBase: collect_vars!, OrderedSet, SymbolicT
+    @variables v(t) w(t) z(t) a(t)
+    @parameters p
+    clk = Clock(0.1)
+    a_p = ParentScope(a)
+    function cv(eq; depth = 0)
+        us = OrderedSet{SymbolicT}()
+        ps = OrderedSet{SymbolicT}()
+        collect_vars!(us, ps, eq, unwrap(t); depth)
+        return collect(us), collect(ps)
+    end
+
+    # All operators use the same code path. Thus, `Hold` is sufficient
+    # to test an argument that is an expression. The order of the terms
+    # in an expression can change between Julia versions. Thus, compare
+    # the unknowns as sets.
+    us, ps = cv(y ~ Hold(p * v + w))
+    @test issetequal(us, [y, v, w])
+    @test isequal(ps, [p])
+    # An operator in the argument of an operator
+    us, ps = cv(y ~ Sample(clk)(Hold(v + w)))
+    @test issetequal(us, [y, v, w])
+    @test isempty(ps)
+    # Scoped variables in an argument
+    @test isequal(cv(y ~ Hold(a_p + v)), ([y, v], []))
+    @test isequal(cv(y ~ Hold(a_p + v); depth = 1), ([a], []))
+    # The variables in operator arguments come after the other variables.
+    @test isequal(cv(D(y) + z ~ 0), ([z, y], []))
+
+    @named sys = System([y ~ Sample(clk)(v + w)], t)
+    @test issetequal(unknowns(sys), [y, v, w])
 end
