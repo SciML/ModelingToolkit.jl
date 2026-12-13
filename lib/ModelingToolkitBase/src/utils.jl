@@ -1025,10 +1025,10 @@ function integral_endpoints(integral::Integral)
     end
 end
 
-function collect_integral_bounds!(unknowns, parameters, integral::Integral, iv, op; depth)
+function collect_integral_bounds!(unknowns, parameters, integral::Integral, iv, ::Type{Op}; depth) where {Op}
     lo, hi = integral_endpoints(integral)
-    collect_vars!(unknowns, parameters, lo, iv, op; depth)
-    return collect_vars!(unknowns, parameters, hi, iv, op; depth)
+    collect_vars!(unknowns, parameters, lo, iv, Op; depth)
+    return collect_vars!(unknowns, parameters, hi, iv, Op; depth)
 end
 
 """

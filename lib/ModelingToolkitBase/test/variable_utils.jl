@@ -468,3 +468,54 @@ end
     @named sys = System([y ~ Sample(clk)(v + w)], t)
     @test issetequal(unknowns(sys), [y, v, w])
 end
+
+@testset "`collect_vars!` does not add per-integral allocations" begin
+    @independent_variables it
+    @variables ix(it)
+    @parameters ip
+    iv = unwrap(it)
+    p_sym = unwrap(ip)
+    x_sym = unwrap(ix)
+    num_int = unwrap(Symbolics.Integral(it in (0, 1))(ix))
+    sym_int = unwrap(Symbolics.Integral(it in (0, ip))(ix))
+    num_op = ModelingToolkitBase.operation(num_int)
+
+    function measure_collect(f::F, us, ps, arg, iv; repeats = 100) where {F}
+        for _ in 1:3
+            empty!(us)
+            empty!(ps)
+            f(us, ps, arg, iv)
+        end
+        total = 0
+        for _ in 1:repeats
+            empty!(us)
+            empty!(ps)
+            total += @allocated f(us, ps, arg, iv)
+        end
+        return total
+    end
+
+    us = OrderedSet{ModelingToolkitBase.SymbolicT}()
+    ps = OrderedSet{ModelingToolkitBase.SymbolicT}()
+
+    cv_op(us, ps, ex, iv) = ModelingToolkitBase.collect_vars!(us, ps, ex, iv)
+    cv_nobounds(us, ps, ex, iv) = ModelingToolkitBase._collect_vars!(
+        us, ps, ex, iv, SU.Operator; depth = 0, integral_bounds = false
+    )
+    cib_op(us, ps, op, iv) = ModelingToolkitBase.collect_integral_bounds!(
+        us, ps, op, iv, SU.Operator; depth = 0
+    )
+
+    @test measure_collect(cib_op, us, ps, num_op, iv) == 0
+
+    num_allocs = measure_collect(cv_op, us, ps, num_int, iv)
+    @test issetequal(us, [x_sym])
+    @test isempty(ps)
+    @test num_allocs == measure_collect(cv_nobounds, us, ps, num_int, iv)
+
+    sym_allocs = measure_collect(cv_op, us, ps, sym_int, iv)
+    @test issetequal(us, [x_sym])
+    @test issetequal(ps, [p_sym])
+    @test sym_allocs == measure_collect(cv_nobounds, us, ps, sym_int, iv) +
+        measure_collect(cv_op, us, ps, p_sym, iv)
+end
