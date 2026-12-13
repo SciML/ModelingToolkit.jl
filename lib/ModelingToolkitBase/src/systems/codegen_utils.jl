@@ -923,9 +923,10 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   of the output, and the generated in-place function calls them in turn while the out-of-place
   function `vcat`s their results. `-1` does this automatically, into helpers reaching about
   $DEFAULT_CHUNK_SIZE statements each, unless the helpers would recompute too many shared
-  subexpressions, or more than one of them would call the same callable parameter or function
-  of another package (such as one registered with `@register_symbolic`), whose cost is not
-  known; `0` (the default) never splits; a positive value splits any function with more
+  subexpressions, or more than one of them would make the same call that is not a known
+  scalar math function of Julia numbers (such as a call of a callable parameter, of a
+  registered function, or of a method of a Julia function on a type of the user), whose cost
+  is not known; `0` (the default) never splits; a positive value splits any function with more
   reachable statements than `chunk_size` into helpers of about `chunk_size` statements. The
   statements of each slice are counted by a traversal of the IR from its elements.
   A chunked in-place function gives the same result as the unchunked one, which reads its
@@ -1122,25 +1123,57 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
     return ranges
 end
 
-# The modules whose functions the chunking heuristic counts as ordinary statements: Julia and
-# the math and symbolic packages that generated code calls.
-const _TRANSPARENT_CALL_MODULES = (
-    :Base, :Core, :LinearAlgebra, :NaNMath, :SpecialFunctions, :SymbolicUtils, :Symbolics,
-    :ModelingToolkitBase,
+# The pure scalar functions that the chunking heuristic counts as ordinary statements when
+# their operands are numbers of Julia's own types (`_is_known_numeric_type`): arithmetic,
+# elementary, comparison and logical functions, `ifelse`, `getindex`, and scalar special
+# functions. The functions of NaNMath, which are all scalar math, count too
+# (`_is_pure_scalar_function`). A tuple rather than a hashed set, whose hashes of functions
+# would not survive precompilation.
+const _PURE_SCALAR_FUNCTIONS = (
+    +, -, *, /, \, ^, //, inv, div, rem, mod, fld, cld, mod1, abs, abs2, sign, signbit,
+    copysign, flipsign, sqrt, cbrt, exp, exp2, exp10, expm1, log, log2, log10, log1p,
+    sin, cos, tan, sec, csc, cot, asin, acos, atan, asec, acsc, acot,
+    sinh, cosh, tanh, sech, csch, coth, asinh, acosh, atanh, asech, acsch, acoth,
+    sind, cosd, tand, sinpi, cospi, deg2rad, rad2deg, hypot, min, max, clamp,
+    floor, ceil, round, trunc, real, imag, conj, zero, one, identity, float, muladd, fma,
+    ifelse, !, &, |, xor, <, <=, >, >=, ==, !=, isless, isequal, iszero, isone, isnan,
+    isinf, isfinite, getindex, gamma, SpecialFunctions.loggamma, SpecialFunctions.digamma,
+    SpecialFunctions.trigamma, SpecialFunctions.erf, SpecialFunctions.erfc,
+    SpecialFunctions.erfinv, SpecialFunctions.erfcinv, SpecialFunctions.erfcx,
+    SpecialFunctions.beta, SpecialFunctions.logbeta, SpecialFunctions.besselj0,
+    SpecialFunctions.besselj1, SpecialFunctions.bessely0, SpecialFunctions.bessely1,
 )
 
-# Whether the statement `x` calls a function whose cost the chunking heuristic cannot see, which
-# automatic recompute chunking must not evaluate in more than one helper: a callable parameter,
-# or a function of another module, such as one registered with `@register_symbolic`. Each
-# counts as one statement however expensive it is, so splitting could otherwise evaluate a
-# shared forcing function in every helper. A dependent variable such as `x(t)` is a call of a
-# symbolic function but an input of the generated code.
+function _is_pure_scalar_function(f)
+    any(g -> g === f, _PURE_SCALAR_FUNCTIONS) && return true
+    return f isa Function && parentmodule(typeof(f)) === NaNMath
+end
+
+# Whether values of the symbolic type `T` are numbers of the types of Julia itself (or
+# ForwardDiff duals), or `Array`s of them, for which the methods of `_PURE_SCALAR_FUNCTIONS`
+# are those of Julia and these packages rather than of a user.
+function _is_known_numeric_type(@nospecialize(T))
+    T isa Union && return _is_known_numeric_type(T.a) && _is_known_numeric_type(T.b)
+    T isa Type || return false
+    T <: Array && return _is_known_numeric_type(eltype(T))
+    T <: Number || return false
+    return nameof(Base.moduleroot(parentmodule(T))) in (:Core, :Base, :ForwardDiff)
+end
+
+# Whether the statement `x` is a call whose cost the chunking heuristic cannot see, which
+# automatic recompute chunking must not evaluate in more than one helper. Each call counts as
+# one statement however expensive it is, so splitting could otherwise evaluate a shared
+# forcing function in every helper. Only a call of a pure scalar function on operands of
+# known numeric types is taken as cheap; any other call is opaque, including a callable
+# parameter, a registered function, and a method of a generic function of Julia on a type of
+# a user (such as `Base.atan(::Forcing, t)`), whose dispatch selects user code. A dependent
+# variable such as `x(t)` is a call of a symbolic function but an input of the generated code.
 function _is_opaque_call(x::SymbolicT)
     iscall(x) || return false
     f = operation(x)
     f isa SymbolicT && return isparameter(f)
-    owner = parentmodule(f isa Type ? f : typeof(f))
-    return !(nameof(Base.moduleroot(owner)) in _TRANSPARENT_CALL_MODULES)
+    _is_pure_scalar_function(f) || return true
+    return !all(a -> _is_known_numeric_type(SU.symtype(a)), arguments(x))
 end
 
 """

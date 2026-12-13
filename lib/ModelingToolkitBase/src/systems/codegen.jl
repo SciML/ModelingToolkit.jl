@@ -547,11 +547,13 @@ $GENERATE_X_KWARGS
 - `simplify`, `sparse`: Forwarded to [`calculate_jacobian`](@ref).
 - `chunk_size`: If `sparse`, how the in-place function is split into helper functions that
   each fill a slice of the stored values. The default, `-1`, splits very large Jacobians
-  automatically, unless more than one helper would call the same callable parameter or
-  function of another package (such as one registered with `@register_symbolic`): each
-  helper would evaluate it again, at a cost that is not known, so such a Jacobian is left
-  whole. An explicit `chunk_size`, or `chunk_sharing = :scratch`, which evaluates it once,
-  still splits it. `0` never splits. A positive value is the number of symbolic statements
+  automatically, unless more than one helper would make the same call that is not a known
+  scalar math function of Julia numbers, such as a call of a callable parameter, of a
+  function registered with `@register_symbolic`, or of a method of a Julia function on a
+  type of your own: each helper would evaluate it again, at a cost that is not known, so
+  such a Jacobian is left whole. An explicit `chunk_size` still splits it.
+  `chunk_sharing = :scratch` splits it automatically too if the value of the call is a real
+  number, which it computes once and shares through scratch. `0` never splits. A positive value is the number of symbolic statements
   to aim for in each helper. A split function gives the same stored values as an unsplit one
   for any arguments whose memory is reachable through their fields, including ones that
   share memory with the Jacobian, such as a state, a parameter vector or tuple, or an array

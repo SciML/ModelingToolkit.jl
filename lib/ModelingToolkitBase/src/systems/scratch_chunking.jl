@@ -358,6 +358,13 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
             last_use[dep] = max(last_use[dep], consumer)
         end
     end
+    # A value that cannot be stored is recomputed in each later helper that uses it. As in
+    # automatic recompute chunking (`_chunk_ranges`), the function is left whole rather than
+    # evaluating a call of unknown cost again (`_is_opaque_call`).
+    automatic && any(
+        idx -> !storable[idx] && last_use[idx] > chunks[idx] && _is_opaque_call(ir[idx]),
+        order
+    ) && return nothing
     exports = [Int32[] for _ in 1:nchunks]
     export_slots = [Int[] for _ in 1:nchunks]
     slots = zeros(Int, length(ir))
