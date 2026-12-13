@@ -38,12 +38,13 @@ end
     sys = mtkcompile(
         System(
             [D(x) ~ -c * x * d], t, [x], [c, d];
-            initial_conditions = [x => 1.0], discrete_events = [ev]
+            initial_conditions = [x => 1.0], discrete_events = [ev],
+            name = :discrete_parameter_ad
         )
     )
 
     for specialize in (
-            SciMLBase.AutoDespecialize, SciMLBase.AutoSpecialize, SciMLBase.FullSpecialize
+            SciMLBase.AutoDespecialize, SciMLBase.AutoSpecialize, SciMLBase.FullSpecialize,
         )
         prob = ODEProblem{true, specialize}(sys, [], (0.0, 1.0))
 
@@ -60,5 +61,30 @@ end
             -1.5 * exp(-1.5 * 2.2) rtol = 1.0e-6
         @test ForwardDiff.derivative(terminal_value_u0, 1.0) ≈
             exp(-1.5 * 2.0) rtol = 1.0e-6
+    end
+end
+
+@testset "declared Float32 discrete keeps Float32 precision in ordinary reconstruction" begin
+    @variables x(t)
+    @discretes d(t)::Float32
+    ev = SymbolicDiscreteCallback(
+        0.5 => [d ~ ifelse(Pre(d) > 1, 3, 1)]; discrete_parameters = [d]
+    )
+    @mtkcompile sys = System(
+        [D(x) ~ -d * x], t, [x], [d];
+        initial_conditions = [x => 1.0],
+        bindings = [d => 1.0 + 2.0^-25],
+        discrete_events = [ev]
+    )
+
+    for specialize in (
+            SciMLBase.AutoDespecialize, SciMLBase.AutoSpecialize, SciMLBase.FullSpecialize,
+        )
+        prob = ODEProblem{true, specialize}(sys, [], (0.0, 1.0))
+        sol = solve(prob, Tsit5(); abstol = 1.0e-12, reltol = 1.0e-12)
+        @test sol.retcode == SciMLBase.ReturnCode.Success
+        @test sol.discretes[1].u[1][1] === 1.0f0
+        @test sol.discretes[1].u[end][1] === 1.0f0
+        @test sol.u[end][1] ≈ exp(-1) rtol = 1.0e-6
     end
 end

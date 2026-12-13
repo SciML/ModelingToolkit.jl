@@ -1250,6 +1250,15 @@ function _unwrap_initial_symbols!(initsyms, srcsys)
     return initsyms
 end
 
+_has_forwarddiff_dual(::Any) = false
+_has_forwarddiff_dual(::ForwardDiff.Dual) = true
+function _has_forwarddiff_dual(x::AbstractArray)
+    T = eltype(x)
+    T <: ForwardDiff.Dual && return true
+    (T <: AbstractArray || !isconcretetype(T)) && return any(_has_forwarddiff_dual, x)
+    return false
+end
+
 # TODO: make this infer when the nonnumerics are non-trivial
 function (recon::MTKParametersReconstructor)(src, dst)
     return recon(src, parameter_values(dst))
@@ -1281,13 +1290,12 @@ function (recon::MTKParametersReconstructor)(src, dst_ps::MTKParameters)
         @set! caches[diffcache_buffer_idx] = DiffCacheAllocatorAPIWrapper{ForwardDiff.valtype(eltype(initialvals))}.(caches[diffcache_buffer_idx])
     end
     discretes = map(recon.discretes_fn(src), dst_ps.discrete) do src_discrete, dst_discrete
-        src_eltype = eltype(src_discrete)
-        dst_eltype = eltype(dst_discrete)
-        # Widen ordinary numeric values, but keep types such as ForwardDiff.Dual.
-        if src_eltype <: dst_eltype || promote_type(src_eltype, dst_eltype) === dst_eltype
-            return convert(typeof(dst_discrete), src_discrete)
+        # Convert ordinary numeric buffers to the destination block type, but preserve
+        # ForwardDiff.Dual-bearing buffers whose tangents the destination cannot represent.
+        if !(eltype(src_discrete) <: eltype(dst_discrete)) && _has_forwarddiff_dual(src_discrete)
+            return src_discrete
         end
-        return src_discrete
+        return convert(typeof(dst_discrete), src_discrete)
     end
     return MTKParameters(
         tunablevals, initialvals,
