@@ -923,11 +923,12 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   of the output, and the generated in-place function calls them in turn while the out-of-place
   function `vcat`s their results. `-1` does this automatically, into helpers reaching about
   $DEFAULT_CHUNK_SIZE statements each, unless the helpers would recompute too many shared
-  subexpressions, or more than one of them would make the same call that is not a known
-  scalar math function of Julia numbers (such as a call of a callable parameter, of a
-  registered function, or of a method of a Julia function on a type of the user), whose cost
-  is not known; `0` (the default) never splits; a positive value splits any function with more
-  reachable statements than `chunk_size` into helpers of about `chunk_size` statements. The
+  subexpressions, or, with `require_chunking`, more than one of them would make the same call
+  that is not a known scalar math function of Julia numbers (such as a call of a callable
+  parameter, of a registered function, or of a method of a Julia function on a type of the
+  user), whose cost is not known; `0` (the default) never splits; a positive value splits
+  any function with more reachable statements than `chunk_size` into helpers of about
+  `chunk_size` statements. The
   statements of each slice are counted by a traversal of the IR from its elements.
   A chunked in-place function gives the same result as the unchunked one, which reads its
   inputs before it stores the results, for any arguments whose memory is reachable through
@@ -955,7 +956,10 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   `f.f_iip(out, scratch, args...)` directly: the extra scratch argument is not accepted
   by `GeneratedFunctionWrapper` itself.
 - `require_chunking`: Return `nothing` instead of the functions if `chunk_size` does not lead
-  to a split. For callers that only want to generate `expr` in this form if it is chunked.
+  to a split. For callers that only want to generate `expr` in this form if it is chunked,
+  and have a whole form to fall back on: automatic chunking (`chunk_size = -1`) then also
+  declines to repeat a shared call of unknown cost in more than one helper, as described
+  under `chunk_size`.
 - `codegen_function_options`: A [`Symbolics.CodegenFunctionOptions`](@ref) holding the
   code-generation options forwarded to `codegen_function`. `build_function_wrapper` reads
   `wrap_code` and `optimize` from it and writes the transformed values back (the composed
@@ -1069,10 +1073,18 @@ _is_plain_array_type(T) = T isa Type && T <: Array
 # the elements of `expr` are counted (a graph traversal, `ir` is typically shared with much
 # unrelated work), and each slice is grown element by element until its own reachable
 # statements, which are exactly what its helper has to compile, reach `target`.
-function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
+#
+# With `opaque_calls_once`, automatic mode also returns `nothing` if more than one slice would
+# reach the same opaque call (`_is_opaque_call`), whose cost is unknown, rather than have each
+# helper evaluate it. The chunked sparse Jacobian asks for this, since it falls back to its
+# whole evaluator; other functions, such as a right-hand side, are split as without it.
+function _chunk_ranges(
+        ir::IRStructure{VartypeT}, expr, chunk_size::Int; opaque_calls_once::Bool = false
+    )
     chunk_size == 0 && return nothing
     expr isa AbstractVector{SymbolicT} || return nothing
     auto = chunk_size < 0
+    single_opaque = auto && opaque_calls_once
     target = auto ? DEFAULT_CHUNK_SIZE : chunk_size
     idxs = map(Base.Fix1(getindex, ir), expr)
     nverts = length(ir)
@@ -1092,8 +1104,8 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
     start = 1
     empty!(reachable)
     fill!(visited, false)
-    # The slice whose helper first reaches each opaque call (automatic mode only).
-    opaque_owner = auto ? zeros(Int32, nverts) : Int32[]
+    # The slice whose helper first reaches each opaque call (with `single_opaque` only).
+    opaque_owner = single_opaque ? zeros(Int32, nverts) : Int32[]
     for (i, idx) in enumerate(idxs)
         if !visited[idx]
             SU.get_reachability!(reachable, ir, idx; visited)
@@ -1103,7 +1115,7 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
         if length(reachable) >= target || i == length(idxs)
             push!(ranges, start:i)
             chunked += length(reachable)
-            if auto
+            if single_opaque
                 slice = Int32(length(ranges))
                 for node in reachable
                     _is_opaque_call(ir[node]) || continue
@@ -1685,7 +1697,9 @@ Base.@nospecializeinfer function build_function_wrapper(
             all(==(identity), opts.codegen.wrap_code) && opts.codegen.outputidxs === nothing &&
             mkarray === nothing && _is_plain_array_type(output_type) &&
             _is_plain_array_type(opts.codegen.similarto)
-        chunk_ranges = _chunk_ranges(ir, expr, chunk_size)
+        chunk_ranges = _chunk_ranges(
+            ir, expr, chunk_size; opaque_calls_once = opts.require_chunking
+        )
         if chunk_ranges !== nothing
             chunked = _build_chunked(sys, expr, orig_args, opts, chunk_ranges)
             chunked === nothing || return chunked

@@ -1549,3 +1549,32 @@ end
     MTKB._copy_back!(big, staged, [3])
     @test big[1] == 1 && !isassigned(big, 2) && !isassigned(big, 3)
 end
+
+@testset "automatic right-hand side chunking still splits around a shared registered call" begin
+    # Only the automatically chunked sparse Jacobian, which falls back to its whole
+    # evaluator, leaves a function with a shared opaque call whole. A large right-hand side
+    # is split as before, with each helper evaluating the shared call, so that it does not
+    # compile as one very large function.
+    nbig = 3000
+    @variables x(t)[1:nbig]
+    @parameters k
+    eqs = [
+        D(x[i]) ~ k * registered_forcing(t) *
+            (x[mod1(i + 1, nbig)] - 2x[i] + x[mod1(i - 1, nbig)])^2 / (1 + x[i]^2)
+            for i in 1:nbig
+    ]
+    bigsys = mtkcompile(System(eqs, t; name = :forced_bigring))
+    big_rhss = [eq.rhs for eq in equations(bigsys)]
+    ir = MTKB.SU.subset_ir(MTKB.get_irstructure(bigsys), big_rhss)
+    @test MTKB._chunk_ranges(ir, big_rhss, -1) !== nothing
+    @test MTKB._chunk_ranges(ir, big_rhss, -1; opaque_calls_once = true) === nothing
+    expr_oop, expr_iip = MTKB.generate_rhs(bigsys, MTKB.GeneratedFunctionOptions(; expression = Val{true}))
+    @test expect_chunked(expr_iip)
+    pbig = MTKB.MTKParameters(bigsys, [only(parameters(bigsys)) => 0.7])
+    ubig = [0.2 * sin(i) for i in 1:nbig]
+    expected = zeros(nbig)
+    run_expr(build_rhs(bigsys, big_rhss)[2], expected, ubig, pbig, 0.3)
+    du = zeros(nbig)
+    run_expr(expr_iip, du, ubig, pbig, 0.3)
+    @test du == expected
+end
