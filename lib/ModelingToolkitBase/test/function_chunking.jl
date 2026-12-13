@@ -1578,3 +1578,41 @@ end
     run_expr(expr_iip, du, ubig, pbig, 0.3)
     @test du == expected
 end
+
+@testset "caller scratch whose positions share an element is not written directly" begin
+    # Every Jacobian value is exp(s) + cos(s) or exp(s) - cos(s), with s the sum of the
+    # states, so the helpers share exp(s) and cos(s) through scratch.
+    nrep = 6
+    @variables z(t)[1:nrep]
+    total = sum(z[i] for i in 1:nrep)
+    eqs = [D(z[i]) ~ isodd(i) ? exp(total) + sin(total) : exp(total) - sin(total) for i in 1:nrep]
+    model = mtkcompile(System(eqs, t; name = :repeated_scratch))
+    # Sums of these states are exact, so the analytic values below are exact too.
+    state = [0.03125, 0.0625, 0.125, 0.25, 0.015625, 0.5]
+    params = MTKB.MTKParameters(model, [])
+    f = MTKB.generate_jacobian(
+        model; sparse = true, chunk_size = 2, chunk_sharing = :scratch,
+        expression = Val{false}
+    )[2]
+    @test f isa MTKB._ScratchJacobian
+    @test length(f.f.helpers) > 1
+    nslots = MTKB.scratch_length(f)
+    @test nslots > 1
+    whole = MTKB.generate_jacobian(model; sparse = true, chunk_size = 0, expression = Val{false})[2]
+    expected = similar(MTKB.W_sparsity(model), Float64)
+    whole(expected, state, params, 0.0)
+    s = sum(state)
+    rows = [findfirst(i -> isequal(unknowns(model)[r], z[i]), 1:nrep) for r in 1:nrep]
+    analytic = [isodd(rows[r]) ? exp(s) + cos(s) : exp(s) - cos(s) for r in 1:nrep, c in 1:nrep]
+    @test Matrix(expected) == analytic
+    plain = similar(expected)
+    @test f(plain, Vector{Float64}(undef, nslots), state, params, 0.0) === plain
+    @test nonzeros(plain) == nonzeros(expected)
+    # All positions of this scratch are the same element.
+    repeated = view(zeros(1), ones(Int, nslots))
+    actual = similar(expected)
+    @test f(actual, repeated, state, params, 0.0) === actual
+    @test nonzeros(actual) == nonzeros(plain)
+    @test Matrix(actual) == analytic
+    @test parent(repeated) == [0.0]
+end

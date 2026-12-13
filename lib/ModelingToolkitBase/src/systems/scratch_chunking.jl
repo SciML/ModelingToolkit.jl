@@ -18,7 +18,10 @@ positions that share an element wins, as in the unchunked function. Positions th
 helper writes (zeros skipped by `skipzeros`) are left as they are. Global state, raw addresses held as integers or wrapped by
 `unsafe_wrap`, and separate `mmap` views of the same file are not covered. Scratch must have at least
 `scratch_length(f)` elements and the element type inferred from the inputs and generated
-computation, independently of `eltype(out)`. The inference-only `type_probe` is never called.
+computation, independently of `eltype(out)`. Caller scratch is used only if its type proves
+that its positions are distinct elements, as for `out` (an `Array`, or a view of one by
+integers and ranges); otherwise, as for a view whose index vector repeats an element, it is
+left untouched and the call allocates scratch of its own. The inference-only `type_probe` is never called.
 Homogeneous computations use their concrete scalar type. Mixed computations use a small
 union of isbits scalar types, or `Any` when inference cannot provide such a union. Values
 retain their exact types across helpers, including the signs of Dual partials.
@@ -177,6 +180,13 @@ function (f::_ScratchChunkedFunction{N})(out, scratch, args::Vararg{Any, N}) whe
             "scratch element type must preserve the inferred computation types"
         )
     )
+    # Each scratch position holds a different value, so scratch whose type does not prove
+    # its positions are distinct elements, such as a view that repeats an index, is not
+    # written; the helpers use scratch of their own instead.
+    if !_has_distinct_slots(typeof(scratch))
+        own = Vector{eltype(scratch)}(undef, scratch_length(f))
+        return _run_scratch_chunks(f.helpers, out, own, true, f.skipped, args...)
+    end
     return _run_scratch_chunks(f.helpers, out, scratch, false, f.skipped, args...)
 end
 
