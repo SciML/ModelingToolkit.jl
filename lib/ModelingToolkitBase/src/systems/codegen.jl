@@ -693,7 +693,7 @@ function chunked_sparse_jacobian(
         I, J, _ = findnz(W_sparsity(sys))
         push!(body.args, Expr(:call, assert_jac_length, out, I, J))
     end
-    call = Expr(:call, fill_vals, Expr(:., out, QuoteNode(:nzval)))
+    call = Expr(:call, _mark_helper(fill_vals), Expr(:., out, QuoteNode(:nzval)))
     append!(call.args, @view signature.args[2:end])
     push!(body.args, call, out)
     iip = Expr(:function, signature, body)

@@ -363,10 +363,11 @@ Given a function expression `expr`, return a callable version of it.
   compilation mode, and type inference for the generated function.
   Non-default options are unsupported for scratch constructors when `eval_expression = true`.
 
-Without `eval_expression`, on Julia versions before 1.12, an anonymous function in `expr`
-that is called where it is defined and does not capture a local variable of the code around
-it, such as a helper of a chunked function, is compiled as a `RuntimeGeneratedFunction` of
-its own (see `_compile_closed_calls`).
+Without `eval_expression`, on Julia versions before 1.12, the helpers that chunked code
+generation marks (`_mark_helper`), the helpers of a chunked function and the function that
+fills the stored values of a chunked sparse Jacobian, are compiled as
+`RuntimeGeneratedFunction`s of their own (see `_compile_closed_calls`). Any other code in
+`expr`, such as the closures of a system's `preface`, is compiled as it is.
 """
 function eval_or_rgf(
         expr::Expr; eval_expression = false, eval_module = @__MODULE__,
@@ -403,7 +404,7 @@ end
 
 eval_or_rgf(::Nothing; kws...) = nothing
 
-# Whether `eval_or_rgf` compiles closed helpers separately (see `_compile_closed_calls`).
+# Whether `eval_or_rgf` compiles marked helpers separately (see `_compile_closed_calls`).
 const _SEPARATE_CLOSED_CALLS = VERSION < v"1.12"
 
 # The `RuntimeGeneratedFunction` of the function expression `expr`, whose compiler options,
@@ -418,11 +419,15 @@ end
 """
     _compile_closed_calls(expr, eval_module, compiler_options)
 
-Return the function expression `expr` with each anonymous function that is called where it
-is defined, `(function (a, b, ...) ... end)(x, y, ...)` with plain argument names, replaced by
-a `RuntimeGeneratedFunction` of its own if it captures no local variable of the code around
-it. Generated code calls its helpers this way, such as the helpers of a chunked function
-(`_call_chunks`) and the function that fills the stored values of a sparse Jacobian.
+Return the function expression `expr` with each call of a marked helper, a function that
+chunked code generation calls where it defines it, `(function (a, b, ...) ... end)(x, y, ...)`,
+and marks with `_mark_helper`, replaced by a call of a `RuntimeGeneratedFunction` of its own.
+These are the helpers of a chunked function (`_call_chunks`) and the function that fills the
+stored values of a chunked sparse Jacobian (`chunked_sparse_jacobian`), whose bodies are
+whole generated functions of their arguments that use no local variable of the code around
+them. Other code, such as a closure in the `preface` of a system, which may read a local
+variable in ways that no syntactic scan sees (for example through an interpolation in quoted
+syntax), is left as it is, and an `expr` without a marked helper is returned itself.
 
 `RuntimeGeneratedFunctions` makes each closure in its body an opaque closure. On Julia 1.10
 and 1.11, an opaque closure that is not inlined is compiled for arguments of type `Any`, so
@@ -435,43 +440,48 @@ versions when the caller is itself called from a `RuntimeGeneratedFunction`, as 
 of a sparse Jacobian are. This allocates a few dozen bytes per helper call. From Julia
 1.12, opaque closures are compiled for the types of their arguments and allocate nothing,
 so the helpers are left as they are.
-
-A function captures a local variable only by its name, so one is taken as closed if no name
-in it other than its own arguments is a name that the code around it binds (its arguments,
-assigned names, `local` declarations, loop and `let` variables, and so on, outside other
-function definitions). This may keep a closure that captures nothing, which is still
-correct, but never compiles separately one that captures.
 """
-function _compile_closed_calls(expr::Expr, eval_module, compiler_options::CompilerOptions)
-    Meta.isexpr(expr, (:function, :->), 2) || return expr
-    bound = _bound_names!(Set{Symbol}(), expr)
-    body = _compile_closed_calls(expr.args[2], bound, eval_module, compiler_options)
-    return Expr(expr.head, expr.args[1], body)
-end
-
-function _compile_closed_calls(ex, bound::Set{Symbol}, eval_module, compiler_options)
+function _compile_closed_calls(ex, eval_module, compiler_options::CompilerOptions)
     ex isa Expr || return ex
     ex.head === :quote && return ex
-    if Meta.isexpr(ex, :call) && _is_plain_anonymous_function(ex.args[1])
-        f = ex.args[1]
-        if isdisjoint(_free_names(f), bound)
-            if _has_options(compiler_options) && _COMPILER_OPTIONS_SUPPORTED
-                f = _inject_compiler_options_meta(f, compiler_options)
-            end
-            callee = _compile_rgf(f, eval_module, compiler_options)
-            args = Any[_compile_closed_calls(a, bound, eval_module, compiler_options) for a in @view ex.args[2:end]]
-            return Expr(:call, callee, args...)
+    if Meta.isexpr(ex, :call) && _is_marked_helper(ex.args[1])
+        f = _unmark_helper(ex.args[1])
+        if _has_options(compiler_options) && _COMPILER_OPTIONS_SUPPORTED
+            f = _inject_compiler_options_meta(f, compiler_options)
         end
+        callee = _compile_rgf(f, eval_module, compiler_options)
+        args = Any[_compile_closed_calls(a, eval_module, compiler_options) for a in @view ex.args[2:end]]
+        return Expr(:call, callee, args...)
     end
-    if Meta.isexpr(ex, (:function, :->), 2)
-        # A function that is kept as a closure may itself call closed functions; what they
-        # must not capture are the names bound around them, here and in this function.
-        inner = _bound_names!(copy(bound), ex)
-        body = _compile_closed_calls(ex.args[2], inner, eval_module, compiler_options)
-        return Expr(ex.head, ex.args[1], body)
-    end
-    return Expr(ex.head, Any[_compile_closed_calls(a, bound, eval_module, compiler_options) for a in ex.args]...)
+    args = Any[_compile_closed_calls(a, eval_module, compiler_options) for a in ex.args]
+    # Code without a marked helper is kept as the very same expression.
+    all(i -> args[i] === ex.args[i], eachindex(args)) && return ex
+    return Expr(ex.head, args...)
 end
+
+# The metadata that marks a helper function of chunked code generation (`_mark_helper`). Julia
+# ignores metadata it does not know, so the marked function behaves as the unmarked one.
+const _HELPER_MARK = :__mtk_generated_helper
+
+# Mark the anonymous function expression `f`, with plain argument names, which generated code
+# calls where it defines it and whose body uses no local variable of the code around it, as a
+# helper that `_compile_closed_calls` compiles separately.
+function _mark_helper(f::Expr)
+    @assert _is_plain_anonymous_function(f)
+    body = f.args[2]
+    stmts = Meta.isexpr(body, :block) ? body.args : Any[body]
+    return Expr(:function, f.args[1], Expr(:block, Expr(:meta, _HELPER_MARK), stmts...))
+end
+
+function _is_marked_helper(f)
+    _is_plain_anonymous_function(f) || return false
+    body = f.args[2]
+    Meta.isexpr(body, :block) && !isempty(body.args) || return false
+    mark = body.args[1]
+    return Meta.isexpr(mark, :meta, 1) && mark.args[1] === _HELPER_MARK
+end
+
+_unmark_helper(f::Expr) = Expr(:function, f.args[1], Expr(:block, f.args[2].args[2:end]...))
 
 function _is_plain_anonymous_function(f)
     Meta.isexpr(f, :function, 2) || return false
@@ -479,79 +489,12 @@ function _is_plain_anonymous_function(f)
     return Meta.isexpr(signature, :tuple) && all(arg -> arg isa Symbol, signature.args)
 end
 
-# The names that a function expression `f` refers to, other than its own arguments.
-function _free_names(f::Expr)
-    names = _referenced_names!(Set{Symbol}(), f.args[2])
-    return setdiff!(names, f.args[1].args)
-end
-
+# Add to `names` the symbols that occur in `ex` outside quoted syntax.
 function _referenced_names!(names::Set{Symbol}, ex)
     if ex isa Symbol
         push!(names, ex)
     elseif ex isa Expr && ex.head !== :quote
         foreach(a -> _referenced_names!(names, a), ex.args)
-    end
-    return names
-end
-
-# Add to `names` the names that the function expression `f` binds in its own scope: its
-# arguments, and the names bound in its body outside the functions defined there.
-function _bound_names!(names::Set{Symbol}, f::Expr)
-    signature = f.args[1]
-    if Meta.isexpr(signature, :tuple)
-        foreach(a -> _bind_target!(names, a), signature.args)
-    else
-        _bind_target!(names, signature)
-    end
-    return _body_bound_names!(names, f.args[2])
-end
-
-function _body_bound_names!(names::Set{Symbol}, ex)
-    ex isa Expr || return names
-    if ex.head === :quote || Meta.isexpr(ex, (:function, :->), 2)
-        # A function binds its arguments and the names it assigns in a scope of its own;
-        # only a named one binds its name here.
-        if ex.head === :function && !Meta.isexpr(ex.args[1], :tuple)
-            _bind_target!(names, ex.args[1])
-        end
-        return names
-    elseif ex.head === :(=) || _is_update_assignment(ex.head)
-        _bind_target!(names, ex.args[1])
-        foreach(a -> _body_bound_names!(names, a), @view ex.args[2:end])
-        return names
-    elseif ex.head in (:local, :global)
-        foreach(a -> _bind_target!(names, a), ex.args)
-    elseif ex.head === :let && !isempty(ex.args)
-        bindings = ex.args[1]
-        if Meta.isexpr(bindings, :block)
-            foreach(a -> _bind_target!(names, a), bindings.args)
-        else
-            _bind_target!(names, bindings)
-        end
-    elseif ex.head === :try && length(ex.args) >= 2
-        _bind_target!(names, ex.args[2])
-    end
-    foreach(a -> _body_bound_names!(names, a), ex.args)
-    return names
-end
-
-# Updating assignments such as `a += b` and `a .= b`; comparisons are calls, not heads.
-_is_update_assignment(head::Symbol) = head !== :(=) && endswith(String(head), "=")
-
-# Add the names bound by the assignment target (or argument, or declaration) `lhs`.
-function _bind_target!(names::Set{Symbol}, lhs)
-    if lhs isa Symbol
-        push!(names, lhs)
-    elseif lhs isa Expr
-        if lhs.head in (:tuple, :parameters, :local, :global)
-            foreach(a -> _bind_target!(names, a), lhs.args)
-        elseif lhs.head in (:(::), :kw, :(=), :(...))
-            isempty(lhs.args) || _bind_target!(names, lhs.args[1])
-        elseif lhs.head in (:call, :where)
-            # A method definition `f(x) = ...` binds the name of its function.
-            isempty(lhs.args) || _bind_target!(names, lhs.args[1])
-        end
-        # Indexing and field targets, `a[i] = ...` and `a.b = ...`, bind no name.
     end
     return names
 end
@@ -1515,7 +1458,8 @@ end
 # the helpers on a copy of `out` and copies it back at the end, so that, like the unchunked
 # function, it reads every input value reachable through the fields of its arguments before
 # it stores into `out`. The helpers are called from one place, with a target of one type
-# (`_chunk_output_target`), so each is compiled once.
+# (`_chunk_output_target`), so each is compiled once. The helpers are marked (`_mark_helper`)
+# so that `eval_or_rgf` may compile them separately.
 function _call_chunks(helpers::Vector{Expr}, iip::Bool)
     signature = helpers[1].args[1]
     all(arg -> arg isa Symbol, signature.args) || return nothing
@@ -1530,7 +1474,7 @@ function _call_chunks(helpers::Vector{Expr}, iip::Bool)
     end
     results = Expr(:call, :vcat)
     for helper in helpers
-        call = Expr(:call, helper, target)
+        call = Expr(:call, _mark_helper(helper), target)
         append!(call.args, @view signature.args[2:end])
         push!(iip ? body.args : results.args, call)
     end

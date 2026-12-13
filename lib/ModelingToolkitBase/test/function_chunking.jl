@@ -1078,97 +1078,99 @@ end
 calls_rgf(ex) = ex isa Expr &&
     (Meta.isexpr(ex, :call) && ex.args[1] isa MTKB.RuntimeGeneratedFunction || any(calls_rgf, ex.args))
 
-@testset "runtime-generated functions compile closed helpers separately" begin
+@testset "runtime-generated functions compile marked helpers separately" begin
     # RuntimeGeneratedFunctions makes closures opaque closures, which Julia 1.10 and 1.11
-    # compile for arguments of type `Any`. On those versions, anonymous functions that are
-    # called where they are defined and capture nothing become runtime-generated functions
-    # of their own.
+    # compile for arguments of type `Any`. On those versions, the helpers that chunked code
+    # generation marks become runtime-generated functions of their own. Any other closure is
+    # compiled as it is, whatever names it reads.
     @test MTKB._SEPARATE_CLOSED_CALLS == (VERSION < v"1.12")
     compile(ex) = MTKB._compile_closed_calls(ex, MTKB, MTKB.CompilerOptions())
+    helper = :(
+        function (x, y)
+            local z = x + y
+            z * y
+        end
+    )
+    marked = MTKB._mark_helper(helper)
+    @test MTKB._is_marked_helper(marked) && !MTKB._is_marked_helper(helper)
+    @test MTKB._unmark_helper(marked) == helper
     closed = :(
         function (x, y)
-            (
-                function (x, y)
-                    local z = x + y
-                    z * y
-                end
-            )(x, 2y)
+            $marked(x, 2y)
         end
     )
     @test calls_rgf(compile(closed))
     @test MTKB.eval_or_rgf(closed)(1.0, 2.0) == 20.0
-    # The helper may use the names of the enclosing arguments for its own arguments.
-    shadowed = :(
-        function (x)
-            y = 2x
-            (
-                function (y)
-                    y + 1
-                end
-            )(y)
+    @test Base.invokelatest(MTKB.eval_or_rgf(closed; eval_expression = true), 1.0, 2.0) == 20.0
+    # The same helper without the mark is kept as it is: the very same expression.
+    unmarked = :(
+        function (x, y)
+            $helper(x, 2y)
         end
     )
-    @test calls_rgf(compile(shadowed))
-    @test MTKB.eval_or_rgf(shadowed)(3.0) == 7.0
-    # A helper that reads or assigns a local variable of the code around it stays a closure.
-    captures = :(
-        function (x)
-            k = 2x
-            (
-                function (a)
-                    a + k
-                end
-            )(x)
-        end
+    @test compile(unmarked) === unmarked
+    @test MTKB.eval_or_rgf(unmarked)(1.0, 2.0) == 20.0
+    # A closure that reads a local variable only through an interpolation in quoted syntax
+    # captures it, and is kept.
+    quoted = Expr(
+        :function, Expr(:tuple, :x), Expr(
+            :block, :(preface_scale = 4.0), Expr(
+                :call, Expr(
+                    :function, Expr(:tuple, :y),
+                    Expr(:block, Expr(:call, :*, Expr(:quote, Expr(:$, :preface_scale)), :y))
+                ), :x
+            )
+        )
     )
-    @test !calls_rgf(compile(captures))
-    @test MTKB.eval_or_rgf(captures)(3.0) == 9.0
-    assigns = :(
-        function (x)
-            local k
-            (
-                function (a)
-                    k = a
-                    nothing
-                end
-            )(x)
-        end
-    )
-    @test !calls_rgf(compile(assigns))
-    loop_variable = :(
-        function (x)
-            s = 0.0
-            for i in 1:2
-                s += (
-                    function (a)
-                        a * i
-                    end
-                )(x)
+    @test compile(quoted) === quoted
+    @test MTKB.eval_or_rgf(quoted)(3.0) == 12.0
+    # A marked helper inside a closure that is kept is compiled separately too.
+    square = MTKB._mark_helper(
+        :(
+            function (c)
+                c * c
             end
-            s
-        end
+        )
     )
-    @test !calls_rgf(compile(loop_variable))
-    @test MTKB.eval_or_rgf(loop_variable)(2.0) == 6.0
-    # A closed helper inside a function that stays a closure is compiled separately too.
     nested = :(
         function (x)
             k = 2x
             (
                 function (a)
                     b = a + k
-                    (
-                        function (c)
-                            c * c
-                        end
-                    )(b)
+                    $square(b)
                 end
             )(x)
         end
     )
-    compiled_nested = compile(nested)
-    @test calls_rgf(compiled_nested)
+    @test calls_rgf(compile(nested))
     @test MTKB.eval_or_rgf(nested)(1.0) == 9.0
+
+    # A system's preface whose helper reads a preface variable through quoted syntax keeps it,
+    # and the functions of a system that are not chunked are compiled as generated.
+    @variables xp(t)
+    scale = MTKB.SSym(:preface_scale; type = Real)
+    dummy = MTKB.SSym(:_; type = Any)
+    preface_helper = Expr(
+        :function, Expr(:tuple, :y),
+        Expr(:block, Expr(:call, :*, Expr(:quote, Expr(:$, :preface_scale)), :y))
+    )
+    preface = [
+        MTKB.SymbolicUtils.Code.Assignment(scale, 4.0),
+        MTKB.SymbolicUtils.Code.Assignment(dummy, Expr(:call, preface_helper, 1.0)),
+    ]
+    psys = complete(System([D(xp) ~ xp], t; name = :preface_sys, preface))
+    pp = MTKB.MTKParameters(psys, Dict())
+    rhs_oop, rhs_iip = MTKB.generate_rhs(psys; expression = Val{true})
+    @test compile(rhs_oop) === rhs_oop && compile(rhs_iip) === rhs_iip
+    @test MTKB.eval_or_rgf(rhs_oop)([3.0], pp, 0.0) == [3.0]
+    @test MTKB.generate_rhs(psys; expression = Val{false})[1]([3.0], pp, 0.0) == [3.0]
+    for ex in (
+            MTKB.generate_jacobian(sys; sparse = true, expression = Val{true}, chunk_size = 0)[2],
+            MTKB.generate_rhs(sys; expression = Val{true})[2],
+        )
+        @test compile(ex) === ex
+    end
 
     # There, the helpers of a chunked sparse Jacobian become separate runtime-generated
     # functions; later versions keep them as opaque closures.
