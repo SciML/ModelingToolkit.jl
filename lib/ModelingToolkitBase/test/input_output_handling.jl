@@ -19,6 +19,7 @@ end
 # Test input handling
 @variables x(t) u(t) [input = true] v(t)[1:2] [input = true]
 @test isinput(u)
+@test !isoutput(u)
 
 @named sys = System([D(x) ~ -x + u], t) # both u and x are unbound
 @named sys1 = System([D(x) ~ -x + v[1] + v[2]], t) # both v and x are unbound
@@ -90,6 +91,7 @@ fsys4 = flatten(sys4)
 # Test output handling
 @variables x(t) y(t) [output = true]
 @test isoutput(y)
+@test !isinput(y)
 @named sys = System([D(x) ~ -x, y ~ x], t) # both y and x are unbound
 syss = mtkcompile(sys, outputs = [y]) # This makes y an observed variable
 
@@ -214,30 +216,32 @@ end
         u = [rand()]
         @test f[1](x, u, p, 1) ≈ -x + u
 
-        ## With added d argument
+        ## With added d argument (deprecated `disturbance_argument` kwarg)
         @variables x(t) = 0 u(t) = 0 [input = true] d(t) = 0
         eqs = [
             D(x) ~ -x + u + d^2,
         ]
 
         @named sys = System(eqs, t)
-        f, dvs,
-            ps,
-            io_sys = ModelingToolkitBase.generate_control_function(
-            sys, [u], [d];
-            simplify, split, disturbance_argument = true
-        )
+        @test_deprecated begin
+            f, dvs,
+                ps,
+                io_sys = ModelingToolkitBase.generate_control_function(
+                sys, [u], [d];
+                simplify, split, disturbance_argument = true
+            )
 
-        @test isequal(dvs[], x)
-        @test isempty(ps)
+            @test isequal(dvs[], x)
+            @test isempty(ps)
 
-        p = [rand()]
-        x = [rand()]
-        u = [rand()]
-        d = [rand()]
-        @test f[1](x, u, p, t, d) ≈ -x + u + [d[]^2]
+            p = [rand()]
+            x = [rand()]
+            u = [rand()]
+            d = [rand()]
+            @test f[1](x, u, p, t, d) ≈ -x + u + [d[]^2]
+        end
 
-        ## Test new known_disturbance_inputs parameter (equivalent to disturbance_argument=true)
+        ## With added known disturbance argument (known_disturbance_inputs)
         @variables x(t) = 0 u(t) = 0 [input = true] d(t) = 0
         eqs = [
             D(x) ~ -x + u + d^2,
@@ -571,4 +575,28 @@ if !@isdefined(ModelingToolkit)
         @test inp in Set(parameters(reduced_alg))
         @test out in Set(unknowns(reduced_alg)) || out in Set(observables(reduced_alg))
     end
+end
+
+@testset "Non-floating point inputs are not solvable" begin
+    @variables x(t) y(t) u(t)::Bool [input = true] n(t)::Int [input = true]
+    @named sys = System([y ~ ifelse(u | (x > 10), 1.0, -1.0) + n, D(x) ~ y], t)
+    # Inputs of different types are stored in different buffers; both orders must compile
+    @testset "inputs = $inps" for inps in ([u, n], [n, u])
+        ssys = mtkcompile(sys; inputs = inps)
+        @test !haskey(ModelingToolkitBase.bindings(ssys), u)
+        @test !haskey(ModelingToolkitBase.bindings(ssys), n)
+        prob = ODEProblem(ssys, [x => 0.0, u => true, n => 2], (0.0, 1.0))
+        @test prob.ps[u] === true
+        @test prob.ps[n] === 2
+        @test prob[y] == 3.0
+        @test_throws "Missing values for variables" ODEProblem(ssys, [x => 0.0], (0.0, 1.0))
+    end
+end
+
+@testset "IncompleteInitializationError with operator terms" begin
+    @variables x(t) b(t)::Bool
+    @named sys = System([D(x) ~ -x], t)
+    ssys = mtkcompile(sys)
+    err = ModelingToolkitBase.IncompleteInitializationError(Any[Hold(b)], ssys)
+    @test occursin("Hold", sprint(showerror, err))
 end

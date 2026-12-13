@@ -18,7 +18,7 @@ using Reexport: Reexport, @reexport
     using ImplicitDiscreteSolve: IDSolve
     import JumpProcesses
     using JumpProcesses: ConstantRateJump, JumpProblem, JumpSet, MassActionJump,
-        VariableRateJump, get_num_majumps, needs_depgraph, needs_vartojumps_map,
+        VariableRateJump, needs_depgraph, needs_vartojumps_map,
         reset_aggregated_jumps!
     # ONLY here for the invalidations
     import REPL
@@ -76,7 +76,7 @@ using SymbolicIndexingInterface: ArraySymbolic, ContinuousTimeseries, NotSymboli
     all_symbols, all_variable_symbols, current_time, getname, getsym, getu, hasname,
     independent_variable_symbols, is_independent_variable, is_markovian, is_parameter,
     is_time_dependent, is_timeseries_parameter, is_variable, parameter_index,
-    parameter_symbols, parameter_values, set_parameter!, setp, setp_oop, setsym, setu,
+    parameter_symbols, parameter_values, set_parameter!, set_state!, setp, setp_oop, setsym, setu,
     state_values, symbolic_container, symbolic_type, timeseries_parameter_index,
     variable_index, variable_symbols
 import LinearAlgebra
@@ -103,6 +103,11 @@ import AbstractTrees
 using AbstractTrees: TreeIterator, print_tree
 using SciMLBase: StandardODEProblem, StandardNonlinearProblem, TimeDomain,
     Clock, SolverStepClock, AbstractNonlinearProblem
+using SciMLLogging: SciMLLogging, @verbosity_specifier, @SciMLMessage,
+    AbstractVerbositySpecifier, AbstractVerbosityPreset, MessageLevel,
+    Silent, InfoLevel, WarnLevel,
+    None, Minimal, Standard, Detailed, All,
+    verbosity_to_bool
 import Moshi
 import RecursiveArrayTools
 using RecursiveArrayTools: ArrayPartition, DiffEqArray
@@ -110,6 +115,7 @@ import Graphs: SimpleDiGraph, add_edge!
 import CommonSolve
 using CommonSolve: init, solve
 import EnumX
+import ReadOnlyArrays: ReadOnlyVector
 import ReadOnlyDicts: ReadOnlyDict
 
 import RuntimeGeneratedFunctions
@@ -155,7 +161,7 @@ import IntervalSets
 import NonlinearSolveBase
 # For `LinearInitializationProblem`
 import SCCNonlinearSolve
-using TaskLocalValues: TaskLocalValue
+import Serialization
 
 export @derivatives
 
@@ -275,6 +281,7 @@ include("independent_variables.jl")
 include("constants.jl")
 include("derivative_dict.jl")
 include("atomic_array_dict.jl")
+include("per_task_value.jl")
 include("parameter_bindings_graph.jl")
 
 const SymmapT = AtomicArrayDict{SymbolicT, Dict{SymbolicT, SymbolicT}}
@@ -290,6 +297,7 @@ const COMMON_FALSE = SU.Const{VartypeT}(false)
 const COMMON_INF = SU.Const{VartypeT}(Inf)
 
 include("utils.jl")
+include("verbosity.jl")
 
 include("systems/index_cache.jl")
 include("systems/parameter_buffer.jl")
@@ -429,11 +437,14 @@ export Equation
 export Term
 export SymScope, LocalScope, ParentScope, GlobalScope
 export independent_variable, equations, observed, full_equations, jumps, cost, costs,
-    brownians
+    brownians, poissonians
 export initialization_equations, guesses, bindings, initial_conditions, hierarchy
 export set_defaults
 export state_priorities, irreducibles, maybe_zeros
 export mtkcompile, expand_connections, structural_simplify
+export MTKVerbosity
+# The toggle levels and presets of `MTKVerbosity` (e.g. `SciMLLogging.Silent`)
+export SciMLLogging
 export solve
 export Pre
 
@@ -504,6 +515,7 @@ const set_scalar_metadata = setmetadata
 @public apply_to_variables, equations_toplevel, unknowns_toplevel, parameters_toplevel
 @public continuous_events_toplevel, discrete_events_toplevel, assertions, is_alg_equation
 @public is_diff_equation, Equality
+@public FunctionalAffect, without_parameter_hooks, functional_affect_parts, EMPTY_AFFECT
 @public inputs, outputs, bound_inputs, unbound_inputs, bound_outputs
 @public unbound_outputs, is_bound
 @public AbstractSystem, CheckAll, CheckNone, CheckComponents, CheckUnits
@@ -520,10 +532,13 @@ const set_scalar_metadata = setmetadata
 @public convert_bindings_for_time_independent_system, get_w
 @public Both
 @public SymbolicADDisallowed, check_symbolic_ad_allowed
+@public getpoissonianrate, topoissonian
 @public canonical_constraints, constraint_residual
 @public tobrownian, toparam, tovar
 @public ProblemTypeCtx
 @public HomotopyCtx, homotopy_enabled, strip_homotopy
+@public MTKVerbosityCtx
+@public expand_record_equations
 
 for prop in [SYS_PROPS; [:continuous_events, :discrete_events]]
     getter = Symbol(:get_, prop)
@@ -579,5 +594,6 @@ function __init__()
     return nothing
 end
 
+include("despecialize.jl")
 include("precompile.jl")
 end # module
