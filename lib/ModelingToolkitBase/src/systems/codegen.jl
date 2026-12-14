@@ -545,33 +545,18 @@ Generate the jacobian function for the equations of a [`System`](@ref).
 
 $GENERATE_X_KWARGS
 - `simplify`, `sparse`: Forwarded to [`calculate_jacobian`](@ref).
-- `chunk_size`: If `sparse`, how the in-place function is split into helper functions that
-  each fill a slice of the stored values. The default, `0`, never splits (automatic
-  splitting may become the default in a future release). `-1` opts in to splitting very
-  large Jacobians automatically, unless more than one helper would make the
-  same call that is not a known scalar math function of Julia numbers, such as a call of a
-  callable parameter, of a function registered with `@register_symbolic`, or of a method of
-  a Julia function on a type of your own: each helper would evaluate it again, at a cost
-  that is not known, so such a Jacobian is left whole. `chunk_sharing = :scratch` splits it
-  automatically too if the value of the call is a real number, which it computes once and
-  shares through scratch. This check sees only declared types: a parameter declared with an
-  abstract type such as `Real` that holds a value of your own number type at runtime may
-  have its expensive methods run once per helper. Declare the concrete type
-  (`@parameters p::MyNumber`) or do not opt in. A positive value is the number of symbolic
-  statements to aim for in each helper, and splits regardless of shared calls. A split function gives the same stored values as an unsplit one
-  for any arguments whose memory is reachable through their fields, including ones that
-  share memory with the Jacobian, such as a state, a parameter vector or tuple, or an array
-  wrapper that is a view of `J.nzval`. Its helpers write `J.nzval` directly only when the
-  arguments provably share no memory with it, which holds without allocating for numbers,
-  arrays, `MTKParameters` (with array-valued, interpolation, callable or cache parameters)
-  and wrappers of these. Otherwise they write a copy of the stored values that is copied
-  back at the end; so do arguments with `#undef` array elements and arguments too large to
-  walk within a budget of about `nnz(J)` values (a `Dict` with references costs its number
-  of slots). Global state, raw addresses held as
-  integers or wrapped by `unsafe_wrap`, and separate `mmap` views of the same file are not
-  covered (see `BuildFunctionWrapperOptions`). `optimize` rules are applied to the whole
-  sparse matrix, as in an unsplit function, before its stored values are split; rules that
-  change its sparsity pattern leave it whole.
+- `chunk_size`: If `sparse`, how the in-place function is split into helpers that each fill
+  a slice of the stored values: `0` (default) never, a positive value aims for that many
+  symbolic statements per helper, and `-1` splits very large Jacobians automatically. `-1`
+  leaves the Jacobian whole if helpers would repeat a shared call of unknown cost (a callable
+  parameter, a registered function, or a method on a type of your own). This check sees
+  declared types only: declare such a parameter with its concrete type, not `Real`. The
+  result equals the unsplit one, even for inputs that alias `J.nzval` (see
+  `BuildFunctionWrapperOptions`). `optimize` rules see the whole matrix first; rules that
+  change its pattern, or give values that are not symbolic, leave it whole. Problem
+  constructors such as `ODEFunction` do not forward `chunk_size`, so they never split it:
+  call `generate_jacobian` directly. Automatic chunking of the right-hand side
+  (`generate_rhs`, recompute mode) has no shared-call check.
 - `chunk_sharing`: `:recompute` (default) or `:scratch`; see `BuildFunctionWrapperOptions`.
 - `checkbounds`: Whether to check correctness of indices at runtime if `sparse`.
   Also forwarded to `build_function_wrapper`.

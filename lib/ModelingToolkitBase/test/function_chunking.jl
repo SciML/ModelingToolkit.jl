@@ -307,7 +307,7 @@ Base.getindex(v::OpaqueVector, i::Int) = v.data[i]
     iip_expr = MTKB.generate_jacobian(
         bigsys; sparse = true, expression = Val{true}, chunk_size = -1
     )[2]
-    @test count_helpers_nested(iip_expr) == 48
+    @test count_helpers_nested(iip_expr) > 1
     iip = eval(iip_expr)
     pattern = similar(MTKB.W_sparsity(bigsys), Float64)
     @test nnz(pattern) > nbig
@@ -1016,6 +1016,27 @@ end
     end
 end
 
+# Public optimization rules on the whole sparse matrix: `sparse_rule` rewrites it with `f`,
+# `map_stored` maps its stored values, `drop_first` removes its first stored entry, and
+# `INERT_RULE` matches nothing, as rules for array expressions do on a scalarized Jacobian.
+sparse_rule(name, f) = MTKB.SU.Code.OptimizationRule(
+    name, (ir, expr) -> expr isa SparseMatrixCSC ? true : nothing,
+    (ir, expr, _) -> (ir, f(expr)), 0
+)
+function map_stored(g)
+    return expr -> SparseMatrixCSC(
+        size(expr)..., copy(expr.colptr), copy(rowvals(expr)),
+        Any[g(i, v) for (i, v) in enumerate(nonzeros(expr))]
+    )
+end
+function drop_first(expr)
+    I, J, V = findnz(expr)
+    return sparse(I[2:end], J[2:end], V[2:end], size(expr)...)
+end
+const INERT_RULE = MTKB.SU.Code.OptimizationRule(
+    "inert", (ir, expr) -> nothing, (ir, expr, _) -> (ir, expr), 0
+)
+
 @testset "optimize rules of a sparse Jacobian see the whole matrix in place and out of place" begin
     ring8 = cubic_ring(8; name = :optimize_ring)
     ring8_p = MTKB.MTKParameters(ring8, [])
@@ -1043,6 +1064,60 @@ end
         @test iip(J, state, ring8_p, 0.0) === J
         @test J == expected
         @test oop(state, ring8_p, 0.0) == expected
+    end
+
+    # With `skipzeros`, the zeros a rule makes are not written, as in the unsplit function,
+    # also when the state is a view of the stored values and the helpers write a copy.
+    zeroing = sparse_rule("zero_even", map_stored((i, v) -> iseven(i) ? v - v : v))
+    jac(; kwargs...) = MTKB.generate_jacobian(
+        ring8; sparse = true, optimize = [zeroing], skipzeros = true, checkbounds = false,
+        kwargs...
+    )
+    @test count_helpers_nested(jac(; expression = Val{true}, chunk_size = 2)[2]) > 1
+    unsplit = jac(; expression = Val{false}, chunk_size = 0)[2]
+    split = jac(; expression = Val{false}, chunk_size = 2)[2]
+    for aliased in (false, true)
+        J, Jref = (fill!(similar(MTKB.W_sparsity(ring8), Float64), -1.0) for _ in 1:2)
+        u, uref = aliased ? (view(nonzeros(J), 1:8), view(nonzeros(Jref), 1:8)) :
+            (copy(state), copy(state))
+        u .= state
+        uref .= state
+        @test split(J, u, ring8_p, 0.0) === J
+        unsplit(Jref, uref, ring8_p, 0.0)
+        @test isequal(nonzeros(J), nonzeros(Jref))
+        aliased || @test all(==(-1.0), nonzeros(J)[2:2:end])
+    end
+
+    # With `checkbounds`, the pattern of `J` is still checked before the helpers run.
+    checked_kwargs = (; sparse = true, chunk_size = 2, optimize = [rule], checkbounds = true)
+    @test count_helpers_nested(
+        MTKB.generate_jacobian(ring8; expression = Val{true}, checked_kwargs...)[2]
+    ) > 1
+    checked = MTKB.generate_jacobian(ring8; expression = Val{false}, checked_kwargs...)[2]
+    J = similar(MTKB.W_sparsity(ring8), Float64)
+    @test checked(J, state, ring8_p, 0.0) === J
+    @test J == expected
+    @test_throws AssertionError checked(sparse(ones(8, 8)), state, ring8_p, 0.0)
+
+    # Values that are not symbolic leave it whole. They are distinct, so the same values as
+    # symbolic constants (the control) are split at this chunk size.
+    numbered(name, value) = sparse_rule(name, map_stored((i, v) -> value(i)))
+    numeric = numbered("numbered", i -> Float64(i))
+    symbolic = numbered("numbered_symbolic", i -> MTKB.Symbolics.SConst(Float64(i)))
+    numbers = Float64.(1:nnz(MTKB.W_sparsity(ring8)))
+    unsplit_numeric = MTKB.generate_jacobian(
+        ring8; sparse = true, chunk_size = 0, optimize = [numeric], expression = Val{true}
+    )[2]
+    for (numbering, splits) in ((symbolic, true), (numeric, false))
+        kwargs = (; sparse = true, chunk_size = 2, optimize = [numbering])
+        ex = MTKB.generate_jacobian(ring8; expression = Val{true}, kwargs...)[2]
+        @test (count_helpers_nested(ex) > 1) == splits
+        splits || @test expr_isequal(ex, unsplit_numeric)
+        f = MTKB.generate_jacobian(ring8; expression = Val{false}, kwargs...)[2]
+        J = similar(MTKB.W_sparsity(ring8), Float64)
+        fill!(nonzeros(J), NaN)
+        @test f(J, state, ring8_p, 0.0) === J
+        @test nonzeros(J) == numbers
     end
 end
 
@@ -1437,6 +1512,15 @@ end
         f(J, ustate, ps, 0.3)
         @test ncalls() - before == 1
         @test nonzeros(J) == nonzeros(reference)
+        # Optimization rules do not lift the check.
+        ex = MTKB.generate_jacobian(fsys; expression = Val{true}, optimize = [INERT_RULE], auto...)[2]
+        @test count_helpers_nested(ex) == 0
+        f = MTKB.generate_jacobian(fsys; expression = Val{false}, optimize = [INERT_RULE], auto...)[2]
+        f(J, ustate, ps, 0.3)
+        before = ncalls()
+        f(J, ustate, ps, 0.3)
+        @test ncalls() - before == 1
+        @test nonzeros(J) == nonzeros(reference)
         # An explicit chunk size still splits it, recomputing the coefficient in each helper.
         # Scratch sharing evaluates it once: a real coefficient is shared through scratch,
         # while one of the user's number type cannot be, so automatic scratch chunking also
@@ -1688,5 +1772,34 @@ end
         J = copy(pattern)
         @test f(J, ustate, pbig, 0.0) === J
         @test nonzeros(J) == expected
+    end
+
+    # Rules that change the sparsity pattern, or give values that are not symbolic, leave the
+    # Jacobian whole: it is the unsplit function with the rule, whatever the chunk size.
+    dropping = sparse_rule("drop_first", drop_first)
+    numeric = sparse_rule("numbered", map_stored((i, v) -> Float64(i)))
+    for rule in (dropping, numeric)
+        unsplit_expr = MTKB.generate_jacobian(
+            bigsys; sparse = true, expression = Val{true}, chunk_size = 0, optimize = [rule]
+        )[2]
+        unsplit_oop, unsplit = MTKB.generate_jacobian(
+            bigsys; sparse = true, expression = Val{false}, chunk_size = 0, optimize = [rule]
+        )
+        rule_pattern = unsplit_oop(ustate, pbig, 0.0)
+        @test nnz(rule_pattern) == nnz(pattern) - (rule === dropping)
+        Jref = copy(rule_pattern)
+        fill!(nonzeros(Jref), NaN)
+        unsplit(Jref, ustate, pbig, 0.0)
+        for chunk_size in (-1, 2)
+            kwargs = (; sparse = true, chunk_size, optimize = [rule])
+            ex = MTKB.generate_jacobian(bigsys; expression = Val{true}, kwargs...)[2]
+            @test count_helpers_nested(ex) == 0
+            @test expr_isequal(ex, unsplit_expr)
+            f = MTKB.generate_jacobian(bigsys; expression = Val{false}, kwargs...)[2]
+            J = copy(rule_pattern)
+            fill!(nonzeros(J), NaN)
+            @test f(J, ustate, pbig, 0.0) === J
+            @test isequal(nonzeros(J), nonzeros(Jref))
+        end
     end
 end

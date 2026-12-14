@@ -959,8 +959,10 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   to a split. For callers that only want to generate `expr` in this form if it is chunked,
   and have a whole form to fall back on: automatic chunking (`chunk_size = -1`) then also
   declines to repeat a shared call of unknown cost in more than one helper, as described
-  under `chunk_size`. A `SparseMatrixCSC` `expr` is then split by its stored values, which
-  the in-place function fills; `optimize` is applied to the whole matrix first.
+  under `chunk_size`. A `SparseMatrixCSC` `expr` is then split by its stored values, after
+  `optimize` has been applied to the whole matrix: the first argument of the in-place
+  function is the stored-value vector (such as `J.nzval`), not the matrix, and the
+  out-of-place function is an unimplemented stub.
 - `codegen_function_options`: A [`Symbolics.CodegenFunctionOptions`](@ref) holding the
   code-generation options forwarded to `codegen_function`. `build_function_wrapper` reads
   `wrap_code` and `optimize` from it and writes the transformed values back (the composed
