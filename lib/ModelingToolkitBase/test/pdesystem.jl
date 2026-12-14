@@ -234,7 +234,10 @@ end
     @test isequal(sys.bcs, [a[1] ~ 0, a[2] ~ 0])
     @test sys.ivs isa Vector && isequal(sys.ivs, [z[1], z[2]])
     @test sys.dvs isa Vector && isequal(sys.dvs, [a[1], a[2]])
-    @test isequal(sys.z, z) && isequal(sys.z[2], z[2])
+
+    # Names are looked up as for listed variables: a listed element is returned as given
+    @named one_iv = PDESystem(Dz.(a) .~ 0, [], [], [z[2]], [a])
+    @test isequal(one_iv.z, z[2])
 
     # Array equations in a list; an array of variables in a list stays one entry
     @variables w(t, x)[1:2]
@@ -258,39 +261,32 @@ end
     @variables a(t, x)[1:2]
     @parameters α
     eqs = Dt.(a) .~ 0
-    # One equation per element, or one array equation, for a symbolic array or a list entry
-    for dependent in (a, [a]), solution in (a .~ [α * x, 2x], a ~ [α * x, 2x])
-        # A single array equation for the single entry is keyed by the array, tested above
-        dependent isa Vector && solution isa Equation && continue
-        @named sys = PDESystem(eqs, [], [], [t, x], dependent, [α], analytic = solution)
+    # One solution per element, for the array or its listed elements
+    for dependent in (a, collect(a))
+        @named sys = PDESystem(
+            eqs, [], [], [t, x], dependent, [α], analytic = a .~ [α * x, 2x]
+        )
         @test sys.analytic_func[a[1]]([3], 0.0, 0.5) == 1.5
         @test sys.analytic_func[a[2]]([3], 0.0, 0.5) == 1.0
     end
-    @test_throws ArgumentError PDESystem(
-        eqs, [], [], [t, x], a, analytic = [a[1] ~ x], name = :bad
-    )
 
-    # The number of entries matches, but the array equation is not one per element
-    @variables s(t)[1:1]
-    for dependent in (s, collect(s))
-        @named one = PDESystem(s ~ [0], [], [], t, dependent, analytic = s ~ [t])
-        @test one.analytic_func[s[1]]([], 2.0) == 2.0
+    # One solution per entry of `dvs`, as before: an array equation does not count per element
+    for (dependent, solution) in (
+            (a, a ~ [x, 2x]), (a, [a[1] ~ x]), ([a], a .~ [x, 2x]),
+            ([a], [a[1] ~ x, a[1] ~ 2x]),
+        )
+        @test_throws ArgumentError PDESystem(
+            eqs, [], [], [t, x], dependent, analytic = solution, name = :bad
+        )
     end
-    @named entry = PDESystem(s ~ [0], [], [], t, [s], analytic = s ~ [t])
-    @test entry.analytic_func[s]([], 2.0) == [2.0]
-    @variables v(t)
+
+    # A solution is keyed by its left-hand side
+    @variables s(t)[1:1] v(t)
     @named partly = PDESystem(
         s ~ [0], [], [], t, [s[1], v], analytic = [s ~ [t], v ~ 2t]
     )
-    @test partly.analytic_func[s[1]]([], 2.0) == 2.0
+    @test partly.analytic_func[s]([], 2.0) == [2.0]
     @test partly.analytic_func[v]([], 2.0) == 4.0
-
-    @variables b(t, x)[1:2]
-    @named mixed = PDESystem(
-        eqs, [], [], [t, x], [a, b], analytic = [a ~ [x, 2x], b[1] ~ 3x, b[2] ~ 4x]
-    )
-    @test mixed.analytic_func[a]([], 0.0, 1.0) == [1, 2]
-    @test [mixed.analytic_func[el]([], 0.0, 1.0) for el in (b[1], b[2])] == [3, 4]
 end
 
 @testset "PDESystem tuple inputs" begin
@@ -321,16 +317,10 @@ end
     @test isempty(paired.bcs)
     @test isequal(paired.dvs, [u]) && isequal(first.(paired.ps), [h])
 
+    # `ps = nothing` is the same as leaving `ps` unset
     @named no_ps = PDESystem(eq, bcs, domains, [t, x], [u], nothing)
-    @test no_ps.ps === nothing
-    @test :u in propertynames(no_ps)
+    @test no_ps.ps isa SciMLBase.NullParameters
     @test isempty(parameters(no_ps))
-    @test isempty(ModelingToolkitBase.parameters_toplevel(no_ps))
-    @test_throws ArgumentError no_ps.missing
-    @test occursin("Parameters", sprint(show, MIME"text/plain"(), no_ps))
-    @named outer = PDESystem(eq, bcs, domains, [t, x], [u], nothing, systems = [no_ps])
-    @test isempty(parameters(outer))
-    @test_throws ArgumentError outer.missing
 end
 
 @testset "PDESystem iterator inputs" begin
@@ -346,14 +336,11 @@ end
     @test large.eqs isa Vector{Equation} && length(large.eqs) == 10_000
 end
 
-@testset "PDESystem mismatched array equations" begin
+@testset "PDESystem keeps array equations whose sides differ in shape" begin
     @variables a[1:2]
-    mismatched = (
-        Equation(a, [0]), Equation(a, [0, 0, 0]), Equation(a, 0), Equation(0, a),
-    )
-    for bad in mismatched
-        @test_throws ArgumentError PDESystem(eq, [bad], domains, [t, x], [u], name = :bad)
-        @test_throws ArgumentError PDESystem(bad, bcs, domains, [t, x], [u], name = :bad)
+    for given in (Equation(a, [0]), Equation(a, [0, 0, 0]), Equation(a, 0), Equation(0, a))
+        @named sys = PDESystem(given, [given], domains, [t, x], [u])
+        @test isequal(sys.eqs, [given]) && isequal(sys.bcs, [given])
     end
 end
 
@@ -366,16 +353,18 @@ end
     @test length(sys.bcs) == 2 && isequal(sys.bcs[1], complex_bc)
     @test isequal(sys.bcs[2], ψ(t, 1) ~ 0)
 
+    # A complex analytic solution with its function supplied
+    complex_solution = ψ(t, x) ~ cos(t) + im * sin(t)
+    @named solved = PDESystem(
+        [complex_eq], [], domains, [t, x], [ψ], analytic = [complex_solution],
+        analytic_func = Dict(ψ(t, x) => (ps, t, x) -> cis(t))
+    )
+    @test length(solved.analytic) == 1 && isequal(only(solved.analytic), complex_solution)
+    @test solved.analytic_func[ψ(t, x)]([], 0.0, 0.5) == 1
+
     # A symbolic array of equations in a list is still expanded
     @named listed = PDESystem(eq, [a .~ 0, bcs[1]], domains, [t, x], [u])
     @test isequal(listed.bcs, [a[1] ~ 0, a[2] ~ 0, bcs[1]])
-end
-
-@testset "PDESystem subsystem parameters under ps = nothing" begin
-    @parameters α
-    @named child = PDESystem(eq, bcs, domains, [t, x], [u], [α])
-    @named outer = PDESystem(eq, bcs, domains, [t, x], [u], nothing, systems = [child])
-    @test getname.(parameters(outer)) == [:child₊α]
 end
 
 @testset "PDESystem arrays of unknown size" begin

@@ -4,13 +4,16 @@ function _is_collection(x)
     return !(x isa Union{Number, Pair, AbstractDict, SymbolicT}) && applicable(iterate, x)
 end
 
-# A symbolic array of unknown size has no elements to take, so it is left as it is.
-_has_unknown_size(x) = SU.shape(unwrap(x)) isa SU.Unknown
+# Whether `x` is an array whose elements can be taken; one of unknown size has none.
+function _is_known_array(x)
+    shape = SU.shape(unwrap(x))
+    return SU.is_array_shape(shape) && !(shape isa SU.Unknown)
+end
 
 # A single value, or the entries of a collection. A symbolic array counts as its elements.
 function _as_vector(x)
     if x isa Union{SymbolicT, Symbolics.Arr}
-        _has_unknown_size(x) && return [x]
+        _is_known_array(x) || return [x]
         x = Symbolics.scalarize(x)
     end
     return _is_collection(x) ? vec(collect(x)) : [x]
@@ -19,26 +22,17 @@ end
 # Elements of a symbolic array lack its unit metadata, so units are read from the array.
 _unit_source(x, entries) = x isa Union{SymbolicT, Symbolics.Arr} ? unwrap(x) : entries
 
-# Only an equation with an array of known size on a side can be split into elements.
-function _is_array_equation(eq::Equation)
-    (_has_unknown_size(eq.lhs) || _has_unknown_size(eq.rhs)) && return false
-    return SU.is_array_shape(SU.shape(eq.lhs)) || SU.is_array_shape(SU.shape(eq.rhs))
-end
-
-# `eqs` as a vector, with array equations and symbolic arrays of equations expanded. Other
-# nesting is kept, since discretizers read it (a complex `~` yields a pair of equations).
+# `eqs` as a vector, with array equations and symbolic arrays of equations split into
+# scalar equations. Anything else is kept as given, including the pair of equations from a
+# complex `~` (discretizers read it) and an equation whose sides differ in shape.
 function _equation_vector(eqs)
     out = Any[]
     for eq in _as_vector(eqs)
-        if eq isa Equation && _is_array_equation(eq)
-            # `flatten_equation` zips the two sides, which would drop the unmatched elements
-            if size(eq.lhs) != size(eq.rhs)
-                throw(ArgumentError("The sides of the array equation `$eq` differ in size"))
-            end
+        if eq isa Equation && _is_known_array(eq.lhs) && _is_known_array(eq.rhs) &&
+                size(eq.lhs) == size(eq.rhs)
             append!(out, flatten_equation(eq))
-        elseif eq isa Union{SymbolicT, Symbolics.Arr} && !_has_unknown_size(eq) &&
-                (elements = Symbolics.scalarize(eq)) isa AbstractArray
-            append!(out, _equation_vector(elements))
+        elseif eq isa Union{SymbolicT, Symbolics.Arr} && _is_known_array(eq)
+            append!(out, _equation_vector(eq))
         else
             push!(out, eq)
         end
@@ -52,12 +46,12 @@ $(TYPEDEF)
 A system of partial differential equations.
 
 Each of `eqs`, `bcs`, `ivs`, `dvs`, `ps` and `analytic` may be a single value or a
-collection, and is stored as a vector (`ps` may also be left unset). In `eqs` and `bcs`,
-array equations and symbolic arrays of equations are stored as scalar equations; other
-nesting, such as the pair of equations from a complex `~`, is kept. A symbolic array passed
-as `ivs`, `dvs` or `ps` is stored as its elements, while one which is an entry of a list
-stays a single entry. Symbolic arrays of unknown size, and equations involving them, are
-stored as given.
+collection, and is stored as a vector (`ps` left unset or `nothing` means no parameters). A
+symbolic array passed directly is stored as its elements, as if they had been listed, while
+one which is an entry of a list stays a single entry. In `eqs` and `bcs`, array equations
+are also stored as scalar equations; other nesting, such as the pair of equations from a
+complex `~`, is kept. `analytic` has one solution per entry of `dvs`. Symbolic arrays of
+unknown size, and equations involving them, are stored as given.
 
 # Fields
 $(FIELDS)
@@ -169,10 +163,11 @@ struct PDESystem <: AbstractSystem
         )
         eqs = _equation_vector(eqs)
         bcs = _equation_vector(bcs)
+        ps = something(ps, SciMLBase.NullParameters())
         given = (dvs, ivs, ps)
         ivs = _as_vector(ivs)
         dvs = _as_vector(dvs)
-        if !(ps isa Union{Nothing, SciMLBase.NullParameters, AbstractDict})
+        if !(ps isa Union{SciMLBase.NullParameters, AbstractDict})
             ps = _as_vector(ps)
         end
 
@@ -182,20 +177,8 @@ struct PDESystem <: AbstractSystem
         end
 
         if !isnothing(analytic)
-            # An array solution is split into elements, unless its array is itself listed
-            entries = map(unwrap, dvs)
-            listed(v) = any(isequal(v), entries) ||
-                iscall(v) && any(isequal(operation(v)), entries)
-            analytic = [
-                el for eq in _as_vector(analytic)
-                    for el in (listed(unwrap(eq.lhs)) ? (eq,) : _equation_vector(eq))
-            ]
-            # An array entry of `dvs` counts per element if its elements have solutions
-            ncomponents = sum(dvs; init = 0) do dv
-                elements = map(unwrap, _as_vector(dv))
-                any(eq -> any(isequal(eq.lhs), elements), analytic) ? length(elements) : 1
-            end
-            if length(analytic) != ncomponents
+            analytic = _as_vector(analytic)
+            if length(analytic) != length(dvs)
                 throw(ArgumentError("The number of analytic solutions must match the number of dependent variables"))
             end
 
@@ -203,7 +186,7 @@ struct PDESystem <: AbstractSystem
                 analytic_func = map(analytic) do eq
                     # An element of an array variable has the signature of the array
                     args = arguments(first(split_indexed_var(unwrap(eq.lhs))))
-                    p = ps isa Union{Nothing, SciMLBase.NullParameters} ? [] :
+                    p = ps isa SciMLBase.NullParameters ? [] :
                         map(p -> p isa Pair ? first(p) : p, ps)
                     args = vcat(DestructuredArgs(p), args)
                     ex = Func(args, [], eq.rhs) |> toexpr
@@ -223,7 +206,7 @@ struct PDESystem <: AbstractSystem
         var_to_name = Dict{Symbol, SymbolicT}()
         dvs_vec = SymbolicT[unwrap(v) for v in dvs]
         collect_var_to_name!(var_to_name, dvs_vec)
-        if !(ps isa Union{Nothing, SciMLBase.NullParameters})
+        if !(ps isa SciMLBase.NullParameters)
             ps_vec = SymbolicT[unwrap(p) for p in ps]
             collect_var_to_name!(var_to_name, ps_vec)
         end
@@ -255,10 +238,8 @@ function Base.getproperty(
     end
     # Check independent variables first (IVs are not namespaced, matching System behavior)
     for iv in getfield(x, :ivs)
-        # Elements of an array share its name, which refers to the whole array
-        var, indexed = split_indexed_var(unwrap(iv))
-        if getname(var) == sym
-            return indexed ? wrap(var) : iv
+        if getname(unwrap(iv)) == sym
+            return iv
         end
     end
     # Fall through to AbstractSystem's getvar for variable lookup (sys.x pattern)
@@ -269,9 +250,6 @@ end
 # variables as `ivs` (plural), whereas the AbstractSystem API expects `unknowns` and `iv`.
 get_unknowns(sys::PDESystem) = getfield(sys, :dvs)
 has_unknowns(::PDESystem) = true
-
-# `ps = nothing` is stored as given, and read as no parameters.
-get_ps(sys::PDESystem) = something(getfield(sys, :ps), SymbolicT[])
 
 # PDESystem stores field roles as variable metadata instead of dedicated fields.
 # Return unwrapped variables to match the AbstractSystem input/output interface.
