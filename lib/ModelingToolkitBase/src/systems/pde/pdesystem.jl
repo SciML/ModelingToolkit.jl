@@ -1,15 +1,35 @@
-# A single value, or the entries of a tuple or array. A symbolic array counts as its elements.
-function _as_vector(x)
-    x isa Union{SymbolicT, Symbolics.Arr} && (x = Symbolics.scalarize(x))
-    return x isa Union{Tuple, AbstractArray, AbstractSet, Base.Generator} ? vec(collect(x)) : [x]
+# Numbers (which include `Num`), pairs, dictionaries and scalar symbolic values can be
+# iterated, but are single values here.
+function _is_collection(x)
+    return !(x isa Union{Number, Pair, AbstractDict, SymbolicT}) && applicable(iterate, x)
 end
 
-# Scalar equations from an equation or a nesting of tuples and arrays of them.
-function _flat_equations(eqs)
-    return mapreduce(vcat, _as_vector(eqs); init = Equation[]) do eq
-        eq isa Equation && return flatten_equation(eq)
-        return eq isa Union{Tuple, AbstractArray} ? _flat_equations(eq) : [eq]
+# A single value, or the entries of a collection. A symbolic array counts as its elements.
+function _as_vector(x)
+    x isa Union{SymbolicT, Symbolics.Arr} && (x = Symbolics.scalarize(x))
+    return _is_collection(x) ? vec(collect(x)) : [x]
+end
+
+# Append the scalar equations in `x`, an equation or a nesting of collections of them.
+function _push_equations!(flat, x)
+    x isa Union{SymbolicT, Symbolics.Arr} && (x = Symbolics.scalarize(x))
+    if x isa Equation
+        # `flatten_equation` zips the two sides, which would drop the unmatched elements
+        if SU.is_array_shape(SU.shape(x.lhs)) && size(x.lhs) != size(x.rhs)
+            throw(ArgumentError("The sides of the array equation `$x` differ in size"))
+        end
+        append!(flat, flatten_equation(x))
+    elseif _is_collection(x)
+        foreach(el -> _push_equations!(flat, el), x)
+    else
+        push!(flat, x)
     end
+    return flat
+end
+
+function _flat_equations(eqs)
+    flat = _push_equations!(Any[], eqs)
+    return all(eq -> eq isa Equation, flat) ? Vector{Equation}(flat) : map(identity, flat)
 end
 
 """

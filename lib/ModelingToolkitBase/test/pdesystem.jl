@@ -284,6 +284,30 @@ end
     @named no_ps = PDESystem(eq, bcs, domains, [t, x], [u], nothing)
     @test no_ps.ps === nothing
     @test :u in propertynames(no_ps)
+    @test isempty(parameters(no_ps))
+    @named outer = PDESystem(eq, bcs, domains, [t, x], [u], nothing, systems = [no_ps])
+    @test isempty(parameters(outer))
+end
+
+@testset "PDESystem iterator inputs" begin
+    @variables v(..)
+    @named sys = PDESystem(
+        (e for e in [eq, eq]), [(b for b in bcs), bcs[1]], domains,
+        Iterators.flatten(([t], [x])), Iterators.flatten(([u], [v]))
+    )
+    @test isequal(sys.eqs, [eq, eq]) && isequal(sys.bcs, [bcs; bcs[1]])
+    @test isequal(sys.ivs, [t, x]) && isequal(sys.dvs, [u, v])
+
+    @named large = PDESystem(fill(eq, 10_000), bcs, domains, [t, x], [u])
+    @test large.eqs isa Vector{Equation} && length(large.eqs) == 10_000
+end
+
+@testset "PDESystem mismatched array equations" begin
+    @variables a[1:2]
+    for bad in (Equation(a, [0]), Equation(a, [0, 0, 0]), Equation(a, 0))
+        @test_throws ArgumentError PDESystem(eq, [bad], domains, [t, x], [u], name = :bad)
+        @test_throws ArgumentError PDESystem(bad, bcs, domains, [t, x], [u], name = :bad)
+    end
 end
 
 @testset "PDESystem heat mode" begin

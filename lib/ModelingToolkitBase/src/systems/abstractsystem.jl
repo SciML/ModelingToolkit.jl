@@ -1704,7 +1704,7 @@ end
 
 function _unfiltered_parameters(sys::AbstractSystem)
     ps = get_ps(sys)
-    ps === SciMLBase.NullParameters() && return SymbolicT[]
+    (ps === nothing || ps === SciMLBase.NullParameters()) && return SymbolicT[]
     if eltype(ps) <: Pair
         ps = Vector{SymbolicT}(unwrap.(first.(ps)))
     end
