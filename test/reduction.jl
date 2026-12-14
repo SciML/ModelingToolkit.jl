@@ -1,6 +1,7 @@
 using ModelingToolkit, OrdinaryDiffEq, Test, NonlinearSolve, LinearAlgebra
-using BipartiteGraphs
+using BipartiteGraphs, Setfield, SparseArrays
 using Symbolics
+import ModelingToolkitBase
 using OrdinaryDiffEqRosenbrock
 using ModelingToolkit: topsort_equations, t_nounits as t, D_nounits as D, unwrap
 
@@ -266,7 +267,7 @@ sys = mtkcompile(sys0)
 eq = equations(tearing_substitution(sys))[1]
 vv = only(unknowns(sys))
 @test isequal(eq.lhs, D(vv))
-dvv = ModelingToolkit.value(ModelingToolkit.derivative(eq.rhs, vv))
+dvv = ModelingToolkit.value(Symbolics.derivative(eq.rhs, vv))
 @test dvv ≈ -60
 
 # Don't reduce inputs
@@ -293,9 +294,36 @@ eqs = [
 ]
 @named model = System(eqs, t)
 sys = mtkcompile(model)
-Js = ModelingToolkit.jacobian_sparsity(sys)
+Js = ModelingToolkitBase.jacobian_sparsity(sys)
 @test size(Js) == (3, 3)
 @test Js == Diagonal([0, 1, 1])
+
+@variables input_x(t)[1:4] output_x(t)[1:4] n(t)[1:4] algebraic(t)
+eqs = [
+    sum(input_x) ~ 1.0
+    sum(output_x) ~ 1.0
+    [output_x[i] ~ input_x[i] for i in 1:3]...
+    [D(n[i]) ~ output_x[i] for i in 1:4]...
+    0 ~ algebraic^2 - n[1]
+]
+@named model = System(eqs, t)
+sys = mtkcompile(model; inputs = collect(input_x))
+@test length(unknowns(sys)) == length(equations(sys)) == 5
+@test size(ModelingToolkitBase.jacobian_sparsity(sys)) == (5, 5)
+@test size(ModelingToolkitBase.W_sparsity(sys)) == (5, 5)
+
+# `additional_passes` run after tearing, so the retained tearing graph does not describe
+# the equations they add.
+@variables x(t) y(t)
+@named model = System([D(x) ~ -x], t)
+function add_alg_eq(sys)
+    @set! sys.eqs = [equations(sys); 0 ~ y - x]
+    @set! sys.unknowns = [unknowns(sys); y]
+    return sys
+end
+sys = mtkcompile(model; additional_passes = [add_alg_eq])
+@test length(unknowns(sys)) == length(equations(sys)) == 2
+@test ModelingToolkitBase.jacobian_sparsity(sys) == sparse([1 0; 1 1])
 
 # MWE for #1722
 vars = @variables a(t) w(t) phi(t)
@@ -916,4 +944,47 @@ end
     @mtkcompile sys = System(eqs, t)
     # Everything is identically zero
     @test isempty(equations(sys))
+end
+
+@testset "Bareiss elimination of a 2D Laplace stencil overflows `Int`" begin
+    # Integer-valued stencil coefficients make the `Int` Bareiss factorization of the
+    # linear subsystem overflow; `alias_elimination!` must retry with `BigInt`.
+    function laplace_system(n, c)
+        h = 1 / (n - 1)
+        @variables u[1:n, 1:n]
+        eqs = Equation[]
+        for i in 1:n, j in 1:n
+            if i in (1, n) || j in (1, n)
+                push!(eqs, u[i, j] ~ (i - 1) * h * (j - 1) * h)
+            else
+                push!(eqs, 0 ~ c * (u[i + 1, j] + u[i - 1, j] + u[i, j + 1] + u[i, j - 1] - 4u[i, j]))
+            end
+        end
+        @named sys = System(eqs, nothing, vec(collect(u)), [])
+        return sys, u, h
+    end
+    # The reduced coefficients are at most 8.9e3 for n = 5 and 2.2e8 for n = 7, which fit in
+    # `Int32`, and 2.8e16 for n = 9, which only fits in `Int64`.
+    for (n, c) in ((5, 16), (7, 1), (9, 1))
+        sys, u, h = laplace_system(n, c)
+        if n == 9 && Sys.WORD_SIZE == 32
+            @test_throws OverflowError mtkcompile(sys)
+            continue
+        end
+        simp = mtkcompile(sys)
+        @test isempty(unknowns(simp))
+        prob = NonlinearProblem(simp, Dict(vec(collect(u)) .=> 0.0))
+        sol = solve(prob, NewtonRaphson())
+        @test all(isapprox(sol[u[i, j]], (i - 1) * h * (j - 1) * h; atol = 1.0e-8) for i in 1:n, j in 1:n)
+    end
+    # Needs more than `Int` after normalization, so it still throws instead of rounding.
+    sys, _, _ = laplace_system(11, 1)
+    @test_throws OverflowError mtkcompile(sys)
+
+    # Coprime coefficients that are not exactly representable must never be rounded.
+    narrow = ModelingToolkit.narrow_to_int_exactly
+    mkmm(vals) = ModelingToolkit.StateSelection.CLIL.SparseMatrixCLIL{BigInt, Int}(1, length(vals), [1], [collect(1:length(vals))], [vals])
+    @test narrow(mkmm(BigInt[big(2)^64, -(big(2)^64 + 1)])) === nothing
+    @test narrow(mkmm(BigInt[2 * 3, -4 * 3])).row_vals == [[1, -2]]
+    @test narrow(mkmm(BigInt[big(2)^64, -big(2)^65])).row_vals == [[1, -2]]
 end

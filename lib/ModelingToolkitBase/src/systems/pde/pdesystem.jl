@@ -63,14 +63,17 @@ struct PDESystem <: AbstractSystem
     """
     A vector of explicit symbolic expressions for the analytic solutions of each
     dependent variable. e.g. `analytic = [u(t, x) ~ a*sin(c*t) * cos(k*x)]`.
+    Use [`get_analytic`](@ref) to access it.
     """
     analytic::Any
     """
-    A vector of functions for the analytic solutions of each dependent
-    variable. Will be generated from `analytic` if not provided. Should have the same
-    argument signature as the variable, and a `ps` argument as the last argument,
-    which takes an indexable of parameter values in the order you specified them in `ps`.
+    Functions for the analytic solutions of each dependent variable, given as
+    `variable => function` pairs and stored as a `Dict`. Will be generated from `analytic`
+    if not provided. Each function takes a `ps` argument first, an indexable of parameter
+    values in the order you specified them in `ps`, followed by the arguments of the
+    variable.
     e.g. `analytic_func = [u(t, x) => (ps, t, x) -> ps[1]*sin(ps[2]*t) * cos(ps[3]*x)]`.
+    Use [`get_analytic_func`](@ref) to access it.
     """
     analytic_func::Any
     """
@@ -124,7 +127,8 @@ struct PDESystem <: AbstractSystem
             if isnothing(analytic_func)
                 analytic_func = map(analytic) do eq
                     args = arguments(eq.lhs)
-                    p = ps isa SciMLBase.NullParameters ? [] : ps
+                    p = ps isa SciMLBase.NullParameters ? [] :
+                        map(p -> p isa Pair ? first(p) : p, ps)
                     args = vcat(DestructuredArgs(p), args)
                     ex = Func(args, [], eq.rhs) |> toexpr
                     eq.lhs => drop_expr(
@@ -187,6 +191,19 @@ end
 # variables as `ivs` (plural), whereas the AbstractSystem API expects `unknowns` and `iv`.
 get_unknowns(sys::PDESystem) = getfield(sys, :dvs)
 has_unknowns(::PDESystem) = true
+
+# PDESystem stores field roles as variable metadata instead of dedicated fields.
+# Return unwrapped variables to match the AbstractSystem input/output interface.
+function get_inputs(sys::PDESystem)
+    return filter(isinput, unwrap.(get_dvs(sys)))
+end
+
+function get_outputs(sys::PDESystem)
+    return filter(x -> !isinput(x) && isoutput(x), unwrap.(get_dvs(sys)))
+end
+
+has_inputs(::PDESystem) = true
+has_outputs(::PDESystem) = true
 
 function Base.propertynames(sys::PDESystem; private = false)
     if private
