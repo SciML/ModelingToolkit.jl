@@ -270,6 +270,15 @@ end
         eqs, [], [], [t, x], a, analytic = [a[1] ~ x], name = :bad
     )
 
+    # The number of entries matches, but the array equation is not one per element
+    @variables s(t)[1:1]
+    for dependent in (s, collect(s))
+        @named one = PDESystem(s ~ [0], [], [], t, dependent, analytic = s ~ [t])
+        @test one.analytic_func[s[1]]([], 2.0) == 2.0
+    end
+    @named entry = PDESystem(s ~ [0], [], [], t, [s], analytic = s ~ [t])
+    @test entry.analytic_func[s]([], 2.0) == [2.0]
+
     @variables b(t, x)[1:2]
     @named mixed = PDESystem(
         eqs, [], [], [t, x], [a, b], analytic = [a ~ [x, 2x], b[1] ~ 3x, b[2] ~ 4x]

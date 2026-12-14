@@ -183,6 +183,10 @@ struct PDESystem <: AbstractSystem
 
         if !isnothing(analytic)
             analytic = _as_vector(analytic)
+            # Elements of arrays take one solution each, however the solutions are written
+            if all(v -> iscall(v) && operation(v) === getindex, Iterators.map(unwrap, dvs))
+                analytic = _equation_vector(analytic)
+            end
             ncomponents = length(dvs)
             if length(analytic) != ncomponents
                 # Array equations and array entries of `dvs` cover several components each
