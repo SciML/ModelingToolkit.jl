@@ -17,7 +17,11 @@ const EVAL_EXPR_MOD_KWARGS = """
 const INITIALIZEPROB_KWARGS = """
 - `guesses`: The guesses for variables in the system, used as initial values for the
   initialization problem.
-- `warn_initialize_determined`: Warn if the initialization system is under/over-determined.
+- `warn_initialize_determined`: (deprecated) Warn if the initialization system is
+  under/over-determined. Use `verbose` and the `singular_initialization`/
+  `overdetermined_initialization`/`underdetermined_initialization` toggles of
+  [`MTKVerbosity`](@ref) instead; when explicitly passed, this boolean overrides those
+  toggles.
 - `initialization_eqs`: Extra equations to use in the initialization problem.
 - `fully_determined`: Override whether the initialization system is fully determined.
 - `use_scc`: Whether to use `SCCNonlinearProblem` for initialization if the system is fully
@@ -38,12 +42,22 @@ $INITIALIZEPROB_KWARGS
   to construct the final `u0` value.
 - `p_constructor`: A function to apply to each array buffer created when constructing the
   parameter object.
-- `warn_cyclic_dependency`: Whether to emit a warning listing out cycles in initial
-  conditions provided for unknowns and parameters.
+- `verbose`: Controls diagnostic output during problem construction. Accepts an
+  [`MTKVerbosity`](@ref) specifier (used by ModelingToolkit; only its solver
+  sub-specifier for the problem type is placed in `prob.kwargs`), a `SciMLLogging` preset
+  or `Bool` (used by ModelingToolkit *and* forwarded to the solver via `prob.kwargs`, as
+  before), or a solver verbosity specifier (forwarded untouched). For
+  `InitializationProblem`, the forwarded value is the solver verbosity of the returned
+  problem; for other problems, the `initialization_verbosity` of an `MTKVerbosity` is the
+  solver verbosity of the initialization problem.
+- `warn_cyclic_dependency`: (deprecated) Whether to emit a warning listing out cycles in
+  initial conditions provided for unknowns and parameters. Use `verbose` and the
+  `cyclic_dependency` toggle of [`MTKVerbosity`](@ref) instead; when explicitly passed,
+  this boolean overrides that toggle.
 - `circular_dependency_max_cycle_length`: Maximum length of cycle to check for. Only
-  applicable if `warn_cyclic_dependency == true`.
+  applicable if cyclic-dependency reporting is enabled.
 - `circular_dependency_max_cycles`: Maximum number of cycles to check for. Only applicable
-  if `warn_cyclic_dependency == true`.
+  if cyclic-dependency reporting is enabled.
 - `substitution_limit`: The number times to substitute initial conditions into each other
   to attempt to arrive at a numeric value.
 - `missing_guess_value`: An instance of [`MissingGuessValue`](@ref) which indicates what
@@ -62,6 +76,29 @@ an error.
 const TIME_DEPENDENT_PROBLEM_KWARGS = """
 - `callback`: An extra callback or `CallbackSet` to add to the problem, in addition to the
   ones defined symbolically in the system.
+- `affect_transform`: A function `(affect, event, sys; role) -> affect` applied to every
+  compiled affect of the system's symbolic events before it is put in its callback, for
+  packages that run affects somewhere other than the integrator they were compiled for
+  (e.g. a GPU kernel). `affect` is the compiled callable, called with the integrator, and
+  `role` is the slot it fills: one of `:affect`, `:affect_neg`, `:initialize` and
+  `:finalize`. `event` is the `SymbolicContinuousCallback` or `SymbolicDiscreteCallback`.
+  The transform runs once per slot, also when an event uses one affect for both edges, and
+  only for slots the event defines: a slot without an affect keeps the placeholder the
+  callback uses for it (`EMPTY_AFFECT`, `SciMLBase.INITIALIZE_DEFAULT` or `nothing`). The
+  callbacks themselves (event timing, root finding, reinitialization) are built as usual.
+  See also `without_parameter_hooks` and `functional_affect_parts`.
+- `save_discretes`: Whether events save the values of the discrete parameters they update,
+  as the timeseries of `sol.ps[...]`. It is stored on the problem and passed to `solve` as
+  the integrator option of the same name, so a value passed to `solve` takes precedence; the
+  callbacks are built the same way either way. `false` disables the saves the events make,
+  so the timeseries of the discretes are empty, and reading a value that needs one of them
+  at some time (e.g. `sol[z]` or `sol(t; idxs = z)` for an observed `z` that depends on
+  one) throws an error. Building the solution still reads and copies the parameter object
+  once, to set up those timeseries. The option also applies to the callbacks passed with
+  `callback`. It needs a solver that supports it. OrdinaryDiffEq does, though before
+  OrdinaryDiffEqCore 4.19 it still saves the discretes at initialization, as DelayDiffEq
+  does before 6.4.3. JumpProcesses' `SSAStepper` ignores the value stored on the problem,
+  so it saves the discretes anyway, and throws a `MethodError` when it is passed to `solve`.
 """
 
 const PROBLEM_INTERNALS_HEADER = """
@@ -75,7 +112,8 @@ const INTERNAL_INITIALIZEPROB_KWARGS = """
 - `time_dependent_init`: Whether to build a time-dependent initialization for the problem. A
   time-dependent initialization solves for a consistent `u0`, whereas a time-independent one
   only runs parameter initialization.
-- `algebraic_only`: Whether to build the initialization problem using only algebraic equations.
+- `algebraic_only`: Whether to build the initialization problem without the initialization
+  equations of the system. Equations passed via `initialization_eqs` are used regardless.
 - `allow_incomplete`: Whether to allow incomplete initialization problems.
 """
 

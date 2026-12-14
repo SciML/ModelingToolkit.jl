@@ -300,7 +300,7 @@ function shift2term(var::SymbolicT)
                     if metadata === nothing
                         metadata = Base.ImmutableDict{DataType, Any}(VariableUnshifted, unshifted)
                     elseif metadata isa Base.ImmutableDict{DataType, Any}
-                        metadata = Base.ImmutableDict{DataType, Any}(metadata, VariableUnshifted, unshifted)
+                        metadata = Base.ImmutableDict(metadata, VariableUnshifted => unshifted)
                     end
                     return BSImpl.Term{VartypeT}(getindex, newargs; type, shape, metadata)
                 end
@@ -617,7 +617,7 @@ end
 ## System interface
 
 """
-    tunable_parameters(sys, p = parameters(sys; initial_parameters = true); default=true)
+    tunable_parameters(sys, p = parameters(sys; initial_parameters = true); default = true)
 
 Get all parameters of `sys` that are marked as `tunable`.
 
