@@ -16,18 +16,20 @@ function _as_vector(x)
     return _is_collection(x) ? vec(collect(x)) : [x]
 end
 
+# Only an equation with an array of known size on a side can be split into elements.
+function _is_array_equation(eq::Equation)
+    (_has_unknown_size(eq.lhs) || _has_unknown_size(eq.rhs)) && return false
+    return SU.is_array_shape(SU.shape(eq.lhs)) || SU.is_array_shape(SU.shape(eq.rhs))
+end
+
 # `eqs` as a vector, with array equations and symbolic arrays of equations expanded. Other
 # nesting is kept, since discretizers read it (a complex `~` yields a pair of equations).
 function _equation_vector(eqs)
     out = Any[]
     for eq in _as_vector(eqs)
-        if eq isa Equation && (_has_unknown_size(eq.lhs) || _has_unknown_size(eq.rhs))
-            push!(out, eq)
-        elseif eq isa Equation
+        if eq isa Equation && _is_array_equation(eq)
             # `flatten_equation` zips the two sides, which would drop the unmatched elements
-            is_array = SU.is_array_shape(SU.shape(eq.lhs)) ||
-                SU.is_array_shape(SU.shape(eq.rhs))
-            if is_array && size(eq.lhs) != size(eq.rhs)
+            if size(eq.lhs) != size(eq.rhs)
                 throw(ArgumentError("The sides of the array equation `$eq` differ in size"))
             end
             append!(out, flatten_equation(eq))
@@ -249,6 +251,9 @@ end
 get_unknowns(sys::PDESystem) = getfield(sys, :dvs)
 has_unknowns(::PDESystem) = true
 
+# `ps = nothing` is stored as given, and read as no parameters.
+get_ps(sys::PDESystem) = something(getfield(sys, :ps), SymbolicT[])
+
 # PDESystem stores field roles as variable metadata instead of dedicated fields.
 # Return unwrapped variables to match the AbstractSystem input/output interface.
 function get_inputs(sys::PDESystem)
@@ -274,7 +279,7 @@ function Base.propertynames(sys::PDESystem; private = false)
             push!(names, getname(s))
         end
         ps = get_ps(sys)
-        if !(ps isa Union{Nothing, SciMLBase.NullParameters})
+        if !(ps isa SciMLBase.NullParameters)
             for s in ps
                 hasname(s) || continue
                 push!(names, getname(s))

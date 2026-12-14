@@ -285,8 +285,12 @@ end
     @test no_ps.ps === nothing
     @test :u in propertynames(no_ps)
     @test isempty(parameters(no_ps))
+    @test isempty(ModelingToolkitBase.parameters_toplevel(no_ps))
+    @test_throws ArgumentError no_ps.missing
+    @test occursin("Parameters", sprint(show, MIME"text/plain"(), no_ps))
     @named outer = PDESystem(eq, bcs, domains, [t, x], [u], nothing, systems = [no_ps])
     @test isempty(parameters(outer))
+    @test_throws ArgumentError outer.missing
 end
 
 @testset "PDESystem iterator inputs" begin
@@ -366,6 +370,20 @@ end
         @named sys = PDESystem(ode, [], [], [t], container, analytic = Equation(a, b))
         @test length(sys.dvs) == 1 && isequal(only(sys.dvs), a)
     end
+end
+
+struct PDERecord
+    x::Real
+    y::Real
+end
+@symstruct PDERecord
+
+@testset "PDESystem record equations" begin
+    @variables r(t)::PDERecord q(t)::PDERecord
+    given = r ~ q
+    @named sys = PDESystem([given], given, domains, [t, x], [u])
+    @test length(sys.eqs) == 1 && isequal(only(sys.eqs), given)
+    @test length(sys.bcs) == 1 && isequal(only(sys.bcs), given)
 end
 
 @testset "PDESystem heat mode" begin
