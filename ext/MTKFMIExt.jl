@@ -133,8 +133,9 @@ unsupported.
   For example, `OrdinaryDiffEqCore.BrownFullBasicInit()`.
 - `stop_time`: An optional hard limit passed to the Co-Simulation FMU at initialization.
   The native experiment stop time is undefined when `stop_time` is omitted or `NaN`.
-  Communication ends at the solve endpoint or an earlier explicit limit. The host solve
-  continues to its endpoint using the last FMU sample.
+  Up to v11.48.0 it defaulted to `tspan[2]`. Communication ends at the solve endpoint or
+  an earlier explicit limit. The host solve continues to its endpoint using the last FMU
+  sample.
 - `type`: Either `:ME` or `:CS` depending on whether `fmu` is a Model Exchange or
   CoSimulation FMU respectively.
 - `name`: The name of the system.
@@ -976,6 +977,37 @@ as_fmi_vector(values) = Vector{Float64}(values)
     ndims = 1
 end
 
+struct LegacyCSFunctor{W}
+    state_value_references::Vector{UInt32}
+    output_value_references::Vector{UInt32}
+    t_end::Base.RefValue{Float64}
+end
+
+Base.@deprecate_binding FMI2CSFunctor LegacyCSFunctor{FMI2InstanceWrapper} false ", use ModelingToolkit.FMIComponent instead."
+Base.@deprecate_binding FMI3CSFunctor LegacyCSFunctor{FMI3InstanceWrapper} false ", use ModelingToolkit.FMIComponent instead."
+
+function (fn::LegacyCSFunctor{W})(wrapper::W, states, inputs, params, t) where {W}
+    states = states isa SubArray ? copy(states) : states
+    inputs = inputs isa SubArray ? copy(inputs) : inputs
+    params = params isa SubArray ? copy(params) : params
+    stop_time = fn.t_end[]
+    get_instance_CS!(wrapper, states, inputs, params, t, isnan(stop_time) ? nothing : stop_time)
+    refs = fn.output_value_references
+    isempty(refs) && return eltype(states)[]
+    out = Vector{Float64}(undef, length(refs))
+    get_cs_outputs!(wrapper, out, refs)
+    return length(out) == 1 ? only(out) : out
+end
+
+@register_array_symbolic (fn::LegacyCSFunctor)(
+    wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper}, states::Vector{<:Real},
+    inputs::Vector{<:Real}, params::Vector{<:Real}, t::Real
+) begin
+    size = (length(fn.output_value_references),)
+    eltype = eltype(states)
+    ndims = 1
+end
+
 function fmiCSInitialize!(m, o, _, integrator)
     ctx = o.functor
     wrapper = o.wrapper
@@ -986,12 +1018,12 @@ function fmiCSInitialize!(m, o, _, integrator)
     return read_cs_values!(m, wrapper)
 end
 
-function get_cs_outputs!(wrapper::FMI2InstanceWrapper, outputs)
-    return @statuscheck FMI.fmi2GetReal!(wrapper.instance, wrapper.output_value_references, outputs)
+function get_cs_outputs!(wrapper::FMI2InstanceWrapper, outputs, refs = wrapper.output_value_references)
+    return @statuscheck FMI.fmi2GetReal!(wrapper.instance, refs, outputs)
 end
 
-function get_cs_outputs!(wrapper::FMI3InstanceWrapper, outputs)
-    return @statuscheck FMI.fmi3GetFloat64!(wrapper.instance, wrapper.output_value_references, outputs)
+function get_cs_outputs!(wrapper::FMI3InstanceWrapper, outputs, refs = wrapper.output_value_references)
+    return @statuscheck FMI.fmi3GetFloat64!(wrapper.instance, refs, outputs)
 end
 
 function get_cs_states!(wrapper::FMI2InstanceWrapper, states)

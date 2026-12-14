@@ -378,3 +378,16 @@ end
     @test_throws ModelingToolkitBase.ConflictingArrayBindingError System(eqs, t; bindings = [p => [1.0, 2.0], p[1] => 1.0], name = :sys)
     @test_throws ModelingToolkitBase.ConflictingArrayBindingError System(eqs, t; bindings = [p[1] => 1.0, p => [1.0, 2.0]], name = :sys)
 end
+
+@testset "Issue#5553: `discover_maybe_zeros` finds bound parameters of completed systems" begin
+    @parameters n[1:2] = [1.0, 0.0] ns[1:2] a = 0.0 b c = 2.0 d
+    @variables x(t) = 1.0
+    @named sys = System(
+        [D(x) ~ -x * (ns[1] + b + d)], t, [x], [n, ns, a, b, c, d];
+        bindings = [ns => n, b => 2a, d => c]
+    )
+    for s in (sys, complete(sys))
+        mbzs = ModelingToolkitBase.maybe_zeros(ModelingToolkitBase.discover_maybe_zeros(s))
+        @test issetequal(collect(mbzs), [n, ns, a, b])
+    end
+end
