@@ -220,3 +220,99 @@ end
     # Access own variables (namespaced)
     @test isequal(renamespace(outer, q), outer.q)
 end
+
+@testset "PDESystem symbolic array inputs" begin
+    @parameters z[1:2]
+    @variables a(z...)[1:2]
+    Dz = Differential(z[1])
+    zdomains = [z[1] ∈ (0.0, 1.0), z[2] ∈ (0.0, 1.0)]
+    @named sys = PDESystem(Dz.(a) .~ 0, a .~ 0, zdomains, z, a)
+
+    @test sys.eqs isa Vector{Equation}
+    @test isequal(sys.eqs, [Dz(a[1]) ~ 0, Dz(a[2]) ~ 0])
+    @test sys.bcs isa Vector{Equation}
+    @test isequal(sys.bcs, [a[1] ~ 0, a[2] ~ 0])
+    @test sys.ivs isa Vector && isequal(sys.ivs, [z[1], z[2]])
+    @test sys.dvs isa Vector && isequal(sys.dvs, [a[1], a[2]])
+
+    # Array equations in a list; an array of variables in a list stays one entry
+    @variables w(t, x)[1:2]
+    @named nested = PDESystem(
+        [Dt(w) ~ [0, 0]], [w ~ [0, 0], u(t, 0) ~ 0], domains, [t, x], [w, u]
+    )
+    @test isequal(nested.eqs, [Dt(w[1]) ~ 0, Dt(w[2]) ~ 0])
+    @test isequal(nested.bcs, [w[1] ~ 0, w[2] ~ 0, u(t, 0) ~ 0])
+    @test isequal(nested.dvs, [w, u])
+
+    # One analytic solution for an array of dependent variables, and an array parameter
+    @parameters p[1:2]
+    @named arr_analytic = PDESystem(
+        Dt(w) ~ [0, 0], [], domains, [t, x], [w], [p], analytic = w ~ [p[1] * x, p[2] * x]
+    )
+    @test arr_analytic.analytic_func[w]([[2, 3]], 0.0, 0.5) ≈ [1.0, 1.5]
+    @test isequal(arr_analytic.ps, [p])
+end
+
+@testset "PDESystem tuple inputs" begin
+    @variables v(..)
+    @parameters α
+    eqs = (eq, Dt(v(t, x)) ~ α * Dxx(v(t, x)))
+    tuple_bcs = (u(0, x) ~ 0, v(0, x) ~ 0)
+    @named sys = PDESystem(
+        eqs, tuple_bcs, Tuple(domains), (t, x), (u, v), (h => 1, α => 2),
+        analytic = (u(t, x) ~ h * x, v(t, x) ~ α * x)
+    )
+
+    @test isequal(sys.eqs, collect(eqs))
+    @test sys.bcs isa Vector{Equation} && isequal(sys.bcs, collect(tuple_bcs))
+    @test isequal(sys.ivs, [t, x]) && isequal(sys.dvs, [u, v])
+    @test sys.ps isa Vector && isequal(first.(sys.ps), [h, α])
+    @test sys.analytic_func[u(t, x)]([3, 5], 0.0, 0.5) == 1.5
+    @test sys.analytic_func[v(t, x)]([3, 5], 0.0, 0.5) == 2.5
+end
+
+@testset "PDESystem scalar inputs" begin
+    @named sys = PDESystem(eq, bcs[1], domains, x, u(t, x), h)
+    @test isequal(sys.eqs, [eq]) && isequal(sys.bcs, [bcs[1]])
+    @test isequal(sys.ivs, [x]) && isequal(sys.dvs, [u(t, x)]) && isequal(sys.ps, [h])
+
+    @named paired = PDESystem(eq, [], domains[1], t, u, h => 1)
+    @test sys.bcs isa Vector{Equation} && paired.bcs isa Vector{Equation}
+    @test isempty(paired.bcs)
+    @test isequal(paired.dvs, [u]) && isequal(first.(paired.ps), [h])
+
+    @named no_ps = PDESystem(eq, bcs, domains, [t, x], [u], nothing)
+    @test no_ps.ps === nothing
+    @test :u in propertynames(no_ps)
+end
+
+@testset "PDESystem heat mode" begin
+    heat_bcs = [u(0, x) ~ sin(π * x), u(t, 0) ~ 0, u(t, 1) ~ 0]
+    @named heat = PDESystem(
+        eq, heat_bcs, domains, [t, x], [u], [h],
+        analytic = u(t, x) ~ sin(π * x) * exp(-h * π^2 * t)
+    )
+    f(τ, ξ) = heat.analytic_func[u(t, x)]([2], τ, ξ)
+    δ = 1.0e-4
+    for τ in (0.1, 0.25), ξ in (0.3, 0.5)
+        ∂t = (f(τ + δ, ξ) - f(τ - δ, ξ)) / 2δ
+        ∂xx = (f(τ, ξ + δ) - 2f(τ, ξ) + f(τ, ξ - δ)) / δ^2
+        @test ∂t ≈ 2∂xx rtol = 1.0e-5
+    end
+end
+
+using DynamicQuantities
+using ModelingToolkitBase: ValidationError
+
+@testset "PDESystem unit checks on symbolic arrays" begin
+    @parameters y [unit = u"m"]
+    @variables c(y)[1:2] [unit = u"K"]
+    @constants g = 1.0 [unit = u"K/m"]
+    Dy = Differential(y)
+    ydomain = [y ∈ (0.0, 1.0)]
+    @named sys = PDESystem(Dy.(c) .~ g, [], ydomain, [y], c)
+    @test isequal(sys.eqs, [Dy(c[1]) ~ g, Dy(c[2]) ~ g])
+    @test_throws ValidationError PDESystem(
+        Dy.(c) .~ [g, y], [], ydomain, [y], c, name = :bad
+    )
+end

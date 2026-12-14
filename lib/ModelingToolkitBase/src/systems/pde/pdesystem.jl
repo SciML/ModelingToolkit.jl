@@ -1,7 +1,26 @@
+# A single value, or the entries of a tuple or array. A symbolic array counts as its elements.
+function _as_vector(x)
+    x isa Union{SymbolicT, Symbolics.Arr} && (x = Symbolics.scalarize(x))
+    return x isa Union{Tuple, AbstractArray, AbstractSet, Base.Generator} ? vec(collect(x)) : [x]
+end
+
+# Scalar equations from an equation or a nesting of tuples and arrays of them.
+function _flat_equations(eqs)
+    return mapreduce(vcat, _as_vector(eqs); init = Equation[]) do eq
+        eq isa Equation && return flatten_equation(eq)
+        return eq isa Union{Tuple, AbstractArray} ? _flat_equations(eq) : [eq]
+    end
+end
+
 """
 $(TYPEDEF)
 
 A system of partial differential equations.
+
+Each of `eqs`, `bcs`, `ivs`, `dvs`, `ps` and `analytic` may be a single value or a
+collection, and is stored as a vector (`ps` may also be left unset). `eqs` and `bcs` are
+stored as scalar equations. A symbolic array passed as `ivs`, `dvs` or `ps` is stored as its
+elements, while one which is an entry of a list stays a single entry.
 
 # Fields
 $(FIELDS)
@@ -111,15 +130,21 @@ struct PDESystem <: AbstractSystem
             description = "",
             name
         )
+        eqs = _flat_equations(eqs)
+        bcs = _flat_equations(bcs)
+        ivs = _as_vector(ivs)
+        dvs = _as_vector(dvs)
+        if !(ps isa Union{Nothing, SciMLBase.NullParameters, AbstractDict})
+            ps = _as_vector(ps)
+        end
+
         if checks == true || (checks & CheckUnits) > 0
             u = __get_unit_type(dvs, ivs, ps)
             check_units(u, eqs)
         end
 
-        eqs = eqs isa Vector ? eqs : [eqs]
-
         if !isnothing(analytic)
-            analytic = analytic isa Vector ? analytic : [analytic]
+            analytic = _as_vector(analytic)
             if length(analytic) != length(dvs)
                 throw(ArgumentError("The number of analytic solutions must match the number of dependent variables"))
             end
@@ -127,7 +152,7 @@ struct PDESystem <: AbstractSystem
             if isnothing(analytic_func)
                 analytic_func = map(analytic) do eq
                     args = arguments(eq.lhs)
-                    p = ps isa SciMLBase.NullParameters ? [] :
+                    p = ps isa Union{Nothing, SciMLBase.NullParameters} ? [] :
                         map(p -> p isa Pair ? first(p) : p, ps)
                     args = vcat(DestructuredArgs(p), args)
                     ex = Func(args, [], eq.rhs) |> toexpr
@@ -147,7 +172,7 @@ struct PDESystem <: AbstractSystem
         var_to_name = Dict{Symbol, SymbolicT}()
         dvs_vec = SymbolicT[unwrap(v) for v in dvs]
         collect_var_to_name!(var_to_name, dvs_vec)
-        if !(ps isa SciMLBase.NullParameters)
+        if !(ps isa Union{Nothing, SciMLBase.NullParameters})
             ps_vec = SymbolicT[unwrap(p) for p in ps]
             collect_var_to_name!(var_to_name, ps_vec)
         end
@@ -217,7 +242,7 @@ function Base.propertynames(sys::PDESystem; private = false)
             push!(names, getname(s))
         end
         ps = get_ps(sys)
-        if !(ps isa SciMLBase.NullParameters)
+        if !(ps isa Union{Nothing, SciMLBase.NullParameters})
             for s in ps
                 hasname(s) || continue
                 push!(names, getname(s))
