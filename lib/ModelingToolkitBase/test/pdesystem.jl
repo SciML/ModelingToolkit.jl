@@ -292,10 +292,10 @@ end
 @testset "PDESystem iterator inputs" begin
     @variables v(..)
     @named sys = PDESystem(
-        (e for e in [eq, eq]), [(b for b in bcs), bcs[1]], domains,
+        (e for e in [eq, eq]), (b for b in bcs), domains,
         Iterators.flatten(([t], [x])), Iterators.flatten(([u], [v]))
     )
-    @test isequal(sys.eqs, [eq, eq]) && isequal(sys.bcs, [bcs; bcs[1]])
+    @test isequal(sys.eqs, [eq, eq]) && isequal(sys.bcs, bcs)
     @test isequal(sys.ivs, [t, x]) && isequal(sys.dvs, [u, v])
 
     @named large = PDESystem(fill(eq, 10_000), bcs, domains, [t, x], [u])
@@ -304,10 +304,34 @@ end
 
 @testset "PDESystem mismatched array equations" begin
     @variables a[1:2]
-    for bad in (Equation(a, [0]), Equation(a, [0, 0, 0]), Equation(a, 0))
+    mismatched = (
+        Equation(a, [0]), Equation(a, [0, 0, 0]), Equation(a, 0), Equation(0, a),
+    )
+    for bad in mismatched
         @test_throws ArgumentError PDESystem(eq, [bad], domains, [t, x], [u], name = :bad)
         @test_throws ArgumentError PDESystem(bad, bcs, domains, [t, x], [u], name = :bad)
     end
+end
+
+@testset "PDESystem keeps nested equations" begin
+    @variables ψ(..) a[1:2]
+    complex_eq = Dt(ψ(t, x)) ~ im * Dxx(ψ(t, x))
+    complex_bc = ψ(t, 0) ~ cos(t) + im * sin(t)
+    @named sys = PDESystem([complex_eq], [complex_bc, ψ(t, 1) ~ 0], domains, [t, x], [ψ])
+    @test length(sys.eqs) == 1 && isequal(sys.eqs[1], complex_eq)
+    @test length(sys.bcs) == 2 && isequal(sys.bcs[1], complex_bc)
+    @test isequal(sys.bcs[2], ψ(t, 1) ~ 0)
+
+    # A symbolic array of equations in a list is still expanded
+    @named listed = PDESystem(eq, [a .~ 0, bcs[1]], domains, [t, x], [u])
+    @test isequal(listed.bcs, [a[1] ~ 0, a[2] ~ 0, bcs[1]])
+end
+
+@testset "PDESystem subsystem parameters under ps = nothing" begin
+    @parameters α
+    @named child = PDESystem(eq, bcs, domains, [t, x], [u], [α])
+    @named outer = PDESystem(eq, bcs, domains, [t, x], [u], nothing, systems = [child])
+    @test getname.(parameters(outer)) == [:child₊α]
 end
 
 @testset "PDESystem heat mode" begin

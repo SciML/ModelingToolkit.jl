@@ -10,26 +10,27 @@ function _as_vector(x)
     return _is_collection(x) ? vec(collect(x)) : [x]
 end
 
-# Append the scalar equations in `x`, an equation or a nesting of collections of them.
-function _push_equations!(flat, x)
-    x isa Union{SymbolicT, Symbolics.Arr} && (x = Symbolics.scalarize(x))
-    if x isa Equation
-        # `flatten_equation` zips the two sides, which would drop the unmatched elements
-        if SU.is_array_shape(SU.shape(x.lhs)) && size(x.lhs) != size(x.rhs)
-            throw(ArgumentError("The sides of the array equation `$x` differ in size"))
+# `eqs` as a vector, with array equations and symbolic arrays of equations expanded. Other
+# nesting is kept, since discretizers read it (a complex `~` yields a pair of equations).
+function _equation_vector(eqs)
+    out = Any[]
+    for eq in _as_vector(eqs)
+        if eq isa Equation
+            # `flatten_equation` zips the two sides, which would drop the unmatched elements
+            is_array = SU.is_array_shape(SU.shape(eq.lhs)) ||
+                SU.is_array_shape(SU.shape(eq.rhs))
+            if is_array && size(eq.lhs) != size(eq.rhs)
+                throw(ArgumentError("The sides of the array equation `$eq` differ in size"))
+            end
+            append!(out, flatten_equation(eq))
+        elseif eq isa Union{SymbolicT, Symbolics.Arr} &&
+                (elements = Symbolics.scalarize(eq)) isa AbstractArray
+            append!(out, _equation_vector(elements))
+        else
+            push!(out, eq)
         end
-        append!(flat, flatten_equation(x))
-    elseif _is_collection(x)
-        foreach(el -> _push_equations!(flat, el), x)
-    else
-        push!(flat, x)
     end
-    return flat
-end
-
-function _flat_equations(eqs)
-    flat = _push_equations!(Any[], eqs)
-    return all(eq -> eq isa Equation, flat) ? Vector{Equation}(flat) : map(identity, flat)
+    return all(eq -> eq isa Equation, out) ? Vector{Equation}(out) : map(identity, out)
 end
 
 """
@@ -38,9 +39,11 @@ $(TYPEDEF)
 A system of partial differential equations.
 
 Each of `eqs`, `bcs`, `ivs`, `dvs`, `ps` and `analytic` may be a single value or a
-collection, and is stored as a vector (`ps` may also be left unset). `eqs` and `bcs` are
-stored as scalar equations. A symbolic array passed as `ivs`, `dvs` or `ps` is stored as its
-elements, while one which is an entry of a list stays a single entry.
+collection, and is stored as a vector (`ps` may also be left unset). In `eqs` and `bcs`,
+array equations and symbolic arrays of equations are stored as scalar equations; other
+nesting, such as the pair of equations from a complex `~`, is kept. A symbolic array passed
+as `ivs`, `dvs` or `ps` is stored as its elements, while one which is an entry of a list
+stays a single entry.
 
 # Fields
 $(FIELDS)
@@ -150,8 +153,8 @@ struct PDESystem <: AbstractSystem
             description = "",
             name
         )
-        eqs = _flat_equations(eqs)
-        bcs = _flat_equations(bcs)
+        eqs = _equation_vector(eqs)
+        bcs = _equation_vector(bcs)
         ivs = _as_vector(ivs)
         dvs = _as_vector(dvs)
         if !(ps isa Union{Nothing, SciMLBase.NullParameters, AbstractDict})
