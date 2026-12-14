@@ -10,7 +10,7 @@ the `@variable` which is defined by
 @variables x y(x)
 ```
 
-This is used for the “normal” variable of a given system, like the states of a
+This is used for the “normal” variable of a given system, like the unknowns of a
 differential equation or objective function. All the macros below support
 the same syntax as `@variables`.
 
@@ -18,9 +18,9 @@ the same syntax as `@variables`.
 
 All modeling projects have some form of parameters. `@parameters` marks a variable
 as being the parameter of some system, which allows automatic detection algorithms
-to ignore such variables when attempting to find the states of a system.
+to ignore such variables when attempting to find the unknowns of a system.
 
-## Constants
+## [Constants](@id constants)
 
 Constants, defined by e.g. `@constants myconst1` are like parameters that:
 
@@ -48,7 +48,7 @@ for which its arguments must be specified each time it is used. This is useful w
 PDEs for example, where one may need to use `u(t, x)` in the equations, but will
 need to be able to write `u(t, 0.0)` to define a boundary condition at `x = 0`.
 
-## Variable metadata [Experimental/TODO]
+## Variable metadata
 
 In many engineering systems, some variables act like “flows” while others do not.
 For example, in circuit models you have current which flows, and the related
@@ -69,15 +69,17 @@ the metadata. One can get and set metadata by
 ```julia
 julia> @variables x [unit = u"m^3/s"];
 
-julia> hasmetadata(x, Symbolics.option_to_metadata_type(Val(:unit)))
+julia> hasmetadata(x, VariableUnit)
 true
 
-julia> getmetadata(x, Symbolics.option_to_metadata_type(Val(:unit)))
+julia> ModelingToolkit.get_unit(x)
 m³ s⁻¹
 
-julia> x = setmetadata(x, Symbolics.option_to_metadata_type(Val(:unit)), u"m/s")
+julia> x = setmetadata(x, VariableUnit, u"m/s")
 x
 
-julia> getmetadata(x, Symbolics.option_to_metadata_type(Val(:unit)))
+julia> ModelingToolkit.get_unit(x)
 m s⁻¹
 ```
+
+See [Symbolic Metadata](@ref symbolic_metadata) for more details on variable metadata.
