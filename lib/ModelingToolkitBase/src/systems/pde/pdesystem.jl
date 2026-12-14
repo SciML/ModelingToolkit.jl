@@ -4,9 +4,15 @@ function _is_collection(x)
     return !(x isa Union{Number, Pair, AbstractDict, SymbolicT}) && applicable(iterate, x)
 end
 
+# A symbolic array of unknown size has no elements to take, so it is left as it is.
+_has_unknown_size(x) = SU.shape(unwrap(x)) isa SU.Unknown
+
 # A single value, or the entries of a collection. A symbolic array counts as its elements.
 function _as_vector(x)
-    x isa Union{SymbolicT, Symbolics.Arr} && (x = Symbolics.scalarize(x))
+    if x isa Union{SymbolicT, Symbolics.Arr}
+        _has_unknown_size(x) && return [x]
+        x = Symbolics.scalarize(x)
+    end
     return _is_collection(x) ? vec(collect(x)) : [x]
 end
 
@@ -15,7 +21,9 @@ end
 function _equation_vector(eqs)
     out = Any[]
     for eq in _as_vector(eqs)
-        if eq isa Equation
+        if eq isa Equation && (_has_unknown_size(eq.lhs) || _has_unknown_size(eq.rhs))
+            push!(out, eq)
+        elseif eq isa Equation
             # `flatten_equation` zips the two sides, which would drop the unmatched elements
             is_array = SU.is_array_shape(SU.shape(eq.lhs)) ||
                 SU.is_array_shape(SU.shape(eq.rhs))
@@ -23,7 +31,7 @@ function _equation_vector(eqs)
                 throw(ArgumentError("The sides of the array equation `$eq` differ in size"))
             end
             append!(out, flatten_equation(eq))
-        elseif eq isa Union{SymbolicT, Symbolics.Arr} &&
+        elseif eq isa Union{SymbolicT, Symbolics.Arr} && !_has_unknown_size(eq) &&
                 (elements = Symbolics.scalarize(eq)) isa AbstractArray
             append!(out, _equation_vector(elements))
         else
@@ -43,7 +51,8 @@ collection, and is stored as a vector (`ps` may also be left unset). In `eqs` an
 array equations and symbolic arrays of equations are stored as scalar equations; other
 nesting, such as the pair of equations from a complex `~`, is kept. A symbolic array passed
 as `ivs`, `dvs` or `ps` is stored as its elements, while one which is an entry of a list
-stays a single entry.
+stays a single entry. Symbolic arrays of unknown size, and equations involving them, are
+stored as given.
 
 # Fields
 $(FIELDS)

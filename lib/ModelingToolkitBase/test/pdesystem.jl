@@ -334,6 +334,40 @@ end
     @test getname.(parameters(outer)) == [:child₊α]
 end
 
+@testset "PDESystem arrays of unknown size" begin
+    @variables a(t)::Vector{Real} b(t)::Vector{Real} c(t)[1:2]
+    @parameters p::Vector{Real}
+    ode = Dt(u(t, x)) ~ 0
+
+    # Equations which cannot be expanded are stored as given
+    for given in (
+            Equation(a, b), Equation(a, c), Equation(c, a), Equation(a, 0), Equation(0, a),
+        )
+        @named sys = PDESystem([given], given, [], [t], [a, b])
+        @test sys.eqs isa Vector{Equation} && isequal(sys.eqs, [given])
+        @test sys.bcs isa Vector{Equation} && isequal(sys.bcs, [given])
+    end
+    @named single = PDESystem(Equation(a, b), [], [], [t], [a, b])
+    @test isequal(single.eqs, [Equation(a, b)])
+
+    # A symbolic array of unknown size stays a single value, alone or in a list
+    for container in (a, [a])
+        @named sys = PDESystem(container, container, [], [t], [u])
+        @test length(sys.eqs) == 1 && isequal(only(sys.eqs), a)
+        @test length(sys.bcs) == 1 && isequal(only(sys.bcs), a)
+    end
+    for container in (p, [p])
+        @named sys = PDESystem(ode, [], [], container, [u])
+        @test length(sys.ivs) == 1 && isequal(only(sys.ivs), p)
+        @named sys = PDESystem(ode, [], [], [t], [u], container)
+        @test length(sys.ps) == 1 && isequal(only(sys.ps), p)
+    end
+    for container in (a, [a])
+        @named sys = PDESystem(ode, [], [], [t], container, analytic = Equation(a, b))
+        @test length(sys.dvs) == 1 && isequal(only(sys.dvs), a)
+    end
+end
+
 @testset "PDESystem heat mode" begin
     heat_bcs = [u(0, x) ~ sin(π * x), u(t, 0) ~ 0, u(t, 1) ~ 0]
     @named heat = PDESystem(
