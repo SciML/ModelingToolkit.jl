@@ -253,6 +253,23 @@ end
     @test isequal(arr_analytic.ps, [p])
 end
 
+@testset "PDESystem analytic solutions of array variables" begin
+    @variables a(t, x)[1:2]
+    @parameters α
+    eqs = Dt.(a) .~ 0
+    # One equation per element, or one array equation, for a symbolic array or a list entry
+    for dependent in (a, [a]), solution in (a .~ [α * x, 2x], a ~ [α * x, 2x])
+        # A single array equation for the single entry is keyed by the array, tested above
+        dependent isa Vector && solution isa Equation && continue
+        @named sys = PDESystem(eqs, [], [], [t, x], dependent, [α], analytic = solution)
+        @test sys.analytic_func[a[1]]([3], 0.0, 0.5) == 1.5
+        @test sys.analytic_func[a[2]]([3], 0.0, 0.5) == 1.0
+    end
+    @test_throws ArgumentError PDESystem(
+        eqs, [], [], [t, x], a, analytic = [a[1] ~ x], name = :bad
+    )
+end
+
 @testset "PDESystem tuple inputs" begin
     @variables v(..)
     @parameters α

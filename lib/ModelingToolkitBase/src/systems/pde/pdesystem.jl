@@ -179,13 +179,20 @@ struct PDESystem <: AbstractSystem
 
         if !isnothing(analytic)
             analytic = _as_vector(analytic)
-            if length(analytic) != length(dvs)
+            ncomponents = length(dvs)
+            if length(analytic) != ncomponents
+                # Array equations and array entries of `dvs` cover several components each
+                analytic = _equation_vector(analytic)
+                ncomponents = sum(length ∘ _as_vector, dvs; init = 0)
+            end
+            if length(analytic) != ncomponents
                 throw(ArgumentError("The number of analytic solutions must match the number of dependent variables"))
             end
 
             if isnothing(analytic_func)
                 analytic_func = map(analytic) do eq
-                    args = arguments(eq.lhs)
+                    # An element of an array variable has the signature of the array
+                    args = arguments(first(split_indexed_var(unwrap(eq.lhs))))
                     p = ps isa Union{Nothing, SciMLBase.NullParameters} ? [] :
                         map(p -> p isa Pair ? first(p) : p, ps)
                     args = vcat(DestructuredArgs(p), args)
