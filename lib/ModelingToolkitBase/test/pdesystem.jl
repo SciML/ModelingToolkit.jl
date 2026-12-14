@@ -278,13 +278,19 @@ end
     end
     @named entry = PDESystem(s ~ [0], [], [], t, [s], analytic = s ~ [t])
     @test entry.analytic_func[s]([], 2.0) == [2.0]
+    @variables v(t)
+    @named partly = PDESystem(
+        s ~ [0], [], [], t, [s[1], v], analytic = [s ~ [t], v ~ 2t]
+    )
+    @test partly.analytic_func[s[1]]([], 2.0) == 2.0
+    @test partly.analytic_func[v]([], 2.0) == 4.0
 
     @variables b(t, x)[1:2]
     @named mixed = PDESystem(
         eqs, [], [], [t, x], [a, b], analytic = [a ~ [x, 2x], b[1] ~ 3x, b[2] ~ 4x]
     )
-    values = [mixed.analytic_func[v]([], 0.0, 1.0) for v in (a[1], a[2], b[1], b[2])]
-    @test values == [1, 2, 3, 4]
+    @test mixed.analytic_func[a]([], 0.0, 1.0) == [1, 2]
+    @test [mixed.analytic_func[el]([], 0.0, 1.0) for el in (b[1], b[2])] == [3, 4]
 end
 
 @testset "PDESystem tuple inputs" begin

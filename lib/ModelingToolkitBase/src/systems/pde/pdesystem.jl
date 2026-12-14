@@ -182,16 +182,18 @@ struct PDESystem <: AbstractSystem
         end
 
         if !isnothing(analytic)
-            analytic = _as_vector(analytic)
-            # Elements of arrays take one solution each, however the solutions are written
-            if all(v -> iscall(v) && operation(v) === getindex, Iterators.map(unwrap, dvs))
-                analytic = _equation_vector(analytic)
-            end
-            ncomponents = length(dvs)
-            if length(analytic) != ncomponents
-                # Array equations and array entries of `dvs` cover several components each
-                analytic = _equation_vector(analytic)
-                ncomponents = sum(length ∘ _as_vector, dvs; init = 0)
+            # An array solution is split into elements, unless its array is itself listed
+            entries = map(unwrap, dvs)
+            listed(v) = any(isequal(v), entries) ||
+                iscall(v) && any(isequal(operation(v)), entries)
+            analytic = [
+                el for eq in _as_vector(analytic)
+                    for el in (listed(unwrap(eq.lhs)) ? (eq,) : _equation_vector(eq))
+            ]
+            # An array entry of `dvs` counts per element if its elements have solutions
+            ncomponents = sum(dvs; init = 0) do dv
+                elements = map(unwrap, _as_vector(dv))
+                any(eq -> any(isequal(eq.lhs), elements), analytic) ? length(elements) : 1
             end
             if length(analytic) != ncomponents
                 throw(ArgumentError("The number of analytic solutions must match the number of dependent variables"))
