@@ -324,3 +324,40 @@ end
     prob = ODEProblem(ssys, [], (0.0, 1.0))
     @test all(isfinite, prob.f(prob.u0, prob.p, 0.0))
 end
+
+@testset "Issue#5404: `Bool` variables equal to a constant stay `Bool`" begin
+    @variables x(t) = 0.0 b(t)::Bool c(t)::Bool (bv(t))[1:2]::Bool
+    der(cond) = D(x) ~ ifelse(cond, 1.0, -1.0)
+
+    @testset "$name" for (name, eqs, var, val) in [
+            ("true", [b ~ true, der(b)], b, true),
+            ("false", [b ~ false, der(b)], b, false),
+            ("constant on the LHS", [true ~ b, der(b)], b, true),
+            ("alias", [b ~ true, c ~ b, der(c)], c, true),
+            ("negation", [b ~ true, c ~ !b, der(c)], c, false),
+            ("array", [bv ~ [false, true], der(bv[2])], bv[2], true),
+        ]
+        @named sys = System(eqs, t)
+        ssys = mtkcompile(sys)
+        @test all(eq -> SU.symtype(eq.lhs) == SU.symtype(eq.rhs), observed(ssys))
+        prob = ODEProblem(ssys, [], (0.0, 1.0))
+        @test prob.f(prob.u0, prob.p, 0.0) == [val ? 1.0 : -1.0]
+        @test prob[var] === val
+    end
+
+    @testset "Input of a subsystem set to $val" for val in (true, false)
+        @variables u(t)::Bool [input = true]
+        @named inner = System([der(u)], t, [x, u], [])
+        @named outer = System([inner.u ~ val], t; systems = [inner])
+        prob = ODEProblem(mtkcompile(outer), [], (0.0, 1.0))
+        @test prob.f(prob.u0, prob.p, 0.0) == [val ? 1.0 : -1.0]
+    end
+
+    @testset "Discrete system with $val" for val in (true, false)
+        k = ShiftIndex(t)
+        @named sys = System([b(k) ~ val, x(k) ~ x(k - 1) + ifelse(b(k), 1.0, -1.0)], t)
+        obs = observed(mtkcompile(sys))
+        rhs = only(eq.rhs for eq in obs if isequal(eq.lhs, b))
+        @test SU.unwrap_const(rhs) === val
+    end
+end
