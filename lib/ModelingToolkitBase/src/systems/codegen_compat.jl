@@ -43,7 +43,7 @@ function generate_jacobian(
         sys::System; expression = Val{true}, wrap_gfw = Val{false},
         eval_expression = false, eval_module = @__MODULE__,
         compiler_options::CompilerOptions = CompilerOptions(),
-        simplify = false, sparse = false, chunk_size = -1, chunk_sharing = :recompute, kwargs...
+        simplify = false, sparse = false, chunk_size = 0, chunk_sharing = :recompute, kwargs...
     )
     return generate_jacobian(
         sys,

@@ -546,15 +546,19 @@ Generate the jacobian function for the equations of a [`System`](@ref).
 $GENERATE_X_KWARGS
 - `simplify`, `sparse`: Forwarded to [`calculate_jacobian`](@ref).
 - `chunk_size`: If `sparse`, how the in-place function is split into helper functions that
-  each fill a slice of the stored values. The default, `-1`, splits very large Jacobians
-  automatically, unless more than one helper would make the same call that is not a known
-  scalar math function of Julia numbers, such as a call of a callable parameter, of a
-  function registered with `@register_symbolic`, or of a method of a Julia function on a
-  type of your own: each helper would evaluate it again, at a cost that is not known, so
-  such a Jacobian is left whole. An explicit `chunk_size` still splits it.
-  `chunk_sharing = :scratch` splits it automatically too if the value of the call is a real
-  number, which it computes once and shares through scratch. `0` never splits. A positive value is the number of symbolic statements
-  to aim for in each helper. A split function gives the same stored values as an unsplit one
+  each fill a slice of the stored values. The default, `0`, never splits (automatic
+  splitting may become the default in a future release). `-1` opts in to splitting very
+  large Jacobians automatically, unless more than one helper would make the
+  same call that is not a known scalar math function of Julia numbers, such as a call of a
+  callable parameter, of a function registered with `@register_symbolic`, or of a method of
+  a Julia function on a type of your own: each helper would evaluate it again, at a cost
+  that is not known, so such a Jacobian is left whole. `chunk_sharing = :scratch` splits it
+  automatically too if the value of the call is a real number, which it computes once and
+  shares through scratch. This check sees only declared types: a parameter declared with an
+  abstract type such as `Real` that holds a value of your own number type at runtime may
+  have its expensive methods run once per helper. Declare the concrete type
+  (`@parameters p::MyNumber`) or do not opt in. A positive value is the number of symbolic
+  statements to aim for in each helper, and splits regardless of shared calls. A split function gives the same stored values as an unsplit one
   for any arguments whose memory is reachable through their fields, including ones that
   share memory with the Jacobian, such as a state, a parameter vector or tuple, or an array
   wrapper that is a view of `J.nzval`. Its helpers write `J.nzval` directly only when the
@@ -575,7 +579,7 @@ All other keyword arguments are forwarded to [`build_function_wrapper`](@ref).
 """
 function generate_jacobian(
         sys::System, opts::GeneratedFunctionOptions;
-        simplify::Bool = false, sparse::Bool = false, chunk_size::Integer = -1,
+        simplify::Bool = false, sparse::Bool = false, chunk_size::Integer = 0,
         chunk_sharing::Symbol = :recompute
     )
     _validate_chunk_sharing(chunk_sharing)

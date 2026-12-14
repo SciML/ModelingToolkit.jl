@@ -238,7 +238,7 @@ rgf_chunk_allocation_bound(nhelpers) = MTKB._SEPARATE_CLOSED_CALLS ? 128 * nhelp
     @test run_expr(oop, u, p, 0.0) == Jref
 
     # A Jacobian of this size is not split automatically.
-    @test jac_exprs()[2] == iip_ref
+    @test jac_exprs(; chunk_size = -1)[2] == iip_ref
 
     # The check of the sparsity pattern of the output stays outside of the helpers.
     checked = jac_exprs(; chunk_size = 300, checkbounds = true)[2]
@@ -298,8 +298,14 @@ Base.getindex(v::OpaqueVector, i::Int) = v.data[i]
     nbig = 1500
     bigsys = ring_system(nbig; name = :aliasring)
     pbig = MTKB.MTKParameters(bigsys, [only(parameters(bigsys)) => 0.7])
-    iip_expr = MTKB.generate_jacobian(bigsys; sparse = true, expression = Val{true})[2]
-    @test count_helpers_nested(iip_expr) > 1
+    # Automatic chunking of a sparse Jacobian is opt-in: by default it is left whole.
+    @test count_helpers_nested(
+        MTKB.generate_jacobian(bigsys; sparse = true, expression = Val{true})[2]
+    ) == 0
+    iip_expr = MTKB.generate_jacobian(
+        bigsys; sparse = true, expression = Val{true}, chunk_size = -1
+    )[2]
+    @test count_helpers_nested(iip_expr) == 48
     iip = eval(iip_expr)
     pattern = similar(MTKB.W_sparsity(bigsys), Float64)
     @test nnz(pattern) > nbig
@@ -334,7 +340,7 @@ Base.getindex(v::OpaqueVector, i::Int) = v.data[i]
     @test all(isfinite, nonzeros(unchunked_reference))
     for chunk_sharing in (:recompute, :scratch)
         ex = MTKB.generate_jacobian(
-            bigsys; sparse = true, expression = Val{true}, chunk_sharing
+            bigsys; sparse = true, expression = Val{true}, chunk_size = -1, chunk_sharing
         )[2]
         if chunk_sharing === :scratch
             @test MTKB._is_scratch_constructor(ex)
@@ -363,7 +369,8 @@ Base.getindex(v::OpaqueVector, i::Int) = v.data[i]
         # `PermutedDimsArray`, in an immutable wrapper, and in a mutable wrapper whose memory
         # neither `Base.dataids` nor a structural walk can see.
         gfw = MTKB.generate_jacobian(
-            bigsys; sparse = true, expression = Val{false}, wrap_gfw = Val{true}, chunk_sharing
+            bigsys; sparse = true, expression = Val{false}, wrap_gfw = Val{true},
+            chunk_size = -1, chunk_sharing
         )
         aliasing_inputs = (
             (false, J -> (ustate, (view(nonzeros(J), 1:1), copy(pbig.initials)))),
@@ -1415,9 +1422,10 @@ end
             reference, ustate, ps, 0.3
         )
         @test all(isfinite, nonzeros(reference))
-        ex = MTKB.generate_jacobian(fsys; sparse = true, expression = Val{true})[2]
+        auto = (; sparse = true, chunk_size = -1)
+        ex = MTKB.generate_jacobian(fsys; expression = Val{true}, auto...)[2]
         @test count_helpers_nested(ex) == 0
-        f = MTKB.generate_jacobian(fsys; sparse = true, expression = Val{false})[2]
+        f = MTKB.generate_jacobian(fsys; expression = Val{false}, auto...)[2]
         J = copy(pattern)
         f(J, ustate, ps, 0.3)
         before = ncalls()
@@ -1435,7 +1443,7 @@ end
         @test ncalls() - before > 1
         @test nonzeros(J) == nonzeros(reference)
         f = MTKB.generate_jacobian(
-            fsys; sparse = true, expression = Val{false}, chunk_sharing = :scratch
+            fsys; expression = Val{false}, chunk_sharing = :scratch, auto...
         )[2]
         @test (f isa MTKB._ScratchJacobian && length(f.f.helpers) > 1) == (kind !== :base_method)
         f(J, ustate, ps, 0.3)
@@ -1483,7 +1491,7 @@ end
     vals = map(MTKB.unwrap, nonzeros(MTKB.calculate_jacobian(msys; sparse = true)))
     @test !any(has_opaque, vals)
     @test !any(has_opaque, [MTKB.unwrap(eq.rhs) for eq in equations(msys)])
-    ex = MTKB.generate_jacobian(msys; sparse = true, expression = Val{true})[2]
+    ex = MTKB.generate_jacobian(msys; sparse = true, expression = Val{true}, chunk_size = -1)[2]
     @test count_helpers_nested(ex) > 1
 end
 
