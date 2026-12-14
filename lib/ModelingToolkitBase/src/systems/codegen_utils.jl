@@ -959,7 +959,8 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   to a split. For callers that only want to generate `expr` in this form if it is chunked,
   and have a whole form to fall back on: automatic chunking (`chunk_size = -1`) then also
   declines to repeat a shared call of unknown cost in more than one helper, as described
-  under `chunk_size`.
+  under `chunk_size`. A `SparseMatrixCSC` `expr` is then split by its stored values, which
+  the in-place function fills; `optimize` is applied to the whole matrix first.
 - `codegen_function_options`: A [`Symbolics.CodegenFunctionOptions`](@ref) holding the
   code-generation options forwarded to `codegen_function`. `build_function_wrapper` reads
   `wrap_code` and `optimize` from it and writes the transformed values back (the composed
@@ -1604,6 +1605,51 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
     return oop, iip
 end
 
+# The in-place function that fills the stored values of the sparse matrix `jac`, split into
+# helpers, or `nothing`. The `optimize` rules of `codegen_options` are written for the whole
+# matrix, so they are applied to it first, to the same `ir` and `jac` as in the unchunked
+# function, and its optimized stored values are then split over the optimized IR, by
+# `_chunk_ranges` (with `opaque_calls_once`) or `_build_scratch_chunked`. The helpers apply
+# no rules of their own. A matrix whose rules change its sparsity pattern, or give anything
+# other than a sparse matrix of symbolic values, is left whole. The out-of-place function is
+# a stub: the caller generates the whole one.
+function _chunk_stored_values(ir, jac::SparseMatrixCSC, args, codegen_options, chunk_size, chunk_sharing)
+    optimized_ir, optimized = SU.Code.apply_optimization_rules(
+        ir, Symbolics._recursive_unwrap(jac), codegen_options.optimize
+    )
+    optimized isa SparseMatrixCSC && size(optimized) == size(jac) &&
+        optimized.colptr == jac.colptr && rowvals(optimized) == rowvals(jac) || return nothing
+    all(x -> x isa SymbolicT, nonzeros(optimized)) || return nothing
+    vals = SymbolicT[x for x in nonzeros(optimized)]
+    codegen_options = setproperties(
+        codegen_options, (; optimize = nothing, iip_config = (false, true))
+    )
+    if chunk_sharing === :scratch
+        return _build_scratch_chunked(optimized_ir, vals, args, codegen_options, chunk_size)
+    end
+    for x in vals
+        SU.populate_ir!(optimized_ir, x)
+    end
+    ranges = _chunk_ranges(optimized_ir, vals, Int(chunk_size); opaque_calls_once = true)
+    ranges === nothing && return nothing
+    helpers = Expr[]
+    for range in ranges
+        helper_options = setproperties(codegen_options, (; outputidxs = collect(range)))
+        push!(
+            helpers, Symbolics.codegen_function(optimized_ir, vals[range], args, helper_options)[2]
+        )
+    end
+    skipped = Int[]
+    if codegen_options.skipzeros
+        for (i, x) in enumerate(vals)
+            _iszero(x) && push!(skipped, i)
+        end
+    end
+    iip = _call_chunks(helpers, true, skipped)
+    iip === nothing && return nothing
+    return Symbolics.get_unimplemented_fn(length(args), "out-of-place"), iip
+end
+
 """
     build_function_wrapper(sys::AbstractSystem, expr, args, opts::BuildFunctionWrapperOptions)
 
@@ -1635,6 +1681,9 @@ Base.@nospecializeinfer function build_function_wrapper(
     # `n_param_buffers` as `nothing`; normalize it to the sentinel here.
     n_param_buffers = n_param_buffers === nothing ? -1 : n_param_buffers
     isscalar = !(expr isa AbstractArray || symbolic_type(expr) == ArraySymbolic())
+    # A sparse matrix that must be chunked is split by its stored values, after `optimize`
+    # has been applied to the whole matrix (`_chunk_stored_values`).
+    stored_values = opts.require_chunking && expr isa SparseMatrixCSC
     # Copy so the in-place mutations below (`insert!`, `deleteat!`, `setindex!`) do not
     # affect the caller's vector.
     args = copy(args)
@@ -1705,7 +1754,8 @@ Base.@nospecializeinfer function build_function_wrapper(
             chunked === nothing || return chunked
         end
     end
-    opts.require_chunking && opts.chunk_sharing === :recompute && return nothing
+    opts.require_chunking && opts.chunk_sharing === :recompute && !stored_values &&
+        return nothing
 
     # Subset the `IRStructure` so that optimization passes run on the minimal set of
     # expressions
@@ -1832,6 +1882,15 @@ Base.@nospecializeinfer function build_function_wrapper(
     # rest (`nanmath`, `checkbounds`, `iip_config`, ...), so `codegen_function` still sees a
     # single concrete `CodegenFunctionOptions` type and is compiled once.
     codegen_options = setproperties(opts.codegen, (; wrap_code, similarto, optimize))
+    if stored_values
+        expr isa SparseMatrixCSC && opts.chunk_size != 0 && !wrap_delays &&
+            !create_bindings && isempty(compress_args) && isempty(extra_assignments) &&
+            pref === nothing && all(==(identity), opts.codegen.wrap_code) &&
+            opts.codegen.outputidxs === nothing || return nothing
+        return _chunk_stored_values(
+            ir, expr, args, codegen_options, opts.chunk_size, opts.chunk_sharing
+        )
+    end
     if opts.chunk_sharing === :scratch && opts.chunk_size != 0 &&
             !wrap_delays && !create_bindings && isempty(compress_args) &&
             isempty(extra_assignments) && pref === nothing &&

@@ -569,8 +569,9 @@ $GENERATE_X_KWARGS
   walk within a budget of about `nnz(J)` values (a `Dict` with references costs its number
   of slots). Global state, raw addresses held as
   integers or wrapped by `unsafe_wrap`, and separate `mmap` views of the same file are not
-  covered (see `BuildFunctionWrapperOptions`). If the caller gives `optimize`
-  rules, the Jacobian is never split, since the rules are written for the whole sparse matrix.
+  covered (see `BuildFunctionWrapperOptions`). `optimize` rules are applied to the whole
+  sparse matrix, as in an unsplit function, before its stored values are split; rules that
+  change its sparsity pattern leave it whole.
 - `chunk_sharing`: `:recompute` (default) or `:scratch`; see `BuildFunctionWrapperOptions`.
 - `checkbounds`: Whether to check correctness of indices at runtime if `sparse`.
   Also forwarded to `build_function_wrapper`.
@@ -635,9 +636,10 @@ storage order. `:recompute` partitions output slices and recomputes their shared
 `:scratch` partitions the optimized IR and shares real intermediates through scratch.
 The scratch callable also accepts `(out, scratch, args...)`. When enabled by
 `iip_config[1]`, the out-of-place function is the ordinary whole function and is only
-compiled if called; otherwise it is an unimplemented stub. If the caller gives `optimize`
-rules, nothing is chunked in either mode: the rules are written for the whole sparse matrix,
-so the in-place and out-of-place functions both apply them to it.
+compiled if called; otherwise it is an unimplemented stub. `optimize` rules are written for
+the whole sparse matrix, so in either mode they are applied to it, as in the out-of-place
+function, and its optimized stored values are then split (`_chunk_stored_values`); rules
+that change the sparsity pattern leave the Jacobian whole.
 """
 function chunked_sparse_jacobian(
         sys::System, jac::SparseMatrixCSC, args::Vector{Any},
@@ -646,9 +648,11 @@ function chunked_sparse_jacobian(
     chunk_size == 0 && return nothing
     scratch = chunk_sharing === :scratch
     # Rules of the caller are written for the whole sparse matrix, which is what the ordinary
-    # and out-of-place functions give them. Neither mode passes it to its helpers (scratch
-    # mode would give the stored-value vector), so the whole sparse evaluator is used.
-    opts.codegen.optimize === nothing || return nothing
+    # and out-of-place functions give them. With rules, the chunked function is generated
+    # from the whole matrix too, which `build_function_wrapper` optimizes before splitting
+    # its stored values (`_chunk_stored_values`).
+    rules = resolve_optimize_option(opts.codegen.optimize)
+    optimized = rules !== nothing && !isempty(rules)
     if scratch
         opts.codegen.iip_config[2] || return nothing
     else
@@ -658,12 +662,14 @@ function chunked_sparse_jacobian(
     vals = SymbolicT[unwrap(val) for val in nonzeros(jac)]
     # Ordinary sparse codegen writes the stored values in storage order whatever the
     # `outputidxs` of the caller, so they are not destinations in the stored-value vector.
-    vals_codegen = setproperties(opts.codegen, (; outputidxs = nothing))
+    vals_codegen = setproperties(
+        opts.codegen, (; outputidxs = nothing, optimize = optimized ? rules : nothing)
+    )
     if scratch
         vals_codegen = setproperties(vals_codegen, (; iip_config = (false, true)))
     end
     chunked = build_function_wrapper(
-        sys, vals, copy(args), BuildFunctionWrapperOptions(;
+        sys, optimized ? jac : vals, copy(args), BuildFunctionWrapperOptions(;
             u_arg = 1, chunk_size, chunk_sharing, require_chunking = true,
             codegen_function_options = vals_codegen
         )

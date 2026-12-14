@@ -82,7 +82,7 @@ using SymbolicIndexingInterface: ArraySymbolic, ContinuousTimeseries, NotSymboli
 import LinearAlgebra
 using LinearAlgebra: Diagonal, I, UniformScaling, diag, diagm, dot, isdiag, tr
 import SparseArrays
-using SparseArrays: AbstractSparseArray, SparseMatrixCSC, findnz, nonzeros, sparse
+using SparseArrays: AbstractSparseArray, SparseMatrixCSC, findnz, nonzeros, rowvals, sparse
 import InteractiveUtils
 import DataStructures
 using DataStructures: Queue, dequeue!, enqueue!

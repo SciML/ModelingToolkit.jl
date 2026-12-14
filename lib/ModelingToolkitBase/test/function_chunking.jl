@@ -248,8 +248,10 @@ rgf_chunk_allocation_bound(nhelpers) = MTKB._SEPARATE_CLOSED_CALLS ? 128 * nhelp
     @test_throws AssertionError run_expr(checked, sparse(ones(n, n)), u, p, 0.0)
     @test_throws AssertionError run_expr(jac_exprs(; chunk_size = 0, checkbounds = true)[2], sparse(ones(n, n)), u, p, 0.0)
 
-    # Optimization rules of the caller are given the sparse matrix, so nothing is split.
-    @test count_helpers_nested(jac_exprs(; chunk_size = 300, optimize = Any[])[2]) == 0
+    # An empty list of optimization rules splits as no rules do.
+    @test expr_isequal(
+        jac_exprs(; chunk_size = 300, optimize = Any[])[2], jac_exprs(; chunk_size = 300)[2]
+    )
 
     # A system without an independent variable.
     @variables y[1:n]
@@ -1027,11 +1029,14 @@ end
     rule = MTKB.SU.Code.OptimizationRule("double_sparse", detect, double, 0)
     plain = MTKB.generate_jacobian(ring8; sparse = true, expression = Val{false}, chunk_size = 0)[1]
     expected = 2 .* plain(state, ring8_p, 0.0)
+    # The rules see the whole matrix, and its doubled stored values are then split; this
+    # Jacobian is too small to be split automatically.
     for chunk_sharing in (:scratch, :recompute), chunk_size in (2, -1)
         kwargs = (; sparse = true, chunk_size, chunk_sharing, optimize = [rule])
         iip_expr = MTKB.generate_jacobian(ring8; expression = Val{true}, kwargs...)[2]
-        @test !MTKB._is_scratch_constructor(iip_expr)
-        @test count_helpers_nested(iip_expr) == 0
+        split = chunk_size == 2
+        @test MTKB._is_scratch_constructor(iip_expr) == (split && chunk_sharing === :scratch)
+        chunk_sharing === :recompute && @test (count_helpers_nested(iip_expr) > 1) == split
         oop, iip = MTKB.generate_jacobian(ring8; expression = Val{false}, kwargs...)
         J = similar(MTKB.W_sparsity(ring8), Float64)
         fill!(nonzeros(J), NaN)
@@ -1623,4 +1628,65 @@ end
     @test nonzeros(actual) == nonzeros(plain)
     @test Matrix(actual) == analytic
     @test parent(repeated) == [0.0]
+end
+
+@testset "automatically chunked sparse Jacobian with optimize rules" begin
+    # Rules are applied to the whole sparse matrix, as in the unchunked and out-of-place
+    # functions, and its optimized stored values are then split. One rule doubles the matrix;
+    # the other, like rules for array expressions on a scalarized Jacobian, matches nothing.
+    nbig = 1500
+    bigsys = ring_system(nbig; name = :optimized_ring)
+    pbig = MTKB.MTKParameters(bigsys, [only(parameters(bigsys)) => 0.7])
+    ustate = [0.2 * sin(i) for i in 1:nbig]
+    pattern = similar(MTKB.W_sparsity(bigsys), Float64)
+    detect(ir, expr) = expr isa SparseMatrixCSC ? true : nothing
+    function double(ir, expr, _)
+        vals = Any[2 * v for v in nonzeros(expr)]
+        return ir, SparseMatrixCSC(size(expr)..., copy(expr.colptr), copy(rowvals(expr)), vals)
+    end
+    doubling = MTKB.SU.Code.OptimizationRule("double_sparse", detect, double, 0)
+    inert = MTKB.SU.Code.OptimizationRule("inert", (ir, expr) -> nothing, double, 0)
+    plain_oop, plain_iip = MTKB.generate_jacobian(
+        bigsys; sparse = true, expression = Val{false}, chunk_size = 0
+    )
+    reference = copy(pattern)
+    plain_iip(reference, ustate, pbig, 0.0)
+    dual_state = [MTKB.ForwardDiff.Dual(v, 1.0) for v in ustate]
+    dual_reference = similar(MTKB.W_sparsity(bigsys), eltype(dual_state))
+    plain_iip(dual_reference, dual_state, pbig, 0.0)
+    for (rule, factor) in ((doubling, 2), (inert, 1))
+        expected = nonzeros(reference) .* factor
+        # Opt-in only: by default the Jacobian is left whole.
+        whole = MTKB.generate_jacobian(
+            bigsys; sparse = true, expression = Val{true}, optimize = [rule]
+        )[2]
+        @test count_helpers_nested(whole) == 0
+        auto = (; sparse = true, chunk_size = -1, optimize = [rule])
+        ex = MTKB.generate_jacobian(bigsys; expression = Val{true}, auto...)[2]
+        @test count_helpers_nested(ex) > 1
+        oop, iip = MTKB.generate_jacobian(bigsys; expression = Val{false}, auto...)
+        J = copy(pattern)
+        fill!(nonzeros(J), NaN)
+        @test iip(J, ustate, pbig, 0.0) === J
+        @test nonzeros(J) == expected
+        @test rowvals(J) == rowvals(reference) && J.colptr == reference.colptr
+        @test nonzeros(oop(ustate, pbig, 0.0)) == expected
+        Jd = similar(MTKB.W_sparsity(bigsys), eltype(dual_state))
+        @test iip(Jd, dual_state, pbig, 0.0) === Jd
+        @test nonzeros(Jd) == nonzeros(dual_reference) .* factor
+        # A state that is a view of the stored values gives the same result.
+        overlapping = copy(pattern)
+        fill!(nonzeros(overlapping), 0.0)
+        state = view(nonzeros(overlapping), 1:nbig)
+        state .= ustate
+        @test iip(overlapping, state, pbig, 0.0) === overlapping
+        @test nonzeros(overlapping) == expected
+        f = MTKB.generate_jacobian(
+            bigsys; expression = Val{false}, chunk_sharing = :scratch, auto...
+        )[2]
+        @test f isa MTKB._ScratchJacobian && length(f.f.helpers) > 1
+        J = copy(pattern)
+        @test f(J, ustate, pbig, 0.0) === J
+        @test nonzeros(J) == expected
+    end
 end
