@@ -234,6 +234,7 @@ end
     @test isequal(sys.bcs, [a[1] ~ 0, a[2] ~ 0])
     @test sys.ivs isa Vector && isequal(sys.ivs, [z[1], z[2]])
     @test sys.dvs isa Vector && isequal(sys.dvs, [a[1], a[2]])
+    @test isequal(sys.z, z) && isequal(sys.z[2], z[2])
 
     # Array equations in a list; an array of variables in a list stays one entry
     @variables w(t, x)[1:2]
@@ -268,6 +269,13 @@ end
     @test_throws ArgumentError PDESystem(
         eqs, [], [], [t, x], a, analytic = [a[1] ~ x], name = :bad
     )
+
+    @variables b(t, x)[1:2]
+    @named mixed = PDESystem(
+        eqs, [], [], [t, x], [a, b], analytic = [a ~ [x, 2x], b[1] ~ 3x, b[2] ~ 4x]
+    )
+    values = [mixed.analytic_func[v]([], 0.0, 1.0) for v in (a[1], a[2], b[1], b[2])]
+    @test values == [1, 2, 3, 4]
 end
 
 @testset "PDESystem tuple inputs" begin
@@ -432,4 +440,13 @@ using ModelingToolkitBase: ValidationError
     @test_throws ValidationError PDESystem(
         Dy.(c) .~ [g, y], [], ydomain, [y], c, name = :bad
     )
+
+    # The dependent variable array is the only source of units
+    @parameters s
+    @variables d(s)[1:2] [unit = u"K"]
+    @constants k = 1.0 [unit = u"K"]
+    sdomain = [s ∈ (0.0, 1.0)]
+    @named units = PDESystem(d .~ [k, k], [], sdomain, [s], d)
+    @test isequal(units.eqs, [d[1] ~ k, d[2] ~ k])
+    @test_throws ValidationError PDESystem(d .~ [1, 1], [], sdomain, [s], d, name = :bad)
 end

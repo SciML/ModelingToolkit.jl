@@ -16,6 +16,9 @@ function _as_vector(x)
     return _is_collection(x) ? vec(collect(x)) : [x]
 end
 
+# Elements of a symbolic array lack its unit metadata, so units are read from the array.
+_unit_source(x, entries) = x isa Union{SymbolicT, Symbolics.Arr} ? unwrap(x) : entries
+
 # Only an equation with an array of known size on a side can be split into elements.
 function _is_array_equation(eq::Equation)
     (_has_unknown_size(eq.lhs) || _has_unknown_size(eq.rhs)) && return false
@@ -166,6 +169,7 @@ struct PDESystem <: AbstractSystem
         )
         eqs = _equation_vector(eqs)
         bcs = _equation_vector(bcs)
+        given = (dvs, ivs, ps)
         ivs = _as_vector(ivs)
         dvs = _as_vector(dvs)
         if !(ps isa Union{Nothing, SciMLBase.NullParameters, AbstractDict})
@@ -173,7 +177,7 @@ struct PDESystem <: AbstractSystem
         end
 
         if checks == true || (checks & CheckUnits) > 0
-            u = __get_unit_type(dvs, ivs, ps)
+            u = __get_unit_type(map(_unit_source, given, (dvs, ivs, ps))...)
             check_units(u, eqs)
         end
 
@@ -245,8 +249,10 @@ function Base.getproperty(
     end
     # Check independent variables first (IVs are not namespaced, matching System behavior)
     for iv in getfield(x, :ivs)
-        if getname(unwrap(iv)) == sym
-            return iv
+        # Elements of an array share its name, which refers to the whole array
+        var, indexed = split_indexed_var(unwrap(iv))
+        if getname(var) == sym
+            return indexed ? wrap(var) : iv
         end
     end
     # Fall through to AbstractSystem's getvar for variable lookup (sys.x pattern)
