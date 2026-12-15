@@ -522,3 +522,17 @@ end
     @test A[row, iz] == 6.0 && A[row, iy] == 1.0
     @test ds.g(0.0)[row] == -9.0
 end
+
+@testset "An input parameter that feeds a binding is refused" begin
+    @parameters a = 3.0 b = 2a
+    @variables x(t) = 1.0
+    @named sys = System([b ~ D(x)], t)
+    err = try
+        descriptor_form(complete(sys), [a], [x])
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("binding", sprint(showerror, err))
+end

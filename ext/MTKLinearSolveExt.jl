@@ -310,6 +310,11 @@ function descriptor_form(
         SU.search_variables!(remaining, ex; is_atomic = OperatorIsAtomic{SU.Operator}())
     end
     opvars = SymbolicT[v for v in opvars if v in remaining]
+    for (bp, bexpr) in bindings(sys)
+        bp in remaining || base_parent(bp) in remaining || continue
+        fed = filter(u -> depends_on(bexpr, u), inputs)
+        isempty(fed) || throw(ArgumentError("The input $(join(fed, ", ")) is a parameter that enters through the binding $bp = $bexpr, which `descriptor_form` cannot treat as an input; pass $bp itself as the input or remove the binding."))
+    end
     op_values = Float64[]
     if op !== nothing
         missingvars = SymbolicT[]
