@@ -75,6 +75,7 @@ const DESCRIPTOR_CHUNK = 500
 function descriptor_function(sys, exprs, dvs, ps)
     isempty(exprs) && return Returns(Float64[])
     binds = bindings(sys)
+    psset = Set{SymbolicT}(ps)
     fs = map(Iterators.partition(exprs, DESCRIPTOR_CHUNK)) do chunk
         # Each chunk takes only the parameters it reads, directly, as an array element or
         # through a binding: unpacking every parameter in every chunk is quadratic in size.
@@ -86,7 +87,7 @@ function descriptor_function(sys, exprs, dvs, ps)
             push!(used, v)
             haskey(binds, v) && append!(todo, symbols_of(binds[v]))
         end
-        chunkps = filter(in(used), ps)
+        chunkps = SymbolicT[p for p in used if p in psset]
         generate_custom_function(sys, collect(chunk), dvs, chunkps; expression = Val{false})[1]
     end
     return (w, p, t) -> reduce(vcat, [f(w, p, t) for f in fs])
