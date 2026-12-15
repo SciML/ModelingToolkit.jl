@@ -387,32 +387,20 @@ analysis points as inputs and outputs in the same way as `linearize`.
 `linearize` returns dense matrices of the simplified system, whose algebraic part has been
 eliminated. For a model with a large linear block, [`descriptor_form`](@ref) instead returns
 the sparse descriptor form `E x' = A x + B u + g(t, p)`, `y = C x + D u` of the model as
-written, with `E` singular when there are algebraic equations, and checks symbolically that
-the block is of that form. It works on a compiled system or on one that is only completed
-with `complete(sys)`, and is implemented in an extension loaded by `using LinearSolve`:
+written: `E`, `A` and `B` are the sparse Jacobians of the residuals with respect to `x'`,
+`x` and `u`, and `E` is singular when there are algebraic equations. It works on a
+compiled system or on one that is only completed with `complete(sys)`:
 
 ```julia
-using ModelingToolkit, LinearSolve
 ds = descriptor_form(mtkcompile(sys; inputs = [u], outputs = [y]), [u], [y])
 E, A, B, C, D = ds()            # sparse matrices; `ds(p)` for other parameter values
 H(s) = C * ((s * E - A) \ Matrix(B)) + D
 ```
 
 With an operating point `op`, equations that are not affine are linearised at it and
-returned in the same sparse form.
-
-### Limits
-
-`descriptor_form` refuses, with an `ArgumentError` naming the offending item: array inputs
-and array elements as inputs; inputs that are parameters (other than those created by
-`mtkcompile(sys; inputs)`), not unknowns of the system, or given twice; numbers, operating
-values, parameter values and parameter-dependent coefficients that are not exactly
-`Float64`; array operating values; array indices that are not integer literals; operators
-other than first derivatives of unknowns, also after substituting forcing unknowns;
-stochastic systems;
-symbols that are not unknowns, inputs or parameters (such as delayed states); coefficients
-depending on time; and outputs that are not affine in the unknowns and inputs. See the
-docstring for the full list.
+returned in the same sparse form. Systems with jumps, noise or events, operators other than
+first derivatives of unknowns, coefficients depending on time and outputs that are not
+affine are refused; see the docstring for the full list.
 
 ## Docstrings
 

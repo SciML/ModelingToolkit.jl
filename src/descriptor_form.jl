@@ -1,5 +1,106 @@
 """
-    descriptor_form(sys, inputs, outputs; unknowns = nothing, op = nothing)
+    $(TYPEDEF)
+
+The sparse descriptor form of (part of) a system, returned by [`descriptor_form`](@ref).
+`E, A, B, C, D = ds(p)` returns the matrices as `SparseMatrixCSC`s for the parameter values
+`p` (an `MTKParameters`, a map of parameter values, or nothing for the values `ds` was built
+with), and `ds.g(t, p)` the forcing vector. Only the nonzero values are recomputed, so a
+parameter change needs no rebuild.
+
+# Fields
+
+$(TYPEDFIELDS)
+"""
+struct DescriptorForm{S, P, W, F, G}
+    """The system the form was extracted from."""
+    system::S
+    """The state `x`: the columns of `E`, `A` and `C`."""
+    unknowns::Vector{SymbolicT}
+    """The inputs `u`: the columns of `B` and `D`."""
+    inputs::Vector{SymbolicT}
+    """The outputs `y`: the rows of `C` and `D`."""
+    outputs::Vector{SymbolicT}
+    """The equations of the rows of `E`, `A`, `B` and `g`."""
+    equations::Vector{Equation}
+    """Indices of the rows that are not affine and were linearised at the operating point."""
+    linearized::Vector{Int}
+    """The parameter object used when no parameters are passed."""
+    p::P
+    """The values of `[x; u]` at the operating point (zero without one)."""
+    op::W
+    """The forcing vector, called as `g(t)` or `g(t, p)`."""
+    g::G
+    # the patterns of E, A, B, C, D, holding the index of each nonzero in the values of `f`
+    patterns::NTuple{5, SparseMatrixCSC{Int, Int}}
+    f::F
+end
+
+"""
+    $(TYPEDEF)
+
+The forcing vector `g` of a [`DescriptorForm`](@ref), called as `g(t)` or `g(t, p)`.
+"""
+struct DescriptorForcing{S, P, W, F}
+    system::S
+    p::P
+    op::W
+    rows::Vector{Int}
+    nrows::Int
+    f::F
+end
+
+function descriptor_parameters(sys, p0, p)
+    p === nothing && return p0
+    p isa MTKParameters && return p
+    return SymbolicIndexingInterface.remake_buffer(sys, p0, [k for (k, _) in p], [v for (_, v) in p])
+end
+
+function (g::DescriptorForcing)(t, p = nothing)
+    vals = g.f(g.op, descriptor_parameters(g.system, g.p, p), t)
+    gvec = zeros(float(eltype(vals)), g.nrows)
+    gvec[g.rows] .= vals
+    return gvec
+end
+
+function (ds::DescriptorForm)(p = nothing)
+    vals = ds.f(ds.op, descriptor_parameters(ds.system, ds.p, p), false)
+    T = float(eltype(vals))
+    return map(S -> SparseMatrixCSC(size(S)..., copy(S.colptr), copy(S.rowval), T.(vals[S.nzval])), ds.patterns)
+end
+
+# `(w, p, t) -> exprs`, as `generate_custom_function` builds it but chunked as `generate_rhs`
+# is, since the compile time of a long function grows faster than its length.
+function descriptor_function(sys, exprs, dvs, ps)
+    isempty(exprs) && return Returns(Float64[])
+    p = reorder_parameters(sys, ps)
+    oop, _ = build_function_wrapper(
+        sys, exprs, Any[Any[dvs]; p; Any[get_iv(sys)]], BuildFunctionWrapperOptions(;
+            u_arg = 1, n_param_buffers = length(p), chunk_size = -1
+        )
+    )
+    return eval_or_rgf(oop)
+end
+
+# The variables of `ex`, with operator terms such as `D(x)` or `Pre(x)` kept whole.
+function symbols_of(ex)
+    vs = Set{SymbolicT}()
+    SU.search_variables!(vs, ex; is_atomic = OperatorIsAtomic{SU.Operator}())
+    return vs
+end
+
+function undeclared(ex, allowed)
+    return [v for v in symbols_of(ex) if !(v in allowed || split_indexed_var(v)[1] in allowed)]
+end
+
+zero_map(vs) = Dict{SymbolicT, SymbolicT}(v => COMMON_ZERO for v in vs)
+
+function scalars(v)
+    v = unwrap(v)
+    return Symbolics.isarraysymbolic(v) ? SymbolicT[v[i] for i in SU.stable_eachindex(v)] : SymbolicT[v]
+end
+
+"""
+    descriptor_form(sys, inputs, outputs; unknowns = nothing, op = nothing, check_compatibility = true)
 
 Extract the sparse descriptor form
 
@@ -7,97 +108,57 @@ Extract the sparse descriptor form
 E x' = A x + B u + g(t, p), \\qquad y = C x + D u
 ```
 
-of the system `sys`, with `E`, `A`, `B`, `C` and `D` free of the independent variable and
-of `x` (they may depend on parameters). `sys` is either compiled with `mtkcompile`
-(possibly `mtkcompile(sys; inputs, outputs)`) or only completed with `complete(sys)`, which
-flattens it and expands its connections; the equations may then be in any user form. Each equation `lhs ~ rhs` gives the row
-`lhs - rhs = E x' - A x - B u - g`, so the rows follow the equation order. No dense matrix
-is formed and `E` is returned as is: it is singular when the system has algebraic
-equations.
+of the time-dependent system `sys`, with `E`, `A`, `B`, `C` and `D` free of the independent
+variable and of `x` (they may depend on parameters). `sys` is either compiled with
+`mtkcompile` (possibly `mtkcompile(sys; inputs, outputs)`) or only completed with
+`complete(sys)`, in which case its equations may be in any user form. The rows follow
+`full_equations(sys)`: `E`, `A` and `B` are the sparse Jacobians of the residuals
+`rhs - lhs` with respect to `x'`, `x` and `u` (`E` negated), and `g` is the remainder. No
+dense matrix is formed and `E` is returned as is: it is singular when the system has
+algebraic equations.
 
-The form is checked symbolically, never by sampling: every coefficient is extracted with
-`Symbolics.LinearExpander`, as in [`calculate_A_b`](@ref).
-
-- An unknown fixed by an equation that contains no other unknown and no input, with a
-  nonzero numeric coefficient (such as a source node `v ~ sin(w * t)` or `v ~ V0`), is
-  forcing, not state: it is eliminated, its value is substituted into the other equations,
-  and it is listed in the `forcing` field. An unknown whose coefficient depends on
-  parameters (`p * z ~ 0`) is kept in the block, since the coefficient could vanish.
-- A remainder in the independent variable and parameters only goes into `g(t, p)`.
-- An output is substituted with the observed equations and the eliminated forcing; it may
-  be an unknown, an observed variable or an expression affine in `x` and `u`.
+Returns a [`DescriptorForm`](@ref) `ds`: `E, A, B, C, D = ds(p)` and `g = ds.g(t, p)`.
 
 # Arguments
 
-- `sys`: a time-dependent system completed with `split = true` (the default).
 - `inputs`: the inputs `u`, scalar unknowns of `sys` or inputs that
   `mtkcompile(sys; inputs)` turned into parameters. They are excluded from `x`.
-- `outputs`: the outputs `y`. Array outputs are scalarized.
+- `outputs`: the outputs `y`, affine in `x` and `u` once the observed equations are
+  substituted. Array outputs are scalarized.
 
 # Keyword arguments
 
-- `unknowns = nothing`: the unknowns of the block, a subset of `unknowns(sys)`; `nothing`
-  means all of them. Without `op`, only the equations whose unknowns all lie in the
-  block form the rows (so the block may have fewer rows than unknowns); with `op`, the
-  block names the unknowns whose equations must be affine.
-- `op = nothing`: an operating point, a dictionary or collection of pairs from unknowns
-  (and optionally inputs and parameters) to values. If given, `x` is all unknowns, and an
-  equation that is not affine (and lies outside the named block, when `unknowns` is
-  given) is not refused: it is linearised at `op` with its symbolic Jacobian `J`, so that
-  `E`, `A`, `B` hold its small-signal coefficients and `g` its Taylor constant
-  `J * w_op - r(w_op)`, where `w = [x'; x; u]` and `r` is the residual of the equation.
-  The linearisation is at `x' = 0`, so `op` takes no derivatives, and the equation must be
-  affine in `x'` with coefficients free of `x'` (they may depend on `x` and `u`, and are
-  evaluated at `op`); missing inputs default to zero. Parameters in `op` become the default
-  parameter values.
+- `unknowns = nothing`: the unknowns of the block, a subset of the unknowns of `sys`;
+  `nothing` means all of them. Only the equations whose unknowns all lie in the block form
+  rows, so the block may have fewer rows than unknowns.
+- `op = nothing`: an operating point, a map from unknowns (and optionally inputs and
+  parameters) to values. If given, an equation that is not affine is linearised at `op`
+  and `x' = 0`: `E`, `A` and `B` hold its Jacobian there and `g` its Taylor constant.
+  Unknowns missing from `op` take their initial values, inputs zero. Parameters in `op`
+  become the default parameter values.
+- `check_compatibility = true`: refuse systems with jumps, noise, poissonians or events.
+
+The matrices take the number type of the parameters and of `op`.
 
 # Limits
 
-Each of these is refused with an `ArgumentError` that names the offending equation, output,
-input or value; the operators, symbols, indices and numbers are checked in every equation,
-inside the block or not:
+These are refused with an error naming the offending equation, output or input:
 
-- array inputs and array elements as inputs (`w` or `w[1]` with `@variables w(t)[1:2]`);
-- inputs that are parameters, other than the inputs `mtkcompile(sys; inputs)` turned into
-  parameters, inputs that are not unknowns of `sys` (such as an observed variable), and
-  inputs given more than once;
-- numbers that are not `Float64` (or convertible to it without loss, such as integers that
-  `Float64` represents exactly, unlike `2^53 + 1`): a `BigFloat` constant, an `op` value,
-  a parameter value passed to `ds(p)` or `ds.g(t, p)`, or a parameter value whose
-  coefficient is not `Float64` when the matrices are evaluated. The matrices and `g` are
-  always `Float64`;
-- array operating values (`op` takes one value per scalar variable) and derivative values
-  in `op`;
-- array indices that are not integer literals (`a[i]` with a parameter `i`, or an index
-  depending on the independent variable);
-- any operator other than a first derivative of an unknown: input derivatives, higher
-  derivatives, derivatives of parameters or expressions, shifts, `Pre`, also when the
-  substitution of a forcing unknown brings one in (the derivative of a registered function
-  without a derivative rule);
-- any symbol that is not an unknown, input or parameter of `sys`, such as a delayed state
-  `x(t - 1)`, or a derivative the linearisation cannot evaluate (of a callable parameter);
-- coefficients depending on the independent variable, or (without `op`) on the unknowns;
-- outputs that are not affine in `x` and `u`, with or without `op`;
-- systems without an independent variable, completed with `split = false`, or stochastic
-  (with noise equations, brownians or poissonians).
-
-# Returns
-
-A `DescriptorForm` `ds` with the fields `unknowns` (`x`), `inputs`, `outputs`, `equations`
-(one per row), `forcing` (the eliminated forcing unknowns), `linearized` (the rows
-linearised at `op`) and `p` (the default parameters). `E, A, B, C, D = ds(p)` returns the
-matrices as `SparseMatrixCSC`s for the parameter values `p` (an `MTKParameters`, a map of
-parameter values, or nothing for the values `ds` was built with), and `ds.g(t, p)` the
-forcing vector. Only the nonzero values are recomputed, so a parameter change needs no
-rebuild.
-
-!!! note
-    The methods are implemented in a package extension: load them with `using LinearSolve`.
+- systems with jumps (including Poisson processes that `mtkcompile` converts to jumps),
+  noise, poissonians or events, and systems without an independent variable;
+- inputs that are arrays or array elements, given twice, or neither unknowns of `sys` nor
+  inputs that `mtkcompile` turned into parameters;
+- any operator other than a first derivative of an unknown (input derivatives, higher
+  derivatives, shifts, `Pre`), and any symbol that is not an unknown, input or parameter
+  (such as a delayed state or a brownian);
+- coefficients depending on the independent variable, or (without `op`) on `x`, `u` or
+  `x'`; with `op`, coefficients of `x'` that depend on `x'`, and derivatives in `op`;
+- outputs that are not of the form `C x + D u`.
 
 # Examples
 
 ```julia
-using ModelingToolkit, LinearSolve
+using ModelingToolkit
 using ModelingToolkit: t_nounits as t, D_nounits as D
 
 @parameters R = 1.0 C = 1.0
@@ -107,4 +168,151 @@ ds = descriptor_form(mtkcompile(rc; inputs = [u], outputs = [y]), [u], [y])
 E, A, B, Cy, Dy = ds()
 ```
 """
-function descriptor_form end
+function descriptor_form(
+        sys::AbstractSystem, inputs, outputs; unknowns = nothing, op = nothing,
+        check_compatibility = true
+    )
+    iscomplete(sys) || throw(ArgumentError("`descriptor_form` requires a completed system: call `complete` or `mtkcompile` on it."))
+    if check_compatibility
+        for check in (check_time_dependent, check_no_jumps, check_no_noise, check_no_poissonians)
+            check(sys, descriptor_form)
+        end
+        isempty(continuous_events(sys)) && isempty(discrete_events(sys)) ||
+            throw(SystemCompatibilityError("`descriptor_form` cannot represent the events of the system."))
+    end
+    iv = get_iv(sys)
+    inputs = SymbolicT[unwrap(u) for u in inputs]
+    flat = unique(flat_unknowns(sys))
+    flatset = Set{SymbolicT}(flat)
+    compiled_inputs = Set{SymbolicT}(unwrap.(get_inputs(sys)))
+    badinputs = filter(inputs) do u
+        Symbolics.isarraysymbolic(u) || split_indexed_var(u)[2] || count(isequal(u), inputs) > 1 ||
+            !(u in flatset || is_parameter(sys, u) && u in compiled_inputs)
+    end
+    isempty(badinputs) || throw(ArgumentError(lazy"The inputs must be distinct scalar unknowns of the system, or inputs that `mtkcompile(sys; inputs)` turned into parameters; refused: $(join(unique(badinputs), \", \"))."))
+
+    inputset = Set{SymbolicT}(inputs)
+    allx = SymbolicT[x for x in flat if !(x in inputset)]
+    xs = allx
+    if unknowns !== nothing
+        block = Set{SymbolicT}(reduce(vcat, map(scalars, unknowns); init = SymbolicT[]))
+        issubset(block, flatset) || throw(ArgumentError(lazy"`unknowns` must be unknowns of the system; not found: $(join(setdiff(block, flatset), \", \"))."))
+        xs = filter(in(block), allx)
+    end
+    dxs = Differential(iv).(allx)
+    vars = [dxs; allx; inputs]
+    varset = Set{SymbolicT}(vars)
+    dxset = Set{SymbolicT}(dxs)
+    # matrix (1 to 3 for E, A, B) and column of each variable; out-of-block unknowns have none
+    cols = Dict{SymbolicT, Tuple{Int, Int}}(u => (3, k) for (k, u) in enumerate(inputs))
+    for (k, x) in enumerate(xs)
+        cols[x] = (2, k)
+        cols[Differential(iv)(x)] = (1, k)
+    end
+    ps = SymbolicT[p for p in parameters(sys; initial_parameters = true) if !(p in inputset)]
+    allowed = union(varset, ps, keys(bindings(sys)), (iv,))
+
+    eqs = full_equations(sys)
+    resids = SymbolicT[unwrap(eq.rhs - eq.lhs) for eq in eqs]
+    refused = String[]
+    for (eq, r) in zip(eqs, resids)
+        bad = undeclared(r, allowed)
+        isempty(bad) || push!(refused, "$eq (contains $(join(bad, ", ")))")
+    end
+    isempty(refused) || throw(ArgumentError("Of the operators, only first derivatives of unknowns are supported, and every other symbol must be an unknown, input or parameter of the system:\n  " * join(refused, "\n  ")))
+
+    # entries[k]: (row, column, value) of the nonzeros of E, A, B, C, D
+    entries = ntuple(_ -> Tuple{Int, Int, SymbolicT}[], 5)
+    rows = Int[]
+    linearized = Int[]
+    gexprs = Tuple{Int, SymbolicT}[]
+    Jt = sparse(transpose(Symbolics.sparsejacobian(resids, vars)))  # column i is row i
+    for i in eachindex(eqs)
+        nz = SparseArrays.nzrange(Jt, i)
+        rowvars = vars[SparseArrays.rowvals(Jt)[nz]]
+        all(in(keys(cols)), rowvars) || continue
+        push!(rows, i)
+        row = length(rows)
+        coeffs = SymbolicT[unwrap(c) for c in SparseArrays.nonzeros(Jt)[nz]]
+        lin = any(c -> any(in(varset), symbols_of(c)), coeffs)
+        if lin && op === nothing
+            push!(refused, "$(eqs[i]) is not affine in the unknowns, inputs and derivatives")
+            continue
+        end
+        lin && push!(linearized, row)
+        dxzero = zero_map(filter(in(dxset), rowvars))
+        gex = resids[i]
+        for (v, c) in zip(rowvars, coeffs)
+            k, col = cols[v]
+            k == 1 && any(in(dxset), symbols_of(c)) &&
+                push!(refused, "$(eqs[i]) (the coefficient $c of $v depends on derivatives)")
+            if lin
+                c = unwrap(substitute(c, dxzero))
+                k == 1 || (gex -= c * v)
+            end
+            iv in symbols_of(c) && push!(refused, "$(eqs[i]) (the coefficient $c of $v depends on $iv)")
+            push!(entries[k], (row, col, k == 1 ? -c : c))
+        end
+        gex = unwrap(substitute(gex, lin ? dxzero : zero_map(rowvars)))
+        SU._iszero(gex) || push!(gexprs, (row, gex))
+    end
+
+    outputs = reduce(vcat, map(scalars, outputs); init = SymbolicT[])
+    ys = SymbolicT[unwrap(substitute_observed(sys, y)) for y in outputs]
+    yvars = [allx; inputs]
+    for (k, y) in enumerate(ys)
+        bad = [undeclared(y, allowed); filter(in(dxset), collect(symbols_of(y)))]
+        rem = unwrap(substitute(y, zero_map(filter(in(varset), symbols_of(y)))))
+        if !isempty(bad)
+            push!(refused, "output $(outputs[k]) = $y (contains $(join(bad, ", ")))")
+        elseif !SU._iszero(rem)
+            push!(refused, "output $(outputs[k]) = $y has the remainder $rem")
+        end
+    end
+    for (k, j, c) in zip(findnz(Symbolics.sparsejacobian(ys, yvars))...)
+        c = unwrap(c)
+        if haskey(cols, yvars[j]) && !any(v -> v in varset || isequal(v, iv), symbols_of(c))
+            m, col = cols[yvars[j]]
+            push!(entries[m + 2], (k, col, c))
+        else
+            push!(refused, "output $(outputs[k]) = $(ys[k]) (the coefficient $c of $(yvars[j]))")
+        end
+    end
+    isempty(refused) || throw(ArgumentError("Not of the descriptor form E * x' = A * x + B * u + g($iv, p), y = C * x + D * u, with E, A, B, C, D free of $iv and the unknowns:\n  " * join(unique(refused), "\n  ")))
+
+    # the variables the linearised rows are evaluated at, and their values
+    wvars = SymbolicT[]
+    w0 = Float64[]
+    # inputs that `mtkcompile` turned into parameters are bound to `missing`
+    pmap = Dict{SymbolicT, Any}(u => 0 for u in inputs if is_parameter(sys, u))
+    if op !== nothing
+        derivs = [k for (k, _) in op if isdifferential(unwrap(k))]
+        isempty(derivs) || throw(ArgumentError(lazy"The operating point `op` takes no derivatives (equations are linearised at x' = 0); refused: $(join(derivs, \", \"))."))
+        merge!(pmap, Dict(unwrap(k) => v for (k, v) in op))
+        needed = Set{SymbolicT}()
+        for ex in Iterators.flatten(([c for (_, _, c) in entries[k]] for k in 1:3))
+            union!(needed, symbols_of(ex))
+        end
+        foreach(((_, ex),) -> union!(needed, symbols_of(ex)), gexprs)
+        wvars = filter(in(needed), [xs; inputs])
+        opmap = build_operating_point(sys, op)
+        evaluate_varmap!(opmap, wvars)
+        w0 = map(wvars) do v
+            val = SU.unwrap_const(get(opmap, v, v in inputset ? COMMON_ZERO : COMMON_NOTHING))
+            val isa Number || throw(ArgumentError(lazy"The operating point `op` needs one numeric value for $v, found $val."))
+            val
+        end
+    end
+    sizes = (
+        (length(rows), length(xs)), (length(rows), length(xs)), (length(rows), length(inputs)),
+        (length(ys), length(xs)), (length(ys), length(inputs)),
+    )
+    offsets = cumsum((0, map(length, entries)...))
+    patterns = ntuple(5) do k
+        sparse(Int[e[1] for e in entries[k]], Int[e[2] for e in entries[k]], offsets[k] .+ eachindex(entries[k]), sizes[k]...)
+    end
+    f = descriptor_function(sys, reduce(vcat, [last.(e) for e in entries]), wvars, ps)
+    p0 = MTKParameters(sys, pmap)
+    g = DescriptorForcing(sys, p0, w0, first.(gexprs), length(rows), descriptor_function(sys, last.(gexprs), wvars, ps))
+    return DescriptorForm(sys, xs, inputs, outputs, eqs[rows], linearized, p0, w0, g, patterns, f)
+end

@@ -1,4 +1,4 @@
-using ModelingToolkit, ModelingToolkitStandardLibrary, LinearSolve, Test
+using ModelingToolkit, ModelingToolkitStandardLibrary, Test
 using ModelingToolkit: t_nounits as t, D_nounits as D
 using ModelingToolkitStandardLibrary.Electrical
 using ModelingToolkitStandardLibrary.Electrical: OnePort
@@ -7,6 +7,7 @@ using Setfield: @set
 using SymbolicIndexingInterface: getp, setp
 using Symbolics: unwrap
 import SymbolicUtils
+using ModelingToolkit: SystemCompatibilityError
 
 @component function CubicConductor(; name, G = 1.0)
     @named oneport = OnePort()
@@ -181,27 +182,27 @@ end
     end
 end
 
-@testset "Forcing unknowns are eliminated into g and reported" begin
+@testset "Forcing goes to g: folded in when compiled, an algebraic row when flattened" begin
     N = 3
     @parameters p1 = 2.0 p2 = 0.5 w = 3.0
     @variables d(t) s(t)
-    fsys = complete(ladder(N; source = s, extra = [d ~ p1 * p2, s ~ sin(w * t - d)]))
-    ds = descriptor_form(fsys, [], [y])
-    forcedvars = Set(eq.lhs for eq in ds.forcing)
-    @test unwrap(fsys.d) in forcedvars
-    @test unwrap(fsys.s) in forcedvars
-    @test unwrap(fsys.src.V.u) in forcedvars
-    @test !any(in(forcedvars), ds.unknowns)
+    # compiled: tearing moves `d`, `s` and the source voltage to the observed equations
+    csys = mtkcompile(ladder(N; source = s, extra = [d ~ p1 * p2, s ~ sin(w * t - d)]); outputs = [y])
+    ds = descriptor_form(csys, [], [y])
+    @test !any(x -> occursin(r"^(d|s|src₊V₊u)\(t\)$", string(x)), ds.unknowns)
     @test size(ds()[3], 2) == 0
     for tt in (0.0, 0.4)
-        g = ds.g(tt)
-        @test count(!iszero, g) == 1
-        @test abs(sum(g)) ≈ abs(sin(3.0 * tt - 1.0))
-        @test abs(sum(ds.g(tt, [fsys.p1 => 4.0]))) ≈ abs(sin(3.0 * tt - 2.0))
+        # the source drives the first inductor, L1 * i1' = s - ..., with L1 = 1 / N
+        @test count(!iszero, ds.g(tt)) == 1
+        @test abs(sum(ds.g(tt))) ≈ N * abs(sin(3.0 * tt - 1.0))
+        @test abs(sum(ds.g(tt, [csys.p1 => 4.0]))) ≈ N * abs(sin(3.0 * tt - 2.0))
     end
-    # the forcing drives the block like the input does
-    dsu = descriptor_form(flat(N), [u], [y])
-    @test length(ds.unknowns) < length(dsu.unknowns)
+    # flattened: the source node stays an algebraic unknown whose row carries the forcing
+    fsys = complete(ladder(N; source = s, extra = [s ~ sin(w * t)]))
+    ds = descriptor_form(fsys, [], [y])
+    row = only(findall(!iszero, ds.g(0.4)))
+    @test abs(ds.g(0.4)[row]) ≈ sin(1.2)
+    @test iszero(ds()[1][row, :])
 end
 
 @testset "Explicit t forcing goes to g" begin
@@ -215,9 +216,6 @@ end
     # the row of `0 ~ z - x - t` is `lhs - rhs = x - z + t`
     @test Matrix(A) == [-2 0; -1 1]
     @test ds.g(0.5) ≈ [cos(0.5) + 1, -0.5]
-    # a coefficient in t is not forcing: refused
-    @named tv = System([D(x) ~ -t * x, 0 ~ z - x], t)
-    @test_throws ArgumentError descriptor_form(complete(tv), [], [z])
 end
 
 @testset "Small-signal form at a DC operating point agrees with linearize" begin
@@ -281,121 +279,7 @@ end
     end
 end
 
-@testset "Output coefficient in t is refused, naming the output" begin
-    @variables x(t) = 1.0
-    @named sys = System([D(x) ~ -x], t)
-    sys = complete(sys)
-    err = try
-        descriptor_form(sys, [], [t * x])
-        nothing
-    catch e
-        e
-    end
-    @test err isa ArgumentError
-    @test occursin("output", sprint(showerror, err))
-    @test occursin(string(t * x), sprint(showerror, err))
-end
-
-@testset "An unknown with a parameter pivot is kept, not eliminated" begin
-    @parameters p = 1.0
-    @variables x(t) = 0.0 z(t)
-    @named sys = System([p * z ~ 0, D(x) ~ z], t)
-    sys = complete(sys)
-    ds = descriptor_form(sys, [], [x])
-    @test isempty(ds.forcing)
-    @test Set(string.(ds.unknowns)) == Set(string.([x, z]))
-    # with p = 0 the equation p * z ~ 0 no longer fixes z, and the form says so
-    rowz = findfirst(eq -> occursin("p", string(eq)), ds.equations)
-    colz = findfirst(v -> isequal(v, unwrap(z)), ds.unknowns)
-    @test ds()[2][rowz, colz] == -1.0
-    @test ds([p => 0.0])[2][rowz, colz] == 0.0
-end
-
-@testset "Indexed array parameters" begin
-    @parameters a[1:2] = [2.0, 3.0]
-    @variables x(t) = 0.0
-    @named sys = System([D(x) ~ a[1] * x + a[2]], t)
-    sys = complete(sys)
-    ds = descriptor_form(sys, [], [x])
-    E, A, = ds()
-    @test Matrix(A) == [2.0;;]
-    @test ds.g(0.0) == [3.0]
-    @test Matrix(ds([a => [5.0, 7.0]])[2]) == [5.0;;]
-end
-
-@testset "A system completed with split = false is refused clearly" begin
-    @variables x(t) = 0.0
-    @named sys = System([D(x) ~ -x], t)
-    err = try
-        descriptor_form(complete(sys; split = false), [], [x])
-        nothing
-    catch e
-        e
-    end
-    @test err isa ArgumentError
-    @test occursin("split", sprint(showerror, err))
-end
-
-@testset "Nonlinear in a derivative is refused even with op; derivatives in op are refused" begin
-    @variables x(t)
-    @named sys = System([D(x) ~ x^2 + D(x)^2], t)
-    sys = complete(sys)
-    err = try
-        descriptor_form(sys, [], [x]; op = Dict(x => 2.0))
-        nothing
-    catch e
-        e
-    end
-    @test err isa ArgumentError
-    @test occursin("derivative", sprint(showerror, err))
-    # linearisation is at x' = 0, so an operating value of a derivative is refused
-    @named lin = System([D(x) ~ x^2], t)
-    lin = complete(lin)
-    @test_throws ArgumentError descriptor_form(lin, [], [x]; op = Dict(x => 2.0, D(x) => 3.0))
-    # a coefficient of x' that depends on x is evaluated at op
-    @named cap = System([(1 + x^2) * D(x) ~ -x], t)
-    cap = complete(cap)
-    ds = descriptor_form(cap, [], [x]; op = Dict(x => 2.0))
-    E, A, = ds()
-    @test Matrix(E) == [5.0;;]
-    @test Matrix(A) == [-1.0;;]
-    @test ds.g(0.0) == [0.0]
-end
-
-@testset "Dependencies are recomputed after forcing substitution" begin
-    @variables x(t) y(t) z(t)
-    @named sys = System([z ~ 0, D(x) ~ x + z * y, D(y) ~ y^2], t)
-    sys = complete(sys)
-    ds = descriptor_form(sys, [], [x]; unknowns = [x])
-    @test length(ds.equations) == 1
-    E, A, = ds()
-    @test Matrix(E) == [1.0;;] && Matrix(A) == [1.0;;]
-end
-
-@testset "Input derivatives and higher derivatives are refused" begin
-    @variables x(t) w(t) [input = true]
-    @named sys = System([D(x) ~ x + D(w)], t)
-    sys = complete(sys)
-    for op in (nothing, Dict(x => 2.0))
-        err = try
-            descriptor_form(sys, [w], [x]; op)
-            nothing
-        catch e
-            e
-        end
-        @test err isa ArgumentError
-        @test occursin(string(D(w)), sprint(showerror, err))
-    end
-    @named plain = System([D(x) ~ x + w], t)
-    plain = complete(plain)
-    for op in (nothing, Dict(x => 2.0))
-        @test_throws ArgumentError descriptor_form(plain, [w], [x + D(w)]; op)
-    end
-    @named second = System([D(D(x)) ~ -x], t)
-    @test_throws ArgumentError descriptor_form(complete(second), [], [x])
-end
-
-@testset "Parameters reached only through bindings" begin
+@testset "Coefficients through bindings and indexed array parameters" begin
     @parameters a = 3.0 b = 2a
     @variables x(t) = 1.0
     @named sys = System([b * D(x) ~ -x], t)
@@ -403,93 +287,30 @@ end
     ds = descriptor_form(sys, [], [x])
     @test Matrix(ds()[1]) == [6.0;;]
     @test Matrix(ds([a => 4.0])[1]) == [8.0;;]
+
+    @parameters arr[1:2] = [2.0, 3.0] i::Int = 2
+    @named sys = System([D(x) ~ arr[1] * x + arr[2]], t)
+    ds = descriptor_form(complete(sys), [], [x])
+    @test Matrix(ds()[2]) == [2.0;;] && ds.g(0.0) == [3.0]
+    @test Matrix(ds([arr => [5.0, 7.0]])[2]) == [5.0;;] && ds.g(0.0, [arr => [5.0, 7.0]]) == [7.0]
+    # a symbolic index cannot be scalarized by `Symbolics.sparsejacobian`
+    @named sym = System([D(x) ~ arr[i] * x], t)
+    @test_throws ArgumentError descriptor_form(complete(sym), [], [x])
 end
 
-@testset "A time-independent system is refused clearly" begin
-    @parameters a = 2.0
-    @variables q r
-    @named sys = System([a * q ~ r, r ~ q + 1])
-    err = try
-        descriptor_form(complete(sys), [], [q])
-        nothing
-    catch e
-        e
-    end
-    @test err isa ArgumentError
-    @test occursin("time", sprint(showerror, err))
-end
-
-@testset "Shifts and Pre are refused, not read as the variable" begin
-    k = ShiftIndex(t)
+@testset "Number types follow the values: no silent rounding" begin
     @variables x(t) = 1.0
-    @named shifted = System([x(k) ~ 0.5x(k - 1)], t)
-    err = try
-        descriptor_form(complete(shifted), [], [])
-        nothing
-    catch e
-        e
-    end
-    @test err isa ArgumentError
-    @test occursin("operators", sprint(showerror, err))
-    @named pre = System([D(x) ~ -x + Pre(x)], t)
-    @test_throws ArgumentError descriptor_form(complete(pre), [], [x])
-end
-
-@testset "Unsupported operators are refused before any row filtering" begin
+    # defaults are stored as `MTKParameters` stores them, as for an `ODEProblem`; a wider
+    # value passed to `ds(p)` widens the result
     @parameters p = 2.0
-    @variables x(t) = 1.0
-    for rhs in (D(p) - x, D(x^2) - x, ModelingToolkit.SampleTime() - x)
-        @named sys = System([D(x) ~ rhs], t)
-        err = try
-            descriptor_form(complete(sys), [], [x])
-            nothing
-        catch e
-            e
-        end
-        @test err isa ArgumentError
-        @test occursin("operators", sprint(showerror, err))
-    end
-end
-
-@testset "Derivative operating points are refused whatever the container of op" begin
-    @variables x(t) = 1.0
-    @named sys = System([D(x) ~ x^2], t)
-    sys = complete(sys)
-    for op in ([x => 2.0, D(x) => 1.0], Dict(x => 2.0, D(x) => 1.0), (x => 2.0, D(x) => 1.0))
-        @test_throws ArgumentError descriptor_form(sys, [], [x]; op)
-    end
-    ds = descriptor_form(sys, [], [x]; op = [x => 2.0])
-    @test Matrix(ds()[2]) == [4.0;;]
-end
-
-@testset "Symbols that would reach code generation undeclared are refused" begin
-    @variables x(t) = 1.0
-    # a delayed state
-    @variables xd(..) = 1.0
-    @named delayed = System([D(xd(t)) ~ xd(t - 1)], t)
-    err = try
-        descriptor_form(complete(delayed), [], [xd(t)])
-        nothing
-    catch e
-        e
-    end
-    @test err isa ArgumentError
-    @test occursin("not an unknown, input or parameter", sprint(showerror, err))
-    # a Jacobian through a callable parameter
-    @parameters (f::Function)(..) = sin
-    @named callable = System([D(x) ~ f(x) + x], t)
-    @test_throws ArgumentError descriptor_form(complete(callable), [], [x]; op = [x => 2.0])
-    # an output depending on a variable outside the system
-    @variables w(t)
-    @named plain = System([D(x) ~ -x], t)
-    err = try
-        descriptor_form(complete(plain), [], [w * x])
-        nothing
-    catch e
-        e
-    end
-    @test err isa ArgumentError
-    @test occursin("not an unknown, input or parameter", sprint(showerror, err))
+    @named sys = System([D(x) ~ (p - 2^53) * x], t)
+    A = descriptor_form(complete(sys), [], [x])([p => big(2)^53 + 1])[2]
+    @test eltype(A) == BigFloat && Matrix(A) == [1;;]
+    @named sq = System([D(x) ~ (x - 2^52)^2], t)
+    @test Matrix(descriptor_form(complete(sq), [], [x]; op = [x => (2^53 + 1) // 2])()[2]) == [1;;]
+    @named bigc = System([D(x) ~ big"1e-400" * x], t)
+    A = descriptor_form(complete(bigc), [], [x])()[2]
+    @test eltype(A) == BigFloat && A[1, 1] == big"1e-400"
 end
 
 @testset "Operating values are needed only for variables that remain" begin
@@ -502,86 +323,70 @@ end
     row = only(ds.linearized)
     @test A[row, iz] == 6.0 && A[row, iy] == 1.0
     @test ds.g(0.0)[row] == -9.0
+    # a coefficient of x' that depends on x is evaluated at op
+    @named cap = System([(1 + x^2) * D(x) ~ -x], t)
+    ds = descriptor_form(complete(cap), [], [x]; op = Dict(x => 2.0))
+    @test Matrix(ds()[1]) == [5.0;;] && Matrix(ds()[2]) == [-1.0;;] && ds.g(0.0) == [0.0]
 end
 
-# a registered function without a derivative rule
-stimulus(tt) = sin(tt)
-@register_symbolic stimulus(tt)
-
-"The message of the `ArgumentError` thrown by `f()`, or `\"\"` if it throws none."
-function argerror(f)
+"The message of the exception thrown by `f()`, or `\"\"` if it throws none."
+function errmsg(f)
     try
         f()
     catch e
-        e isa ArgumentError && return sprint(showerror, e)
+        e isa Union{ArgumentError, SystemCompatibilityError} && return sprint(showerror, e)
         rethrow()
     end
     return ""
 end
 
-@testset "Narrowed API: refusals name the offending item" begin
+@testset "Refusals name the offending item" begin
     @variables x(t) = 1.0 z(t) w(t)[1:2] [input = true] v(t) [input = true]
-    @parameters a = 3.0 b = 2a c = 3b
-    # array inputs and their elements, compiled or not
+    @parameters a = 3.0 c = 3a
+    # jumps (a Poisson process compiled to a jump), noise, events, no independent variable
+    @poissonians dN(2.0)
+    @brownians B
+    @named poisson = System([D(x) ~ -x + dN], t)
+    @named noisy = System([D(x) ~ -x], t; noise_eqs = [1.0])
+    @named event = System([D(x) ~ -x], t; discrete_events = [[1.0] => [x ~ Pre(x) + 1]])
+    @named static = System([0 ~ a * z - 1])
+    for (sys, word) in ((mtkcompile(poisson), "jumps"), (complete(noisy), "noise"), (complete(event), "events"), (complete(static), "time-dependent"))
+        @test occursin(word, errmsg(() -> descriptor_form(sys, [], [])))
+    end
+    # inputs: arrays and their elements, duplicates, parameters, observed variables
     @named arr = System([D(x) ~ w[1]^2 + w[2]], t)
     for wi in (w, w[1])
-        @test occursin("array", argerror(() -> descriptor_form(complete(arr), [wi], [x])))
+        @test occursin(r"refused: .*w\(t\)", errmsg(() -> descriptor_form(complete(arr), [wi], [x])))
     end
-    carr = mtkcompile(arr; inputs = [w], outputs = [x])
-    @test occursin("array", argerror(() -> descriptor_form(carr, [w], [x]; op = [w[1] => 3.0, w[2] => 4.0])))
-    # parameter inputs, bound or not
-    @named bound = System([c ~ D(x)], t)
-    for p in (a, c)
-        msg = argerror(() -> descriptor_form(complete(bound), [p], [x]))
-        @test occursin("parameter", msg) && occursin(string(p), msg)
+    @named fed = System([D(x) ~ x + v + c], t)
+    for inp in ([v, v], [a], [c])
+        @test occursin("refused: $(inp[1])", errmsg(() -> descriptor_form(complete(fed), inp, [x])))
     end
-    # an observed variable named as an input
     @named obs = System([z ~ v, D(x) ~ z], t)
-    cobs = mtkcompile(obs; inputs = [v], outputs = [x])
-    @test occursin(string(z), argerror(() -> descriptor_form(cobs, [z], [x]; op = [v => 2.0])))
-    # array indices that are not integer literals
-    @parameters arr2[1:2] = [2.0, 3.0] i::Int = 2
-    for coeff in (arr2[ifelse(t < 1, 1, 2)], arr2[i])
-        @named idx = System([D(x) ~ coeff * x], t)
-        @test occursin("index", argerror(() -> descriptor_form(complete(idx), [], [x])))
-    end
-    # array operating values, of any length
-    @named sq = System([D(x) ~ x^2], t)
-    for val in ([3.0], [3.0, 4.0])
-        @test occursin("op", argerror(() -> descriptor_form(complete(sq), [], [x]; op = [x => val])))
-    end
-    # a delayed state, even in an equation that would otherwise be eliminated as forcing
+    @test occursin("refused: z", errmsg(() -> descriptor_form(mtkcompile(obs; inputs = [v]), [z], [x])))
+    # operators other than D(x) and symbols that are not unknowns, inputs or parameters
+    k = ShiftIndex(t)
     @variables xd(..) = 1.0
-    @named delayed = System([D(xd(t)) ~ -xd(t), z ~ xd(t - 1)], t)
-    @test occursin("z(t) ~ xd(", argerror(() -> descriptor_form(complete(delayed), [], [xd(t)])))
-    # an undeclared variable in a nonlinear output, which the Jacobian would drop
+    @named shifted = System([x(k) ~ 0.5x(k - 1)], t)
+    @test occursin("operators", errmsg(() -> descriptor_form(complete(shifted), [], [])))
+    for (rhs, bad) in ((Pre(x) - x, Pre(x)), (D(v) - x, D(v)), (D(a) - x, D(a)), (xd(t - 1), xd(t - 1)), (B - x, B))
+        @named sys = System([D(x) ~ rhs + v], t)
+        @test occursin(string(bad), errmsg(() -> descriptor_form(complete(sys), [v], [x])))
+    end
+    @named second = System([D(D(x)) ~ -x], t)
+    @test occursin("operators", errmsg(() -> descriptor_form(complete(second), [], [])))
+    # coefficients in t, coefficients of x' in x', derivatives in op
+    @named tv = System([D(x) ~ -t * x], t)
+    @test occursin("depends on t", errmsg(() -> descriptor_form(complete(tv), [], [x])))
+    @named dsq = System([D(x) ~ x^2 + D(x)^2], t)
+    @test occursin("depends on derivatives", errmsg(() -> descriptor_form(complete(dsq), [], [x]; op = [x => 2.0])))
+    @named sq = System([D(x) ~ x^2], t)
+    for op in ([x => 2.0, D(x) => 1.0], Dict(x => 2.0, D(x) => 1.0))
+        @test occursin("takes no derivatives", errmsg(() -> descriptor_form(complete(sq), [], [x]; op)))
+    end
+    # outputs: a coefficient in t, an undeclared variable, a constant remainder, x'
     @variables q(t)
-    @test occursin(string(q), argerror(() -> descriptor_form(complete(sq), [], [x^2 + q]; op = [x => 3.0])))
-    # coefficients that are not Float64
-    @parameters p = 2.0
-    @named bigc = System([D(x) ~ big"1e-400" * x + p], t)
-    @test occursin("BigFloat", argerror(() -> descriptor_form(complete(bigc), [], [x])))
-    @test occursin("op", argerror(() -> descriptor_form(complete(sq), [], [x]; op = [x => big"3.0"])))
-    # parameter overrides and integers that Float64 does not represent exactly
-    @named lin = System([D(x) ~ p * x + p], t)
-    ds = descriptor_form(complete(lin), [], [x])
-    for val in (big"1e-400", big"1e400")
-        @test occursin("Float64", argerror(() -> ds([p => val])))
-        @test occursin("Float64", argerror(() -> ds.g(1.0, [p => val])))
+    for out in (t * x, x + q, x + 1, D(x))
+        @test occursin("output $out", errmsg(() -> descriptor_form(complete(sq), [], [out]; op = [x => 2.0])))
     end
-    @named shifted = System([D(x) ~ (x - 2^53)^2], t)
-    @test occursin("op", argerror(() -> descriptor_form(complete(shifted), [], [x]; op = [x => 2^53 + 1])))
-    # a forcing substitution that brings in a derivative the form cannot hold
-    @named stim = System([z ~ stimulus(t), D(x) ~ D(z) - x], t)
-    @test occursin("forcing", argerror(() -> descriptor_form(complete(stim), [], [x])))
-    # stochastic systems
-    @brownians B
-    @named noisy = System([D(x) ~ -x], t; noise_eqs = [1.0])
-    @named brown = System([D(x) ~ -x + B], t)
-    for sys in (noisy, brown)
-        @test occursin("stochastic", argerror(() -> descriptor_form(complete(sys), [], [x])))
-    end
-    # duplicate inputs
-    @named fed = System([D(x) ~ x + v], t)
-    @test occursin("more than once", argerror(() -> descriptor_form(complete(fed), [v, v], [x])))
 end
