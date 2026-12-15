@@ -434,3 +434,30 @@ end
     @named pre = System([D(x) ~ -x + Pre(x)], t)
     @test_throws ArgumentError descriptor_form(complete(pre), [], [x])
 end
+
+@testset "Unsupported operators are refused before any row filtering" begin
+    @parameters p = 2.0
+    @variables x(t) = 1.0
+    for rhs in (D(p) - x, D(x^2) - x, ModelingToolkit.SampleTime() - x)
+        @named sys = System([D(x) ~ rhs], t)
+        err = try
+            descriptor_form(complete(sys), [], [x])
+            nothing
+        catch e
+            e
+        end
+        @test err isa ArgumentError
+        @test occursin("operators", sprint(showerror, err))
+    end
+end
+
+@testset "Derivative operating points are refused whatever the container of op" begin
+    @variables x(t) = 1.0
+    @named sys = System([D(x) ~ x^2], t)
+    sys = complete(sys)
+    for op in ([x => 2.0, D(x) => 1.0], Dict(x => 2.0, D(x) => 1.0), (x => 2.0, D(x) => 1.0))
+        @test_throws ArgumentError descriptor_form(sys, [], [x]; op)
+    end
+    ds = descriptor_form(sys, [], [x]; op = [x => 2.0])
+    @test Matrix(ds()[2]) == [4.0;;]
+end

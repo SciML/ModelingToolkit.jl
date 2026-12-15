@@ -42,8 +42,8 @@ The form is checked symbolically, never by sampling: every coefficient is extrac
   means all of them. Without `op`, only the equations whose unknowns all lie in the
   block form the rows (so the block may have fewer rows than unknowns); with `op`, the
   block names the unknowns whose equations must be affine.
-- `op = nothing`: an operating point, a map from unknowns (and optionally inputs and
-  parameters) to values. If given, `x` is all unknowns, and an
+- `op = nothing`: an operating point, a dictionary or collection of pairs from unknowns
+  (and optionally inputs and parameters) to values. If given, `x` is all unknowns, and an
   equation that is not affine (and lies outside the named block, when `unknowns` is
   given) is not refused: it is linearised at `op` with its symbolic Jacobian `J`, so that
   `E`, `A`, `B` hold its small-signal coefficients and `g` its Taylor constant

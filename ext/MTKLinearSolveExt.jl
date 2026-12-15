@@ -126,7 +126,9 @@ function descriptor_form(
     is_time_dependent(sys) || throw(ArgumentError("`descriptor_form` requires a time-dependent system."))
     iv = get_iv(sys)
     if op !== nothing
-        opderivs = [k for k in keys(op) if isdifferential(unwrap(k))]
+        # `op` may be any collection of pairs: a dictionary, a vector or a tuple.
+        op = Dict{SymbolicT, Any}(unwrap(k) => v for (k, v) in op)
+        opderivs = [k for k in keys(op) if isdifferential(k)]
         isempty(opderivs) || throw(ArgumentError("The operating point `op` gives values for $opderivs: equations are linearised at x' = 0, so `op` takes no derivatives."))
     end
     inputs = SymbolicT[unwrap(u) for u in inputs]
@@ -154,6 +156,12 @@ function descriptor_form(
         isdifferential(v) && SU.operation(v).order == 1 && only(SU.arguments(v)) in unknownset
     )
     eqvars = map(varsof, resids)
+    # Before any filtering, so that no equation with an unsupported operator is dropped.
+    badeqs = [
+        "$(eqs[i]) (contains $(join(filter(isbadderiv, vs), ", ")))"
+            for (i, vs) in enumerate(eqvars) if any(isbadderiv, vs)
+    ]
+    isempty(badeqs) || throw(ArgumentError("Of the operators, only first derivatives of unknowns are supported:\n  " * join(badeqs, "\n  ")))
     forcing, consumed = eliminate_forcing!(resids, eqvars, varsof, unknownset, iv)
     forced = Set{SymbolicT}(eq.lhs for eq in forcing)
 
@@ -186,11 +194,6 @@ function descriptor_form(
     expanders = Dict{SymbolicT, Symbolics.LinearExpander}()
     opvars = OrderedSet{SymbolicT}()
     for (row, i) in enumerate(rows)
-        badderivs = filter(isbadderiv, eqvars[i])
-        if !isempty(badderivs)
-            push!(refused, "$(eqs[i]) (contains $(join(badderivs, ", ")): of the operators, only first derivatives of unknowns are supported)")
-            continue
-        end
         coeffs = affine_coefficients!(expanders, resids[i], eqvars[i], isvar)
         if coeffs === nothing
             inblock = all(v -> base_variable(v) in block || base_variable(v) in inputset, eqvars[i])
@@ -273,10 +276,9 @@ function descriptor_form(
     opvars = collect(opvars)
     op_values = Float64[]
     if op !== nothing
-        opmap = Dict{SymbolicT, Any}(unwrap(k) => v for (k, v) in op)
         missingvars = SymbolicT[]
         for v in opvars
-            val = get(opmap, v, nothing)
+            val = get(op, v, nothing)
             if val === nothing
                 if v in inputset
                     val = 0.0
