@@ -14,9 +14,11 @@ using FMIImport
 using OrdinaryDiffEqBDF
 using OrdinaryDiffEqDefault
 using OrdinaryDiffEqRosenbrock
+# LinearSolve, the trigger of MTKLinearSolveExt, is loaded by OrdinaryDiffEqDefault.
 
 const MTK_EXTENSIONS = (
     :MTKFMIExt,
+    :MTKLinearSolveExt,
     :MTKOrdinaryDiffEqBDFExt,
     :MTKOrdinaryDiffEqDefaultExt,
     :MTKOrdinaryDiffEqRosenbrockExt,
@@ -281,6 +283,8 @@ const NONPUBLIC_EXPLICIT_IMPORTS = (
     :filter_kwargs, :get_substitutions, :has_equations, :invalidate_cache!,
     :InvalidSystemException, :isdiffeq, :isdifferential, :lower_varname_with_unit, :Schedule,
     :setio, :shift2term, :simplify_shifts, :VariableShift, :VariableUnshifted,
+    # ModelingToolkitBase, for MTKLinearSolveExt (`descriptor_form`)
+    :default_toterm, :flat_unknowns, :OperatorIsAtomic, :substitute_observed,
     # ModelingToolkitTearing
     :DefaultReassembleAlgorithm, :ReassembleAlgorithm, :SystemStructure, :TearingState,
     # Symbolics
