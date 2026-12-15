@@ -59,21 +59,27 @@ inside the block or not:
 
 - array inputs and array elements as inputs (`w` or `w[1]` with `@variables w(t)[1:2]`);
 - inputs that are parameters, other than the inputs `mtkcompile(sys; inputs)` turned into
-  parameters, and inputs that are not unknowns of `sys` (such as an observed variable);
-- numbers that are not `Float64` (or convertible to it without loss, such as integers):
-  a `BigFloat` constant, an `op` value, or a parameter value whose coefficient is not
-  `Float64` when the matrices are evaluated. The matrices and `g` are always `Float64`;
+  parameters, inputs that are not unknowns of `sys` (such as an observed variable), and
+  inputs given more than once;
+- numbers that are not `Float64` (or convertible to it without loss, such as integers that
+  `Float64` represents exactly, unlike `2^53 + 1`): a `BigFloat` constant, an `op` value,
+  a parameter value passed to `ds(p)` or `ds.g(t, p)`, or a parameter value whose
+  coefficient is not `Float64` when the matrices are evaluated. The matrices and `g` are
+  always `Float64`;
 - array operating values (`op` takes one value per scalar variable) and derivative values
   in `op`;
 - array indices that are not integer literals (`a[i]` with a parameter `i`, or an index
   depending on the independent variable);
 - any operator other than a first derivative of an unknown: input derivatives, higher
-  derivatives, derivatives of parameters or expressions, shifts, `Pre`;
+  derivatives, derivatives of parameters or expressions, shifts, `Pre`, also when the
+  substitution of a forcing unknown brings one in (the derivative of a registered function
+  without a derivative rule);
 - any symbol that is not an unknown, input or parameter of `sys`, such as a delayed state
   `x(t - 1)`, or a derivative the linearisation cannot evaluate (of a callable parameter);
 - coefficients depending on the independent variable, or (without `op`) on the unknowns;
 - outputs that are not affine in `x` and `u`, with or without `op`;
-- systems without an independent variable, or completed with `split = false`.
+- systems without an independent variable, completed with `split = false`, or stochastic
+  (with noise equations, brownians or poissonians).
 
 # Returns
 

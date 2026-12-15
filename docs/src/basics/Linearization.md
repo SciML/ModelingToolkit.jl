@@ -405,9 +405,11 @@ returned in the same sparse form.
 
 `descriptor_form` refuses, with an `ArgumentError` naming the offending item: array inputs
 and array elements as inputs; inputs that are parameters (other than those created by
-`mtkcompile(sys; inputs)`) or not unknowns of the system; numbers, operating values and
-parameter-dependent coefficients that are not `Float64`; array operating values; array
-indices that are not integer literals; operators other than first derivatives of unknowns;
+`mtkcompile(sys; inputs)`), not unknowns of the system, or given twice; numbers, operating
+values, parameter values and parameter-dependent coefficients that are not exactly
+`Float64`; array operating values; array indices that are not integer literals; operators
+other than first derivatives of unknowns, also after substituting forcing unknowns;
+stochastic systems;
 symbols that are not unknowns, inputs or parameters (such as delayed states); coefficients
 depending on time; and outputs that are not affine in the unknowns and inputs. See the
 docstring for the full list.

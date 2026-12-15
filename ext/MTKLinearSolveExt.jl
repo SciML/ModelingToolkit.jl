@@ -1,8 +1,8 @@
 module MTKLinearSolveExt
 
 using ModelingToolkitBase: AbstractSystem, MTKParameters, OperatorIsAtomic, bindings,
-    flat_unknowns, full_equations, generate_custom_function, get_index_cache, get_iv, iscomplete,
-    isdifferential, parameters, substitute_observed
+    brownians, flat_unknowns, full_equations, generate_custom_function, get_index_cache, get_iv,
+    get_noise_eqs, iscomplete, isdifferential, parameters, poissonians, substitute_observed
 import ModelingToolkit: descriptor_form
 using DocStringExtensions: TYPEDEF, TYPEDFIELDS, TYPEDSIGNATURES
 using OrderedCollections: OrderedSet
@@ -90,6 +90,8 @@ function descriptor_parameters(sys, p0, p)
     p isa MTKParameters && return p
     newp = copy(p0)
     for (k, v) in p
+        all(x -> !(x isa Number) || isfloat64(x), v isa AbstractArray ? v : (v,)) ||
+            throw(ArgumentError("The parameter value $k => $v is not exactly representable as Float64."))
         setp(sys, k)(newp, v)
     end
     return newp
@@ -105,8 +107,9 @@ function default_descriptor_parameters(sys, inputs, op)
     return MTKParameters(sys, pmap)
 end
 
-# A value that converts to Float64 without loss of range or precision.
-isfloat64(v) = v isa Real && promote_type(Float64, typeof(v)) === Float64
+# A value that converts to Float64 without loss of range, and without loss of precision
+# for an integer.
+isfloat64(v) = v isa Real && promote_type(Float64, typeof(v)) === Float64 && (!(v isa Integer) || Float64(v) == v)
 
 function float64_values(vals)
     bad = findfirst(!isfloat64, vals)
@@ -130,6 +133,8 @@ function descriptor_form(
     iscomplete(sys) || throw(ArgumentError("`descriptor_form` requires a completed system: call `complete` or `mtkcompile` on it."))
     get_index_cache(sys) === nothing && throw(ArgumentError("`descriptor_form` requires a system completed with `split = true` (the default), whose parameters form an `MTKParameters`."))
     is_time_dependent(sys) || throw(ArgumentError("`descriptor_form` requires a time-dependent system."))
+    get_noise_eqs(sys) === nothing && isempty(brownians(sys)) && isempty(poissonians(sys)) ||
+        throw(ArgumentError("`descriptor_form` does not support stochastic systems: `sys` has noise equations, brownians or poissonians."))
     iv = get_iv(sys)
     if op !== nothing
         # `op` may be any collection of pairs: a dictionary, a vector or a tuple.
@@ -138,6 +143,8 @@ function descriptor_form(
         isempty(badop) || throw(ArgumentError("The operating point `op` takes one Float64 value per scalar variable, such as `x[1] => 1.0`, and no derivative (equations are linearised at x' = 0); refused: $(join(badop, ", "))."))
     end
     inputs = SymbolicT[unwrap(u) for u in inputs]
+    dupinputs = unique(u for u in inputs if count(isequal(u), inputs) > 1)
+    isempty(dupinputs) || throw(ArgumentError("The inputs $(join(dupinputs, ", ")) are given more than once."))
     outputs = reduce(vcat, map(scalars, outputs); init = SymbolicT[])
     inputset = Set{SymbolicT}(inputs)
     binds = bindings(sys)
@@ -197,6 +204,12 @@ function descriptor_form(
     end
     isempty(badeqs) || throw(ArgumentError("Of the operators, only first derivatives of unknowns are supported; every other symbol must be an unknown, input or parameter of the system, every array index an integer literal and every number a Float64:\n  " * join(badeqs, "\n  ")))
     forcing, consumed = eliminate_forcing!(resids, eqvars, varsof, unknownset, iv)
+    # Substituting a forcing value can bring in a derivative, such as of a registered function.
+    badeqs = [
+        "$(eqs[i]) (contains $(join(filter(isbadderiv, eqvars[i]), ", ")) after substituting the forcing unknowns)"
+            for i in eachindex(eqs) if !consumed[i] && any(isbadderiv, eqvars[i])
+    ]
+    isempty(badeqs) || throw(ArgumentError("Of the operators, only first derivatives of unknowns are supported:\n  " * join(badeqs, "\n  ")))
     forced = Set{SymbolicT}(eq.lhs for eq in forcing)
 
     if op === nothing

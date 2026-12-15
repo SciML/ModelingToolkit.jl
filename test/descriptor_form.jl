@@ -504,6 +504,10 @@ end
     @test ds.g(0.0)[row] == -9.0
 end
 
+# a registered function without a derivative rule
+stimulus(tt) = sin(tt)
+@register_symbolic stimulus(tt)
+
 "The message of the `ArgumentError` thrown by `f()`, or `\"\"` if it throws none."
 function argerror(f)
     try
@@ -558,4 +562,26 @@ end
     @named bigc = System([D(x) ~ big"1e-400" * x + p], t)
     @test occursin("BigFloat", argerror(() -> descriptor_form(complete(bigc), [], [x])))
     @test occursin("op", argerror(() -> descriptor_form(complete(sq), [], [x]; op = [x => big"3.0"])))
+    # parameter overrides and integers that Float64 does not represent exactly
+    @named lin = System([D(x) ~ p * x + p], t)
+    ds = descriptor_form(complete(lin), [], [x])
+    for val in (big"1e-400", big"1e400")
+        @test occursin("Float64", argerror(() -> ds([p => val])))
+        @test occursin("Float64", argerror(() -> ds.g(1.0, [p => val])))
+    end
+    @named shifted = System([D(x) ~ (x - 2^53)^2], t)
+    @test occursin("op", argerror(() -> descriptor_form(complete(shifted), [], [x]; op = [x => 2^53 + 1])))
+    # a forcing substitution that brings in a derivative the form cannot hold
+    @named stim = System([z ~ stimulus(t), D(x) ~ D(z) - x], t)
+    @test occursin("forcing", argerror(() -> descriptor_form(complete(stim), [], [x])))
+    # stochastic systems
+    @brownians B
+    @named noisy = System([D(x) ~ -x], t; noise_eqs = [1.0])
+    @named brown = System([D(x) ~ -x + B], t)
+    for sys in (noisy, brown)
+        @test occursin("stochastic", argerror(() -> descriptor_form(complete(sys), [], [x])))
+    end
+    # duplicate inputs
+    @named fed = System([D(x) ~ x + v], t)
+    @test occursin("more than once", argerror(() -> descriptor_form(complete(fed), [v, v], [x])))
 end
