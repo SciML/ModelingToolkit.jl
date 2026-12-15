@@ -462,17 +462,6 @@ end
     @test Matrix(ds()[2]) == [4.0;;]
 end
 
-@testset "Array inputs are scalarized" begin
-    @variables x(t) = 1.0 w(t)[1:2] [input = true]
-    @named sys = System([D(x) ~ -x + w[1] + 2w[2]], t)
-    sys = complete(sys)
-    ds = descriptor_form(sys, [w], [x])
-    @test isequal(ds.unknowns, [unwrap(x)])
-    E, A, B, Cy, Dy = ds()
-    @test Matrix(B) == [1.0 2.0]
-    @test Matrix(Cy) == [1.0;;]
-end
-
 @testset "Symbols that would reach code generation undeclared are refused" begin
     @variables x(t) = 1.0
     # a delayed state
@@ -485,7 +474,7 @@ end
         e
     end
     @test err isa ArgumentError
-    @test occursin("not unknowns, inputs or parameters", sprint(showerror, err))
+    @test occursin("not an unknown, input or parameter", sprint(showerror, err))
     # a Jacobian through a callable parameter
     @parameters (f::Function)(..) = sin
     @named callable = System([D(x) ~ f(x) + x], t)
@@ -500,15 +489,7 @@ end
         e
     end
     @test err isa ArgumentError
-    @test occursin("not unknowns, inputs or parameters", sprint(showerror, err))
-end
-
-@testset "Whole-array operating points of array inputs" begin
-    @variables x(t) = 1.0 w(t)[1:2] [input = true]
-    @named sys = System([D(x) ~ w[1]^2 + w[2]], t)
-    ds = descriptor_form(complete(sys), [w], [x]; op = [x => 0.0, w => [3.0, 4.0]])
-    @test Matrix(ds()[3]) == [6.0 1.0]
-    @test ds.g(0.0) == [-9.0]
+    @test occursin("not an unknown, input or parameter", sprint(showerror, err))
 end
 
 @testset "Operating values are needed only for variables that remain" begin
@@ -523,41 +504,58 @@ end
     @test ds.g(0.0)[row] == -9.0
 end
 
-@testset "An input parameter that feeds a binding is refused" begin
-    @parameters a = 3.0 b = 2a
-    @variables x(t) = 1.0
-    @named sys = System([b ~ D(x)], t)
-    err = try
-        descriptor_form(complete(sys), [a], [x])
-        nothing
+"The message of the `ArgumentError` thrown by `f()`, or `\"\"` if it throws none."
+function argerror(f)
+    try
+        f()
     catch e
-        e
+        e isa ArgumentError && return sprint(showerror, e)
+        rethrow()
     end
-    @test err isa ArgumentError
-    @test occursin("binding", sprint(showerror, err))
+    return ""
 end
 
-@testset "Singleton array operating points" begin
-    @variables x(t) = 1.0 w(t)[1:1] [input = true]
-    @named sys = System([D(x) ~ w[1]^2], t)
-    ds = descriptor_form(complete(sys), [w], [x]; op = [x => 0.0, w => [3.0]])
-    @test Matrix(ds()[3]) == [6.0;;]
-    @test ds.g(0.0) == [-9.0]
-end
-
-@testset "Bound inputs and inputs reached through chained bindings are refused" begin
+@testset "Narrowed API: refusals name the offending item" begin
+    @variables x(t) = 1.0 z(t) w(t)[1:2] [input = true] v(t) [input = true]
     @parameters a = 3.0 b = 2a c = 3b
-    @variables x(t) = 1.0
-    @named sys = System([c ~ D(x)], t)
-    sys = complete(sys)
-    for inputs in ([a], [c])
-        err = try
-            descriptor_form(sys, inputs, [x])
-            nothing
-        catch e
-            e
-        end
-        @test err isa ArgumentError
-        @test occursin("binding", sprint(showerror, err))
+    # array inputs and their elements, compiled or not
+    @named arr = System([D(x) ~ w[1]^2 + w[2]], t)
+    for wi in (w, w[1])
+        @test occursin("array", argerror(() -> descriptor_form(complete(arr), [wi], [x])))
     end
+    carr = mtkcompile(arr; inputs = [w], outputs = [x])
+    @test occursin("array", argerror(() -> descriptor_form(carr, [w], [x]; op = [w[1] => 3.0, w[2] => 4.0])))
+    # parameter inputs, bound or not
+    @named bound = System([c ~ D(x)], t)
+    for p in (a, c)
+        msg = argerror(() -> descriptor_form(complete(bound), [p], [x]))
+        @test occursin("parameter", msg) && occursin(string(p), msg)
+    end
+    # an observed variable named as an input
+    @named obs = System([z ~ v, D(x) ~ z], t)
+    cobs = mtkcompile(obs; inputs = [v], outputs = [x])
+    @test occursin(string(z), argerror(() -> descriptor_form(cobs, [z], [x]; op = [v => 2.0])))
+    # array indices that are not integer literals
+    @parameters arr2[1:2] = [2.0, 3.0] i::Int = 2
+    for coeff in (arr2[ifelse(t < 1, 1, 2)], arr2[i])
+        @named idx = System([D(x) ~ coeff * x], t)
+        @test occursin("index", argerror(() -> descriptor_form(complete(idx), [], [x])))
+    end
+    # array operating values, of any length
+    @named sq = System([D(x) ~ x^2], t)
+    for val in ([3.0], [3.0, 4.0])
+        @test occursin("op", argerror(() -> descriptor_form(complete(sq), [], [x]; op = [x => val])))
+    end
+    # a delayed state, even in an equation that would otherwise be eliminated as forcing
+    @variables xd(..) = 1.0
+    @named delayed = System([D(xd(t)) ~ -xd(t), z ~ xd(t - 1)], t)
+    @test occursin("z(t) ~ xd(", argerror(() -> descriptor_form(complete(delayed), [], [xd(t)])))
+    # an undeclared variable in a nonlinear output, which the Jacobian would drop
+    @variables q(t)
+    @test occursin(string(q), argerror(() -> descriptor_form(complete(sq), [], [x^2 + q]; op = [x => 3.0])))
+    # coefficients that are not Float64
+    @parameters p = 2.0
+    @named bigc = System([D(x) ~ big"1e-400" * x + p], t)
+    @test occursin("BigFloat", argerror(() -> descriptor_form(complete(bigc), [], [x])))
+    @test occursin("op", argerror(() -> descriptor_form(complete(sq), [], [x]; op = [x => big"3.0"])))
 end

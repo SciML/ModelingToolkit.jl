@@ -105,13 +105,19 @@ function default_descriptor_parameters(sys, inputs, op)
     return MTKParameters(sys, pmap)
 end
 
+# A value that converts to Float64 without loss of range or precision.
+isfloat64(v) = v isa Real && promote_type(Float64, typeof(v)) === Float64
+
+function float64_values(vals)
+    bad = findfirst(!isfloat64, vals)
+    bad === nothing || throw(ArgumentError("The parameter values give the coefficient $(vals[bad]) of type $(typeof(vals[bad])): `descriptor_form` supports only Float64 coefficients."))
+    return vals
+end
+
 function (ds::DescriptorForm)(p = nothing)
     p = descriptor_parameters(ds.system, ds.p, p)
-    vals = ds.f(ds.op_values, p, 0.0)
-    T = promote_type(Float64, eltype(vals))
-    mats = map(ds.patterns) do P
-        SparseMatrixCSC(size(P)..., copy(P.colptr), copy(P.rowval), Vector{T}(P.nzval))
-    end
+    vals = float64_values(ds.f(ds.op_values, p, 0.0))
+    mats = map(copy, ds.patterns)
     for (v, (k, idx)) in zip(vals, ds.slots)
         mats[k].nzval[idx] = v
     end
@@ -128,26 +134,28 @@ function descriptor_form(
     if op !== nothing
         # `op` may be any collection of pairs: a dictionary, a vector or a tuple.
         op = Dict{SymbolicT, Any}(unwrap(k) => v for (k, v) in op)
-        opgiven = copy(op)
-        # A whole-array value also gives the values of the elements, which are what the
-        # scalarized equations contain.
-        for (k, v) in collect(op)
-            ks = scalars(k)
-            v isa AbstractArray && !isequal(ks, SymbolicT[k]) && length(v) == length(ks) || continue
-            for (kk, vv) in zip(ks, vec(collect(v)))
-                get!(op, kk, vv)
-            end
-        end
-        opderivs = [k for k in keys(op) if isdifferential(k)]
-        isempty(opderivs) || throw(ArgumentError("The operating point `op` gives values for $opderivs: equations are linearised at x' = 0, so `op` takes no derivatives."))
+        badop = [k => v for (k, v) in op if isdifferential(k) || !isfloat64(v)]
+        isempty(badop) || throw(ArgumentError("The operating point `op` takes one Float64 value per scalar variable, such as `x[1] => 1.0`, and no derivative (equations are linearised at x' = 0); refused: $(join(badop, ", "))."))
     end
-    inputs = reduce(vcat, map(scalars, inputs); init = SymbolicT[])
+    inputs = SymbolicT[unwrap(u) for u in inputs]
     outputs = reduce(vcat, map(scalars, outputs); init = SymbolicT[])
     inputset = Set{SymbolicT}(inputs)
+    binds = bindings(sys)
+    flat = flat_unknowns(sys)
+    flatset = Set{SymbolicT}(flat)
+    # `mtkcompile(sys; inputs)` turns its inputs into parameters bound to `missing`.
+    compiledinput = u -> (b = get(binds, u, nothing); b !== nothing && SU.isconst(b) && ismissing(SU.unwrap_const(b)))
+    badinputs = map(inputs) do u
+        SU.symtype(u) <: AbstractArray || base_parent(u) !== u ? "$u is an array or an array element" :
+            is_parameter(sys, u) ? (compiledinput(u) ? "" : "$u is a parameter") :
+            u in flatset ? "" : "$u is not an unknown of the system"
+    end
+    filter!(!isempty, badinputs)
+    isempty(badinputs) || throw(ArgumentError("The inputs must be scalar unknowns of the system, or inputs that `mtkcompile(sys; inputs)` turned into parameters:\n  " * join(badinputs, "\n  ")))
 
     eqs = full_equations(sys)
     # `unique`: a variable used both in a subsystem and at the top level is listed twice.
-    allunknowns = unique(SymbolicT[x for x in flat_unknowns(sys) if !(x in inputset)])
+    allunknowns = unique(SymbolicT[x for x in flat if !(x in inputset)])
     unknownset = Set{SymbolicT}(allunknowns)
     block = unknowns === nothing ? unknownset : Set{SymbolicT}(reduce(vcat, map(scalars, unknowns); init = SymbolicT[]))
     named_block = unknowns !== nothing
@@ -166,12 +174,28 @@ function descriptor_form(
         isdifferential(v) && SU.operation(v).order == 1 && only(SU.arguments(v)) in unknownset
     )
     eqvars = map(varsof, resids)
+    declared = Set{SymbolicT}(parameters(sys; initial_parameters = true))
+    union!(declared, keys(binds), unknownset, inputset)
+    push!(declared, iv)
+    isdeclared = v -> v in declared || base_parent(v) in declared ||
+        isoperator(v) && base_variable(v) in unknownset
+    # What code generation would meet but `descriptor_form` does not support.
+    unsupported = function (ex)
+        vs = Set{SymbolicT}()
+        SU.search_variables!(vs, ex; is_atomic = OperatorIsAtomic{SU.Operator}())
+        return [
+            unsupported_terms!(String[], ex);
+            ["$v, which is not an unknown, input or parameter of the system" for v in vs if !isdeclared(v)]
+        ]
+    end
     # Before any filtering, so that no equation with an unsupported operator is dropped.
-    badeqs = [
-        "$(eqs[i]) (contains $(join(filter(isbadderiv, vs), ", ")))"
-            for (i, vs) in enumerate(eqvars) if any(isbadderiv, vs)
-    ]
-    isempty(badeqs) || throw(ArgumentError("Of the operators, only first derivatives of unknowns are supported:\n  " * join(badeqs, "\n  ")))
+    badeqs = String[]
+    for (i, vs) in enumerate(eqvars)
+        bad = string.(filter(isbadderiv, vs))
+        isempty(bad) && (bad = unsupported(resids[i]))
+        isempty(bad) || push!(badeqs, "$(eqs[i]) (contains $(join(bad, ", ")))")
+    end
+    isempty(badeqs) || throw(ArgumentError("Of the operators, only first derivatives of unknowns are supported; every other symbol must be an unknown, input or parameter of the system, every array index an integer literal and every number a Float64:\n  " * join(badeqs, "\n  ")))
     forcing, consumed = eliminate_forcing!(resids, eqvars, varsof, unknownset, iv)
     forced = Set{SymbolicT}(eq.lhs for eq in forcing)
 
@@ -203,18 +227,8 @@ function descriptor_form(
     refused = String[]
     expanders = Dict{SymbolicT, Symbolics.LinearExpander}()
     opvars = OrderedSet{SymbolicT}()
-    # Everything code generation may meet besides the operating point.
-    declared = Set{SymbolicT}(parameters(sys; initial_parameters = true))
-    union!(declared, keys(bindings(sys)))
-    push!(declared, iv)
-    strays = function (exprs, opvs)
-        vs = Set{SymbolicT}()
-        foreach(ex -> SU.search_variables!(vs, ex; is_atomic = OperatorIsAtomic{SU.Operator}()), exprs)
-        return filter!(v -> !(v in declared || v in opvs || base_parent(v) in declared), collect(vs))
-    end
     for (row, i) in enumerate(rows)
         coeffs = affine_coefficients!(expanders, resids[i], eqvars[i], isvar)
-        opvs = ()
         if coeffs === nothing
             inblock = all(v -> base_variable(v) in block || base_variable(v) in inputset, eqvars[i])
             if op === nothing || (named_block && inblock)
@@ -227,16 +241,16 @@ function descriptor_form(
                 continue
             end
             coeffs, gexpr = lin
+            # The Jacobian may contain derivatives it cannot evaluate, as of a callable parameter.
+            bad = reduce(vcat, map(unsupported, [last.(coeffs); gexpr]))
+            if !isempty(bad)
+                push!(refused, "$(eqs[i]) (its linearisation contains $(join(bad, ", ")))")
+                continue
+            end
             push!(linearized, row)
-            opvs = Set{SymbolicT}(Iterators.filter(!isdifferential, eqvars[i]))
-            union!(opvars, opvs)
+            union!(opvars, Iterators.filter(!isdifferential, eqvars[i]))
         else
             coeffs, gexpr = coeffs
-        end
-        bad = strays([last.(coeffs); gexpr], opvs)
-        if !isempty(bad)
-            push!(refused, "$(eqs[i]) (contains $(join(bad, ", ")), which are not unknowns, inputs or parameters of the system, or are derivatives the linearisation cannot evaluate)")
-            continue
         end
         for (v, c) in coeffs
             if depends_on(c, iv)
@@ -262,29 +276,19 @@ function descriptor_form(
     for (k, y) in enumerate(obs_outputs)
         y = isempty(forcingsubs) ? y : unwrap(substitute(y, forcingsubs))
         vs = varsof(y)
-        derivs = filter(isoperator, vs)
-        if !isempty(derivs)
-            push!(refused, "output $(outputs[k]) = $y (contains $(join(derivs, ", ")): outputs must be of the form C * x + D * u)")
+        bad = string.(filter(isoperator, vs))
+        isempty(bad) && (bad = unsupported(y))
+        if !isempty(bad)
+            push!(refused, "output $(outputs[k]) = $y (contains $(join(bad, ", ")): outputs must be of the form C * x + D * u)")
             continue
         end
         coeffs = affine_coefficients!(expanders, y, vs, isvar)
         if coeffs === nothing
-            if op === nothing
-                push!(refused, "output $(outputs[k]) = $y is not affine in the unknowns and inputs")
-                continue
-            end
-            coeffs, _ = jacobian_coefficients(y, vs)
-            union!(opvars, vs)
-            bad = strays(last.(coeffs), vs)
-        else
-            coeffs, rem = coeffs
-            SU._iszero(rem) || push!(refused, "output $(outputs[k]) = $y has the remainder $(-rem), which is not of the form C * x + D * u")
-            bad = strays(last.(coeffs), ())
-        end
-        if !isempty(bad)
-            push!(refused, "output $(outputs[k]) = $y (contains $(join(bad, ", ")), which are not unknowns, inputs or parameters of the system, or are derivatives the linearisation cannot evaluate)")
+            push!(refused, "output $(outputs[k]) = $y is not affine in the unknowns and inputs")
             continue
         end
+        coeffs, rem = coeffs
+        SU._iszero(rem) || push!(refused, "output $(outputs[k]) = $y has the remainder $(-rem), which is not of the form C * x + D * u")
         for (v, c) in coeffs
             if depends_on(c, iv)
                 push!(refused, "output $(outputs[k]) = $y (the coefficient $c of $v depends on $iv)")
@@ -310,44 +314,11 @@ function descriptor_form(
         SU.search_variables!(remaining, ex; is_atomic = OperatorIsAtomic{SU.Operator}())
     end
     opvars = SymbolicT[v for v in opvars if v in remaining]
-    # An input that is bound, or that the used parameters reach through their bindings
-    # (transitively), would be compiled as a parameter, not a column of B.
-    # `mtkcompile` binds the inputs it turns into parameters to `missing`: no real binding.
-    binds = Dict{SymbolicT, SymbolicT}(
-        k => b for (k, b) in bindings(sys) if !(SU.isconst(b) && ismissing(SU.unwrap_const(b)))
-    )
-    viabind = Set{SymbolicT}()
-    todo = SymbolicT[base_parent(v) for v in remaining if haskey(binds, base_parent(v))]
-    seen = Set{SymbolicT}()
-    while !isempty(todo)
-        v = pop!(todo)
-        v in seen && continue
-        push!(seen, v)
-        ws = Set{SymbolicT}()
-        SU.search_variables!(ws, binds[v])
-        for w in ws
-            w = base_parent(w)
-            push!(viabind, w)
-            haskey(binds, w) && push!(todo, w)
-        end
-    end
-    badinputs = [u for u in inputs if haskey(binds, base_parent(u)) || base_parent(u) in viabind]
-    isempty(badinputs) || throw(ArgumentError("The inputs $(join(badinputs, ", ")) are parameters that are bound, or that enter the equations only through the bindings of other parameters (the bound parameters used: $(join(seen, ", "))). `descriptor_form` cannot treat them as inputs: declare each input as a variable (`@variables u(t) [input = true]`), or as a parameter without bindings."))
     op_values = Float64[]
     if op !== nothing
-        missingvars = SymbolicT[]
-        for v in opvars
-            val = get(op, v, nothing)
-            if val === nothing
-                if v in inputset
-                    val = 0.0
-                else
-                    push!(missingvars, v)
-                    continue
-                end
-            end
-            push!(op_values, val)
-        end
+        # missing inputs default to zero
+        op_values = Float64[get(op, v, v in inputset ? 0.0 : NaN) for v in opvars]
+        missingvars = [v for v in opvars if !haskey(op, v) && !(v in inputset)]
         isempty(missingvars) || throw(ArgumentError("The operating point `op` has no value for $(missingvars), needed to linearise the equations that are not affine."))
     end
 
@@ -360,12 +331,11 @@ function descriptor_form(
     f = descriptor_function(sys, dynamic, opvars, ps)
     gf = descriptor_function(sys, SymbolicT[x for (_, x) in gexprs], opvars, ps)
     grows = first.(gexprs)
-    p0 = default_descriptor_parameters(sys, inputs, op === nothing ? () : opgiven)
+    p0 = default_descriptor_parameters(sys, inputs, op === nothing ? () : op)
     gfun = let gf = gf, grows = grows, op_values = op_values, p0 = p0, sys = sys
         function (t, p = nothing)
-            vals = gf(op_values, descriptor_parameters(sys, p0, p), t)
-            g = zeros(promote_type(Float64, eltype(vals)), nrows)
-            g[grows] .= vals
+            g = zeros(nrows)
+            g[grows] .= float64_values(gf(op_values, descriptor_parameters(sys, p0, p), t))
             return g
         end
     end
@@ -402,6 +372,23 @@ isoperator(v) = SU.iscall(v) && SU.operation(v) isa SU.Operator
 
 # An element `a[1]` of an array variable stands for the whole array `a`.
 base_parent(v) = SU.iscall(v) && SU.operation(v) === getindex ? first(SU.arguments(v)) : v
+
+isliteralindex(i) = i isa Integer || SU.isconst(i) && SU.unwrap_const(i) isa Integer
+
+# Push onto `out` every number in `ex` that is not a Float64 and every array index that is
+# not an integer literal.
+function unsupported_terms!(out, ex)
+    if SU.isconst(ex)
+        v = SU.unwrap_const(ex)
+        v isa Number && !isfloat64(v) && push!(out, "the number $v of type $(typeof(v))")
+    elseif SU.iscall(ex)
+        args = SU.arguments(ex)
+        SU.operation(ex) === getindex && !all(isliteralindex, args[2:end]) &&
+            push!(out, "the array index in $ex")
+        foreach(a -> unsupported_terms!(out, a), args)
+    end
+    return out
+end
 
 function scalars(v)
     v = Symbolics.scalarize(unwrap(v))
