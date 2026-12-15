@@ -1387,10 +1387,7 @@ function renamespace(sys, x::SymbolicT)
     return Moshi.Match.@match x begin
         BSImpl.Sym(; name) => let scope = getmetadata(x, SymScope, LocalScope())::AllScopes
             if scope isa LocalScope
-                nsx = rename(x, renamespace(getname(sys), name))::SymbolicT
-                # Given a system, a poissonian's rate is namespaced too (with only a name, the
-                # independent variables aren't known, so the rate is kept)
-                return sys isa AbstractSystem ? namespace_poissonian_rate(nsx, x, sys) : nsx
+                return rename(x, renamespace(getname(sys), name))::SymbolicT
             elseif scope isa ParentScope
                 return setmetadata(x, SymScope, scope.parent)::SymbolicT
             elseif scope isa GlobalScope
@@ -1444,7 +1441,7 @@ function namespace_equations(sys::AbstractSystem, visitor = NoVisitor())
     if eqs === get_eqs(sys)
         eqs = copy(eqs)
     end
-    cache = Base.IdDict{SymbolicT, SymbolicT}()
+    cache = namespace_equation_cache(sys, eqs)
     for i in eachindex(eqs)
         eqs[i] = namespace_equation(eqs[i], sys; cache)
     end
@@ -1526,35 +1523,70 @@ function namespace_brownians(sys::AbstractSystem)
     return bs
 end
 
+"""
+    $(TYPEDSIGNATURES)
+
+Whether `sys` or any of its subsystems, at any depth, has poissonians.
+"""
+function has_some_poissonians(sys::AbstractSystem)
+    has_poissonians(sys) && !isempty(get_poissonians(sys)) && return true
+    return any(has_some_poissonians, get_systems(sys))
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Namespace the poissonian `p` with the name of `sys`, together with its rate. The rate is
+stored in `p`'s metadata, which `renamespace` leaves unchanged, so it is namespaced here with
+`namespace_expr` (to which `kw` is passed). It is only namespaced if `p` has `LocalScope`, i.e.
+if namespacing renames `p`: a `ParentScope` or `GlobalScope` poissonian belongs to an ancestor
+system, so it keeps its rate.
+
+Poissonian rates are only namespaced by `namespace_poissonians` and `namespace_equations` (so
+in `poissonians(sys)`, `equations(sys)` and `flatten(sys)`). `renamespace`, `namespace_expr`
+and `namespace_equation` (unless given a cache from `namespace_equation_cache`) leave them
+unchanged.
+"""
+function namespace_poissonian(p::SymbolicT, sys::AbstractSystem; kw...)
+    ns = renamespace(sys, p)
+    getmetadata(p, SymScope, LocalScope()) isa LocalScope || return ns
+    rate = getpoissonianrate(p)
+    rate === nothing && return ns
+    return setmetadata(ns, PoissonianRateCtx, namespace_expr(rate, sys; kw...))
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+The cache for namespacing the equations `eqs` of `sys` with `namespace_equation`. If `sys` or
+one of its subsystems has poissonians, it maps each poissonian in `eqs` to its namespaced
+version, with its rate namespaced too (see `namespace_poissonian`), which `namespace_expr` then
+uses for it.
+"""
+function namespace_equation_cache(sys::AbstractSystem, eqs)
+    cache = Base.IdDict{SymbolicT, SymbolicT}()
+    has_some_poissonians(sys) || return cache
+    # The cache is keyed by object identity, and a poissonian in an equation can be a different
+    # (though `isequal`) object than the one in the system's list (which can have explicit
+    # `LocalScope` metadata), so the poissonians are collected from the equations themselves
+    ps = Base.IdSet{SymbolicT}()
+    Symbolics.get_variables!(ps, eqs; is_atomic = ispoissonian)
+    ivs = independent_variables(sys)
+    for p in ps
+        cache[p] = namespace_poissonian(p, sys; cache, ivs)
+    end
+    return cache
+end
+
 function namespace_poissonians(sys::AbstractSystem)
     ps = poissonians(sys)
     if ps === get_poissonians(sys)
         ps = copy(ps)
     end
     for i in eachindex(ps)
-        ps[i] = renamespace(sys, ps[i])
+        ps[i] = namespace_poissonian(ps[i], sys)
     end
     return ps
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-Given `nsx`, the result of namespacing `x` with the name `n` of `sys`, return `nsx` with
-the poissonian rate of `x` (if any) namespaced the same way by `namespace_expr`, so that the
-rate refers to the namespaced variables and parameters of `sys`. `kw` is passed on to
-`namespace_expr`. The rate is only namespaced if `x` has `LocalScope`, i.e. if namespacing
-renames it: a `ParentScope` or `GlobalScope` poissonian belongs to an ancestor system, so it
-keeps its rate. Used by `renamespace` when it is given a system, and by `namespace_expr`, which
-renames with only the system's name.
-"""
-function namespace_poissonian_rate(
-        nsx::SymbolicT, x::SymbolicT, sys::AbstractSystem, n::Symbol = nameof(sys); kw...
-    )
-    rate = getpoissonianrate(x)
-    rate === nothing && return nsx
-    getmetadata(x, SymScope, LocalScope()) isa LocalScope || return nsx
-    return setmetadata(nsx, PoissonianRateCtx, namespace_expr(rate, sys, n; kw...))
 end
 
 function namespace_assignment(eq::Assignment, sys)
@@ -1617,7 +1649,7 @@ function namespace_expr(O::SymbolicT, sys::AbstractSystem, n::Symbol = nameof(sy
     isvar = isvariable(O)
     return Moshi.Match.@match O begin
         BSImpl.Const() => (return cache[O] = O)
-        BSImpl.Sym() => (return cache[O] = (isvar ? namespace_poissonian_rate(renamespace(n, O), O, sys, n; cache, ivs) : O))
+        BSImpl.Sym() => (return cache[O] = (isvar ? renamespace(n, O) : O))
         BSImpl.Term(; f, args, metadata, type, shape) => begin
             newargs = copy(parent(args))
             for i in eachindex(args)

@@ -618,18 +618,19 @@ end
             @test SciMLBase.successful_retcode(sol)
         end
 
-        # Namespacing the poissonian directly with `renamespace` gives it the same rate as
-        # namespacing an equation that contains it
-        for (nsf, ns) in (
-                (x -> ModelingToolkitBase.renamespace(csys, x), csys),
-                (x -> ModelingToolkitBase.renamespace(psys, ModelingToolkitBase.renamespace(csys, x)), psys.csys),
-            )
-            rate = ns.λ * (ns.X + t)
-            @test isequal(getpoissonianrate(nsf(dN)), rate)
-            eq = nsf(D(V) ~ -V + dN)
-            dN_eq = only(filter(ispoissonian, ModelingToolkitBase.get_variables(eq.rhs)))
-            @test isequal(getpoissonianrate(dN_eq), rate)
-        end
+        # The same for a time-dependent poissonian (`P(t)`, here made with `topoissonian`)
+        @variables P(t)
+        P = ModelingToolkitBase.topoissonian(P, λ * X)
+        @named csys2 = System([D(X) ~ -X, D(V) ~ -V + P], t)
+        @named psys2 = System([D(Y) ~ -Y], t; systems = [csys2])
+        fsys = ModelingToolkitBase.flatten(psys2)
+        rate = csys2.λ * csys2.X
+        @test isequal(getpoissonianrate(only(ModelingToolkitBase.poissonians(fsys))), rate)
+        eq = only(filter(eq -> isequal(eq.lhs, D(csys2.V)), equations(fsys)))
+        P_eq = only(filter(ispoissonian, ModelingToolkitBase.get_variables(eq.rhs)))
+        @test isequal(getpoissonianrate(P_eq), rate)
+        jprob = JumpProblem(mtkcompile(fsys), [], (0.0, 1.0))
+        @test SciMLBase.successful_retcode(solve(jprob, Tsit5(); rng = StableRNG(1234)))
     end
 
     @testset "Zero coefficient poissonian is dropped" begin
