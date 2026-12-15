@@ -280,3 +280,58 @@ end
         @test only(H) ≈ ladder_transfer(N, s) rtol = 1.0e-8
     end
 end
+
+@testset "Output coefficient in t is refused, naming the output" begin
+    @variables x(t) = 1.0
+    @named sys = System([D(x) ~ -x], t)
+    sys = complete(sys)
+    err = try
+        descriptor_form(sys, [], [t * x])
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("output", sprint(showerror, err))
+    @test occursin(string(t * x), sprint(showerror, err))
+end
+
+@testset "An unknown with a parameter pivot is kept, not eliminated" begin
+    @parameters p = 1.0
+    @variables x(t) = 0.0 z(t)
+    @named sys = System([p * z ~ 0, D(x) ~ z], t)
+    sys = complete(sys)
+    ds = descriptor_form(sys, [], [x])
+    @test isempty(ds.forcing)
+    @test Set(string.(ds.unknowns)) == Set(string.([x, z]))
+    # with p = 0 the equation p * z ~ 0 no longer fixes z, and the form says so
+    rowz = findfirst(eq -> occursin("p", string(eq)), ds.equations)
+    colz = findfirst(v -> isequal(v, unwrap(z)), ds.unknowns)
+    @test ds()[2][rowz, colz] == -1.0
+    @test ds([p => 0.0])[2][rowz, colz] == 0.0
+end
+
+@testset "Indexed array parameters" begin
+    @parameters a[1:2] = [2.0, 3.0]
+    @variables x(t) = 0.0
+    @named sys = System([D(x) ~ a[1] * x + a[2]], t)
+    sys = complete(sys)
+    ds = descriptor_form(sys, [], [x])
+    E, A, = ds()
+    @test Matrix(A) == [2.0;;]
+    @test ds.g(0.0) == [3.0]
+    @test Matrix(ds([a => [5.0, 7.0]])[2]) == [5.0;;]
+end
+
+@testset "A system completed with split = false is refused clearly" begin
+    @variables x(t) = 0.0
+    @named sys = System([D(x) ~ -x], t)
+    err = try
+        descriptor_form(complete(sys; split = false), [], [x])
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("split", sprint(showerror, err))
+end

@@ -1,7 +1,7 @@
 module MTKLinearSolveExt
 
 using ModelingToolkitBase: AbstractSystem, MTKParameters, OperatorIsAtomic, default_toterm,
-    flat_unknowns, full_equations, generate_custom_function, get_iv, iscomplete,
+    flat_unknowns, full_equations, generate_custom_function, get_index_cache, get_iv, iscomplete,
     isdifferential, parameters, substitute_observed
 import ModelingToolkit: descriptor_form
 using DocStringExtensions: TYPEDEF, TYPEDFIELDS, TYPEDSIGNATURES
@@ -122,6 +122,7 @@ function descriptor_form(
         sys::AbstractSystem, inputs, outputs; unknowns = nothing, op = nothing
     )
     iscomplete(sys) || throw(ArgumentError("`descriptor_form` requires a completed system: call `complete` or `mtkcompile` on it."))
+    get_index_cache(sys) === nothing && throw(ArgumentError("`descriptor_form` requires a system completed with `split = true` (the default), whose parameters form an `MTKParameters`."))
     iv = get_iv(sys)
     inputs = SymbolicT[unwrap(u) for u in inputs]
     outputs = SymbolicT[unwrap(y) for y in outputs]
@@ -225,7 +226,9 @@ function descriptor_form(
             SU._iszero(rem) || push!(refused, "output $(outputs[k]) = $y has the remainder $(-rem), which is not of the form C * x + D * u")
         end
         for (v, c) in coeffs
-            if haskey(xidx, v)
+            if depends_on(c, iv)
+                push!(refused, "output $(outputs[k]) = $y (the coefficient $c of $v depends on $iv)")
+            elseif haskey(xidx, v)
                 push!(entries, (4, k, xidx[v], c))
             elseif haskey(uidx, v)
                 push!(entries, (5, k, uidx[v], c))
@@ -317,7 +320,9 @@ function descriptor_function(sys, exprs, opsyms, ps)
     fs = map(Iterators.partition(exprs, DESCRIPTOR_CHUNK)) do chunk
         used = Set{SymbolicT}()
         foreach(ex -> SU.search_variables!(used, ex), chunk)
-        chunkps = SymbolicT[p for p in used if p in psset]
+        # An element `a[1]` of an array parameter is passed as the whole array `a`.
+        parents = Set{SymbolicT}(SU.iscall(v) && SU.operation(v) === getindex ? first(SU.arguments(v)) : v for v in used)
+        chunkps = SymbolicT[p for p in parents if p in psset]
         generate_custom_function(sys, collect(chunk), opsyms, chunkps; expression = Val{false})[1]
     end
     length(fs) == 1 && return only(fs)
@@ -328,7 +333,8 @@ end
     $(TYPEDSIGNATURES)
 
 Eliminate the unknowns fixed by an equation that contains no other unknown, no input and
-no derivative, substituting their values into the other equations until none is left.
+no derivative, with a nonzero numeric coefficient, substituting their values into the other
+equations until none is left.
 Returns the eliminated `v ~ value` equations and which equations were used up.
 """
 function eliminate_forcing!(resids, eqvars, unknownset, inputset, iv)
@@ -349,7 +355,8 @@ function eliminate_forcing!(resids, eqvars, unknownset, inputset, iv)
         candidate(i) || continue
         v = only(eqvars[i])
         a, b, islinear = Symbolics.LinearExpander(v; strict = true)(resids[i])
-        (islinear && !SU._iszero(a) && !SU.query(in(unknownset), a)) || continue
+        # A pivot that depends on parameters could vanish for other parameter values.
+        (islinear && SU.isconst(a) && !SU._iszero(a)) || continue
         value = unwrap(-b / a)
         consumed[i] = true
         push!(forcing, v ~ value)

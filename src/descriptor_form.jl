@@ -18,16 +18,18 @@ equations.
 The form is checked symbolically, never by sampling: every coefficient is extracted with
 `Symbolics.LinearExpander`, as in [`calculate_A_b`](@ref).
 
-- An unknown fixed by an equation that contains no other unknown and no input (such as a
-  source node `v ~ sin(w * t)` or `v ~ V0`) is forcing, not state: it is eliminated, its
-  value is substituted into the other equations, and it is listed in the `forcing` field.
+- An unknown fixed by an equation that contains no other unknown and no input, with a
+  nonzero numeric coefficient (such as a source node `v ~ sin(w * t)` or `v ~ V0`), is
+  forcing, not state: it is eliminated, its value is substituted into the other equations,
+  and it is listed in the `forcing` field. An unknown whose coefficient depends on
+  parameters (`p * z ~ 0`) is kept in the block, since the coefficient could vanish.
 - A remainder in the independent variable and parameters only goes into `g(t, p)`.
 - An output is substituted with the observed equations and the eliminated forcing; it may
   be an unknown, an observed variable or an expression.
 
 # Arguments
 
-- `sys`: a completed system.
+- `sys`: a system completed with `split = true` (the default).
 - `inputs`: the inputs `u`. They are excluded from `x`.
 - `outputs`: the outputs `y`.
 
