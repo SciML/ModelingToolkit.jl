@@ -476,4 +476,17 @@ end
     end
     @test occursin("requires E = I", errmsg(() -> DescriptorTransfer(ds; method = :hessenberg)))
     @test occursin("`method` must be", errmsg(() -> DescriptorTransfer(ds; method = :dense)))
+    # a block with fewer equations than unknowns, no unknowns, and BigFloat coefficients
+    @variables x(t) = 0.0 z(t) = 0.0 w(t) = 0.0
+    @named blk = System([D(x) ~ u, D(z) ~ w, D(w) ~ u], t)
+    ds = DescriptorForm(complete(blk), [u], [z]; unknowns = [x, z])
+    @test occursin("1 equations and 2 unknowns", errmsg(() -> DescriptorTransfer(ds)))
+    @named ff = System([y ~ 2u], t)
+    ds = DescriptorForm(mtkcompile(ff; inputs = [u], outputs = [y]), [u], [y])
+    @test DescriptorTransfer(ds)(1im) == DescriptorTransfer(ds; method = :hessenberg)(1im) == [2;;]
+    @parameters a = 1.0
+    @named lag = System([D(x) ~ -a * x + u], t)
+    ds = DescriptorForm(complete(lag), [u], [x])
+    @test DescriptorTransfer(ds, [a => big"1.0"])(1im) ≈ [0.5 - 0.5im;;]
+    @test occursin("BigFloat", errmsg(() -> DescriptorTransfer(ds, [a => big"1.0"]; method = :hessenberg)))
 end

@@ -404,9 +404,9 @@ for `ds(p)`) and evaluated at a complex `s` as `G(s)`, a matrix of size outputs 
   with `LinearAlgebra.hessenberg`, so that every `G(s)` is a Hessenberg solve, O(n^2) for
   `n` unknowns. The reduction costs O(n^2) memory and O(n^3) time, since the Hessenberg
   form of a sparse `A` is dense: it pays off for many frequencies and a modest `n`. It
-  needs `E = I`; a general `E` would need the Hessenberg-triangular reduction of LAPACK
+  needs `E = I` and LAPACK number types; a general `E` would need the Hessenberg-triangular reduction of LAPACK
   `gghrd`, which `LinearAlgebra` does not wrap, and is refused.
-- `method = :auto` takes the Hessenberg path when `E = I` and either `n ≤ $HESSENBERG_MAX`
+- `method = :auto` takes the Hessenberg path when it can and either `n ≤ $HESSENBERG_MAX`
   or at least half of `A` is nonzero, and the sparse path otherwise. Measured on Julia
   1.12, the Hessenberg path is faster from about 10 frequencies on for a sparse `A` of 100
   unknowns, slower at any count for an RLC ladder of 500 or more, and faster at every count
@@ -429,12 +429,16 @@ end
 
 function descriptor_transfer(E, A, B, C, D, method)
     method in (:auto, :sparse, :hessenberg) || throw(ArgumentError(lazy"`method` must be `:auto`, `:sparse` or `:hessenberg`, got $method."))
+    n = size(A, 2)
+    size(E) == size(A) == (n, n) || throw(ArgumentError(lazy"The transfer function needs as many equations as unknowns; the block has $(size(A, 1)) equations and $n unknowns."))
+    blas = eltype(A) <: Union{Float32, Float64, ComplexF32, ComplexF64}
     if method === :auto
-        n = size(A, 2)
-        method = E == I && (n <= HESSENBERG_MAX || 2 * nnz(A) >= n^2) ? :hessenberg : :sparse
+        method = E == I && blas && (n <= HESSENBERG_MAX || 2 * nnz(A) >= n^2) ? :hessenberg : :sparse
     end
-    method === :sparse && return DescriptorTransfer(E, A, Matrix(B), C, Matrix(D))
+    # with no unknowns G(s) = D, which the sparse path returns
+    (method === :sparse || n == 0) && return DescriptorTransfer(E, A, Matrix(B), C, Matrix(D))
     E == I || throw(ArgumentError("`method = :hessenberg` requires E = I: the Hessenberg-triangular reduction of a general E needs LAPACK `gghrd`, which `LinearAlgebra` does not wrap; use `method = :sparse`."))
+    blas || throw(ArgumentError(lazy"`method = :hessenberg` supports Float32, Float64, ComplexF32 and ComplexF64 coefficients, not $(eltype(A)); use `method = :sparse`."))
     F = hessenberg(Matrix(A))
     return DescriptorTransfer(I, F.H, F.Q' * Matrix(B), Matrix(C) * F.Q, Matrix(D))
 end
