@@ -710,6 +710,7 @@ function _remake_initialization_data_impl(
     oldinitdata === nothing && return nothing
     if oldinitdata.metadata isa TrivialInitializationMetadata
         check_trivial_initialization_remake(sys, oldinitdata.metadata, u0, newu0)
+        check_trivial_initialization_remake_p(sys, p)
         return oldinitdata
     end
     meta = oldinitdata.metadata

@@ -2815,6 +2815,13 @@ end
         # remake which could differ from the default throws
         @test_throws "skip_trivial_initialization" remake(prob; u0 = [x => nothing])
         @test_throws "skip_trivial_initialization" remake(prob; u0 = [x => k])
+        @test_throws "skip_trivial_initialization" remake(prob; p = [k => nothing])
+        @test_throws "skip_trivial_initialization" remake(prob; p = [x => 2.0])
+
+        # keys outside the system are validated as in the default
+        @variables z(t)
+        @test_throws Exception ODEProblem(sys, [x => 1.0, y => 0.5, z => 3.0], (0.0, 1.0))
+        @test_throws Exception ODEProblem(sys, [x => 1.0, y => 0.5, z => 3.0], (0.0, 1.0); skip...)
 
         # an `Initial` parameter modified before the solve is detected
         newp = setp_oop(prob, Initial(x))(prob, 7.0)
@@ -2882,6 +2889,7 @@ end
         @test !SciMLBase.successful_retcode(solve(prob, Tsit5()))
         consistent = ODEProblem(osys, [xo => [1.0, 2.0]], (0.0, 1.0); skip...)
         @test is_skipped(consistent)
+        @test_throws "skip_trivial_initialization" remake(consistent; p = [yo => [6.0, 8.0]])
     end
 
     @testset "Symbolic values in `remake` are rejected" begin

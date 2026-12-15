@@ -2486,11 +2486,16 @@ function trivial_initialization_values(
     for (k, v) in bindings(sys)
         v !== COMMON_MISSING && SU.isconst(v) && is_parameter(sys, k) || return nothing
     end
-    for (k, v) in op
-        v !== COMMON_MISSING && SU.isconst(v) && !isdifferential(k) || return nothing
-    end
     dvs = flat_unknowns(sys)
     dvset = Set{SymbolicT}(dvs)
+    for (k, v) in op
+        v !== COMMON_MISSING && SU.isconst(v) && !isdifferential(k) || return nothing
+        # Keys which are not unknowns or parameters are validated by the initialization
+        # system.
+        is_parameter(sys, k) || k in dvset ||
+            SU.is_array_shape(SU.shape(k)) &&
+            all(i -> k[i] in dvset, SU.stable_eachindex(k)) || return nothing
+    end
     for eq in observed(sys)
         lhs = eq.lhs
         if SU.is_array_shape(SU.shape(lhs))
@@ -2717,6 +2722,29 @@ function check_trivial_initialization_remake(sys, meta, u0, newu0)
                 initialization equation. Other initial values (symbolic, `nothing`, \
                 `missing`, observed variables, or unknowns fixed by initialization \
                 equations) require the initialization problem."
+            )
+        )
+    end
+    return
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Throw if `p` given to `remake` of a problem built with `skip_trivial_initialization = true` is
+a map with a key which is not a parameter of `sys` or a value which is not a concrete number.
+The initialization problem would solve for or reject those.
+"""
+check_trivial_initialization_remake_p(sys, p) = nothing
+function check_trivial_initialization_remake_p(sys, p::Union{AbstractDict, AbstractArray{<:Pair}})
+    for (k, v) in p
+        is_parameter(sys, k) && is_concrete_value(v) && continue
+        throw(
+            ArgumentError(
+                "$SKIP_TRIVIAL_INITIALIZATION_NOTE. `remake` was given the parameter value \
+                `$k => $v`. Values which are not concrete numbers for a parameter of the \
+                system (symbolic, `nothing`, `missing`, or values of unknowns or observed \
+                variables) require the initialization problem."
             )
         )
     end
