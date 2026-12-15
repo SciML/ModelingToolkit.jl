@@ -128,6 +128,16 @@ function descriptor_form(
     if op !== nothing
         # `op` may be any collection of pairs: a dictionary, a vector or a tuple.
         op = Dict{SymbolicT, Any}(unwrap(k) => v for (k, v) in op)
+        opgiven = copy(op)
+        # A whole-array value also gives the values of the elements, which are what the
+        # scalarized equations contain.
+        for (k, v) in collect(op)
+            ks = scalars(k)
+            v isa AbstractArray && length(ks) > 1 && length(v) == length(ks) || continue
+            for (kk, vv) in zip(ks, vec(collect(v)))
+                get!(op, kk, vv)
+            end
+        end
         opderivs = [k for k in keys(op) if isdifferential(k)]
         isempty(opderivs) || throw(ArgumentError("The operating point `op` gives values for $opderivs: equations are linearised at x' = 0, so `op` takes no derivatives."))
     end
@@ -294,8 +304,12 @@ function descriptor_form(
         )
     )
 
-    # operating point
-    opvars = collect(opvars)
+    # operating point: only the variables that remain in the generated expressions
+    remaining = Set{SymbolicT}()
+    for ex in Iterators.flatten((last.(entries), last.(gexprs)))
+        SU.search_variables!(remaining, ex; is_atomic = OperatorIsAtomic{SU.Operator}())
+    end
+    opvars = SymbolicT[v for v in opvars if v in remaining]
     op_values = Float64[]
     if op !== nothing
         missingvars = SymbolicT[]
@@ -323,7 +337,7 @@ function descriptor_form(
     f = descriptor_function(sys, dynamic, opvars, ps)
     gf = descriptor_function(sys, SymbolicT[x for (_, x) in gexprs], opvars, ps)
     grows = first.(gexprs)
-    p0 = default_descriptor_parameters(sys, inputs, op === nothing ? () : op)
+    p0 = default_descriptor_parameters(sys, inputs, op === nothing ? () : opgiven)
     gfun = let gf = gf, grows = grows, op_values = op_values, p0 = p0, sys = sys
         function (t, p = nothing)
             vals = gf(op_values, descriptor_parameters(sys, p0, p), t)

@@ -502,3 +502,23 @@ end
     @test err isa ArgumentError
     @test occursin("not unknowns, inputs or parameters", sprint(showerror, err))
 end
+
+@testset "Whole-array operating points of array inputs" begin
+    @variables x(t) = 1.0 w(t)[1:2] [input = true]
+    @named sys = System([D(x) ~ w[1]^2 + w[2]], t)
+    ds = descriptor_form(complete(sys), [w], [x]; op = [x => 0.0, w => [3.0, 4.0]])
+    @test Matrix(ds()[3]) == [6.0 1.0]
+    @test ds.g(0.0) == [-9.0]
+end
+
+@testset "Operating values are needed only for variables that remain" begin
+    @variables x(t) = 1.0 y(t) = 1.0 z(t) = 1.0
+    @named sys = System([D(x) ~ z^2 + y, D(z) ~ x, D(y) ~ -y], t)
+    ds = descriptor_form(complete(sys), [], [x]; op = [z => 3.0])
+    E, A, = ds()
+    iz = findfirst(isequal(unwrap(z)), ds.unknowns)
+    iy = findfirst(isequal(unwrap(y)), ds.unknowns)
+    row = only(ds.linearized)
+    @test A[row, iz] == 6.0 && A[row, iy] == 1.0
+    @test ds.g(0.0)[row] == -9.0
+end
