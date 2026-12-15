@@ -536,3 +536,28 @@ end
     @test err isa ArgumentError
     @test occursin("binding", sprint(showerror, err))
 end
+
+@testset "Singleton array operating points" begin
+    @variables x(t) = 1.0 w(t)[1:1] [input = true]
+    @named sys = System([D(x) ~ w[1]^2], t)
+    ds = descriptor_form(complete(sys), [w], [x]; op = [x => 0.0, w => [3.0]])
+    @test Matrix(ds()[3]) == [6.0;;]
+    @test ds.g(0.0) == [-9.0]
+end
+
+@testset "Bound inputs and inputs reached through chained bindings are refused" begin
+    @parameters a = 3.0 b = 2a c = 3b
+    @variables x(t) = 1.0
+    @named sys = System([c ~ D(x)], t)
+    sys = complete(sys)
+    for inputs in ([a], [c])
+        err = try
+            descriptor_form(sys, inputs, [x])
+            nothing
+        catch e
+            e
+        end
+        @test err isa ArgumentError
+        @test occursin("binding", sprint(showerror, err))
+    end
+end

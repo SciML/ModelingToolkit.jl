@@ -133,7 +133,7 @@ function descriptor_form(
         # scalarized equations contain.
         for (k, v) in collect(op)
             ks = scalars(k)
-            v isa AbstractArray && length(ks) > 1 && length(v) == length(ks) || continue
+            v isa AbstractArray && !isequal(ks, SymbolicT[k]) && length(v) == length(ks) || continue
             for (kk, vv) in zip(ks, vec(collect(v)))
                 get!(op, kk, vv)
             end
@@ -310,11 +310,29 @@ function descriptor_form(
         SU.search_variables!(remaining, ex; is_atomic = OperatorIsAtomic{SU.Operator}())
     end
     opvars = SymbolicT[v for v in opvars if v in remaining]
-    for (bp, bexpr) in bindings(sys)
-        bp in remaining || base_parent(bp) in remaining || continue
-        fed = filter(u -> depends_on(bexpr, u), inputs)
-        isempty(fed) || throw(ArgumentError("The input $(join(fed, ", ")) is a parameter that enters through the binding $bp = $bexpr, which `descriptor_form` cannot treat as an input; pass $bp itself as the input or remove the binding."))
+    # An input that is bound, or that the used parameters reach through their bindings
+    # (transitively), would be compiled as a parameter, not a column of B.
+    # `mtkcompile` binds the inputs it turns into parameters to `missing`: no real binding.
+    binds = Dict{SymbolicT, SymbolicT}(
+        k => b for (k, b) in bindings(sys) if !(SU.isconst(b) && ismissing(SU.unwrap_const(b)))
+    )
+    viabind = Set{SymbolicT}()
+    todo = SymbolicT[base_parent(v) for v in remaining if haskey(binds, base_parent(v))]
+    seen = Set{SymbolicT}()
+    while !isempty(todo)
+        v = pop!(todo)
+        v in seen && continue
+        push!(seen, v)
+        ws = Set{SymbolicT}()
+        SU.search_variables!(ws, binds[v])
+        for w in ws
+            w = base_parent(w)
+            push!(viabind, w)
+            haskey(binds, w) && push!(todo, w)
+        end
     end
+    badinputs = [u for u in inputs if haskey(binds, base_parent(u)) || base_parent(u) in viabind]
+    isempty(badinputs) || throw(ArgumentError("The inputs $(join(badinputs, ", ")) are parameters that are bound, or that enter the equations only through the bindings of other parameters (the bound parameters used: $(join(seen, ", "))). `descriptor_form` cannot treat them as inputs: declare each input as a variable (`@variables u(t) [input = true]`), or as a parameter without bindings."))
     op_values = Float64[]
     if op !== nothing
         missingvars = SymbolicT[]
