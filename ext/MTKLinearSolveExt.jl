@@ -1,13 +1,13 @@
 module MTKLinearSolveExt
 
-using ModelingToolkitBase: AbstractSystem, MTKParameters, OperatorIsAtomic, default_toterm,
+using ModelingToolkitBase: AbstractSystem, MTKParameters, OperatorIsAtomic, bindings,
     flat_unknowns, full_equations, generate_custom_function, get_index_cache, get_iv, iscomplete,
     isdifferential, parameters, substitute_observed
 import ModelingToolkit: descriptor_form
 using DocStringExtensions: TYPEDEF, TYPEDFIELDS, TYPEDSIGNATURES
 using OrderedCollections: OrderedSet
 using SparseArrays: SparseMatrixCSC, nnz, sparse
-using SymbolicIndexingInterface: is_parameter, setp
+using SymbolicIndexingInterface: is_parameter, is_time_dependent, setp
 using Symbolics: Symbolics, Differential, Equation, SymbolicT, expand_derivatives, substitute,
     unwrap
 import SymbolicUtils as SU
@@ -123,7 +123,12 @@ function descriptor_form(
     )
     iscomplete(sys) || throw(ArgumentError("`descriptor_form` requires a completed system: call `complete` or `mtkcompile` on it."))
     get_index_cache(sys) === nothing && throw(ArgumentError("`descriptor_form` requires a system completed with `split = true` (the default), whose parameters form an `MTKParameters`."))
+    is_time_dependent(sys) || throw(ArgumentError("`descriptor_form` requires a time-dependent system."))
     iv = get_iv(sys)
+    if op !== nothing
+        opderivs = [k for k in keys(op) if isdifferential(unwrap(k))]
+        isempty(opderivs) || throw(ArgumentError("The operating point `op` gives values for $opderivs: equations are linearised at x' = 0, so `op` takes no derivatives."))
+    end
     inputs = SymbolicT[unwrap(u) for u in inputs]
     outputs = SymbolicT[unwrap(y) for y in outputs]
     inputset = Set{SymbolicT}(inputs)
@@ -137,19 +142,26 @@ function descriptor_form(
     issubset(block, union(unknownset, inputset)) || throw(ArgumentError("`unknowns` must be a subset of the unknowns of the system; not found: $(setdiff(block, unknownset))."))
 
     resids = SymbolicT[unwrap(eq.lhs - eq.rhs) for eq in eqs]
-    eqvars = map(resids) do r
+    # The unknowns and inputs that a residual contains, and the operator terms such as
+    # derivatives, shifts or `Pre` applied to anything.
+    varsof = function (r)
         vs = Set{SymbolicT}()
-        SU.search_variables!(vs, r; is_atomic = OperatorIsAtomic{Differential}())
-        filter!(v -> v in unknownset || v in inputset || (isdifferential(v) && only(SU.arguments(v)) in unknownset), vs)
+        SU.search_variables!(vs, r; is_atomic = OperatorIsAtomic{SU.Operator}())
+        return filter!(v -> v in unknownset || v in inputset || isoperator(v), vs)
     end
-    forcing, consumed = eliminate_forcing!(resids, eqvars, unknownset, inputset, iv)
+    # Only first derivatives of unknowns can be columns of E.
+    isbadderiv = v -> isoperator(v) && !(
+        isdifferential(v) && SU.operation(v).order == 1 && only(SU.arguments(v)) in unknownset
+    )
+    eqvars = map(varsof, resids)
+    forcing, consumed = eliminate_forcing!(resids, eqvars, varsof, unknownset, iv)
     forced = Set{SymbolicT}(eq.lhs for eq in forcing)
 
     if op === nothing
         xs = SymbolicT[x for x in allunknowns if x in block && !(x in forced)]
         rows = [
             i for i in eachindex(eqs)
-                if !consumed[i] && !isempty(eqvars[i]) && all(v -> (isdifferential(v) ? only(SU.arguments(v)) : v) in block || v in inputset, eqvars[i])
+                if !consumed[i] && !isempty(eqvars[i]) && all(v -> base_variable(v) in block || base_variable(v) in inputset, eqvars[i])
         ]
     else
         xs = SymbolicT[x for x in allunknowns if !(x in forced)]
@@ -174,16 +186,26 @@ function descriptor_form(
     expanders = Dict{SymbolicT, Symbolics.LinearExpander}()
     opvars = OrderedSet{SymbolicT}()
     for (row, i) in enumerate(rows)
+        badderivs = filter(isbadderiv, eqvars[i])
+        if !isempty(badderivs)
+            push!(refused, "$(eqs[i]) (contains $(join(badderivs, ", ")): of the operators, only first derivatives of unknowns are supported)")
+            continue
+        end
         coeffs = affine_coefficients!(expanders, resids[i], eqvars[i], isvar)
         if coeffs === nothing
-            inblock = all(v -> (isdifferential(v) ? only(SU.arguments(v)) : v) in block || v in inputset, eqvars[i])
+            inblock = all(v -> base_variable(v) in block || base_variable(v) in inputset, eqvars[i])
             if op === nothing || (named_block && inblock)
                 push!(refused, string(eqs[i]))
                 continue
             end
-            coeffs, gexpr = jacobian_coefficients(resids[i], eqvars[i], iv)
+            lin = jacobian_coefficients(resids[i], eqvars[i])
+            if lin === nothing
+                push!(refused, "$(eqs[i]) (not affine in the derivatives, which linearisation at x' = 0 requires)")
+                continue
+            end
+            coeffs, gexpr = lin
             push!(linearized, row)
-            union!(opvars, eqvars[i])
+            union!(opvars, Iterators.filter(!isdifferential, eqvars[i]))
         else
             coeffs, gexpr = coeffs
         end
@@ -210,16 +232,19 @@ function descriptor_form(
     forcingsubs = Dict{SymbolicT, SymbolicT}(eq.lhs => eq.rhs for eq in forcing)
     for (k, y) in enumerate(obs_outputs)
         y = isempty(forcingsubs) ? y : unwrap(substitute(y, forcingsubs))
-        vs = Set{SymbolicT}()
-        SU.search_variables!(vs, y; is_atomic = OperatorIsAtomic{Differential}())
-        filter!(isvar, vs)
+        vs = varsof(y)
+        derivs = filter(isoperator, vs)
+        if !isempty(derivs)
+            push!(refused, "output $(outputs[k]) = $y (contains $(join(derivs, ", ")): outputs must be of the form C * x + D * u)")
+            continue
+        end
         coeffs = affine_coefficients!(expanders, y, vs, isvar)
         if coeffs === nothing
             if op === nothing
                 push!(refused, "output $(outputs[k]) = $y is not affine in the unknowns and inputs")
                 continue
             end
-            coeffs, _ = jacobian_coefficients(y, vs, iv)
+            coeffs, _ = jacobian_coefficients(y, vs)
             union!(opvars, vs)
         else
             coeffs, rem = coeffs
@@ -253,7 +278,7 @@ function descriptor_form(
         for v in opvars
             val = get(opmap, v, nothing)
             if val === nothing
-                if isdifferential(v) || v in inputset
+                if v in inputset
                     val = 0.0
                 else
                     push!(missingvars, v)
@@ -264,8 +289,6 @@ function descriptor_form(
         end
         isempty(missingvars) || throw(ArgumentError("The operating point `op` has no value for $(missingvars), needed to linearise the equations that are not affine."))
     end
-    opsyms = SymbolicT[default_toterm(v) for v in opvars]
-    tosym = Dict{SymbolicT, SymbolicT}(v => s for (v, s) in zip(opvars, opsyms) if isdifferential(v))
 
     sizes = (
         (nrows, length(xs)), (nrows, length(xs)), (nrows, length(inputs)),
@@ -273,9 +296,8 @@ function descriptor_form(
     )
     patterns, slots, dynamic = descriptor_patterns(entries, sizes)
     ps = SymbolicT[p for p in parameters(sys; initial_parameters = true) if !(p in inputset)]
-    tosub = x -> isempty(tosym) ? x : unwrap(substitute(x, tosym))
-    f = descriptor_function(sys, SymbolicT[tosub(x) for x in dynamic], opsyms, ps)
-    gf = descriptor_function(sys, SymbolicT[tosub(x) for (_, x) in gexprs], opsyms, ps)
+    f = descriptor_function(sys, dynamic, opvars, ps)
+    gf = descriptor_function(sys, SymbolicT[x for (_, x) in gexprs], opvars, ps)
     grows = first.(gexprs)
     p0 = default_descriptor_parameters(sys, inputs, op === nothing ? () : op)
     gfun = let gf = gf, grows = grows, op_values = op_values, p0 = p0, sys = sys
@@ -311,18 +333,38 @@ const DESCRIPTOR_CHUNK = 500
 """
     $(TYPEDSIGNATURES)
 
+The variable under all the operators, such as derivatives, of `v`.
+"""
+base_variable(v) = isoperator(v) ? base_variable(first(SU.arguments(v))) : v
+
+isoperator(v) = SU.iscall(v) && SU.operation(v) isa SU.Operator
+
+"""
+    $(TYPEDSIGNATURES)
+
 Generate `(op_values, p, t) -> values of exprs`, in chunks of `DESCRIPTOR_CHUNK` that each
 take only the parameters they use.
 """
 function descriptor_function(sys, exprs, opsyms, ps)
     isempty(exprs) && return Returns(Float64[])
     psset = Set{SymbolicT}(ps)
+    binds = bindings(sys)
     fs = map(Iterators.partition(exprs, DESCRIPTOR_CHUNK)) do chunk
+        found = Set{SymbolicT}()
+        foreach(ex -> SU.search_variables!(found, ex), chunk)
+        # An element `a[1]` of an array parameter is passed as the whole array `a`, and a
+        # bound parameter needs the parameters of its binding.
         used = Set{SymbolicT}()
-        foreach(ex -> SU.search_variables!(used, ex), chunk)
-        # An element `a[1]` of an array parameter is passed as the whole array `a`.
-        parents = Set{SymbolicT}(SU.iscall(v) && SU.operation(v) === getindex ? first(SU.arguments(v)) : v for v in used)
-        chunkps = SymbolicT[p for p in parents if p in psset]
+        todo = collect(found)
+        while !isempty(todo)
+            v = pop!(todo)
+            v = SU.iscall(v) && SU.operation(v) === getindex ? first(SU.arguments(v)) : v
+            v in used && continue
+            push!(used, v)
+            b = get(binds, v, nothing)
+            b === nothing || SU.search_variables!(todo, b)
+        end
+        chunkps = SymbolicT[p for p in used if p in psset]
         generate_custom_function(sys, collect(chunk), opsyms, chunkps; expression = Val{false})[1]
     end
     length(fs) == 1 && return only(fs)
@@ -337,10 +379,10 @@ no derivative, with a nonzero numeric coefficient, substituting their values int
 equations until none is left.
 Returns the eliminated `v ~ value` equations and which equations were used up.
 """
-function eliminate_forcing!(resids, eqvars, unknownset, inputset, iv)
+function eliminate_forcing!(resids, eqvars, varsof, unknownset, iv)
     occurrences = Dict{SymbolicT, Vector{Int}}()
     for (i, vs) in enumerate(eqvars), v in vs
-        push!(get!(() -> Int[], occurrences, isdifferential(v) ? only(SU.arguments(v)) : v), i)
+        push!(get!(() -> Int[], occurrences, base_variable(v)), i)
     end
     consumed = falses(length(resids))
     forcing = Equation[]
@@ -364,8 +406,8 @@ function eliminate_forcing!(resids, eqvars, unknownset, inputset, iv)
         for j in occurrences[v]
             consumed[j] && continue
             resids[j] = unwrap(substitute(resids[j], subs))
-            delete!(eqvars[j], v)
-            delete!(eqvars[j], D(v))
+            # the substitution may cancel other variables too, as in `z * y` with `z = 0`
+            eqvars[j] = varsof(resids[j])
             candidate(j) && push!(queue, j)
         end
     end
@@ -404,27 +446,30 @@ end
 """
     $(TYPEDSIGNATURES)
 
-Linearise the residual `r` in the variables `vs` symbolically: return the Jacobian
-entries and the Taylor constant `g = J * w - r`, both to be evaluated at the operating
-point.
+Linearise the residual `r` in the variables `vs` at `x' = 0`. The derivatives must enter
+affinely, with coefficients free of derivatives (they may depend on `x` and `u`); the other
+variables are differentiated symbolically. Return the coefficients and the Taylor constant
+`g = J * w - r` (with `w = [x; u]`), both to be evaluated at the operating point, or
+`nothing` if `r` is not affine in the derivatives.
 """
-function jacobian_coefficients(r, vs, iv)
-    D = Differential(iv)
-    # Differentiate with respect to plain variables standing for the derivatives.
-    tosym = Dict{SymbolicT, SymbolicT}(v => default_toterm(v) for v in vs if isdifferential(v))
-    fromsym = Dict{SymbolicT, SymbolicT}(s => v for (v, s) in tosym)
-    rs = isempty(tosym) ? r : unwrap(substitute(r, tosym))
+function jacobian_coefficients(r, vs)
     coeffs = Pair{SymbolicT, SymbolicT}[]
-    g = -rs
     for v in vs
-        s = get(tosym, v, v)
-        c = unwrap(expand_derivatives(Symbolics.derivative(rs, s)))
-        SU._iszero(c) && continue
-        push!(coeffs, v => (isempty(fromsym) ? c : unwrap(substitute(c, fromsym))))
-        g += c * s
+        isdifferential(v) || continue
+        a, r, islinear = Symbolics.LinearExpander(v; strict = true)(r)
+        (islinear && !SU.query(isdifferential, a)) || return nothing
+        SU._iszero(a) || push!(coeffs, v => a)
     end
-    g = unwrap(g)
-    return coeffs, (isempty(fromsym) ? g : unwrap(substitute(g, fromsym)))
+    SU.query(isdifferential, r) && return nothing
+    g = -r
+    for v in vs
+        isdifferential(v) && continue
+        c = unwrap(expand_derivatives(Symbolics.derivative(r, v)))
+        SU._iszero(c) && continue
+        push!(coeffs, v => c)
+        g += c * v
+    end
+    return coeffs, unwrap(g)
 end
 
 """

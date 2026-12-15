@@ -284,7 +284,7 @@ const NONPUBLIC_EXPLICIT_IMPORTS = (
     :InvalidSystemException, :isdiffeq, :isdifferential, :lower_varname_with_unit, :Schedule,
     :setio, :shift2term, :simplify_shifts, :VariableShift, :VariableUnshifted,
     # ModelingToolkitBase, for MTKLinearSolveExt (`descriptor_form`)
-    :default_toterm, :flat_unknowns, :OperatorIsAtomic, :substitute_observed,
+    :flat_unknowns, :OperatorIsAtomic, :substitute_observed,
     # ModelingToolkitTearing
     :DefaultReassembleAlgorithm, :ReassembleAlgorithm, :SystemStructure, :TearingState,
     # Symbolics

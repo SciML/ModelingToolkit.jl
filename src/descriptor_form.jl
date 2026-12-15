@@ -29,7 +29,10 @@ The form is checked symbolically, never by sampling: every coefficient is extrac
 
 # Arguments
 
-- `sys`: a system completed with `split = true` (the default).
+- `sys`: a time-dependent system completed with `split = true` (the default). Its equations
+  may contain first derivatives of unknowns; higher derivatives, derivatives of inputs or
+  parameters, and other operators such as shifts or `Pre` are refused, as are outputs that
+  contain any of them.
 - `inputs`: the inputs `u`. They are excluded from `x`.
 - `outputs`: the outputs `y`.
 
@@ -39,17 +42,20 @@ The form is checked symbolically, never by sampling: every coefficient is extrac
   means all of them. Without `op`, only the equations whose unknowns all lie in the
   block form the rows (so the block may have fewer rows than unknowns); with `op`, the
   block names the unknowns whose equations must be affine.
-- `op = nothing`: an operating point, a map from unknowns (and optionally their
-  derivatives, inputs and parameters) to values. If given, `x` is all unknowns, and an
+- `op = nothing`: an operating point, a map from unknowns (and optionally inputs and
+  parameters) to values. If given, `x` is all unknowns, and an
   equation that is not affine (and lies outside the named block, when `unknowns` is
   given) is not refused: it is linearised at `op` with its symbolic Jacobian `J`, so that
   `E`, `A`, `B` hold its small-signal coefficients and `g` its Taylor constant
   `J * w_op - r(w_op)`, where `w = [x'; x; u]` and `r` is the residual of the equation.
-  Missing derivatives and inputs default to zero. `C` and `D` of a nonlinear output are
+  The linearisation is at `x' = 0`, so `op` takes no derivatives, and the equation must be
+  affine in `x'` with coefficients free of `x'` (they may depend on `x` and `u`, and are
+  evaluated at `op`); missing inputs default to zero. `C` and `D` of a nonlinear output are
   its Jacobian at `op`; the output offset is not represented. Parameters in `op` become
   the default parameter values.
 
-Throws an `ArgumentError` naming every equation (or output) not of the form.
+Throws an `ArgumentError` naming every equation (or output) not of the form, and for a
+system without an independent variable.
 
 # Returns
 

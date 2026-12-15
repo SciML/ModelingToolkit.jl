@@ -335,3 +335,102 @@ end
     @test err isa ArgumentError
     @test occursin("split", sprint(showerror, err))
 end
+
+@testset "Nonlinear in a derivative is refused even with op; derivatives in op are refused" begin
+    @variables x(t)
+    @named sys = System([D(x) ~ x^2 + D(x)^2], t)
+    sys = complete(sys)
+    err = try
+        descriptor_form(sys, [], [x]; op = Dict(x => 2.0))
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("derivative", sprint(showerror, err))
+    # linearisation is at x' = 0, so an operating value of a derivative is refused
+    @named lin = System([D(x) ~ x^2], t)
+    lin = complete(lin)
+    @test_throws ArgumentError descriptor_form(lin, [], [x]; op = Dict(x => 2.0, D(x) => 3.0))
+    # a coefficient of x' that depends on x is evaluated at op
+    @named cap = System([(1 + x^2) * D(x) ~ -x], t)
+    cap = complete(cap)
+    ds = descriptor_form(cap, [], [x]; op = Dict(x => 2.0))
+    E, A, = ds()
+    @test Matrix(E) == [5.0;;]
+    @test Matrix(A) == [-1.0;;]
+    @test ds.g(0.0) == [0.0]
+end
+
+@testset "Dependencies are recomputed after forcing substitution" begin
+    @variables x(t) y(t) z(t)
+    @named sys = System([z ~ 0, D(x) ~ x + z * y, D(y) ~ y^2], t)
+    sys = complete(sys)
+    ds = descriptor_form(sys, [], [x]; unknowns = [x])
+    @test length(ds.equations) == 1
+    E, A, = ds()
+    @test Matrix(E) == [1.0;;] && Matrix(A) == [1.0;;]
+end
+
+@testset "Input derivatives and higher derivatives are refused" begin
+    @variables x(t) w(t) [input = true]
+    @named sys = System([D(x) ~ x + D(w)], t)
+    sys = complete(sys)
+    for op in (nothing, Dict(x => 2.0))
+        err = try
+            descriptor_form(sys, [w], [x]; op)
+            nothing
+        catch e
+            e
+        end
+        @test err isa ArgumentError
+        @test occursin(string(D(w)), sprint(showerror, err))
+    end
+    @named plain = System([D(x) ~ x + w], t)
+    plain = complete(plain)
+    for op in (nothing, Dict(x => 2.0))
+        @test_throws ArgumentError descriptor_form(plain, [w], [x + D(w)]; op)
+    end
+    @named second = System([D(D(x)) ~ -x], t)
+    @test_throws ArgumentError descriptor_form(complete(second), [], [x])
+end
+
+@testset "Parameters reached only through bindings" begin
+    @parameters a = 3.0 b = 2a
+    @variables x(t) = 1.0
+    @named sys = System([b * D(x) ~ -x], t)
+    sys = complete(sys)
+    ds = descriptor_form(sys, [], [x])
+    @test Matrix(ds()[1]) == [6.0;;]
+    @test Matrix(ds([a => 4.0])[1]) == [8.0;;]
+end
+
+@testset "A time-independent system is refused clearly" begin
+    @parameters a = 2.0
+    @variables q r
+    @named sys = System([a * q ~ r, r ~ q + 1])
+    err = try
+        descriptor_form(complete(sys), [], [q])
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("time", sprint(showerror, err))
+end
+
+@testset "Shifts and Pre are refused, not read as the variable" begin
+    k = ShiftIndex(t)
+    @variables x(t) = 1.0
+    @named shifted = System([x(k) ~ 0.5x(k - 1)], t)
+    err = try
+        descriptor_form(complete(shifted), [], [])
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("operators", sprint(showerror, err))
+    @named pre = System([D(x) ~ -x + Pre(x)], t)
+    @test_throws ArgumentError descriptor_form(complete(pre), [], [x])
+end
