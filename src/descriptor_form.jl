@@ -1,8 +1,8 @@
 """
     $(TYPEDEF)
 
-The sparse descriptor form of (part of) a system, returned by [`descriptor_form`](@ref).
-`E, A, B, C, D = ds(p)` returns the matrices as `SparseMatrixCSC`s for the parameter values
+The sparse descriptor form of (part of) a system, built by
+`DescriptorForm(sys, inputs, outputs; ...)`. `E, A, B, C, D = ds(p)` returns the matrices as `SparseMatrixCSC`s for the parameter values
 `p` (an `MTKParameters`, a map of parameter values, or nothing for the values `ds` was built
 with), and `ds.g(t, p)` the forcing vector. Only the nonzero values are recomputed, so a
 parameter change needs no rebuild.
@@ -156,7 +156,7 @@ function scalars(v)
 end
 
 """
-    descriptor_form(sys, inputs, outputs; unknowns = nothing, op = nothing, check_compatibility = true)
+    DescriptorForm(sys, inputs, outputs; unknowns = nothing, op = nothing, check_compatibility = true)
 
 Extract the sparse descriptor form
 
@@ -173,7 +173,8 @@ variable and of `x` (they may depend on parameters). `sys` is either compiled wi
 dense matrix is formed and `E` is returned as is: it is singular when the system has
 algebraic equations.
 
-Returns a [`DescriptorForm`](@ref) `ds`: `E, A, B, C, D = ds(p)` and `g = ds.g(t, p)`.
+Returns `ds` with `E, A, B, C, D = ds(p)` and `g = ds.g(t, p)`. [`descriptor_form`](@ref) is
+the same function.
 
 # Arguments
 
@@ -223,22 +224,22 @@ using ModelingToolkit: t_nounits as t, D_nounits as D
 @parameters R = 1.0 C = 1.0
 @variables v(t) = 0.0 u(t) [input = true] y(t) [output = true]
 @named rc = System([C * D(v) ~ (u - v) / R, y ~ v], t)
-ds = descriptor_form(mtkcompile(rc; inputs = [u], outputs = [y]), [u], [y])
+ds = DescriptorForm(mtkcompile(rc; inputs = [u], outputs = [y]), [u], [y])
 E, A, B, Cy, Dy = ds()
 ```
 """
-function descriptor_form(
+function DescriptorForm(
         sys::AbstractSystem, inputs, outputs; unknowns = nothing, op = nothing,
         check_compatibility = true
     )
-    iscomplete(sys) || throw(ArgumentError("`descriptor_form` requires a completed system: call `complete` or `mtkcompile` on it."))
-    get_index_cache(sys) === nothing && throw(ArgumentError("`descriptor_form` requires a system completed with `split = true` (the default)."))
+    iscomplete(sys) || throw(ArgumentError("`DescriptorForm` requires a completed system: call `complete` or `mtkcompile` on it."))
+    get_index_cache(sys) === nothing && throw(ArgumentError("`DescriptorForm` requires a system completed with `split = true` (the default)."))
     if check_compatibility
         for check in (check_time_dependent, check_no_jumps, check_no_noise, check_no_poissonians)
-            check(sys, descriptor_form)
+            check(sys, DescriptorForm)
         end
         isempty(continuous_events(sys)) && isempty(discrete_events(sys)) ||
-            throw(SystemCompatibilityError("`descriptor_form` cannot represent the events of the system."))
+            throw(SystemCompatibilityError("`DescriptorForm` cannot represent the events of the system."))
     end
     iv = get_iv(sys)
     inputs = SymbolicT[unwrap(u) for u in inputs]
@@ -255,7 +256,7 @@ function descriptor_form(
     allx = SymbolicT[x for x in flat if !(x in inputset)]
     xs = allx
     if unknowns !== nothing
-        block = Set{SymbolicT}(reduce(vcat, map(scalars, unknowns); init = SymbolicT[]))
+        block = Set{SymbolicT}(mapreduce(scalars, vcat, unknowns; init = SymbolicT[]))
         issubset(block, flatset) || throw(ArgumentError(lazy"`unknowns` must be unknowns of the system; not found: $(join(setdiff(block, flatset), \", \"))."))
         xs = filter(in(block), allx)
     end
@@ -282,7 +283,7 @@ function descriptor_form(
     isempty(refused) || throw(ArgumentError(LazyString("Of the operators, only first derivatives of unknowns are supported, and every other symbol must be an unknown, input or parameter of the system:\n  ", join(refused, "\n  "))))
 
     # entries[k]: (row, column, value) of the nonzeros of E, A, B, C, D
-    entries = ntuple(_ -> Tuple{Int, Int, SymbolicT}[], 5)
+    entries = ntuple(_ -> Tuple{Int, Int, SymbolicT}[], Val(5))
     rows = Int[]
     linearized = Int[]
     gexprs = Tuple{Int, SymbolicT}[]
@@ -317,7 +318,7 @@ function descriptor_form(
         SU._iszero(gex) || push!(gexprs, (row, gex))
     end
 
-    outputs = reduce(vcat, map(scalars, outputs); init = SymbolicT[])
+    outputs = mapreduce(scalars, vcat, outputs; init = SymbolicT[])
     ys = SymbolicT[unwrap(substitute_observed(sys, y)) for y in outputs]
     for (k, y) in enumerate(ys)
         bad = [undeclared(y, allowed); filter(in(dxset), collect(symbols_of(y)))]
@@ -343,24 +344,22 @@ function descriptor_form(
     # the variables the linearised rows are evaluated at, and their values
     wvars = SymbolicT[]
     w0 = Float64[]
-    # inputs that `mtkcompile` turned into parameters are bound to `missing`
-    pmap = Dict{SymbolicT, Any}(u => 0 for u in inputs if is_parameter(sys, u))
+    # inputs are zero unless `op` says otherwise (`mtkcompile` binds input parameters to `missing`)
+    pmap = Dict{SymbolicT, Any}(u => 0 for u in inputs)
     if op !== nothing
         derivs = [k for (k, _) in op if isdifferential(unwrap(k))]
         isempty(derivs) || throw(ArgumentError(lazy"The operating point `op` takes no derivatives (equations are linearised at x' = 0); refused: $(join(derivs, \", \"))."))
-        userop = Dict{SymbolicT, Any}(unwrap(k) => exact_integer(v) for (k, v) in op)
-        # inputs missing from `op` are zero, whatever their initial values
-        foreach(u -> get!(userop, u, 0), inputs)
-        merge!(pmap, userop)
+        merge!(pmap, Dict{SymbolicT, Any}(unwrap(k) => exact_integer(v) for (k, v) in op))
         needed = Set{SymbolicT}()
         for ex in Iterators.flatten(([c for (_, _, c) in entries[k]] for k in 1:3))
             union!(needed, symbols_of(ex))
         end
         foreach(((_, ex),) -> union!(needed, symbols_of(ex)), gexprs)
         wvars = filter(in(needed), [xs; inputs])
-        opmap = build_operating_point(sys, userop)
+        opmap = build_operating_point(sys, pmap)
+        evaluate_varmap!(get_irstructure(sys), AADSubWrapper(opmap), wvars; allow_symbolic = true)
         w0 = map(wvars) do v
-            val = SU.unwrap_const(fixpoint_sub(v, opmap; fold = Val(true)))
+            val = SU.unwrap_const(get_possibly_indexed(opmap, v, COMMON_NOTHING))
             val isa Number || throw(ArgumentError(lazy"The operating point `op` needs one numeric value for $v, found $val."))
             # integer arithmetic in the generated functions would overflow
             val isa Integer ? float(val) : val
@@ -379,3 +378,10 @@ function descriptor_form(
     g = DescriptorForcing(sys, p0, w0, first.(gexprs), length(rows), descriptor_function(sys, last.(gexprs), wvars, ps))
     return DescriptorForm(sys, xs, inputs, outputs, eqs[rows], linearized, p0, w0, g, patterns, f)
 end
+
+"""
+    descriptor_form(sys, inputs, outputs; unknowns = nothing, op = nothing, check_compatibility = true)
+
+The same as [`DescriptorForm(sys, inputs, outputs; ...)`](@ref DescriptorForm).
+"""
+descriptor_form(sys::AbstractSystem, inputs, outputs; kwargs...) = DescriptorForm(sys, inputs, outputs; kwargs...)

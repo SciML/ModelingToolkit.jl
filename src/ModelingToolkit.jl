@@ -176,7 +176,7 @@ export analyze_initialization_jacobian
 export alias_elimination
 export linearize, linearization_function,
     LinearizationProblem, LinearizationOpPoint, linearization_ap_transform
-export descriptor_form
+export DescriptorForm, descriptor_form
 export linearize_hybrid, HybridLinearization, ClockPartitionLinearization, clock_boundary
 export solve
 export map_variables_to_equations, substitute_component

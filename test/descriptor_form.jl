@@ -78,7 +78,7 @@ const FREQS = (0.3im, 1.7im, 9.0im)
 
 @testset "Residuals reproduced, sparse, no dense n x n (N = $N)" for N in (10, 1000)
     sys = compiled(N)
-    ds = descriptor_form(sys, [u], [y])
+    ds = DescriptorForm(sys, [u], [y])
     E, A, B, C, Dm = ds()
     @test all(M -> M isa SparseMatrixCSC{Float64, Int}, (E, A, B, C, Dm))
     n = length(ds.unknowns)
@@ -111,19 +111,20 @@ end
     N = 10
     csys = compiled(N)
     fsys = flat(N)
-    dc = descriptor_form(csys, [u], [y])
-    df = descriptor_form(fsys, [u], [y])
+    dc = DescriptorForm(csys, [u], [y])
+    df = DescriptorForm(fsys, [u], [y])
     @test length(df.unknowns) > length(dc.unknowns)
     @test issubset(Set(dc.unknowns), Set(df.unknowns))
+    @test descriptor_form(csys, [u], [y])() == dc()
     for s in FREQS
         @test transfer(dc()..., s) ≈ transfer(df()..., s) rtol = 1.0e-10
     end
 
     expanded = flatten(expand_connections(ladder(N)))
     eqs = equations(expanded)
-    df = descriptor_form(complete(expanded), [u], [y])
+    df = DescriptorForm(complete(expanded), [u], [y])
     shuffled = complete(@set expanded.eqs = eqs[randperm(Xoshiro(2), length(eqs))])
-    dsh = descriptor_form(shuffled, [u], [y])
+    dsh = DescriptorForm(shuffled, [u], [y])
     @test Set(string.(dsh.unknowns)) == Set(string.(df.unknowns))
     perm = indexin(string.(df.unknowns), string.(dsh.unknowns))
     E1, A1, B1, C1, D1 = df()
@@ -139,7 +140,7 @@ end
     fsys = flat(4; term = :cubic)
     nleq = only(filter(eq -> occursin("nl₊G", string(eq)), equations(expand_connections(fsys))))
     err = try
-        descriptor_form(fsys, [u], [y])
+        DescriptorForm(fsys, [u], [y])
         nothing
     catch e
         e
@@ -149,7 +150,7 @@ end
 
     nlvars = Set(filter(x -> startswith(string(x), "nl₊"), unknowns(fsys)))
     linear = [x for x in unknowns(fsys) if !(x in nlvars)]
-    ds = descriptor_form(fsys, [u], [y]; unknowns = linear)
+    ds = DescriptorForm(fsys, [u], [y]; unknowns = linear)
     E, A, B, C, Dm = ds()
     @test isempty(intersect(Set(ds.unknowns), nlvars))
     @test size(E, 2) == length(ds.unknowns)
@@ -158,7 +159,7 @@ end
 
 @testset "Singular E is returned as is" begin
     fsys = flat(10)
-    ds = descriptor_form(fsys, [u], [y])
+    ds = DescriptorForm(fsys, [u], [y])
     E, A, = ds()
     @test E isa SparseMatrixCSC
     @test size(E, 1) == size(E, 2) == length(ds.equations)
@@ -168,7 +169,7 @@ end
 
 @testset "Parameter change honoured without rebuilding" begin
     for sys in (compiled(10), flat(10))
-        ds = descriptor_form(sys, [u], [y])
+        ds = DescriptorForm(sys, [u], [y])
         E1, A1, B1, C1, D1 = ds()
         E2, A2, B2, C2, D2 = ds([sys.R1.R => 5.0])
         p = copy(ds.p)
@@ -188,7 +189,7 @@ end
     @variables d(t) s(t)
     # compiled: tearing moves `d`, `s` and the source voltage to the observed equations
     csys = mtkcompile(ladder(N; source = s, extra = [d ~ p1 * p2, s ~ sin(w * t - d)]); outputs = [y])
-    ds = descriptor_form(csys, [], [y])
+    ds = DescriptorForm(csys, [], [y])
     @test !any(x -> occursin(r"^(d|s|src₊V₊u)\(t\)$", string(x)), ds.unknowns)
     @test size(ds()[3], 2) == 0
     for tt in (0.0, 0.4)
@@ -199,7 +200,7 @@ end
     end
     # flattened: the source node stays an algebraic unknown whose row carries the forcing
     fsys = complete(ladder(N; source = s, extra = [s ~ sin(w * t)]))
-    ds = descriptor_form(fsys, [], [y])
+    ds = DescriptorForm(fsys, [], [y])
     row = only(findall(!iszero, ds.g(0.4)))
     @test abs(ds.g(0.4)[row]) ≈ sin(1.2)
     @test iszero(ds()[1][row, :])
@@ -210,7 +211,7 @@ end
     @variables x(t) = 0.0 z(t)
     @named sys = System([D(x) ~ -a * x + b * cos(t) + 1, 0 ~ z - x - t], t)
     sys = complete(sys)
-    ds = descriptor_form(sys, [], [z])
+    ds = DescriptorForm(sys, [], [z])
     E, A, B, C, Dm = ds()
     @test Matrix(E) == [1 0; 0 0]
     # the row of `0 ~ z - x - t` is `lhs - rhs = x - z + t`
@@ -245,7 +246,7 @@ end
     # the operating point linearize settled on, for every unknown of its compiled system
     cop = Dict{Any, Any}(u => u0)
     merge!(cop, Dict(unknowns(csys) .=> extras.x))
-    dsc = descriptor_form(csys, [u], [y]; op = cop)
+    dsc = DescriptorForm(csys, [u], [y]; op = cop)
     @test !isempty(dsc.linearized)
     # and for every unknown of the uncompiled model
     vals = Dict{Any, Any}(unwrap(k) => val for (k, val) in cop)
@@ -258,7 +259,7 @@ end
         ex = substitute(ModelingToolkit.substitute_observed(csys, x), vals; fold = Val(true))
         fop[x] = SymbolicUtils.unwrap_const(unwrap(ex))
     end
-    ds = descriptor_form(fsys, [u], [y]; op = fop)
+    ds = DescriptorForm(fsys, [u], [y]; op = fop)
     @test length(ds.linearized) == 1
     for s in FREQS
         Hl = lsys.C * ((s * I - lsys.A) \ lsys.B) + lsys.D
@@ -266,13 +267,13 @@ end
         @test transfer(dsc()..., s) ≈ Hl rtol = 1.0e-10
     end
     # without an operating point the diode is refused
-    @test_throws ArgumentError descriptor_form(fsys, [u], [y])
+    @test_throws ArgumentError DescriptorForm(fsys, [u], [y])
 end
 
 @testset "Frequency response from the sparse matrices matches the closed form" begin
     N = 10
     sys = compiled(N)
-    E, A, B, C, Dm = descriptor_form(sys, [u], [y])()
+    E, A, B, C, Dm = DescriptorForm(sys, [u], [y])()
     for s in FREQS
         H = C * ((s * E - A) \ Vector(B[:, 1])) + Dm[:, 1]
         @test only(H) ≈ ladder_transfer(N, s) rtol = 1.0e-8
@@ -284,17 +285,17 @@ end
     @variables x(t) = 1.0
     @named sys = System([b * D(x) ~ -x], t)
     sys = complete(sys)
-    ds = descriptor_form(sys, [], [x])
+    ds = DescriptorForm(sys, [], [x])
     @test Matrix(ds()[1]) == [6.0;;]
     @test Matrix(ds([a => 4.0])[1]) == [8.0;;]
 
     @parameters arr[1:2] = [2.0, 3.0] i::Int = 2
     @named sys = System([D(x) ~ arr[1] * x + arr[2]], t)
-    ds = descriptor_form(complete(sys), [], [x])
+    ds = DescriptorForm(complete(sys), [], [x])
     @test Matrix(ds()[2]) == [2.0;;] && ds.g(0.0) == [3.0]
     @test Matrix(ds([arr => [5.0, 7.0]])[2]) == [5.0;;] && ds.g(0.0, [arr => [5.0, 7.0]]) == [7.0]
     @named sym = System([D(x) ~ arr[i] * x], t)
-    ds = descriptor_form(complete(sym), [], [x])
+    ds = DescriptorForm(complete(sym), [], [x])
     @test Matrix(ds()[2]) == [3.0;;] && Matrix(ds([i => 1])[2]) == [2.0;;]
 end
 
@@ -304,19 +305,19 @@ end
     # value passed to `ds(p)` widens the result
     @parameters p = 2.0
     @named sys = System([D(x) ~ (p - 2^53) * x], t)
-    A = descriptor_form(complete(sys), [], [x])([p => big(2)^53 + 1])[2]
+    A = DescriptorForm(complete(sys), [], [x])([p => big(2)^53 + 1])[2]
     @test eltype(A) == BigFloat && Matrix(A) == [1;;]
     @named sq = System([D(x) ~ (x - 2^52)^2], t)
-    @test Matrix(descriptor_form(complete(sq), [], [x]; op = [x => (2^53 + 1) // 2])()[2]) == [1;;]
+    @test Matrix(DescriptorForm(complete(sq), [], [x]; op = [x => (2^53 + 1) // 2])()[2]) == [1;;]
     @named bigc = System([D(x) ~ big"1e-400" * x], t)
-    A = descriptor_form(complete(bigc), [], [x])()[2]
+    A = DescriptorForm(complete(bigc), [], [x])()[2]
     @test eltype(A) == BigFloat && A[1, 1] == big"1e-400"
 end
 
 @testset "Operating values are needed only for variables that remain" begin
     @variables x(t) = 1.0 y(t) = 1.0 z(t) = 1.0
     @named sys = System([D(x) ~ z^2 + y, D(z) ~ x, D(y) ~ -y], t)
-    ds = descriptor_form(complete(sys), [], [x]; op = [z => 3.0])
+    ds = DescriptorForm(complete(sys), [], [x]; op = [z => 3.0])
     E, A, = ds()
     iz = findfirst(isequal(unwrap(z)), ds.unknowns)
     iy = findfirst(isequal(unwrap(y)), ds.unknowns)
@@ -325,7 +326,7 @@ end
     @test ds.g(0.0)[row] == -9.0
     # a coefficient of x' that depends on x is evaluated at op
     @named cap = System([(1 + x^2) * D(x) ~ -x], t)
-    ds = descriptor_form(complete(cap), [], [x]; op = Dict(x => 2.0))
+    ds = DescriptorForm(complete(cap), [], [x]; op = Dict(x => 2.0))
     @test Matrix(ds()[1]) == [5.0;;] && Matrix(ds()[2]) == [-1.0;;] && ds.g(0.0) == [0.0]
 end
 
@@ -348,39 +349,39 @@ end
     @variables x(t) = 1.0 z(t) = 1.0 w(t)[1:2] = [1.0, 1.0] v(t) = 3.0 [input = true]
     # sign differentiates to zero, but is not affine; with op the Taylor constant keeps it
     @named sgn = System([D(x) ~ x + sign(x), D(z) ~ z], t)
-    @test occursin("not affine", errmsg(() -> descriptor_form(complete(sgn), [], [x])))
-    ds = descriptor_form(complete(sgn), [], [x]; op = [x => 2.0])
+    @test occursin("not affine", errmsg(() -> DescriptorForm(complete(sgn), [], [x])))
+    ds = DescriptorForm(complete(sgn), [], [x]; op = [x => 2.0])
     row = only(ds.linearized)
     @test ds()[2][row, findfirst(isequal(unwrap(x)), ds.unknowns)] == 1.0 && ds.g(0.0)[row] == 1.0
-    @test occursin("not affine", errmsg(() -> descriptor_form(complete(sgn), [], [sign(x) - sign(z)])))
+    @test occursin("not affine", errmsg(() -> DescriptorForm(complete(sgn), [], [sign(x) - sign(z)])))
     # an equation reading `z` through `sign` is outside the block `[x]`
     @named blk = System([D(x) ~ x + sign(z), D(z) ~ z], t)
-    @test isempty(descriptor_form(complete(blk), [], [x]; unknowns = [x]).equations)
+    @test isempty(DescriptorForm(complete(blk), [], [x]; unknowns = [x]).equations)
     # an input missing from op is zero, not its initial value
     @named sq = System([D(x) ~ v^2], t)
     for sys in (complete(sq), mtkcompile(sq; inputs = [v]))
-        ds = descriptor_form(sys, [v], [x]; op = [x => 1.0])
+        ds = DescriptorForm(sys, [v], [x]; op = [x => 1.0])
         @test Matrix(ds()[3]) == [0;;] && ds.g(0.0) == [0.0]
     end
     # a missing derivative rule throws; a nonlinear term in x' is refused even with op
     @named cub = System([D(x) ~ cube(x)], t)
-    @test_throws Exception descriptor_form(complete(cub), [], [x]; op = [x => 1.0])
+    @test_throws Exception DescriptorForm(complete(cub), [], [x]; op = [x => 1.0])
     @named sd = System([D(x) ~ x + sign(D(x))], t)
-    @test occursin("affine in the derivatives", errmsg(() -> descriptor_form(complete(sd), [], [x]; op = [x => 1.0])))
+    @test occursin("affine in the derivatives", errmsg(() -> DescriptorForm(complete(sd), [], [x]; op = [x => 1.0])))
     # a state whose initial value is an omitted input starts from the zero input
     @named ic = System([D(x) ~ x^2 + v], t; initial_conditions = [x => v])
-    @test all(iszero, descriptor_form(complete(ic), [v], [x]; op = Dict()).op)
+    @test all(iszero, DescriptorForm(complete(ic), [v], [x]; op = Dict()).op)
     # integers: overrides that Float64 would round are refused, operating values are floats
     @parameters p = 2.0
     @named bigp = System([D(x) ~ (p - 2^53) * x], t)
-    ds = descriptor_form(complete(bigp), [], [x])
+    ds = DescriptorForm(complete(bigp), [], [x])
     @test occursin(string(2^53 + 1), errmsg(() -> ds([p => 2^53 + 1])))
     @named cb = System([D(x) ~ x^3], t)
-    ds = descriptor_form(complete(cb), [], [x]; op = [x => 10^10])
+    ds = DescriptorForm(complete(cb), [], [x]; op = [x => 10^10])
     @test Matrix(ds()[2]) == [3.0e20;;] && ds.g(0.0) == [-2.0e30]
     # a whole-array operating value for scalarized states
     @named arr = System([D(w[1]) ~ w[1]^2, D(w[2]) ~ w[2]^2], t)
-    ds = descriptor_form(complete(arr), [], [w[1]]; op = [w => [3.0, 4.0]])
+    ds = DescriptorForm(complete(arr), [], [w[1]]; op = [w => [3.0, 4.0]])
     @test sort(nonzeros(ds()[2])) == [6.0, 8.0]
 end
 
@@ -396,47 +397,47 @@ end
     @named event = System([D(x) ~ -x], t; discrete_events = [[1.0] => [x ~ Pre(x) + 1]])
     @named static = System([0 ~ a * z - 1])
     @named plain = System([D(x) ~ -x], t)
-    @test occursin("split", errmsg(() -> descriptor_form(complete(plain; split = false), [], [x])))
+    @test occursin("split", errmsg(() -> DescriptorForm(complete(plain; split = false), [], [x])))
     for (sys, word) in ((mtkcompile(poisson), "jumps"), (complete(noisy), "noise"), (complete(event), "events"), (complete(static), "time-dependent"))
-        @test occursin(word, errmsg(() -> descriptor_form(sys, [], [])))
+        @test occursin(word, errmsg(() -> DescriptorForm(sys, [], [])))
     end
     # inputs: arrays and their elements, duplicates, parameters, observed variables
     @named arr = System([D(x) ~ w[1]^2 + w[2]], t)
     for wi in (w, w[1])
-        @test occursin(r"refused: .*w\(t\)", errmsg(() -> descriptor_form(complete(arr), [wi], [x])))
+        @test occursin(r"refused: .*w\(t\)", errmsg(() -> DescriptorForm(complete(arr), [wi], [x])))
     end
     @named fed = System([D(x) ~ x + v + c], t)
     for inp in ([v, v], [a], [c])
-        @test occursin("refused: $(inp[1])", errmsg(() -> descriptor_form(complete(fed), inp, [x])))
+        @test occursin("refused: $(inp[1])", errmsg(() -> DescriptorForm(complete(fed), inp, [x])))
     end
     @named obs = System([z ~ v, D(x) ~ z], t)
-    @test occursin("refused: z", errmsg(() -> descriptor_form(mtkcompile(obs; inputs = [v]), [z], [x])))
+    @test occursin("refused: z", errmsg(() -> DescriptorForm(mtkcompile(obs; inputs = [v]), [z], [x])))
     # operators other than D(x) and symbols that are not unknowns, inputs or parameters
     k = ShiftIndex(t)
     @variables xd(..) = 1.0
     @named shifted = System([x(k) ~ 0.5x(k - 1)], t)
-    @test occursin("operators", errmsg(() -> descriptor_form(complete(shifted), [], [])))
+    @test occursin("operators", errmsg(() -> DescriptorForm(complete(shifted), [], [])))
     for (rhs, bad) in ((Pre(x) - x, Pre(x)), (D(v) - x, D(v)), (D(a) - x, D(a)), (xd(t - 1), xd(t - 1)), (B - x, B))
         @named sys = System([D(x) ~ rhs + v], t)
-        @test occursin(string(bad), errmsg(() -> descriptor_form(complete(sys), [v], [x])))
+        @test occursin(string(bad), errmsg(() -> DescriptorForm(complete(sys), [v], [x])))
     end
     @named second = System([D(D(x)) ~ -x], t)
-    @test occursin("operators", errmsg(() -> descriptor_form(complete(second), [], [])))
+    @test occursin("operators", errmsg(() -> DescriptorForm(complete(second), [], [])))
     # coefficients in t, coefficients of x' in x', derivatives in op
     @parameters arr[1:2] = [2.0, 3.0]
     for rhs in (-t * x, arr[ifelse(t < 1, 1, 2)] * x)
         @named tv = System([D(x) ~ rhs], t)
-        @test occursin("depends on t", errmsg(() -> descriptor_form(complete(tv), [], [x])))
+        @test occursin("depends on t", errmsg(() -> DescriptorForm(complete(tv), [], [x])))
     end
     @named dsq = System([D(x) ~ x^2 + D(x)^2], t)
-    @test occursin("affine in the derivatives", errmsg(() -> descriptor_form(complete(dsq), [], [x]; op = [x => 2.0])))
+    @test occursin("affine in the derivatives", errmsg(() -> DescriptorForm(complete(dsq), [], [x]; op = [x => 2.0])))
     @named sq = System([D(x) ~ x^2], t)
     for op in ([x => 2.0, D(x) => 1.0], Dict(x => 2.0, D(x) => 1.0))
-        @test occursin("takes no derivatives", errmsg(() -> descriptor_form(complete(sq), [], [x]; op)))
+        @test occursin("takes no derivatives", errmsg(() -> DescriptorForm(complete(sq), [], [x]; op)))
     end
     # outputs: a coefficient in t, an undeclared variable, a constant remainder, x'
     @variables q(t)
     for out in (t * x, x + q, x + 1, D(x))
-        @test occursin("output $out", errmsg(() -> descriptor_form(complete(sq), [], [out]; op = [x => 2.0])))
+        @test occursin("output $out", errmsg(() -> DescriptorForm(complete(sq), [], [out]; op = [x => 2.0])))
     end
 end
