@@ -114,7 +114,8 @@ end
 # branches, costs its length for every variable, as in `Symbolics.sparsejacobian`.
 function row_jacobian(r, varset)
     jac = Dict{SymbolicT, SymbolicT}()
-    for term in (SU.isadd(r) ? SU.arguments(r) : (r,)), v in symbols_of(term)
+    terms = SU.isadd(r) ? SymbolicT[a for a in SU.arguments(r)] : SymbolicT[r]
+    for term in terms, v in symbols_of(term)
         v in varset || continue
         c = unwrap(expand_derivatives(Differential(v)(term)))
         jac[v] = haskey(jac, v) ? unwrap(jac[v] + c) : c
@@ -249,7 +250,7 @@ function descriptor_form(
         bad = undeclared(r, allowed)
         isempty(bad) || push!(refused, "$eq (contains $(join(bad, ", ")))")
     end
-    isempty(refused) || throw(ArgumentError("Of the operators, only first derivatives of unknowns are supported, and every other symbol must be an unknown, input or parameter of the system:\n  " * join(refused, "\n  ")))
+    isempty(refused) || throw(ArgumentError(lazy"Of the operators, only first derivatives of unknowns are supported, and every other symbol must be an unknown, input or parameter of the system:\n  $(join(refused, \"\n  \"))"))
 
     # entries[k]: (row, column, value) of the nonzeros of E, A, B, C, D
     entries = ntuple(_ -> Tuple{Int, Int, SymbolicT}[], 5)
@@ -304,7 +305,7 @@ function descriptor_form(
             end
         end
     end
-    isempty(refused) || throw(ArgumentError("Not of the descriptor form E * x' = A * x + B * u + g($iv, p), y = C * x + D * u, with E, A, B, C, D free of $iv and the unknowns:\n  " * join(unique(refused), "\n  ")))
+    isempty(refused) || throw(ArgumentError(lazy"Not of the descriptor form E * x' = A * x + B * u + g($iv, p), y = C * x + D * u, with E, A, B, C, D free of $iv and the unknowns:\n  $(join(unique(refused), \"\n  \"))"))
 
     # the variables the linearised rows are evaluated at, and their values
     wvars = SymbolicT[]
