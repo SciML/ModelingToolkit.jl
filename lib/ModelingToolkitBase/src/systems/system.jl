@@ -155,6 +155,12 @@ struct System <: IntermediateDeprecationSystem
     """
     poissonians::Vector{SymbolicT}
     """
+    The rates of the poissonians in `poissonians`, as a map from each poissonian to its rate
+    expression. Use `poissonian_rates` to get the rates of the poissonians of the system and
+    all its subsystems, appropriately namespaced.
+    """
+    poissonian_rates::Dict{SymbolicT, SymbolicT}
+    """
     The independent variable for a time-dependent system, or `nothing` for a time-independent
     system.
     """
@@ -368,8 +374,8 @@ struct System <: IntermediateDeprecationSystem
 
     function System(
             tag, eqs, noise_eqs, jumps, constraints, costs, consolidate, unknowns, ps,
-            brownians, poissonians, iv, observed, var_to_name, name, description, bindings,
-            initial_conditions, guesses, systems, initialization_eqs, continuous_events,
+            brownians, poissonians, poissonian_rates, iv, observed, var_to_name, name, description,
+            bindings, initial_conditions, guesses, systems, initialization_eqs, continuous_events,
             discrete_events, connector_type, assertions = Dict{SymbolicT, String}(),
             metadata = MetadataT(), gui_metadata = nothing, is_dde = false, tstops = [], tspan = nothing,
             inputs = Set{SymbolicT}(), outputs = Set{SymbolicT}(),
@@ -437,7 +443,7 @@ struct System <: IntermediateDeprecationSystem
         end
         return new(
             tag, eqs, noise_eqs, jumps, constraints, costs,
-            consolidate, unknowns, ps, brownians, poissonians, iv,
+            consolidate, unknowns, ps, brownians, poissonians, poissonian_rates, iv,
             observed, var_to_name, name, description, bindings, initial_conditions,
             guesses, systems, initialization_eqs, continuous_events, discrete_events,
             connector_type, assertions, metadata, gui_metadata, is_dde,
@@ -504,6 +510,59 @@ function parse_atomicset(vars)
     return result
 end
 
+poissonian_rates_dict(rates::Dict{SymbolicT, SymbolicT}) = rates
+function poissonian_rates_dict(rates)
+    result = Dict{SymbolicT, SymbolicT}()
+    for (k, v) in rates
+        result[unwrap(k)] = SU.Const{VartypeT}(unwrap(v))
+    end
+    return result
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Return the map from each poissonian in `poissonians` to its rate, for the system `name`.
+Rates in `rates`, an iterable of `poissonian => rate` pairs, take precedence over the rates
+stored in the metadata of the poissonians. Throw an error if a poissonian has no rate, or
+if a key of `rates` is not in `poissonians`.
+"""
+function process_poissonian_rates(poissonians::Vector{SymbolicT}, rates, name)
+    rates = poissonian_rates_dict(rates)
+    result = Dict{SymbolicT, SymbolicT}()
+    for dN in poissonians
+        rate = get(rates, dN, nothing)
+        if rate === nothing
+            rate = getpoissonianrate(dN)
+            if rate === nothing
+                throw(
+                    ArgumentError(
+                        """
+                        The poissonian $dN of the system $name has no rate. Declare it with \
+                        `@poissonians` or `topoissonian`, or pass its rate in the \
+                        `poissonian_rates` keyword argument.
+                        """
+                    )
+                )
+            end
+            rate = SU.Const{VartypeT}(unwrap(rate))
+        end
+        result[dN] = rate
+    end
+    for k in keys(rates)
+        haskey(result, k) && continue
+        throw(
+            ArgumentError(
+                """
+                A rate was given for $k in `poissonian_rates`, but $k is not a poissonian of \
+                the system $name.
+                """
+            )
+        )
+    end
+    return result
+end
+
 function __get_new_tag()
     return Threads.atomic_add!(SYSTEM_COUNT, UInt(1))
 end
@@ -536,6 +595,10 @@ instead.
 - `name`: The name of the system, as a `Symbol`. This has no default and must be provided;
   a `NoNameError` is thrown otherwise. [`@named`](@ref) supplies it automatically.
 - `systems`: The subsystems of this system. Defaults to no subsystems.
+- `poissonian_rates`: The rates of the poissonians of the system, as a map from poissonian
+  to rate expression. Poissonians not in this map take the rate stored in their metadata
+  (set by `@poissonians` or `topoissonian`). It is an error if a poissonian has no rate, or
+  if a key of the map is not one of the poissonians of the system.
 - `discover_from_metadata`: Whether to parse metadata of unknowns and parameters of the
   system to obtain bindings, initial conditions and/or guesses.
 - `checks`: Whether to perform sanity checks on the passed values. Accepts `true`, `false`
@@ -570,7 +633,7 @@ sys = System(eqs, t, [x, y], [τ]; name = :explicit_sys)
 """
 function System(
         eqs::Vector{Equation}, iv, dvs, ps, brownians = SymbolicT[];
-        poissonians = SymbolicT[],
+        poissonians = SymbolicT[], poissonian_rates = Dict{SymbolicT, SymbolicT}(),
         constraints = Union{Equation, Inequality}[], noise_eqs = nothing, jumps = JumpType[],
         costs = SymbolicT[], consolidate = default_consolidate,
         # `@nospecialize` is only supported on the first 32 arguments. Keep this early.
@@ -616,6 +679,7 @@ function System(
     end
     brownians = unwrap_vars(brownians)
     poissonians = unwrap_vars(poissonians)
+    poissonian_rates = process_poissonian_rates(poissonians, poissonian_rates, name)
 
     if noise_eqs !== nothing
         noise_eqs = unwrap_vars(noise_eqs)
@@ -770,7 +834,7 @@ function System(
 
     return System(
         __get_new_tag(), eqs, noise_eqs, jumps, constraints,
-        costs, consolidate, dvs, ps, brownians, poissonians, iv, observed,
+        costs, consolidate, dvs, ps, brownians, poissonians, poissonian_rates, iv, observed,
         var_to_name, name, description, bindings, initial_conditions, guesses, systems, initialization_eqs,
         continuous_events, discrete_events, connector_type, assertions, metadata, gui_metadata, is_dde,
         tstops, tspan, inputs, outputs, tearing_state, true, false,
@@ -941,9 +1005,14 @@ function System(eqs::Vector{Equation}, iv; kwargs...)
     setdiff!(allunknowns, brownians)
     setdiff!(allunknowns, poissonians)
 
-    # Extract variables and parameters from poissonian rate expressions
+    # Extract variables and parameters from poissonian rate expressions. A rate given in the
+    # `poissonian_rates` keyword takes precedence over the one in the poissonian's metadata.
+    kwrates = poissonian_rates_dict(get(kwargs, :poissonian_rates, ()))
     for p in poissonians
-        rate = getpoissonianrate(p)
+        rate = get(kwrates, p, nothing)
+        if rate === nothing
+            rate = getpoissonianrate(p)
+        end
         if rate !== nothing
             collect_vars!(allunknowns, ps, rate, iv)
         end
@@ -1261,7 +1330,7 @@ function flatten(sys::System, noeqs = false)
     return System(
         noeqs ? Equation[] : equations(sys), get_iv(sys), unknowns(sys),
         parameters(sys; initial_parameters = true), brownians(sys);
-        poissonians = poissonians(sys),
+        poissonians = poissonians(sys), poissonian_rates = poissonian_rates(sys),
         jumps = jumps(sys), constraints = constraints(sys), costs = costs,
         consolidate = default_consolidate, observed = observed(sys),
         bindings = bindings(sys), initial_conditions = initial_conditions(sys),
@@ -1835,6 +1904,7 @@ function Base.isapprox(sysa::System, sysb::System)
         issetequal(get_ps(sysa), get_ps(sysb)) &&
         issetequal(get_brownians(sysa), get_brownians(sysb)) &&
         issetequal(get_poissonians(sysa), get_poissonians(sysb)) &&
+        isequal(get_poissonian_rates(sysa), get_poissonian_rates(sysb)) &&
         issetequal(get_observed(sysa), get_observed(sysb)) &&
         isequal(get_description(sysa), get_description(sysb)) &&
         isequal(get_bindings(sysa), get_bindings(sysb)) &&
@@ -1869,7 +1939,7 @@ function Base.copy(sys::System)
         __get_new_tag(), copy(get_eqs(sys)), _maybe_copy(get_noise_eqs(sys)), copy(get_jumps(sys)),
         copy(get_constraints(sys)), copy(get_costs(sys)), get_consolidate(sys),
         copy(get_unknowns(sys)), copy(get_ps(sys)), copy(get_brownians(sys)),
-        copy(get_poissonians(sys)), get_iv(sys),
+        copy(get_poissonians(sys)), copy(get_poissonian_rates(sys)), get_iv(sys),
         copy(get_observed(sys)), copy(get_var_to_name(sys)), nameof(sys), get_description(sys),
         copy(get_bindings(sys)), copy(get_initial_conditions(sys)), copy(get_guesses(sys)),
         map(copy, get_systems(sys)), copy(get_initialization_eqs(sys)),
