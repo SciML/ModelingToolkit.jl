@@ -33,8 +33,8 @@ The form is checked symbolically, never by sampling: every coefficient is extrac
   may contain first derivatives of unknowns; higher derivatives, derivatives of inputs or
   parameters, and other operators such as shifts or `Pre` are refused, as are outputs that
   contain any of them.
-- `inputs`: the inputs `u`. They are excluded from `x`.
-- `outputs`: the outputs `y`.
+- `inputs`: the inputs `u`. They are excluded from `x`. Array inputs are scalarized.
+- `outputs`: the outputs `y`. Array outputs are scalarized.
 
 # Keyword arguments
 
@@ -54,8 +54,10 @@ The form is checked symbolically, never by sampling: every coefficient is extrac
   its Jacobian at `op`; the output offset is not represented. Parameters in `op` become
   the default parameter values.
 
-Throws an `ArgumentError` naming every equation (or output) not of the form, and for a
-system without an independent variable.
+Throws an `ArgumentError` naming every equation (or output) not of the form, including
+those that would need a symbol that is not an unknown, input or parameter of `sys` (such as
+a delayed state `x(t - 1)`, or the derivative of a callable parameter when linearising), and
+for a system without an independent variable.
 
 # Returns
 

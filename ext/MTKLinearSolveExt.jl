@@ -131,15 +131,15 @@ function descriptor_form(
         opderivs = [k for k in keys(op) if isdifferential(k)]
         isempty(opderivs) || throw(ArgumentError("The operating point `op` gives values for $opderivs: equations are linearised at x' = 0, so `op` takes no derivatives."))
     end
-    inputs = SymbolicT[unwrap(u) for u in inputs]
-    outputs = SymbolicT[unwrap(y) for y in outputs]
+    inputs = reduce(vcat, map(scalars, inputs); init = SymbolicT[])
+    outputs = reduce(vcat, map(scalars, outputs); init = SymbolicT[])
     inputset = Set{SymbolicT}(inputs)
 
     eqs = full_equations(sys)
     # `unique`: a variable used both in a subsystem and at the top level is listed twice.
     allunknowns = unique(SymbolicT[x for x in flat_unknowns(sys) if !(x in inputset)])
     unknownset = Set{SymbolicT}(allunknowns)
-    block = unknowns === nothing ? unknownset : Set{SymbolicT}(unwrap.(unknowns))
+    block = unknowns === nothing ? unknownset : Set{SymbolicT}(reduce(vcat, map(scalars, unknowns); init = SymbolicT[]))
     named_block = unknowns !== nothing
     issubset(block, union(unknownset, inputset)) || throw(ArgumentError("`unknowns` must be a subset of the unknowns of the system; not found: $(setdiff(block, unknownset))."))
 
@@ -193,8 +193,18 @@ function descriptor_form(
     refused = String[]
     expanders = Dict{SymbolicT, Symbolics.LinearExpander}()
     opvars = OrderedSet{SymbolicT}()
+    # Everything code generation may meet besides the operating point.
+    declared = Set{SymbolicT}(parameters(sys; initial_parameters = true))
+    union!(declared, keys(bindings(sys)))
+    push!(declared, iv)
+    strays = function (exprs, opvs)
+        vs = Set{SymbolicT}()
+        foreach(ex -> SU.search_variables!(vs, ex; is_atomic = OperatorIsAtomic{SU.Operator}()), exprs)
+        return filter!(v -> !(v in declared || v in opvs || base_parent(v) in declared), collect(vs))
+    end
     for (row, i) in enumerate(rows)
         coeffs = affine_coefficients!(expanders, resids[i], eqvars[i], isvar)
+        opvs = ()
         if coeffs === nothing
             inblock = all(v -> base_variable(v) in block || base_variable(v) in inputset, eqvars[i])
             if op === nothing || (named_block && inblock)
@@ -208,9 +218,15 @@ function descriptor_form(
             end
             coeffs, gexpr = lin
             push!(linearized, row)
-            union!(opvars, Iterators.filter(!isdifferential, eqvars[i]))
+            opvs = Set{SymbolicT}(Iterators.filter(!isdifferential, eqvars[i]))
+            union!(opvars, opvs)
         else
             coeffs, gexpr = coeffs
+        end
+        bad = strays([last.(coeffs); gexpr], opvs)
+        if !isempty(bad)
+            push!(refused, "$(eqs[i]) (contains $(join(bad, ", ")), which are not unknowns, inputs or parameters of the system, or are derivatives the linearisation cannot evaluate)")
+            continue
         end
         for (v, c) in coeffs
             if depends_on(c, iv)
@@ -249,9 +265,15 @@ function descriptor_form(
             end
             coeffs, _ = jacobian_coefficients(y, vs)
             union!(opvars, vs)
+            bad = strays(last.(coeffs), vs)
         else
             coeffs, rem = coeffs
             SU._iszero(rem) || push!(refused, "output $(outputs[k]) = $y has the remainder $(-rem), which is not of the form C * x + D * u")
+            bad = strays(last.(coeffs), ())
+        end
+        if !isempty(bad)
+            push!(refused, "output $(outputs[k]) = $y (contains $(join(bad, ", ")), which are not unknowns, inputs or parameters of the system, or are derivatives the linearisation cannot evaluate)")
+            continue
         end
         for (v, c) in coeffs
             if depends_on(c, iv)
@@ -340,6 +362,14 @@ The variable under all the operators, such as derivatives, of `v`.
 base_variable(v) = isoperator(v) ? base_variable(first(SU.arguments(v))) : v
 
 isoperator(v) = SU.iscall(v) && SU.operation(v) isa SU.Operator
+
+# An element `a[1]` of an array variable stands for the whole array `a`.
+base_parent(v) = SU.iscall(v) && SU.operation(v) === getindex ? first(SU.arguments(v)) : v
+
+function scalars(v)
+    v = Symbolics.scalarize(unwrap(v))
+    return v isa AbstractArray ? SymbolicT[unwrap(x) for x in vec(v)] : SymbolicT[v]
+end
 
 """
     $(TYPEDSIGNATURES)

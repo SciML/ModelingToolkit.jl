@@ -461,3 +461,44 @@ end
     ds = descriptor_form(sys, [], [x]; op = [x => 2.0])
     @test Matrix(ds()[2]) == [4.0;;]
 end
+
+@testset "Array inputs are scalarized" begin
+    @variables x(t) = 1.0 w(t)[1:2] [input = true]
+    @named sys = System([D(x) ~ -x + w[1] + 2w[2]], t)
+    sys = complete(sys)
+    ds = descriptor_form(sys, [w], [x])
+    @test isequal(ds.unknowns, [unwrap(x)])
+    E, A, B, Cy, Dy = ds()
+    @test Matrix(B) == [1.0 2.0]
+    @test Matrix(Cy) == [1.0;;]
+end
+
+@testset "Symbols that would reach code generation undeclared are refused" begin
+    @variables x(t) = 1.0
+    # a delayed state
+    @variables xd(..) = 1.0
+    @named delayed = System([D(xd(t)) ~ xd(t - 1)], t)
+    err = try
+        descriptor_form(complete(delayed), [], [xd(t)])
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("not unknowns, inputs or parameters", sprint(showerror, err))
+    # a Jacobian through a callable parameter
+    @parameters (f::Function)(..) = sin
+    @named callable = System([D(x) ~ f(x) + x], t)
+    @test_throws ArgumentError descriptor_form(complete(callable), [], [x]; op = [x => 2.0])
+    # an output depending on a variable outside the system
+    @variables w(t)
+    @named plain = System([D(x) ~ -x], t)
+    err = try
+        descriptor_form(complete(plain), [], [w * x])
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("not unknowns, inputs or parameters", sprint(showerror, err))
+end
