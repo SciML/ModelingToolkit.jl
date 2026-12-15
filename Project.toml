@@ -49,6 +49,7 @@ UnPack = "3a884ed6-31ef-47d7-9d2a-63182c4928ed"
 
 [weakdeps]
 FMIImport = "9fcbc62e-52a0-44e9-a616-1359a0008194"
+LinearSolve = "7ed4a6bd-45f5-4d41-b270-4a48e9bafcae"
 OrdinaryDiffEqBDF = "6ad6398a-0878-4a85-9266-38940aa047c8"
 OrdinaryDiffEqDefault = "50262376-6c5a-4cf5-baba-aaf4f84d72d7"
 OrdinaryDiffEqNonlinearSolve = "127b3ac7-2247-4354-8eb6-78cf4e7c58e8"
@@ -61,6 +62,7 @@ SciCompDSL = {path = "lib/SciCompDSL"}
 
 [extensions]
 MTKFMIExt = "FMIImport"
+MTKLinearSolveExt = "LinearSolve"
 MTKOrdinaryDiffEqBDFExt = "OrdinaryDiffEqBDF"
 MTKOrdinaryDiffEqDefaultExt = "OrdinaryDiffEqDefault"
 MTKOrdinaryDiffEqRosenbrockExt = "OrdinaryDiffEqRosenbrock"
