@@ -92,6 +92,19 @@ function undeclared(ex, allowed)
     return [v for v in symbols_of(ex) if !(v in allowed || split_indexed_var(v)[1] in allowed)]
 end
 
+# The nonzero derivatives of `r` with respect to the variables in `varset`, taken term by
+# term: differentiating a long sum whole, such as the current balance of a node with many
+# branches, costs its length for every variable, as in `Symbolics.sparsejacobian`.
+function row_jacobian(r, varset)
+    jac = Dict{SymbolicT, SymbolicT}()
+    for term in (SU.isadd(r) ? SU.arguments(r) : (r,)), v in symbols_of(term)
+        v in varset || continue
+        c = unwrap(expand_derivatives(Differential(v)(term)))
+        jac[v] = haskey(jac, v) ? unwrap(jac[v] + c) : c
+    end
+    return filter!(!SU._iszero ∘ last, jac)
+end
+
 zero_map(vs) = Dict{SymbolicT, SymbolicT}(v => COMMON_ZERO for v in vs)
 
 function scalars(v)
@@ -226,14 +239,12 @@ function descriptor_form(
     rows = Int[]
     linearized = Int[]
     gexprs = Tuple{Int, SymbolicT}[]
-    Jt = sparse(transpose(Symbolics.sparsejacobian(resids, vars)))  # column i is row i
     for i in eachindex(eqs)
-        nz = SparseArrays.nzrange(Jt, i)
-        rowvars = vars[SparseArrays.rowvals(Jt)[nz]]
+        jac = row_jacobian(resids[i], varset)
+        rowvars, coeffs = collect(keys(jac)), collect(values(jac))
         all(in(keys(cols)), rowvars) || continue
         push!(rows, i)
         row = length(rows)
-        coeffs = SymbolicT[unwrap(c) for c in SparseArrays.nonzeros(Jt)[nz]]
         lin = any(c -> any(in(varset), symbols_of(c)), coeffs)
         if lin && op === nothing
             push!(refused, "$(eqs[i]) is not affine in the unknowns, inputs and derivatives")
@@ -259,23 +270,21 @@ function descriptor_form(
 
     outputs = reduce(vcat, map(scalars, outputs); init = SymbolicT[])
     ys = SymbolicT[unwrap(substitute_observed(sys, y)) for y in outputs]
-    yvars = [allx; inputs]
     for (k, y) in enumerate(ys)
         bad = [undeclared(y, allowed); filter(in(dxset), collect(symbols_of(y)))]
         rem = unwrap(substitute(y, zero_map(filter(in(varset), symbols_of(y)))))
         if !isempty(bad)
             push!(refused, "output $(outputs[k]) = $y (contains $(join(bad, ", ")))")
-        elseif !SU._iszero(rem)
-            push!(refused, "output $(outputs[k]) = $y has the remainder $rem")
+            continue
         end
-    end
-    for (k, j, c) in zip(findnz(Symbolics.sparsejacobian(ys, yvars))...)
-        c = unwrap(c)
-        if haskey(cols, yvars[j]) && !any(v -> v in varset || isequal(v, iv), symbols_of(c))
-            m, col = cols[yvars[j]]
-            push!(entries[m + 2], (k, col, c))
-        else
-            push!(refused, "output $(outputs[k]) = $(ys[k]) (the coefficient $c of $(yvars[j]))")
+        SU._iszero(rem) || push!(refused, "output $(outputs[k]) = $y has the remainder $rem")
+        for (v, c) in row_jacobian(y, varset)
+            if haskey(cols, v) && !any(w -> w in varset || isequal(w, iv), symbols_of(c))
+                m, col = cols[v]
+                push!(entries[m + 2], (k, col, c))
+            else
+                push!(refused, "output $(outputs[k]) = $y (the coefficient $c of $v)")
+            end
         end
     end
     isempty(refused) || throw(ArgumentError("Not of the descriptor form E * x' = A * x + B * u + g($iv, p), y = C * x + D * u, with E, A, B, C, D free of $iv and the unknowns:\n  " * join(unique(refused), "\n  ")))

@@ -293,9 +293,9 @@ end
     ds = descriptor_form(complete(sys), [], [x])
     @test Matrix(ds()[2]) == [2.0;;] && ds.g(0.0) == [3.0]
     @test Matrix(ds([arr => [5.0, 7.0]])[2]) == [5.0;;] && ds.g(0.0, [arr => [5.0, 7.0]]) == [7.0]
-    # a symbolic index cannot be scalarized by `Symbolics.sparsejacobian`
     @named sym = System([D(x) ~ arr[i] * x], t)
-    @test_throws ArgumentError descriptor_form(complete(sym), [], [x])
+    ds = descriptor_form(complete(sym), [], [x])
+    @test Matrix(ds()[2]) == [3.0;;] && Matrix(ds([i => 1])[2]) == [2.0;;]
 end
 
 @testset "Number types follow the values: no silent rounding" begin
