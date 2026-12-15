@@ -382,6 +382,25 @@ The analysis-point functions [`get_sensitivity`](@ref), [`get_comp_sensitivity`]
 `HybridLinearization` instead of the continuous linearization, and `linearize_hybrid` accepts
 analysis points as inputs and outputs in the same way as `linearize`.
 
+## Sparse descriptor form
+
+`linearize` returns dense matrices of the simplified system, whose algebraic part has been
+eliminated. For a model with a large linear block, [`descriptor_form`](@ref) instead returns
+the sparse descriptor form `E x' = A x + B u + g(t, p)`, `y = C x + D u` of the model as
+written, with `E` singular when there are algebraic equations, and checks symbolically that
+the block is of that form. It works on a compiled system or on one that is only completed
+with `complete(sys)`, and is implemented in an extension loaded by `using LinearSolve`:
+
+```julia
+using ModelingToolkit, LinearSolve
+ds = descriptor_form(mtkcompile(sys; inputs = [u], outputs = [y]), [u], [y])
+E, A, B, C, D = ds()            # sparse matrices; `ds(p)` for other parameter values
+H(s) = C * ((s * E - A) \ Matrix(B)) + D
+```
+
+With an operating point `op`, equations that are not affine are linearised at it and
+returned in the same sparse form.
+
 ## Docstrings
 
 ```@index
@@ -398,4 +417,5 @@ linearize_hybrid
 HybridLinearization
 ClockPartitionLinearization
 clock_boundary
+descriptor_form
 ```

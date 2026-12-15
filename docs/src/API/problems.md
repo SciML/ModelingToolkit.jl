@@ -152,6 +152,7 @@ linearize_hybrid
 HybridLinearization
 ClockPartitionLinearization
 clock_boundary
+descriptor_form
 ```
 
 There are also utilities for manipulating the results of these analyses in a symbolic context.
