@@ -618,3 +618,14 @@ end
     @test getp(sys, sys.r)(newp) == bigval
     @test getp(sys, sys.r)(prob.p) === 1.0
 end
+
+@testset "`setp_oop` with an integer value keeps the other constants" begin
+    @parameters r::Real [tunable = false] s::Real [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ r + s], t, [x], [r, s])
+    sys = mtkcompile(sys)
+    prob = ODEProblem(sys, [sys.x => 0.0, sys.r => 1.0, sys.s => 0.5], (0.0, 1.0))
+    newp = setp_oop(sys, sys.r)(prob.p, big(2))
+    @test getp(sys, sys.r)(newp) == 2
+    @test getp(sys, sys.s)(newp) == 0.5
+end

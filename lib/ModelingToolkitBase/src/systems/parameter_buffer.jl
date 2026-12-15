@@ -643,6 +643,12 @@ function narrow_buffer_type_and_fallback_undefs(
     if type == Union{}
         type = eltype(oldbuf)
     end
+    # an integer type cannot hold the untouched floating point values
+    for i in eachindex(newbuf)
+        if !isassigned(newbuf, i) && type <: Integer
+            type = promote_type(type, typeof(oldbuf[i]))
+        end
+    end
     newerbuf = similar(newbuf, type)
     for i in eachindex(newbuf)
         if isassigned(newbuf, i)
