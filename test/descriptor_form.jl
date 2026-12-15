@@ -441,3 +441,39 @@ end
         @test occursin("output $out", errmsg(() -> DescriptorForm(complete(sq), [], [out]; op = [x => 2.0])))
     end
 end
+
+@testset "DescriptorTransfer: both paths agree with a sparse solve; auto picks by size and E" begin
+    sparse_solve(E, A, B, C, Dm, s) = C * ((s * E - A) \ Matrix(B)) + Dm
+    freqs = (FREQS..., 0.5 + 2.0im, -0.2 + 0.0im)
+    for (N, auto) in ((10, UpperHessenberg), (ModelingToolkit.HESSENBERG_MAX ÷ 2 + 1, SparseMatrixCSC))
+        sys = compiled(N)
+        ds = DescriptorForm(sys, [u], [y])
+        @test ds()[1] == I
+        @test DescriptorTransfer(ds).A isa auto
+        for p in (nothing, [sys.R1.R => 5.0])
+            Gh = DescriptorTransfer(ds, p; method = :hessenberg)
+            Gs = DescriptorTransfer(ds, p; method = :sparse)
+            @test Gh.A isa UpperHessenberg && Gs.A isa SparseMatrixCSC
+            for s in freqs
+                ref = sparse_solve(ds(p)..., s)
+                @test Gh(s) ≈ ref rtol = 1.0e-10
+                @test Gs(s) ≈ ref rtol = 1.0e-10
+            end
+        end
+    end
+    # a dense A takes the Hessenberg path above the size threshold
+    n = 2 * ModelingToolkit.HESSENBERG_MAX
+    rng = Xoshiro(3)
+    M = (sparse(1.0I, n, n), sparse(randn(rng, n, n)), sparse(randn(rng, n, 2)), sparse(randn(rng, 3, n)), sparse(randn(rng, 3, 2)))
+    Ga = ModelingToolkit.descriptor_transfer(M..., :auto)
+    @test Ga.A isa UpperHessenberg
+    @test Ga(0.7im) ≈ ModelingToolkit.descriptor_transfer(M..., :sparse)(0.7im) rtol = 1.0e-10
+    # singular E: auto and :sparse take the sparse path, :hessenberg is refused
+    ds = DescriptorForm(flat(4), [u], [y])
+    @test DescriptorTransfer(ds).A isa SparseMatrixCSC
+    for s in freqs
+        @test only(DescriptorTransfer(ds)(s)) ≈ ladder_transfer(4, s) rtol = 1.0e-10
+    end
+    @test occursin("requires E = I", errmsg(() -> DescriptorTransfer(ds; method = :hessenberg)))
+    @test occursin("`method` must be", errmsg(() -> DescriptorTransfer(ds; method = :dense)))
+end

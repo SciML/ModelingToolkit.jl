@@ -39,7 +39,7 @@ using SymbolicIndexingInterface: NotSymbolic, ParameterIndexingProxy, ProblemSta
     symbolic_type, variable_symbols
 using SymbolicIndexingInterface: getname
 import LinearAlgebra, SparseArrays
-using LinearAlgebra: I, UniformScaling, UpperTriangular, cond, issuccess, lu, mul!, svd
+using LinearAlgebra: I, UniformScaling, UpperHessenberg, UpperTriangular, cond, hessenberg, issuccess, ldiv!, lu, mul!, svd
 using SparseArrays: SparseMatrixCSC, blockdiag, findnz, nnz, sparse, spzeros
 import InteractiveUtils
 import DataStructures
@@ -176,7 +176,7 @@ export analyze_initialization_jacobian
 export alias_elimination
 export linearize, linearization_function,
     LinearizationProblem, LinearizationOpPoint, linearization_ap_transform
-export DescriptorForm, descriptor_form
+export DescriptorForm, descriptor_form, DescriptorTransfer
 export linearize_hybrid, HybridLinearization, ClockPartitionLinearization, clock_boundary
 export solve
 export map_variables_to_equations, substitute_component

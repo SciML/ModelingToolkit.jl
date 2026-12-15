@@ -154,6 +154,7 @@ ClockPartitionLinearization
 clock_boundary
 DescriptorForm
 descriptor_form
+DescriptorTransfer
 ```
 
 There are also utilities for manipulating the results of these analyses in a symbolic context.

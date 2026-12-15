@@ -388,3 +388,59 @@ end
 The same as [`DescriptorForm(sys, inputs, outputs; ...)`](@ref DescriptorForm).
 """
 descriptor_form(sys::AbstractSystem, inputs, outputs; kwargs...) = DescriptorForm(sys, inputs, outputs; kwargs...)
+
+# The largest number of unknowns for which `method = :auto` reduces a sparse `A` to Hessenberg form.
+const HESSENBERG_MAX = 100
+
+"""
+    $(TYPEDEF)
+
+The transfer function `G(s) = C (sE - A)^{-1} B + D` of a [`DescriptorForm`](@ref), built by
+`G = DescriptorTransfer(ds, p = nothing; method = :auto)` for the parameter values `p` (as
+for `ds(p)`) and evaluated at a complex `s` as `G(s)`, a matrix of size outputs by inputs.
+
+- `method = :sparse` factorizes the sparse `sE - A` at every `s`.
+- `method = :hessenberg` reduces `A` once, densely, to the upper Hessenberg `H = Q' A Q`
+  with `LinearAlgebra.hessenberg`, so that every `G(s)` is a Hessenberg solve, O(n^2) for
+  `n` unknowns. The reduction costs O(n^2) memory and O(n^3) time, since the Hessenberg
+  form of a sparse `A` is dense: it pays off for many frequencies and a modest `n`. It
+  needs `E = I`; a general `E` would need the Hessenberg-triangular reduction of LAPACK
+  `gghrd`, which `LinearAlgebra` does not wrap, and is refused.
+- `method = :auto` takes the Hessenberg path when `E = I` and either `n ≤ $HESSENBERG_MAX`
+  or at least half of `A` is nonzero, and the sparse path otherwise. Measured on Julia
+  1.12, the Hessenberg path is faster from about 10 frequencies on for a sparse `A` of 100
+  unknowns, slower at any count for an RLC ladder of 500 or more, and faster at every count
+  (including one) for a dense `A` of 10 to 2000 unknowns. Build `G` once and reuse it.
+
+The fields `E`, `A`, `B`, `C` and `D` hold the form `G` evaluates: for the Hessenberg path
+`E = I`, `A = H`, `B = Q' B` and `C = C Q`.
+"""
+struct DescriptorTransfer{EM, AM, BM, CM, DM}
+    E::EM
+    A::AM
+    B::BM
+    C::CM
+    D::DM
+end
+
+function DescriptorTransfer(ds::DescriptorForm, p = nothing; method = :auto)
+    return descriptor_transfer(ds(p)..., method)
+end
+
+function descriptor_transfer(E, A, B, C, D, method)
+    method in (:auto, :sparse, :hessenberg) || throw(ArgumentError(lazy"`method` must be `:auto`, `:sparse` or `:hessenberg`, got $method."))
+    if method === :auto
+        n = size(A, 2)
+        method = E == I && (n <= HESSENBERG_MAX || 2 * nnz(A) >= n^2) ? :hessenberg : :sparse
+    end
+    method === :sparse && return DescriptorTransfer(E, A, Matrix(B), C, Matrix(D))
+    E == I || throw(ArgumentError("`method = :hessenberg` requires E = I: the Hessenberg-triangular reduction of a general E needs LAPACK `gghrd`, which `LinearAlgebra` does not wrap; use `method = :sparse`."))
+    F = hessenberg(Matrix(A))
+    return DescriptorTransfer(I, F.H, F.Q' * Matrix(B), Matrix(C) * F.Q, Matrix(D))
+end
+
+# (sE - A) \ B; with E = I and A upper Hessenberg, (A - sI) X = -B in O(n^2) per column
+pencil_solve(E, A, B, s) = (s * E - A) \ B
+pencil_solve(::UniformScaling, A::UpperHessenberg, B, s) = ldiv!(A, -one(s) .* B; shift = -s)
+
+(G::DescriptorTransfer)(s) = G.C * pencil_solve(G.E, G.A, G.B, s) + G.D

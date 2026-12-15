@@ -402,6 +402,14 @@ returned in the same sparse form. Systems with jumps, noise or events, operators
 first derivatives of unknowns, coefficients depending on time and outputs that are not
 affine are refused; see the docstring for the full list.
 
+[`DescriptorTransfer`](@ref) evaluates the transfer function `G(s) = C (sE - A)^{-1} B + D`
+of the form: `G = DescriptorTransfer(ds)` once, then `G(s)` at each complex `s`. When `E = I`
+and `A` is small or dense it first reduces `A` to the Hessenberg form `Q' A Q`, after which
+each `G(s)` is an O(n^2) Hessenberg solve; otherwise it factorizes the sparse `sE - A` at
+every `s`. The Hessenberg form of a sparse `A` is dense, O(n^2) memory and O(n^3) time to
+build once, so it pays off only for many frequencies and a modest number of unknowns; the
+docstring gives the threshold and `method = :sparse` or `method = :hessenberg` forces a path.
+
 ## Docstrings
 
 ```@index
@@ -419,4 +427,5 @@ HybridLinearization
 ClockPartitionLinearization
 clock_boundary
 DescriptorForm
+DescriptorTransfer
 ```
