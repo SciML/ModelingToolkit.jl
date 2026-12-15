@@ -329,6 +329,10 @@ end
     @test Matrix(ds()[1]) == [5.0;;] && Matrix(ds()[2]) == [-1.0;;] && ds.g(0.0) == [0.0]
 end
 
+# a registered function without a derivative rule
+cube(x) = x^3
+@register_symbolic cube(x)
+
 "The message of the exception thrown by `f()`, or `\"\"` if it throws none."
 function errmsg(f)
     try
@@ -358,6 +362,22 @@ end
         ds = descriptor_form(sys, [v], [x]; op = [x => 1.0])
         @test Matrix(ds()[3]) == [0;;] && ds.g(0.0) == [0.0]
     end
+    # a missing derivative rule throws; a nonlinear term in x' is refused even with op
+    @named cub = System([D(x) ~ cube(x)], t)
+    @test_throws Exception descriptor_form(complete(cub), [], [x]; op = [x => 1.0])
+    @named sd = System([D(x) ~ x + sign(D(x))], t)
+    @test occursin("affine in the derivatives", errmsg(() -> descriptor_form(complete(sd), [], [x]; op = [x => 1.0])))
+    # a state whose initial value is an omitted input starts from the zero input
+    @named ic = System([D(x) ~ x^2 + v], t; initial_conditions = [x => v])
+    @test all(iszero, descriptor_form(complete(ic), [v], [x]; op = Dict()).op)
+    # integers: overrides that Float64 would round are refused, operating values are floats
+    @parameters p = 2.0
+    @named bigp = System([D(x) ~ (p - 2^53) * x], t)
+    ds = descriptor_form(complete(bigp), [], [x])
+    @test occursin(string(2^53 + 1), errmsg(() -> ds([p => 2^53 + 1])))
+    @named cb = System([D(x) ~ x^3], t)
+    ds = descriptor_form(complete(cb), [], [x]; op = [x => 10^10])
+    @test Matrix(ds()[2]) == [3.0e20;;] && ds.g(0.0) == [-2.0e30]
     # a whole-array operating value for scalarized states
     @named arr = System([D(w[1]) ~ w[1]^2, D(w[2]) ~ w[2]^2], t)
     ds = descriptor_form(complete(arr), [], [w[1]]; op = [w => [3.0, 4.0]])
@@ -409,7 +429,7 @@ end
         @test occursin("depends on t", errmsg(() -> descriptor_form(complete(tv), [], [x])))
     end
     @named dsq = System([D(x) ~ x^2 + D(x)^2], t)
-    @test occursin("depends on derivatives", errmsg(() -> descriptor_form(complete(dsq), [], [x]; op = [x => 2.0])))
+    @test occursin("affine in the derivatives", errmsg(() -> descriptor_form(complete(dsq), [], [x]; op = [x => 2.0])))
     @named sq = System([D(x) ~ x^2], t)
     for op in ([x => 2.0, D(x) => 1.0], Dict(x => 2.0, D(x) => 1.0))
         @test occursin("takes no derivatives", errmsg(() -> descriptor_form(complete(sq), [], [x]; op)))

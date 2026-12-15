@@ -49,10 +49,18 @@ struct DescriptorForcing{S, P, W, F}
     f::F
 end
 
+# `v`, refused if it holds an integer that its float type would round.
+function exact_integer(v)
+    v isa AbstractArray && return map(exact_integer, v)
+    v isa Integer && !(v isa Bool) && float(v) != v &&
+        throw(ArgumentError(lazy"The integer $v is not exactly representable as $(typeof(float(v))); pass it as a wider number."))
+    return v
+end
+
 function descriptor_parameters(sys, p0, p)
     p === nothing && return p0
     p isa MTKParameters && return p
-    return SymbolicIndexingInterface.remake_buffer(sys, p0, [k for (k, _) in p], [v for (_, v) in p])
+    return SymbolicIndexingInterface.remake_buffer(sys, p0, [k for (k, _) in p], [exact_integer(v) for (_, v) in p])
 end
 
 function (g::DescriptorForcing)(t, p = nothing)
@@ -117,7 +125,7 @@ function row_jacobian(r, varset)
     terms = SU.isadd(r) ? SymbolicT[a for a in SU.arguments(r)] : SymbolicT[r]
     for term in terms, v in symbols_of(term)
         v in varset || continue
-        c = unwrap(expand_derivatives(Differential(v)(term)))
+        c = unwrap(expand_derivatives(Differential(v)(term), false; throw_no_derivative = true))
         jac[v] = haskey(jac, v) ? unwrap(jac[v] + c) : c
     end
     return filter!(!SU._iszero ∘ last, jac)
@@ -201,7 +209,9 @@ These are refused with an error naming the offending equation, output or input:
   derivatives, shifts, `Pre`), and any symbol that is not an unknown, input or parameter
   (such as a delayed state or a brownian);
 - coefficients depending on the independent variable, or (without `op`) on `x`, `u` or
-  `x'`; with `op`, coefficients of `x'` that depend on `x'`, and derivatives in `op`;
+  `x'`; with `op`, equations not affine in `x'` with coefficients free of `x'`, and
+  derivatives in `op`; a function without a derivative rule throws when linearised;
+- integer parameter or operating values that their float type would round;
 - outputs that are not of the form `C x + D u`.
 
 # Examples
@@ -269,7 +279,7 @@ function descriptor_form(
         bad = undeclared(r, allowed)
         isempty(bad) || push!(refused, "$eq (contains $(join(bad, ", ")))")
     end
-    isempty(refused) || throw(ArgumentError(lazy"Of the operators, only first derivatives of unknowns are supported, and every other symbol must be an unknown, input or parameter of the system:\n  $(join(refused, \"\n  \"))"))
+    isempty(refused) || throw(ArgumentError(LazyString("Of the operators, only first derivatives of unknowns are supported, and every other symbol must be an unknown, input or parameter of the system:\n  ", join(refused, "\n  "))))
 
     # entries[k]: (row, column, value) of the nonzeros of E, A, B, C, D
     entries = ntuple(_ -> Tuple{Int, Int, SymbolicT}[], 5)
@@ -287,13 +297,15 @@ function descriptor_form(
             push!(refused, "$(eqs[i]) is not affine in the unknowns, inputs and derivatives")
             continue
         end
+        if lin && affine_coefficients(sys, resids[i], dxset) === nothing
+            push!(refused, "$(eqs[i]) is not affine in the derivatives, which linearisation at x' = 0 requires")
+            continue
+        end
         lin && (push!(linearized, row); jac = row_jacobian(resids[i], varset))
         dxzero = zero_map(filter(in(dxset), rowvars))
         gex = resids[i]
         for (v, c) in jac
             k, col = cols[v]
-            k == 1 && any(in(dxset), symbols_of(c)) &&
-                push!(refused, "$(eqs[i]) (the coefficient $c of $v depends on derivatives)")
             if lin
                 c = unwrap(substitute(c, dxzero))
                 k == 1 || (gex -= c * v)
@@ -326,7 +338,7 @@ function descriptor_form(
             end
         end
     end
-    isempty(refused) || throw(ArgumentError(lazy"Not of the descriptor form E * x' = A * x + B * u + g($iv, p), y = C * x + D * u, with E, A, B, C, D free of $iv and the unknowns:\n  $(join(unique(refused), \"\n  \"))"))
+    isempty(refused) || throw(ArgumentError(LazyString("Not of the descriptor form E * x' = A * x + B * u + g(", iv, ", p), y = C * x + D * u, with E, A, B, C, D free of ", iv, " and the unknowns:\n  ", join(unique(refused), "\n  "))))
 
     # the variables the linearised rows are evaluated at, and their values
     wvars = SymbolicT[]
@@ -336,7 +348,9 @@ function descriptor_form(
     if op !== nothing
         derivs = [k for (k, _) in op if isdifferential(unwrap(k))]
         isempty(derivs) || throw(ArgumentError(lazy"The operating point `op` takes no derivatives (equations are linearised at x' = 0); refused: $(join(derivs, \", \"))."))
-        userop = Dict{SymbolicT, Any}(unwrap(k) => v for (k, v) in op)
+        userop = Dict{SymbolicT, Any}(unwrap(k) => exact_integer(v) for (k, v) in op)
+        # inputs missing from `op` are zero, whatever their initial values
+        foreach(u -> get!(userop, u, 0), inputs)
         merge!(pmap, userop)
         needed = Set{SymbolicT}()
         for ex in Iterators.flatten(([c for (_, _, c) in entries[k]] for k in 1:3))
@@ -344,13 +358,12 @@ function descriptor_form(
         end
         foreach(((_, ex),) -> union!(needed, symbols_of(ex)), gexprs)
         wvars = filter(in(needed), [xs; inputs])
-        opmap = build_operating_point(sys, op)
+        opmap = build_operating_point(sys, userop)
         w0 = map(wvars) do v
-            # inputs missing from `op` are zero, whatever their initial values
-            val = v in inputset && !haskey(userop, v) ? 0 :
-                SU.unwrap_const(fixpoint_sub(v, opmap; fold = Val(true)))
+            val = SU.unwrap_const(fixpoint_sub(v, opmap; fold = Val(true)))
             val isa Number || throw(ArgumentError(lazy"The operating point `op` needs one numeric value for $v, found $val."))
-            val
+            # integer arithmetic in the generated functions would overflow
+            val isa Integer ? float(val) : val
         end
     end
     sizes = (
