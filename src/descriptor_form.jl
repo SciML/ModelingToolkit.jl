@@ -345,11 +345,14 @@ function DescriptorForm(
     wvars = SymbolicT[]
     w0 = Float64[]
     # inputs are zero unless `op` says otherwise (`mtkcompile` binds input parameters to `missing`)
-    pmap = Dict{SymbolicT, Any}(u => 0 for u in inputs)
+    pmap = SymmapT()
+    foreach(u -> pmap[u] = convert(SymbolicT, 0), inputs)
     if op !== nothing
         derivs = [k for (k, _) in op if isdifferential(unwrap(k))]
         isempty(derivs) || throw(ArgumentError(lazy"The operating point `op` takes no derivatives (equations are linearised at x' = 0); refused: $(join(derivs, \", \"))."))
-        merge!(pmap, Dict{SymbolicT, Any}(unwrap(k) => exact_integer(v) for (k, v) in op))
+        for (k, v) in op
+            write_possibly_indexed_array!(pmap, unwrap(k), convert(SymbolicT, unwrap(exact_integer(v))), COMMON_NOTHING)
+        end
         needed = Set{SymbolicT}()
         for ex in Iterators.flatten(([c for (_, _, c) in entries[k]] for k in 1:3))
             union!(needed, symbols_of(ex))
