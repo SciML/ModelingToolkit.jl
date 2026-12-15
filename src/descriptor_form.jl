@@ -25,15 +25,13 @@ The form is checked symbolically, never by sampling: every coefficient is extrac
   parameters (`p * z ~ 0`) is kept in the block, since the coefficient could vanish.
 - A remainder in the independent variable and parameters only goes into `g(t, p)`.
 - An output is substituted with the observed equations and the eliminated forcing; it may
-  be an unknown, an observed variable or an expression.
+  be an unknown, an observed variable or an expression affine in `x` and `u`.
 
 # Arguments
 
-- `sys`: a time-dependent system completed with `split = true` (the default). Its equations
-  may contain first derivatives of unknowns; higher derivatives, derivatives of inputs or
-  parameters, and other operators such as shifts or `Pre` are refused, as are outputs that
-  contain any of them.
-- `inputs`: the inputs `u`. They are excluded from `x`. Array inputs are scalarized.
+- `sys`: a time-dependent system completed with `split = true` (the default).
+- `inputs`: the inputs `u`, scalar unknowns of `sys` or inputs that
+  `mtkcompile(sys; inputs)` turned into parameters. They are excluded from `x`.
 - `outputs`: the outputs `y`. Array outputs are scalarized.
 
 # Keyword arguments
@@ -50,14 +48,32 @@ The form is checked symbolically, never by sampling: every coefficient is extrac
   `J * w_op - r(w_op)`, where `w = [x'; x; u]` and `r` is the residual of the equation.
   The linearisation is at `x' = 0`, so `op` takes no derivatives, and the equation must be
   affine in `x'` with coefficients free of `x'` (they may depend on `x` and `u`, and are
-  evaluated at `op`); missing inputs default to zero. `C` and `D` of a nonlinear output are
-  its Jacobian at `op`; the output offset is not represented. Parameters in `op` become
-  the default parameter values.
+  evaluated at `op`); missing inputs default to zero. Parameters in `op` become the default
+  parameter values.
 
-Throws an `ArgumentError` naming every equation (or output) not of the form, including
-those that would need a symbol that is not an unknown, input or parameter of `sys` (such as
-a delayed state `x(t - 1)`, or the derivative of a callable parameter when linearising), and
-for a system without an independent variable.
+# Limits
+
+Each of these is refused with an `ArgumentError` that names the offending equation, output,
+input or value; the operators, symbols, indices and numbers are checked in every equation,
+inside the block or not:
+
+- array inputs and array elements as inputs (`w` or `w[1]` with `@variables w(t)[1:2]`);
+- inputs that are parameters, other than the inputs `mtkcompile(sys; inputs)` turned into
+  parameters, and inputs that are not unknowns of `sys` (such as an observed variable);
+- numbers that are not `Float64` (or convertible to it without loss, such as integers):
+  a `BigFloat` constant, an `op` value, or a parameter value whose coefficient is not
+  `Float64` when the matrices are evaluated. The matrices and `g` are always `Float64`;
+- array operating values (`op` takes one value per scalar variable) and derivative values
+  in `op`;
+- array indices that are not integer literals (`a[i]` with a parameter `i`, or an index
+  depending on the independent variable);
+- any operator other than a first derivative of an unknown: input derivatives, higher
+  derivatives, derivatives of parameters or expressions, shifts, `Pre`;
+- any symbol that is not an unknown, input or parameter of `sys`, such as a delayed state
+  `x(t - 1)`, or a derivative the linearisation cannot evaluate (of a callable parameter);
+- coefficients depending on the independent variable, or (without `op`) on the unknowns;
+- outputs that are not affine in `x` and `u`, with or without `op`;
+- systems without an independent variable, or completed with `split = false`.
 
 # Returns
 

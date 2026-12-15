@@ -401,6 +401,17 @@ H(s) = C * ((s * E - A) \ Matrix(B)) + D
 With an operating point `op`, equations that are not affine are linearised at it and
 returned in the same sparse form.
 
+### Limits
+
+`descriptor_form` refuses, with an `ArgumentError` naming the offending item: array inputs
+and array elements as inputs; inputs that are parameters (other than those created by
+`mtkcompile(sys; inputs)`) or not unknowns of the system; numbers, operating values and
+parameter-dependent coefficients that are not `Float64`; array operating values; array
+indices that are not integer literals; operators other than first derivatives of unknowns;
+symbols that are not unknowns, inputs or parameters (such as delayed states); coefficients
+depending on time; and outputs that are not affine in the unknowns and inputs. See the
+docstring for the full list.
+
 ## Docstrings
 
 ```@index
