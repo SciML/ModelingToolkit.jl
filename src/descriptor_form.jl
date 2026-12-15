@@ -126,7 +126,7 @@ zero_map(vs) = Dict{SymbolicT, SymbolicT}(v => COMMON_ZERO for v in vs)
 
 function scalars(v)
     v = unwrap(v)
-    return Symbolics.isarraysymbolic(v) ? SymbolicT[v[i] for i in SU.stable_eachindex(v)] : SymbolicT[v]
+    return SU.is_array_shape(SU.shape(v)) ? SymbolicT[v[i] for i in SU.stable_eachindex(v)] : SymbolicT[v]
 end
 
 """
@@ -216,7 +216,7 @@ function descriptor_form(
     flatset = Set{SymbolicT}(flat)
     compiled_inputs = Set{SymbolicT}(unwrap.(get_inputs(sys)))
     badinputs = filter(inputs) do u
-        Symbolics.isarraysymbolic(u) || split_indexed_var(u)[2] || count(isequal(u), inputs) > 1 ||
+        SU.is_array_shape(SU.shape(u)) || split_indexed_var(u)[2] || count(isequal(u), inputs) > 1 ||
             !(u in flatset || is_parameter(sys, u) && u in compiled_inputs)
     end
     isempty(badinputs) || throw(ArgumentError(lazy"The inputs must be distinct scalar unknowns of the system, or inputs that `mtkcompile(sys; inputs)` turned into parameters; refused: $(join(unique(badinputs), \", \"))."))
