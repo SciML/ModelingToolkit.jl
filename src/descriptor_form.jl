@@ -68,23 +68,39 @@ function (ds::DescriptorForm)(p = nothing)
     return map(S -> SparseMatrixCSC(size(S)..., copy(S.colptr), copy(S.rowval), T.(vals[S.nzval])), ds.patterns)
 end
 
-# `(w, p, t) -> exprs`, as `generate_custom_function` builds it but chunked as `generate_rhs`
-# is, since the compile time of a long function grows faster than its length.
+# `(w, p, t) -> exprs`. The out-of-place function of `build_function_wrapper` is not chunked,
+# and its compile time grows faster than its length, so long lists are generated in chunks.
+const DESCRIPTOR_CHUNK = 500
+
 function descriptor_function(sys, exprs, dvs, ps)
     isempty(exprs) && return Returns(Float64[])
-    p = reorder_parameters(sys, ps)
-    oop, _ = build_function_wrapper(
-        sys, exprs, Any[Any[dvs]; p; Any[get_iv(sys)]], BuildFunctionWrapperOptions(;
-            u_arg = 1, n_param_buffers = length(p), chunk_size = -1
-        )
-    )
-    return eval_or_rgf(oop)
+    binds = bindings(sys)
+    fs = map(Iterators.partition(exprs, DESCRIPTOR_CHUNK)) do chunk
+        # Each chunk takes only the parameters it reads, directly, as an array element or
+        # through a binding: unpacking every parameter in every chunk is quadratic in size.
+        used = Set{SymbolicT}()
+        todo = reduce(vcat, map(collect ∘ symbols_of, chunk))
+        while !isempty(todo)
+            v = split_indexed_var(pop!(todo))[1]
+            v in used && continue
+            push!(used, v)
+            haskey(binds, v) && append!(todo, symbols_of(binds[v]))
+        end
+        chunkps = filter(in(used), ps)
+        generate_custom_function(sys, collect(chunk), dvs, chunkps; expression = Val{false})[1]
+    end
+    return (w, p, t) -> reduce(vcat, [f(w, p, t) for f in fs])
 end
 
-# The variables of `ex`, with operator terms such as `D(x)` or `Pre(x)` kept whole.
+# The variables of `ex`, with operator terms such as `D(x)` or `Pre(x)` kept whole, and
+# those of symbolic array indices, such as `i` in `a[i]`.
 function symbols_of(ex)
     vs = Set{SymbolicT}()
     SU.search_variables!(vs, ex; is_atomic = OperatorIsAtomic{SU.Operator}())
+    for v in collect(vs)
+        SU.iscall(v) && SU.operation(v) === getindex &&
+            foreach(i -> union!(vs, symbols_of(i)), SU.arguments(v)[2:end])
+    end
     return vs
 end
 

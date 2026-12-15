@@ -376,8 +376,11 @@ end
     @named second = System([D(D(x)) ~ -x], t)
     @test occursin("operators", errmsg(() -> descriptor_form(complete(second), [], [])))
     # coefficients in t, coefficients of x' in x', derivatives in op
-    @named tv = System([D(x) ~ -t * x], t)
-    @test occursin("depends on t", errmsg(() -> descriptor_form(complete(tv), [], [x])))
+    @parameters arr[1:2] = [2.0, 3.0]
+    for rhs in (-t * x, arr[ifelse(t < 1, 1, 2)] * x)
+        @named tv = System([D(x) ~ rhs], t)
+        @test occursin("depends on t", errmsg(() -> descriptor_form(complete(tv), [], [x])))
+    end
     @named dsq = System([D(x) ~ x^2 + D(x)^2], t)
     @test occursin("depends on derivatives", errmsg(() -> descriptor_form(complete(dsq), [], [x]; op = [x => 2.0])))
     @named sq = System([D(x) ~ x^2], t)
