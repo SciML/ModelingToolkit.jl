@@ -123,6 +123,23 @@ function row_jacobian(r, varset)
     return filter!(!SU._iszero ∘ last, jac)
 end
 
+# The coefficients of `r` in the variables of `varset` if `r` is affine in them, else
+# `nothing`, peeled term by term with the cached `LinearExpander`s; a constant derivative
+# alone does not show affinity (`sign(x)` differentiates to zero).
+function affine_coefficients(sys, r, varset)
+    jac = Dict{SymbolicT, SymbolicT}()
+    for term in (SU.isadd(r) ? SymbolicT[a for a in SU.arguments(r)] : SymbolicT[r])
+        for v in symbols_of(term)
+            v in varset || continue
+            a, term, islinear = get_linear_expander_for!(sys, v, true)(term)
+            islinear && !any(in(varset), symbols_of(a)) || return nothing
+            jac[v] = haskey(jac, v) ? unwrap(jac[v] + a) : a
+        end
+        any(in(varset), symbols_of(term)) && return nothing
+    end
+    return filter!(!SU._iszero ∘ last, jac)
+end
+
 zero_map(vs) = Dict{SymbolicT, SymbolicT}(v => COMMON_ZERO for v in vs)
 
 function scalars(v)
@@ -176,7 +193,8 @@ The matrices take the number type of the parameters and of `op`.
 These are refused with an error naming the offending equation, output or input:
 
 - systems with jumps (including Poisson processes that `mtkcompile` converts to jumps),
-  noise, poissonians or events, and systems without an independent variable;
+  noise, poissonians or events, systems without an independent variable, and systems
+  completed with `split = false`;
 - inputs that are arrays or array elements, given twice, or neither unknowns of `sys` nor
   inputs that `mtkcompile` turned into parameters;
 - any operator other than a first derivative of an unknown (input derivatives, higher
@@ -204,6 +222,7 @@ function descriptor_form(
         check_compatibility = true
     )
     iscomplete(sys) || throw(ArgumentError("`descriptor_form` requires a completed system: call `complete` or `mtkcompile` on it."))
+    get_index_cache(sys) === nothing && throw(ArgumentError("`descriptor_form` requires a system completed with `split = true` (the default)."))
     if check_compatibility
         for check in (check_time_dependent, check_no_jumps, check_no_noise, check_no_poissonians)
             check(sys, descriptor_form)
@@ -258,20 +277,20 @@ function descriptor_form(
     linearized = Int[]
     gexprs = Tuple{Int, SymbolicT}[]
     for i in eachindex(eqs)
-        jac = row_jacobian(resids[i], varset)
-        rowvars, coeffs = collect(keys(jac)), collect(values(jac))
+        rowvars = filter(in(varset), collect(symbols_of(resids[i])))
         all(in(keys(cols)), rowvars) || continue
         push!(rows, i)
         row = length(rows)
-        lin = any(c -> any(in(varset), symbols_of(c)), coeffs)
+        jac = affine_coefficients(sys, resids[i], varset)
+        lin = jac === nothing
         if lin && op === nothing
             push!(refused, "$(eqs[i]) is not affine in the unknowns, inputs and derivatives")
             continue
         end
-        lin && push!(linearized, row)
+        lin && (push!(linearized, row); jac = row_jacobian(resids[i], varset))
         dxzero = zero_map(filter(in(dxset), rowvars))
         gex = resids[i]
-        for (v, c) in zip(rowvars, coeffs)
+        for (v, c) in jac
             k, col = cols[v]
             k == 1 && any(in(dxset), symbols_of(c)) &&
                 push!(refused, "$(eqs[i]) (the coefficient $c of $v depends on derivatives)")
@@ -296,7 +315,9 @@ function descriptor_form(
             continue
         end
         SU._iszero(rem) || push!(refused, "output $(outputs[k]) = $y has the remainder $rem")
-        for (v, c) in row_jacobian(y, varset)
+        jac = affine_coefficients(sys, y, varset)
+        jac === nothing && (push!(refused, "output $(outputs[k]) = $y is not affine in the unknowns and inputs"); continue)
+        for (v, c) in jac
             if haskey(cols, v) && !any(w -> w in varset || isequal(w, iv), symbols_of(c))
                 m, col = cols[v]
                 push!(entries[m + 2], (k, col, c))
@@ -315,7 +336,8 @@ function descriptor_form(
     if op !== nothing
         derivs = [k for (k, _) in op if isdifferential(unwrap(k))]
         isempty(derivs) || throw(ArgumentError(lazy"The operating point `op` takes no derivatives (equations are linearised at x' = 0); refused: $(join(derivs, \", \"))."))
-        merge!(pmap, Dict(unwrap(k) => v for (k, v) in op))
+        userop = Dict{SymbolicT, Any}(unwrap(k) => v for (k, v) in op)
+        merge!(pmap, userop)
         needed = Set{SymbolicT}()
         for ex in Iterators.flatten(([c for (_, _, c) in entries[k]] for k in 1:3))
             union!(needed, symbols_of(ex))
@@ -323,9 +345,10 @@ function descriptor_form(
         foreach(((_, ex),) -> union!(needed, symbols_of(ex)), gexprs)
         wvars = filter(in(needed), [xs; inputs])
         opmap = build_operating_point(sys, op)
-        evaluate_varmap!(opmap, wvars)
         w0 = map(wvars) do v
-            val = SU.unwrap_const(get(opmap, v, v in inputset ? COMMON_ZERO : COMMON_NOTHING))
+            # inputs missing from `op` are zero, whatever their initial values
+            val = v in inputset && !haskey(userop, v) ? 0 :
+                SU.unwrap_const(fixpoint_sub(v, opmap; fold = Val(true)))
             val isa Number || throw(ArgumentError(lazy"The operating point `op` needs one numeric value for $v, found $val."))
             val
         end

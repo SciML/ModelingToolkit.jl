@@ -340,6 +340,31 @@ function errmsg(f)
     return ""
 end
 
+@testset "Affinity, input operating values, block rows and array operating values" begin
+    @variables x(t) = 1.0 z(t) = 1.0 w(t)[1:2] = [1.0, 1.0] v(t) = 3.0 [input = true]
+    # sign differentiates to zero, but is not affine; with op the Taylor constant keeps it
+    @named sgn = System([D(x) ~ x + sign(x), D(z) ~ z], t)
+    @test occursin("not affine", errmsg(() -> descriptor_form(complete(sgn), [], [x])))
+    ds = descriptor_form(complete(sgn), [], [x]; op = [x => 2.0])
+    row = only(ds.linearized)
+    @test ds()[2][row, findfirst(isequal(unwrap(x)), ds.unknowns)] == 1.0 && ds.g(0.0)[row] == 1.0
+    @test occursin("not affine", errmsg(() -> descriptor_form(complete(sgn), [], [sign(x) - sign(z)])))
+    # an equation reading `z` through `sign` is outside the block `[x]`
+    @named blk = System([D(x) ~ x + sign(z), D(z) ~ z], t)
+    @test isempty(descriptor_form(complete(blk), [], [x]; unknowns = [x]).equations)
+    # an input missing from op is zero, not its initial value
+    @named sq = System([D(x) ~ v^2], t)
+    for sys in (complete(sq), mtkcompile(sq; inputs = [v]))
+        ds = descriptor_form(sys, [v], [x]; op = [x => 1.0])
+        @test Matrix(ds()[3]) == [0;;] && ds.g(0.0) == [0.0]
+    end
+    # a whole-array operating value for scalarized states
+    @named arr = System([D(w[1]) ~ w[1]^2, D(w[2]) ~ w[2]^2], t)
+    ds = descriptor_form(complete(arr), [], [w[1]]; op = [w => [3.0, 4.0]])
+    @test sort(nonzeros(ds()[2])) == [6.0, 8.0]
+end
+
+
 @testset "Refusals name the offending item" begin
     @variables x(t) = 1.0 z(t) w(t)[1:2] [input = true] v(t) [input = true]
     @parameters a = 3.0 c = 3a
@@ -350,6 +375,8 @@ end
     @named noisy = System([D(x) ~ -x], t; noise_eqs = [1.0])
     @named event = System([D(x) ~ -x], t; discrete_events = [[1.0] => [x ~ Pre(x) + 1]])
     @named static = System([0 ~ a * z - 1])
+    @named plain = System([D(x) ~ -x], t)
+    @test occursin("split", errmsg(() -> descriptor_form(complete(plain; split = false), [], [x])))
     for (sys, word) in ((mtkcompile(poisson), "jumps"), (complete(noisy), "noise"), (complete(event), "events"), (complete(static), "time-dependent"))
         @test occursin(word, errmsg(() -> descriptor_form(sys, [], [])))
     end
