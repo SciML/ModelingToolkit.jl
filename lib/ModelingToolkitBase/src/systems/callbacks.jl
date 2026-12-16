@@ -869,7 +869,7 @@ struct ExplicitAffect{DVS, PS, UF, PF, MP}
 end
 
 function (ea::ExplicitAffect)(integ)
-    capture_pre_affect_discrete_values!(integ, ea.mod_partitions)
+    capture_discrete_values!(integ, ea.mod_partitions)
     isempty(ea.dvs_to_update) || ea.u_up!(integ)
     isempty(ea.ps_to_update) || ea.p_up!(integ)
     return ea.reset_jumps && reset_aggregated_jumps!(integ)
@@ -971,7 +971,7 @@ function (ia::ImplicitAffect)(integ)
     )
     (check_error(affsol) === ReturnCode.InitialFailure) &&
         throw(UnsolvableCallbackError(all_equations(ia.aff)))
-    capture_pre_affect_discrete_values!(integ, ia.mod_partitions)
+    capture_discrete_values!(integ, ia.mod_partitions)
     ia.u_setter!(integ, ia.u_getter(affsol))
     ia.p_setter!(integ, ia.p_getter(affsol))
     return ia.reset_jumps && reset_aggregated_jumps!(integ)
@@ -1411,7 +1411,25 @@ function compile_affect(
         default = nothing, affect_transform = nothing, role::Symbol = :affect, kwargs...
     )
     compiled = _compile_affect(aff, cb, sys; default, kwargs...)
-    return transform_affect(compiled, aff, cb, sys, affect_transform, role)
+    transformed = transform_affect(compiled, aff, cb, sys, affect_transform, role)
+    if role === :finalize && aff !== nothing && !isempty(compiled.mod_partitions)
+        return FinalizeDiscreteAffect(transformed, compiled.mod_partitions)
+    end
+    return transformed
+end
+
+struct FinalizeDiscreteAffect{F, P}
+    affect::F
+    partitions::P
+end
+
+function (finalize::FinalizeDiscreteAffect)(integ)
+    endpoint = if integ isa SciMLBase.DEIntegrator
+        lastindex(current_time(SciMLBase.get_sol(integ))) + 1
+    end
+    result = finalize.affect(integ)
+    capture_discrete_values!(integ, finalize.partitions, endpoint)
+    return result
 end
 
 """
@@ -1673,7 +1691,7 @@ Called from [`compile_equational_affect`](@ref) when `!isempty(equations(system(
 Base.@nospecializeinfer function compile_implicit_affect(
         @nospecialize(aff::AffectSystem), sys;
         reset_jumps = false, eval_expression = false, eval_module = @__MODULE__,
-        @nospecialize(op = nothing), kwargs...
+        @nospecialize(op = nothing), saveat = nothing, kwargs...
     )
     affsys = system(aff)
     ps_to_update = discretes(aff)

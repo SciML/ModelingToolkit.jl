@@ -2305,6 +2305,14 @@ end
 
 include("replay_affect.jl")
 
+@testset "Discrete storage before the first save" for Time in (Float32, Float64)
+    storage = ModelingToolkitBase.TrackedDiscreteStorage((:a, :b), (1.0, 2.0), Float64, Time)
+    @test storage.save_times === nothing
+    @test fieldtype(typeof(storage), :save_times) === Union{Nothing, Vector{Time}}
+    @test length(storage.positions) == 2 && all(isempty, storage.positions)
+    @test storage.positions[1] !== storage.positions[2]
+end
+
 @testset "Replay is internal to imperative affects" begin
     @variables x(t) = 1.0
     @discretes p(t) = 1.0
@@ -2486,7 +2494,7 @@ end
 end
 
 @testset "saved-index replay uses original positions and private parameters" begin
-    @variables x(t) = 1.0 [irreducible = true]
+    @variables x(t) = 1.0 [irreducible = true] y(t) = 3.0 [irreducible = true]
     @discretes p(t) = 1.0
     write_event = SymbolicDiscreteCallback(
         [0.02], ModelingToolkitBase.ImperativeAffect(
@@ -2501,7 +2509,7 @@ end
         ); reinitializealg = SciMLBase.NoInit()
     )
     @mtkcompile sys = System(
-        [D(x) ~ 0.0], t, [x], [p]; discrete_events = [write_event, read_event]
+        [D(x) ~ 0.0, D(y) ~ 1.0], t, [x, y], [p]; discrete_events = [write_event, read_event]
     )
     prob = ODEProblem(sys, [], (0.0, 0.04))
     sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
@@ -2537,6 +2545,51 @@ end
 
     foreach(empty!, ModelingToolkitBase.discrete_save_storage(sol).positions)
     @test_throws ArgumentError reader[](sol, pre)
+
+    partial = solve(prob, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [x, p])
+    @test SciMLBase.successful_retcode(partial)
+    before, after = findall(==(0.02), partial.t)
+    @test reader[](partial, before) == (; x = 1.0, p = 1.0)
+    @test reader[](partial, after) == (; x = 2.0, p = 2.0)
+
+    @discretes q(t) = 3.0 r(t) = 4.0
+    other = SymbolicDiscreteCallback(
+        [0.01], [q ~ 5.0, r ~ 6.0]; discrete_parameters = [q, r], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile mixed = System(
+        [D(x) ~ 0.0, D(y) ~ 1.0], t, [x, y], [p, q, r]; discrete_events = [other, write_event, read_event]
+    )
+    mixed_sol = solve(
+        ODEProblem(mixed, [], (0.0, 0.04)), Tsit5(); dt = 0.01, adaptive = false, save_idxs = [x, p, q]
+    )
+    @test SciMLBase.successful_retcode(mixed_sol)
+    before, after = findall(==(0.02), mixed_sol.t)
+    @test reader[](mixed_sol, before) == (; x = 1.0, p = 1.0)
+    @test reader[](mixed_sol, after) == (; x = 2.0, p = 2.0)
+    @test_throws ArgumentError ModelingToolkitBase.solution_index_parameter_values(mixed_sol, before)
+end
+
+@testset "Replayed arrays are independent of saved values" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t)[1:2]
+    write_event = SymbolicDiscreteCallback(
+        [0.02], ModelingToolkitBase.ImperativeAffect(
+            (m, o, ctx, integ) -> (; p = -m.p); modified = (; p)
+        ); reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System(
+        [D(x) ~ 0.0], t, [x], [p]; discrete_events = [write_event],
+        initial_conditions = [p => [3.0, 4.0]]
+    )
+    sol = solve(ODEProblem(sys, [], (0.0, 0.04)), Tsit5(); dt = 0.01, adaptive = false)
+    @test SciMLBase.successful_retcode(sol)
+    get_p = getp(sys, p)
+    post = findlast(==(0.02), sol.t)
+    a = ModelingToolkitBase.solution_index_parameter_values(sol, post)
+    b = ModelingToolkitBase.solution_index_parameter_values(sol, post)
+    get_p(a)[1] = 1234.0
+    @test get_p(b) == [-3.0, -4.0]
+    @test sol[p][end] == [-3.0, -4.0]
 end
 
 @testset "deferred first save of $kind writer replays both phases" for (kind, compiled_type) in (
@@ -2582,7 +2635,7 @@ end
 
     unsaved = solve(prob, Tsit5(); save_discretes = false)
     @test_throws ArgumentError reader[](unsaved, findfirst(==(0.25), unsaved.t))
-    @test isempty(ModelingToolkitBase.discrete_save_storage(unsaved).pre_affect_values)
+    @test isempty(ModelingToolkitBase.discrete_save_storage(unsaved).slot_values)
 end
 
 @testset "saved-index replay requires the observed unknowns to be saved (hooks: $hooked)" for hooked in (true, false)
@@ -2789,6 +2842,47 @@ end
     @test_throws ArgumentError readers[:pq](sol, first_save)
 end
 
+@testset "Saved states bracket initialization and finalization" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    initial = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; p = 2.0); modified = (; p)
+    )
+    final = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; x = 4.0, p = 4.0); modified = (; x, p)
+    )
+    events = [
+        SymbolicDiscreteCallback([0.0], initial; reinitializealg = SciMLBase.NoInit()),
+        SymbolicDiscreteCallback(
+            [0.25], [p ~ 3.0]; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+        ),
+        SymbolicDiscreteCallback([0.375]; finalize = final, reinitializealg = SciMLBase.NoInit()),
+    ]
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = events)
+    function strip_hooks(affect, cb, sys; role)
+        return affect isa ModelingToolkitBase.FunctionalAffect ?
+            ModelingToolkitBase.without_parameter_hooks(affect) : affect
+    end
+    function save_final(affect, cb, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            affect(integ)
+            SciMLBase.savevalues!(integ, true)
+            return
+        end
+    end
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    for transform in (nothing, strip_hooks, save_final)
+        prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = transform)
+        sol = solve(prob, Tsit5(); save_everystep = false, save_start = true, save_end = true)
+        @test SciMLBase.successful_retcode(sol)
+        saved = [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in eachindex(sol.t)]
+        @test first(saved) == 1.0
+        @test saved[findall(==(0.25), sol.t)] == [2.0, 3.0]
+        @test (last(sol[x]), last(saved)) == (4.0, 4.0)
+    end
+end
+
 @testset "disabling discrete saves omits pre-affect snapshots" begin
     @variables x(t) = 0.0
     @discretes p(t) = 1.0
@@ -2806,7 +2900,7 @@ end
         sol = solve(prob, Tsit5(); dt = 0.25, adaptive = false, solve_kw...)
         @test sol[x][end] ≈ 2.5
         @test isempty(sol.ps[p])
-        @test isempty(ModelingToolkitBase.discrete_save_storage(sol).pre_affect_values)
+        @test isempty(ModelingToolkitBase.discrete_save_storage(sol).slot_values)
     end
 end
 
@@ -3192,4 +3286,36 @@ end
         @test SciMLBase.successful_retcode(solve(eprob, Tsit5()))
         @test ran == Dict(slot => 1 for slot in lifecycle_slots)
     end
+end
+
+@testset "Problem saveat with implicit event affect" begin
+    @variables x(t) = 0.0 y(t) [guess = 1.0]
+    @discretes q(t) = 0.0
+    event = SymbolicContinuousCallback(
+        [t ~ 0.5], [q ~ Pre(y), x ~ Pre(x)]; discrete_parameters = [q], iv = t
+    )
+    @named model = System([D(x) ~ q + 1, y^2 ~ x + 1], t; continuous_events = [event])
+    sys = mtkcompile(model)
+    prob = ODEProblem(sys, [], (0.0, 1.0); saveat = 0.1)
+    sol = solve(prob, Rodas5P(); reltol = 1.0e-9, abstol = 1.0e-11)
+    expected_q = sqrt(1.5)
+    expected_x = 0.5 + 0.5 * (1 + expected_q)
+    @test SciMLBase.successful_retcode(sol)
+    grid = collect(0.0:0.1:1.0)
+    @test all(any(isapprox(time; atol = 1.0e-12), sol.t) for time in grid)
+    @test all(any(isapprox(time; atol = 1.0e-12), grid) for time in sol.t)
+    @test sol(0.5; idxs = sys.x) ≈ 0.5 atol = 1.0e-8
+    @test sol(0.5; idxs = sys.q) ≈ expected_q atol = 1.0e-8
+    @test sol(1.0; idxs = sys.q) ≈ expected_q atol = 1.0e-8
+    @test sol(1.0; idxs = sys.x) ≈ expected_x atol = 1.0e-8
+    @test sol(1.0; idxs = sys.y) ≈ sqrt(expected_x + 1) atol = 1.0e-8
+
+    solve_sol = solve(
+        ODEProblem(sys, [], (0.0, 1.0)), Rodas5P();
+        saveat = 0.1, reltol = 1.0e-9, abstol = 1.0e-11
+    )
+    @test SciMLBase.successful_retcode(solve_sol)
+    @test solve_sol(1.0; idxs = sys.q) ≈ expected_q atol = 1.0e-8
+    @test solve_sol(1.0; idxs = sys.x) ≈ expected_x atol = 1.0e-8
+    @test solve_sol(1.0; idxs = sys.y) ≈ sqrt(expected_x + 1) atol = 1.0e-8
 end

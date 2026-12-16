@@ -242,6 +242,9 @@ function solution_index_parameter_values(sol, i, partitions = nothing)
     reverse_time = last(tspan) < first(tspan)
     for ts_idx in partition_indices
         partition = discs[ts_idx]
+        if !is_full_discrete_partition(partition)
+            throw(ArgumentError("Discrete observation replay requires the complete saved partition $ts_idx"))
+        end
         times = current_time(partition)
         positions = storage.positions[ts_idx]
         if length(positions) != length(times)
@@ -252,10 +255,10 @@ function solution_index_parameter_values(sol, i, partitions = nothing)
             j -= 1
         end
 
-        val = if j >= firstindex(times)
+        val = if (snapshot = get(storage.slot_values, (i, ts_idx), nothing)) !== nothing
+            snapshot
+        elseif j >= firstindex(times)
             state_values(partition, j)
-        elseif (pre_val = get(storage.pre_affect_values, (i, ts_idx), nothing)) !== nothing
-            pre_val
         elseif i == firstindex(save_times) && !isempty(times) &&
                 first(times) == time == first(tspan)
             storage.initial_values[ts_idx]
@@ -344,11 +347,21 @@ function (observed_at::AffectObservations)(sol::SciMLBase.AbstractTimeseriesSolu
 end
 
 @inline function (fa::FunctionalAffect)(integ)
-    capture_pre_affect_discrete_values!(integ, fa.mod_partitions)
+    capture_discrete_values!(integ, fa.mod_partitions)
     # Read through the SII getters, so any value provider works, not just an integrator
     u = state_values(integ)
     p = parameter_values(integ)
     t = current_time(integ)
+    if p isa SciMLBase.DespecializedParameters
+        # Keep the results of both readers on the concrete side of the barrier.
+        return apply_functional_affect!(
+            fa, integ, u, SciMLBase.unwrap_parameters(p), t
+        )
+    end
+    return apply_functional_affect!(fa, integ, u, p, t)
+end
+
+@inline function apply_functional_affect!(fa::FunctionalAffect, integ, u, p, t)
     # Read the current values of the modified variables (pre-affect baseline)
     modvals = fa.mod_og_val_fun(u, p, t)
     upd_component_array = NamedTuple{unval(fa.mod_names)}(modvals)
