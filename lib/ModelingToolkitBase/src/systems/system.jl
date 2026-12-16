@@ -514,7 +514,7 @@ poissonian_rates_dict(rates::Dict{SymbolicT, SymbolicT}) = rates
 function poissonian_rates_dict(rates)
     result = Dict{SymbolicT, SymbolicT}()
     for (k, v) in rates
-        result[unwrap(k)] = SU.Const{VartypeT}(unwrap(v))
+        result[unwrap(k)] = SU.Const{VartypeT}(v)
     end
     return result
 end
@@ -545,7 +545,7 @@ function process_poissonian_rates(poissonians::Vector{SymbolicT}, rates, name)
                     )
                 )
             end
-            rate = SU.Const{VartypeT}(unwrap(rate))
+            rate = SU.Const{VartypeT}(rate)
         end
         result[dN] = rate
     end
