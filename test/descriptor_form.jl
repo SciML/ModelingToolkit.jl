@@ -126,7 +126,7 @@ end
     shuffled = complete(@set expanded.eqs = eqs[randperm(Xoshiro(2), length(eqs))])
     dsh = DescriptorForm(shuffled, [u], [y])
     @test Set(string.(dsh.unknowns)) == Set(string.(df.unknowns))
-    perm = indexin(string.(df.unknowns), string.(dsh.unknowns))
+    perm = [findfirst(==(u), string.(dsh.unknowns)) for u in string.(df.unknowns)]
     E1, A1, B1, C1, D1 = df()
     M2 = dsh()
     E2, A2, C2 = (M2[k][:, perm] for k in (1, 2, 4))
@@ -319,10 +319,10 @@ end
     @named sys = System([D(x) ~ z^2 + y, D(z) ~ x, D(y) ~ -y], t)
     ds = DescriptorForm(complete(sys), [], [x]; op = [z => 3.0])
     E, A, = ds()
-    iz = findfirst(isequal(unwrap(z)), ds.unknowns)
-    iy = findfirst(isequal(unwrap(y)), ds.unknowns)
+    zcol = findfirst(isequal(unwrap(z)), ds.unknowns)
+    ycol = findfirst(isequal(unwrap(y)), ds.unknowns)
     row = only(ds.linearized)
-    @test A[row, iz] == 6.0 && A[row, iy] == 1.0
+    @test A[row, zcol] == 6.0 && A[row, ycol] == 1.0
     @test ds.g(0.0)[row] == -9.0
     # a coefficient of x' that depends on x is evaluated at op
     @named cap = System([(1 + x^2) * D(x) ~ -x], t)
