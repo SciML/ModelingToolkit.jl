@@ -59,7 +59,9 @@ const RecordStateVector = Union{
 }
 
 function Base.getindex(u::RecordStateVector, ri::RecordIndex)
-    return record_node_value(ri.root, ri.root, u[ri.idxs])
+    # A plain vector, since `u[ri.idxs]` depends on how `u` allocates a slice of itself.
+    leaves = eltype(u)[u[i] for i in ri.idxs]
+    return record_node_value(ri.root, ri.root, leaves)
 end
 
 Base.setindex!(u::RecordStateVector, val, ri::RecordIndex) = set_record!(u, val, ri)
