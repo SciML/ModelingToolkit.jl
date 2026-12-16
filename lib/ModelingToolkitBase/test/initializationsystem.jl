@@ -2807,9 +2807,13 @@ end
         @test remake(prob; p = [k => 5.0]).ps[k] == 5.0
         @test is_skipped(remake(prob; tspan = (0.0, 2.0)))
         prob2 = remake(prob; u0 = [x => 3.0])
-        @test prob2.u0 == [3.0, 0.5]
+        @test prob2[x] == 3.0
+        @test prob2[y] == 0.5
         @test prob2.ps[Initial(x)] == 3.0
-        prob3 = remake(prob; u0 = [3.0, 0.5])
+        prob3 = remake(
+            prob; u0 = [isequal(v, x) ? 3.0 : 0.5 for v in unknowns(sys)]
+        )
+        @test prob3[x] == 3.0
         @test prob3.ps[Initial(x)] == 3.0
         @test SciMLBase.successful_retcode(solve(prob3, Tsit5()))
         # remake which could differ from the default throws
@@ -2849,7 +2853,9 @@ end
         @test is_skipped(remake(prob; u0 = copy(prob.u0)))
         @test is_skipped(remake(prob; p = [k => 5.0]))
         # changed values, which the default silently overrides or rejects, throw
-        @test_throws "skip_trivial_initialization" remake(prob; u0 = [3.0, 0.5])
+        @test_throws "skip_trivial_initialization" remake(
+            prob; u0 = [isequal(v, x) ? 3.0 : 0.5 for v in unknowns(sys_ie)]
+        )
         @test_throws "skip_trivial_initialization" remake(prob; u0 = [x => 3.0])
         @test solve(remake(ref; u0 = [x => 3.0]), Tsit5()).retcode ==
             SciMLBase.ReturnCode.InitialFailure
