@@ -447,7 +447,8 @@ end
 pencil_solve(E, A, B, s) = (s * E - A) \ B
 pencil_solve(::UniformScaling, A::UpperHessenberg, B, s) = ldiv!(A, -one(s) .* B; shift = -s)
 
-(G::DescriptorTransfer)(s) = G.C * pencil_solve(G.E, G.A, G.B, s) + G.D
+# `float` keeps an integer `s`, such as an unsigned one, from wrapping in the shift `-s`
+(G::DescriptorTransfer)(s) = G.C * pencil_solve(G.E, G.A, G.B, float(s)) + G.D
 
 """
     descriptor_system(ds::DescriptorForm, p = nothing)

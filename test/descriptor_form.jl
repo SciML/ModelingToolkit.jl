@@ -462,6 +462,15 @@ end
             end
         end
     end
+    # integer and rational s, unsigned included, give the float result
+    ds = DescriptorForm(compiled(10), [u], [y])
+    for method in (:hessenberg, :sparse)
+        G = DescriptorTransfer(ds; method)
+        @test !(G(2.0) ≈ G(-2.0))
+        for s in (UInt(2), 2, Int8(2), 2 // 1)
+            @test G(s) ≈ G(2.0) rtol = 1.0e-14
+        end
+    end
     # a dense A takes the Hessenberg path above the size threshold
     n = 2 * ModelingToolkit.HESSENBERG_MAX
     rng = Xoshiro(3)
