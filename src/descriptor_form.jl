@@ -448,3 +448,15 @@ pencil_solve(E, A, B, s) = (s * E - A) \ B
 pencil_solve(::UniformScaling, A::UpperHessenberg, B, s) = ldiv!(A, -one(s) .* B; shift = -s)
 
 (G::DescriptorTransfer)(s) = G.C * pencil_solve(G.E, G.A, G.B, s) + G.D
+
+"""
+    descriptor_system(ds::DescriptorForm, p = nothing)
+
+The descriptor system `(A - sE, B, C, D)` of `ds` with the parameter values `p` (as for
+`ds(p)`), as a sparse `DescriptorSystems.dss` model: requires `using DescriptorSystems`.
+Its `evalfr`, `freqresp` and other analyses then apply, also with a singular `E`. On the
+dense model `dss2full(sys)`, `freqresp` first reduces the pencil to Hessenberg-triangular
+form (`chess`), the reduction [`DescriptorTransfer`](@ref) lacks for `E ≠ I`. A block with
+fewer equations than unknowns is refused, as by `DescriptorTransfer`.
+"""
+function descriptor_system end

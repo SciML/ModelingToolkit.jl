@@ -410,6 +410,10 @@ every `s`. The Hessenberg form of a sparse `A` is dense, O(n^2) memory and O(n^3
 build once, so it pays off only for many frequencies and a modest number of unknowns; the
 docstring gives the threshold and `method = :sparse` or `method = :hessenberg` forces a path.
 
+With `using DescriptorSystems`, [`descriptor_system`](@ref) converts the form to a sparse
+`DescriptorSystems.dss` model for that package's analyses; its dense `freqresp` reduces
+the pencil to Hessenberg-triangular form, which also covers a singular `E`.
+
 ## Docstrings
 
 ```@index
@@ -428,4 +432,5 @@ ClockPartitionLinearization
 clock_boundary
 DescriptorForm
 DescriptorTransfer
+descriptor_system
 ```

@@ -7,6 +7,7 @@ using Setfield: @set
 using SymbolicIndexingInterface: getp, setp
 using Symbolics: unwrap
 import SymbolicUtils
+import DescriptorSystems
 using ModelingToolkit: SystemCompatibilityError
 
 @component function CubicConductor(; name, G = 1.0)
@@ -489,4 +490,31 @@ end
     ds = DescriptorForm(complete(lag), [u], [x])
     @test DescriptorTransfer(ds, [a => big"1.0"])(1im) ≈ [0.5 - 0.5im;;]
     @test occursin("BigFloat", errmsg(() -> DescriptorTransfer(ds, [a => big"1.0"]; method = :hessenberg)))
+end
+
+@testset "descriptor_system agrees with DescriptorTransfer, sparse and dense (chess)" begin
+    reldiff(a, b) = maximum(abs, a - b) / maximum(abs, b)
+    ws = [0.1, 1.0, 7.5]
+    for (name, sys) in (("compiled ladder, E = I", compiled(10)), ("flattened ladder, singular E", flat(4)))
+        ds = DescriptorForm(sys, [u], [y])
+        G = DescriptorTransfer(ds)
+        @test G.A isa (ds()[1] == I ? UpperHessenberg : SparseMatrixCSC)
+        dsys = descriptor_system(ds)
+        full = DescriptorSystems.dss2full(dsys)
+        @test dsys isa DescriptorSystems.SparseDescriptorStateSpace
+        err = 0.0
+        for M in (dsys, full)
+            for s in (FREQS..., 0.5 + 2.0im)
+                err = max(err, reldiff(DescriptorSystems.evalfr(M, s), G(s)))
+            end
+            H = DescriptorSystems.freqresp(M, ws)
+            err = max(err, maximum(reldiff(H[:, :, k], G(im * w)) for (k, w) in enumerate(ws)))
+        end
+        println("descriptor_system vs DescriptorTransfer, $name: max relative difference $err")
+        @test err < 1.0e-10
+    end
+    @variables x(t) = 0.0 z(t) = 0.0 w(t) = 0.0
+    @named blk = System([D(x) ~ u, D(z) ~ w, D(w) ~ u], t)
+    ds = DescriptorForm(complete(blk), [u], [z]; unknowns = [x, z])
+    @test occursin("1 equations and 2 unknowns", errmsg(() -> descriptor_system(ds)))
 end
