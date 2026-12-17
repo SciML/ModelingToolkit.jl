@@ -346,7 +346,7 @@ end
 
 @testset "PDESystem keeps matrix equations that stay symbolic when collected" begin
     @variables a(t)[1:2, 1:2] b(t)[1:2, 1:2]
-    for given in (b ~ a^2, b ~ a * a)
+    for given in (b ~ a^2, b ~ a * a, b ~ transpose(a^2), b ~ sin.(a^2))
         @named sys = PDESystem([given], [], [], [t], [a, b])
         @test length(sys.eqs) == 1 && isequal(only(sys.eqs), given)
     end

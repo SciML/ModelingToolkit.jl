@@ -23,8 +23,14 @@ end
 _unit_source(x, entries) = x isa Union{SymbolicT, Symbolics.Arr} ? unwrap(x) : entries
 
 # Whether both sides of `eq` collect to concrete arrays; a matrix power or product stays
-# symbolic when collected.
-_is_flattenable(eq) = collect(eq.lhs) isa AbstractArray && collect(eq.rhs) isa AbstractArray
+# symbolic when collected, and collecting a nested expression of them can throw.
+function _is_flattenable(eq)
+    try
+        return collect(eq.lhs) isa AbstractArray && collect(eq.rhs) isa AbstractArray
+    catch
+        return false
+    end
+end
 
 # `eqs` as a vector, with array equations and symbolic arrays of equations split into
 # scalar equations. Anything else is kept as given, including the pair of equations from a
