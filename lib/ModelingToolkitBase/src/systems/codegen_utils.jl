@@ -930,7 +930,8 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   any function with more reachable statements than `chunk_size` into helpers of about
   `chunk_size` statements. The
   statements of each slice are counted by a traversal of the IR from its elements.
-  A chunked in-place function gives the same result as the unchunked one, which reads its
+  Explicitly requested (`chunk_size > 0`) and sparse chunked in-place functions give the
+  same result as the unchunked one, which reads its
   inputs before it stores the results, for any arguments whose memory is reachable through
   their fields, including inputs that share memory with `out`. Its helpers write `out`
   directly only if the inputs provably share no memory with it (`_chunk_inputs_disjoint`):
@@ -946,6 +947,8 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   `out` of another type, such as a `ComponentArray`, always takes this copying path. Not
   covered: global state read by registered functions or held in modules, raw addresses held
   as integers or wrapped by `unsafe_wrap`, and separate `mmap` views of the same file.
+  Automatic RHS splitting retains direct writes and requires disjoint inputs and outputs,
+  as the SciML in-place function interface does.
 - `chunk_sharing`: `:recompute` (default) recomputes shared work in each helper.
   `:scratch` computes shared real scalar values once and passes them through scratch. It does
   not split a function with explicit `outputidxs`, since its helpers reorder the writes.
@@ -1521,7 +1524,8 @@ end
 # Combine the helper functions `helpers` (generated anonymous `:function` expressions with the
 # same signature) into one function with that signature. The in-place version calls each
 # helper in turn and returns `out`, the out-of-place version `vcat`s the results of the helpers.
-# A helper writes its slice before later helpers read the inputs. Unless the inputs provably
+# A helper writes its slice before later helpers read the inputs. With `protect_output`,
+# unless the inputs provably
 # share no memory with `out` (`_chunk_inputs_disjoint`), the in-place version therefore runs
 # the helpers on a copy of `out` and copies it back at the end, so that, like the unchunked
 # function, it reads every input value reachable through the fields of its arguments before
@@ -1530,15 +1534,17 @@ end
 # so that `eval_or_rgf` may compile them separately. `skipped` are the increasing output
 # positions that no helper writes (zeros skipped by `skipzeros`), which the copy back of the
 # in-place version does not store.
-function _call_chunks(helpers::Vector{Expr}, iip::Bool, skipped::Vector{Int} = Int[])
+function _call_chunks(helpers::Vector{Expr}, iip::Bool,
+        skipped::Vector{Int} = Int[]; protect_output::Bool = true)
     signature = helpers[1].args[1]
     all(arg -> arg isa Symbol, signature.args) || return nothing
     body = Expr(:block)
     out = signature.args[1]
     target = out
-    if iip
+    if iip && protect_output
         target = _chunk_target_name(signature, helpers)
-        inputs = Expr(:tuple, signature.args[2:end]...)
+        inputs = Expr(:tuple)
+        append!(inputs.args, @view signature.args[2:end])
         choose = GlobalRef(@__MODULE__, :_chunk_output_target)
         push!(body.args, :($target = $choose($out, $inputs)))
     end
@@ -1549,9 +1555,12 @@ function _call_chunks(helpers::Vector{Expr}, iip::Bool, skipped::Vector{Int} = I
         push!(iip ? body.args : results.args, call)
     end
     if iip
-        copyback = Expr(:call, GlobalRef(@__MODULE__, :_copy_back!), out, target)
-        isempty(skipped) || push!(copyback.args, skipped)
-        push!(body.args, copyback, out)
+        if protect_output
+            copyback = Expr(:call, GlobalRef(@__MODULE__, :_copy_back!), out, target)
+            isempty(skipped) || push!(copyback.args, skipped)
+            push!(body.args, copyback)
+        end
+        push!(body.args, out)
     else
         push!(body.args, results)
     end
@@ -1590,7 +1599,10 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
             _iszero(x) && push!(skipped, i)
         end
     end
-    iip = _call_chunks(iip_helpers, true, skipped)
+    # Automatic RHS splitting retains the direct output writes used by the default
+    # SciML path. Staging is needed for explicitly requested and sparse chunking.
+    iip = _call_chunks(iip_helpers, true, skipped;
+        protect_output = opts.chunk_size > 0 || opts.require_chunking)
     iip === nothing && return nothing
     if vcat_oop
         oop = _call_chunks(oop_helpers, false)

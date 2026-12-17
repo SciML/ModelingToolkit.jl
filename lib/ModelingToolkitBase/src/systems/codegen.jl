@@ -411,8 +411,8 @@ function generate_rhs(
     end
     # Very large right-hand sides are chunked automatically. In-place SciML functions are called
     # with an `out` (`du`) that is distinct from `u` and `p`, as the SciMLBase in-place function
-    # documentation states for `f(du, u, p, t)`; inputs whose memory reachable through their
-    # fields aliases `du` regardless give the unchunked result (see `_chunk_inputs_disjoint`).
+    # documentation states for `f(du, u, p, t)`. Keep direct writes on this default path;
+    # explicitly requested and sparse chunking additionally protect aliased inputs.
     res = build_function_wrapper(
         sys, rhss, collect(Any, args), BuildFunctionWrapperOptions(;
             p_start, extra_assignments, u_arg, n_param_buffers, p_end_kw...,
