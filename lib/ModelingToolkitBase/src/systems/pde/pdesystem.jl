@@ -10,11 +10,23 @@ function _is_known_array(x)
     return SU.is_array_shape(shape) && !(shape isa SU.Unknown)
 end
 
+# `f(x)`, or `nothing` when it throws. Splitting a symbolic array or an array equation into
+# scalars can fail on nested matrix expressions, and `x` is then kept as given.
+function _or_nothing(f, x)
+    try
+        return f(x)
+    catch
+        return nothing
+    end
+end
+
 # A single value, or the entries of a collection. A symbolic array counts as its elements.
 function _as_vector(x)
     if x isa Union{SymbolicT, Symbolics.Arr}
         _is_known_array(x) || return [x]
-        x = Symbolics.scalarize(x)
+        scalars = _or_nothing(Symbolics.scalarize, x)
+        isnothing(scalars) && return [x]
+        x = scalars
     end
     return _is_collection(x) ? vec(collect(x)) : [x]
 end
@@ -22,28 +34,20 @@ end
 # Elements of a symbolic array lack its unit metadata, so units are read from the array.
 _unit_source(x, entries) = x isa Union{SymbolicT, Symbolics.Arr} ? unwrap(x) : entries
 
-# Whether both sides of `eq` collect to concrete arrays; a matrix power or product stays
-# symbolic when collected, and collecting a nested expression of them can throw.
-function _is_flattenable(eq)
-    try
-        return collect(eq.lhs) isa AbstractArray && collect(eq.rhs) isa AbstractArray
-    catch
-        return false
-    end
-end
-
 # `eqs` as a vector, with array equations and symbolic arrays of equations split into
 # scalar equations. Anything else is kept as given, including the pair of equations from a
-# complex `~` (discretizers read it), an equation whose sides differ in shape and one whose
-# sides do not collect to arrays.
+# complex `~` (discretizers read it), an equation whose sides differ in shape and one that
+# cannot be split into scalars.
 function _equation_vector(eqs)
     out = Any[]
     for eq in _as_vector(eqs)
         if eq isa Equation && _is_known_array(eq.lhs) && _is_known_array(eq.rhs) &&
-                size(eq.lhs) == size(eq.rhs) && _is_flattenable(eq)
-            append!(out, flatten_equation(eq))
+                size(eq.lhs) == size(eq.rhs)
+            scalars = _or_nothing(flatten_equation, eq)
+            isnothing(scalars) ? push!(out, eq) : append!(out, scalars)
         elseif eq isa Union{SymbolicT, Symbolics.Arr} && _is_known_array(eq)
-            append!(out, _equation_vector(eq))
+            scalars = _or_nothing(Symbolics.scalarize, eq)
+            isnothing(scalars) ? push!(out, eq) : append!(out, _equation_vector(scalars))
         else
             push!(out, eq)
         end
