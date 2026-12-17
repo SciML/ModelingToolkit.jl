@@ -179,7 +179,8 @@ struct PDESystem <: AbstractSystem
         )
         eqs = _equation_vector(eqs)
         bcs = _equation_vector(bcs)
-        ps = something(ps, SciMLBase.NullParameters())
+        # `NullParameters` hides the parameters of subsystems, an empty list does not
+        ps = something(ps, isempty(systems) ? SciMLBase.NullParameters() : [])
         given = (dvs, ivs, ps)
         ivs = _as_vector(ivs)
         dvs = _as_vector(dvs)

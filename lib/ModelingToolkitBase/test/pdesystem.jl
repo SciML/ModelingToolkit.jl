@@ -321,6 +321,14 @@ end
     @named no_ps = PDESystem(eq, bcs, domains, [t, x], [u], nothing)
     @test no_ps.ps isa SciMLBase.NullParameters
     @test isempty(parameters(no_ps))
+
+    # ...but still collects the parameters of its subsystems, as `ps = []` does
+    @parameters α
+    @named child = PDESystem(eq, bcs, domains, [t, x], [u], [α])
+    @named parent = PDESystem(eq, bcs, domains, [t, x], [u], nothing; systems = [child])
+    @named parent_empty = PDESystem(eq, bcs, domains, [t, x], [u], []; systems = [child])
+    @test length(parameters(parent)) == 1
+    @test isequal(parameters(parent), parameters(parent_empty))
 end
 
 @testset "PDESystem iterator inputs" begin
