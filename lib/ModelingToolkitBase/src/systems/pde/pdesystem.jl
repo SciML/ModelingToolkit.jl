@@ -22,14 +22,19 @@ end
 # Elements of a symbolic array lack its unit metadata, so units are read from the array.
 _unit_source(x, entries) = x isa Union{SymbolicT, Symbolics.Arr} ? unwrap(x) : entries
 
+# Whether both sides of `eq` collect to concrete arrays; a matrix power or product stays
+# symbolic when collected.
+_is_flattenable(eq) = collect(eq.lhs) isa AbstractArray && collect(eq.rhs) isa AbstractArray
+
 # `eqs` as a vector, with array equations and symbolic arrays of equations split into
 # scalar equations. Anything else is kept as given, including the pair of equations from a
-# complex `~` (discretizers read it) and an equation whose sides differ in shape.
+# complex `~` (discretizers read it), an equation whose sides differ in shape and one whose
+# sides do not collect to arrays.
 function _equation_vector(eqs)
     out = Any[]
     for eq in _as_vector(eqs)
         if eq isa Equation && _is_known_array(eq.lhs) && _is_known_array(eq.rhs) &&
-                size(eq.lhs) == size(eq.rhs)
+                size(eq.lhs) == size(eq.rhs) && _is_flattenable(eq)
             append!(out, flatten_equation(eq))
         elseif eq isa Union{SymbolicT, Symbolics.Arr} && _is_known_array(eq)
             append!(out, _equation_vector(eq))
