@@ -361,15 +361,15 @@ end
 end
 
 @testset "PDESystem keeps broadcast equations that cannot be scalarized" begin
-    @variables a(t)[1:2, 1:2] b(t)[1:2, 1:2] c(t)[1:2, 1:2]
-    given = a .~ (b / c)
-    @named listed = PDESystem([a ~ b], [given], [], [t], [a, b, c])
+    @variables a(t)[1:2, 1:2] b(t)[1:2, 1:2]
+    given = a .~ b^t
+    @named listed = PDESystem([a ~ b], [given], [], [t], [a, b])
     @test length(listed.bcs) == 1 && isequal(only(listed.bcs), given)
-    @named bare = PDESystem([a ~ b], given, [], [t], [a, b, c])
+    @named bare = PDESystem([a ~ b], given, [], [t], [a, b])
     @test length(bare.bcs) == 1 && isequal(only(bare.bcs), given)
-    @named equation = PDESystem(given, [], [], [t], [a, b, c])
+    @named equation = PDESystem(given, [], [], [t], [a, b])
     @test length(equation.eqs) == 1 && isequal(only(equation.eqs), given)
-    @named ic = PDESystem([a ~ b], [a .~ sin.(b / c)], [], [t], [a, b, c])
+    @named ic = PDESystem([a ~ b], [a .~ sin.(b^t)], [], [t], [a, b])
     @test length(ic.bcs) == 1
 end
 
