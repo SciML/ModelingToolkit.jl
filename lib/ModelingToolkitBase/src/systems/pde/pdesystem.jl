@@ -32,8 +32,9 @@ function _as_vector(x)
     return _is_collection(x) ? vec(collect(x)) : [x]
 end
 
-# Elements of a symbolic array lack its unit metadata, so units are read from the array.
-_unit_source(x, entries) = x isa Union{SymbolicT, Symbolics.Arr} ? unwrap(x) : entries
+# Elements of a symbolic array lack its unit metadata, so units are read from the array as
+# well as from its entries (those of an array literal carry their own).
+_unit_source(x, entries) = x isa Union{SymbolicT, Symbolics.Arr} ? vcat(entries, unwrap(x)) : entries
 
 # `eqs` as a vector, with array equations and symbolic arrays of equations split into
 # scalar equations. Anything else is kept as given, including the pair of equations from a
@@ -48,7 +49,12 @@ function _equation_vector(eqs)
             isnothing(scalars) ? push!(out, eq) : append!(out, scalars)
         elseif eq isa Union{SymbolicT, Symbolics.Arr} && _is_known_array(eq)
             scalars = _or_nothing(Symbolics.scalarize, eq)
-            isnothing(scalars) ? push!(out, eq) : append!(out, _equation_vector(scalars))
+            # An array that scalarization leaves symbolic would be split again for ever
+            if _is_collection(scalars)
+                append!(out, _equation_vector(scalars))
+            else
+                push!(out, eq)
+            end
         else
             push!(out, eq)
         end

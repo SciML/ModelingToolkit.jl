@@ -373,6 +373,13 @@ end
     @test length(ic.bcs) == 1
 end
 
+@testset "PDESystem keeps arrays that scalarize to themselves" begin
+    @variables a(t)[1:2, 1:2] b(t)[1:2, 1:2]
+    given = Symbolics.unwrap(b^t)
+    @named sys = PDESystem([given], [], [], [t], [a])
+    @test length(sys.eqs) == 1 && isequal(only(sys.eqs), given)
+end
+
 @testset "PDESystem keeps nested equations" begin
     @variables ψ(..) a[1:2]
     complex_eq = Dt(ψ(t, x)) ~ im * Dxx(ψ(t, x))
@@ -482,4 +489,14 @@ using ModelingToolkitBase: ValidationError
     @named units = PDESystem(d .~ [k, k], [], sdomain, [s], d)
     @test isequal(units.eqs, [d[1] ~ k, d[2] ~ k])
     @test_throws ValidationError PDESystem(d .~ [1, 1], [], sdomain, [s], d, name = :bad)
+end
+
+@testset "PDESystem unit checks on entries of a symbolic array literal" begin
+    @variables p(t) [unit = u"K"] q(t) [unit = u"K"]
+    literal = Symbolics.Arr([p, q])
+    @test_throws ValidationError PDESystem(
+        [p ~ 1, q ~ 2], [], [], [t], literal, name = :bad
+    )
+    @named units = PDESystem([p ~ p, q ~ q], [], [], [t], literal)
+    @test length(units.eqs) == 2
 end
