@@ -27,7 +27,8 @@ function _as_vector(x)
         _is_known_array(x) || return [x]
         scalars = _or_nothing(Symbolics.scalarize, x)
         isnothing(scalars) && return [x]
-        x = scalars
+        # The entries of an array literal of equations are constants holding the equations
+        x = map(unwrap_const, scalars)
     end
     return _is_collection(x) ? vec(collect(x)) : [x]
 end

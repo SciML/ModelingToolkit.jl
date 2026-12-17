@@ -380,6 +380,14 @@ end
     @test length(sys.eqs) == 1 && isequal(only(sys.eqs), given)
 end
 
+@testset "PDESystem accepts array literals of equations" begin
+    @variables a(t) b(t)
+    literal = Symbolics.Arr([a ~ 0, b ~ 1])
+    @named sys = PDESystem(literal, literal, [], [t], [a, b], analytic = literal)
+    @test isequal(sys.eqs, [a ~ 0, b ~ 1]) && isequal(sys.bcs, [a ~ 0, b ~ 1])
+    @test sys.eqs isa Vector{Equation}
+end
+
 @testset "PDESystem keeps nested equations" begin
     @variables ψ(..) a[1:2]
     complex_eq = Dt(ψ(t, x)) ~ im * Dxx(ψ(t, x))
