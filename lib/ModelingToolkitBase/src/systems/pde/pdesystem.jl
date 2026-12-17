@@ -21,14 +21,20 @@ function _or_nothing(f, x)
     end
 end
 
+# The scalar entries of a known-size symbolic array, or `nothing` if it does not split. The
+# entries of an array literal of equations are constants holding the equations.
+function _scalar_entries(x)
+    scalars = _or_nothing(Symbolics.scalarize, x)
+    return _is_collection(scalars) ? map(unwrap_const, scalars) : nothing
+end
+
 # A single value, or the entries of a collection. A symbolic array counts as its elements.
 function _as_vector(x)
     if x isa Union{SymbolicT, Symbolics.Arr}
         _is_known_array(x) || return [x]
-        scalars = _or_nothing(Symbolics.scalarize, x)
+        scalars = _scalar_entries(x)
         isnothing(scalars) && return [x]
-        # The entries of an array literal of equations are constants holding the equations
-        x = map(unwrap_const, scalars)
+        x = scalars
     end
     return _is_collection(x) ? vec(collect(x)) : [x]
 end
@@ -49,9 +55,9 @@ function _equation_vector(eqs)
             scalars = _or_nothing(flatten_equation, eq)
             isnothing(scalars) ? push!(out, eq) : append!(out, scalars)
         elseif eq isa Union{SymbolicT, Symbolics.Arr} && _is_known_array(eq)
-            scalars = _or_nothing(Symbolics.scalarize, eq)
+            scalars = _scalar_entries(eq)
             # An array that scalarization leaves symbolic would be split again for ever
-            if _is_collection(scalars)
+            if !isnothing(scalars)
                 append!(out, _equation_vector(scalars))
             else
                 push!(out, eq)

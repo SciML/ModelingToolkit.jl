@@ -378,6 +378,8 @@ end
     given = Symbolics.unwrap(b^t)
     @named sys = PDESystem([given], [], [], [t], [a])
     @test length(sys.eqs) == 1 && isequal(only(sys.eqs), given)
+    @named direct = PDESystem(given, [], [], [t], [a])
+    @test length(direct.eqs) == 1 && isequal(only(direct.eqs), given)
 end
 
 @testset "PDESystem accepts array literals of equations" begin
@@ -386,6 +388,9 @@ end
     @named sys = PDESystem(literal, literal, [], [t], [a, b], analytic = literal)
     @test isequal(sys.eqs, [a ~ 0, b ~ 1]) && isequal(sys.bcs, [a ~ 0, b ~ 1])
     @test sys.eqs isa Vector{Equation}
+    @named listed = PDESystem([literal], [literal], [], [t], [a, b])
+    @test isequal(listed.eqs, [a ~ 0, b ~ 1]) && isequal(listed.bcs, [a ~ 0, b ~ 1])
+    @test listed.eqs isa Vector{Equation}
 end
 
 @testset "PDESystem keeps nested equations" begin
