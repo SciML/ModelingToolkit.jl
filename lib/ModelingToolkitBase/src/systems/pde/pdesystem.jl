@@ -15,7 +15,8 @@ end
 function _or_nothing(f, x)
     try
         return f(x)
-    catch
+    catch err
+        err isa InterruptException && rethrow()
         return nothing
     end
 end
