@@ -231,11 +231,12 @@ inputs, parameters, and independent variable.
 - `kwargs...`: Code-generation options forwarded to `Symbolics.CodegenFunctionOptions`,
   for example:
   - `similarto = nothing`: The array type of the value returned by the out-of-place
-    function `f_oop`. With the default `nothing`, the output has the array type of the
-    state argument `x`, so a `Vector` state produces a heap-allocated `Vector` on every
-    call. `similarto = SArray` (from StaticArrays.jl) generates a function that returns an
-    `SVector` of statically known length also when `x`, `u` and `p` are `Vector`s, so
-    that a call to `f_oop` does not allocate. This is relevant when the dynamics are
+    function `f_oop`. With the default `nothing`, the array type of the output is
+    determined by the type of the first array argument (`x`, or `dx` when
+    `implicit_dae = true`), so a `Vector` state produces a heap-allocated `Vector` on
+    every call. `similarto = SArray` (from StaticArrays.jl) generates a function that
+    returns an `SVector` of statically known length independently of the array types of
+    the arguments, so that the evaluation of `f_oop` does not allocate. This is relevant when the dynamics are
     evaluated in a loop that must not allocate, such as a real-time controller, a
     model-predictive controller or a state estimator. The in-place function `f_iip` is
     unaffected by this option.
@@ -267,7 +268,7 @@ f[1]([1.0], [3.0], p, 0.0) # [-8.0]
 
 using StaticArrays
 (; f) = generate_control_function(sys, [u]; simplify = true, similarto = SArray)
-f[1]([1.0], [3.0], p, 0.0) # SVector{1, Float64}([-8.0]), the call does not allocate
+f[1]([1.0], [3.0], p, 0.0) # SVector{1, Float64}([-8.0]), returned without allocation
 ```
 """
 function generate_control_function(
