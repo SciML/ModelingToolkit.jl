@@ -932,15 +932,35 @@ function _remake_setindex!(
         if isempty(k)
             if track_replacements && val isa AbstractArray
                 if replacements === nothing
-                    replacements = Set{Tuple{Bool, Int, Any}}()
+                    # A single integer slot needs no set allocation.
+                    if key isa Tuple{Bool, Int, Int}
+                        replacements = key
+                    else
+                        replacements = Set{Tuple{Bool, Int, Any}}((key,))
+                    end
+                elseif replacements isa Tuple{Bool, Int, Int}
+                    if !isequal(replacements, key)
+                        replacements = Set{Tuple{Bool, Int, Any}}((replacements, key))
+                    end
+                else
+                    push!(replacements, key)
                 end
-                push!(replacements, key)
             end
         else
-            supplied = replacements !== nothing && key in replacements
+            supplied = if replacements isa Tuple{Bool, Int, Int}
+                isequal(key, replacements)
+            else
+                replacements !== nothing && key in replacements
+            end
             old_entries = constant ? oldbuf.constant : oldbuf.discrete
             _own_entry!(new_entries, old_entries, i, j, supplied)
-            supplied && delete!(replacements, key)
+            if supplied
+                if replacements isa Tuple{Bool, Int, Int}
+                    replacements = nothing
+                else
+                    delete!(replacements, key)
+                end
+            end
         end
         _buffer_setindex!(new_entries, val, i, j, k, pidx.validate_size)
     else

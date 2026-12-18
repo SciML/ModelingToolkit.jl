@@ -607,6 +607,43 @@ end
     @test ps isa MTKParameters
 end
 
+@testset "Mixed indices with whole-array replacements" begin
+    @parameters a c[1:3] [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ a * sum(c)], t, [x], [a, c])
+    sys = complete(sys)
+    source = MTKParameters(sys, Dict(a => 1.0, c => [1.0, 2.0, 3.0]))
+    read_a, read_c = getp(sys, a), getp(sys, c)
+    aidx, cidx, element_idx = map(p -> parameter_index(sys, p), (a, c, c[1]))
+    whole = ModelingToolkitBase.ParameterIndex[cidx, aidx]
+    mixed = ModelingToolkitBase.ParameterIndex[cidx, aidx, element_idx]
+    replacement = [4.0, 5.0, 6.0]
+
+    whole_values = (replacement, 7.0)
+    mixed_values = (replacement, 7.0, 8.0)
+    result = remake_buffer(sys, source, whole, whole_values)
+    @test read_c(result) == replacement
+    @test read_a(result) == 7.0
+    @test read_c(source) == [1.0, 2.0, 3.0]
+    @test read_a(source) == 1.0
+
+    result = remake_buffer(sys, source, mixed, mixed_values)
+    @test read_c(result) == [8.0, 5.0, 6.0]
+    @test read_a(result) == 7.0
+    @test replacement == [4.0, 5.0, 6.0]
+    @test read_c(source) == [1.0, 2.0, 3.0]
+
+    push!(whole, cidx)
+    resize!(whole, 4)
+    result = remake_buffer(sys, source, whole, whole_values)
+    @test read_c(result) == [4.0, 5.0, 6.0]
+    @test read_a(result) == 7.0
+
+    result = remake_buffer(sys, source, whole, ())
+    @test read_c(result) == [1.0, 2.0, 3.0]
+    @test read_a(result) == 1.0
+end
+
 @testset "Out-of-place writes isolate viewed array parameters" begin
     @parameters c[1:3] [tunable = false] q[1:3] [tunable = false]
     @variables x(t)
@@ -645,6 +682,7 @@ end
 
     for (container, location) in (
             (collect, collect),
+            (collect, Iterators.Stateful),
             (identity, idx -> Iterators.filter(Returns(true), idx)),
             (identity, Iterators.Stateful),
             (identity, idx -> length(idx) == 2 ? (idx[1], CartesianIndex(idx[2])) : idx),
