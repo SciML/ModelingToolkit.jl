@@ -199,6 +199,51 @@ end
     end
     @test getp(sys, typed)(setp_oop(sys, typed)(ps, replacement)) === 1.0
     @test getp(sys, r)(remake_buffer(nothing, ps, (parameter_index(sys, r),), (replacement,))) === 1.0
+
+    @testset "Index provider without a cache" begin
+        struct CacheFreeParameterProvider{S} <: ModelingToolkitBase.AbstractSystem
+            system::S
+            name::Symbol
+            systems::Vector{ModelingToolkitBase.AbstractSystem}
+        end
+        function SymbolicIndexingInterface.parameter_index(provider::CacheFreeParameterProvider, sym)
+            return parameter_index(getfield(provider, :system), sym)
+        end
+
+        provider = CacheFreeParameterProvider(sys, :cache_free, ModelingToolkitBase.AbstractSystem[])
+        idx = parameter_index(sys, typed)
+        @test !ModelingToolkitBase.has_index_cache(provider)
+        @test getp(sys, typed)(setp_oop(provider, typed)(ps, big"0.1")) === 0.1
+        @test getp(sys, typed)(setp_oop(provider, idx)(ps, big"0.1")) === 0.1
+        @test getp(sys, typed)(remake_buffer(provider, ps, (idx,), (big"0.1",))) === 0.1
+        @test getp(sys, typed)(ps) === 1.0
+    end
+
+    @testset "Validation visits accepted batches a linear number of times" begin
+        n = 24
+        typed_params = [only(@parameters $(Symbol(:typed, i))::Float64 [tunable = false]) for i in 1:n]
+        real_params = [only(@parameters $(Symbol(:real, i))::Real [tunable = false]) for i in 1:n]
+        batch_sys = complete(System(Equation[], t, [], vcat(typed_params, real_params); name = :batch))
+        batch_ps = MTKParameters(batch_sys, Dict(p => 1.0 for p in vcat(typed_params, real_params)))
+        for (params, values, expected) in (
+                (typed_params, fill(big"0.1", n), 0.1),
+                (vcat(real_params, real_params), vcat(fill(big"0.1", n), fill(big"0.5", n)), 0.5),
+            )
+            visits = Ref(0)
+            indices = parameter_index.((batch_sys,), params)
+            updates = Iterators.map(zip(indices, values)) do pair
+                visits[] += 1
+                return pair
+            end
+            ModelingToolkitBase.check_scalar_bigfloat_updates(batch_sys, batch_ps, updates)
+            @test 0 < visits[] <= 2 * length(values)
+            @test all(v -> v === expected, getp(batch_sys, params)(setp_oop(batch_sys, params)(batch_ps, values)))
+            @test all(v -> v === 1.0, getp(batch_sys, params)(batch_ps))
+        end
+
+        setter = setp_oop(sys, (r, s, r))
+        @test_throws InexactError(:setp_oop, Float64, big"0.2") setter(ps, (big"0.1", big"0.2", big"0.3"))
+    end
 end
 
 ps = MTKParameters(sys, ivs)

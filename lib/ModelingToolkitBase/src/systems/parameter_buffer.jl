@@ -878,28 +878,33 @@ parameter_update_pairs(idxs::Tuple, vals) = ((idxs[i], vals[i]) for i in eachind
 parameter_update_pairs(idxs::AbstractArray, vals) = zip(idxs, vals)
 
 function check_scalar_bigfloat_updates(indp::AbstractSystem, oldbuf::MTKParameters, updates)
-    for (position, (idx, val)) in enumerate(updates)
-        val isa BigFloat && idx.idx isa Tuple{Int, Int} || continue
-        portion = idx.portion
-        buffers = if portion isa SciMLStructures.Constants
-            oldbuf.constant
-        elseif portion isa SciMLStructures.Discrete
-            oldbuf.discrete
-        else
-            continue
-        end
-        T = eltype(buffers[first(idx.idx)])
+    has_index_cache(indp) || return nothing
+    ic = get_index_cache(indp)
+    ic isa IndexCache || return nothing
+
+    lossy = nothing
+    for (idx, val) in updates
+        (val isa BigFloat || lossy !== nothing) && idx.idx isa Tuple{Int, Int} || continue
+        discrete = idx.portion isa SciMLStructures.Discrete
+        discrete || idx.portion isa SciMLStructures.Constants || continue
+        buffer, slot = idx.idx
+        key = (discrete, buffer, slot)
+        # Any later write supersedes the earlier one, even when it is not a BigFloat.
+        lossy === nothing || delete!(lossy, key)
+        val isa BigFloat || continue
+        get_buffer_template(ic, idx).type === Real || continue
+        buffers = discrete ? oldbuf.discrete : oldbuf.constant
+        T = eltype(buffers[buffer])
         T <: Union{Float16, Float32, Float64} || continue
         isequal(convert(T, val), val) && continue
 
-        # A later write to the same scalar slot determines the final value.
-        overwritten = any(Iterators.drop(updates, position)) do (later, _)
-            return typeof(later.portion) === typeof(portion) && isequal(later.idx, idx.idx)
+        if lossy === nothing
+            lossy = OrderedDict{Tuple{Bool, Int, Int}, Tuple{Type, BigFloat}}()
         end
-        overwritten && continue
-        ic = get_index_cache(indp)
-        ic isa IndexCache || continue
-        get_buffer_template(ic, idx).type === Real || continue
+        lossy[key] = (T, val)
+    end
+    if lossy !== nothing && !isempty(lossy)
+        T, val = first(values(lossy))
         throw(InexactError(:setp_oop, T, val))
     end
     return nothing
