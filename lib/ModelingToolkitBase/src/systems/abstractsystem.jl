@@ -615,6 +615,8 @@ function add_initialization_parameters(sys::AbstractSystem; split = true, _unhac
 end
 
 """
+    isinitial(p)
+
 Returns true if the parameter `p` is of the form `Initial(x)`.
 """
 function isinitial(p::SymbolicT)

@@ -45,13 +45,31 @@ Base.hash(ri::RecordIndex, h::UInt) = hash(ri.idxs, hash(ri.root, h))
 Base.isequal(a::RecordIndex, b::RecordIndex) = isequal(a.root, b.root) && a.idxs == b.idxs
 Base.:(==)(a::RecordIndex, b::RecordIndex) = isequal(a, b)
 
-# Other vector types can define indexing with unrestricted index arguments, which
-# would overlap with record indexing on AbstractVector.
-function Base.getindex(u::Union{StridedVector, StaticVector}, ri::RecordIndex)
-    return record_node_value(ri.root, ri.root, u[ri.idxs])
+"""
+    RecordStateVector
+
+The vector types that hold a system's unknowns and can be indexed by a [`RecordIndex`](@ref).
+They are listed because a method on `AbstractVector` is ambiguous with every vector type
+that leaves the index arguments of its own `getindex` or `setindex!` untyped.
+"""
+const RecordStateVector = Union{
+    DenseVector, SubArray{<:Any, 1}, Base.ReshapedArray{<:Any, 1},
+    Base.ReinterpretArray{<:Any, 1}, StaticVector, AbstractSparseArray{<:Any, <:Any, 1},
+    ArrayPartition, NamedArrayPartition, ExtendedJumpArray,
+}
+
+function Base.getindex(u::RecordStateVector, ri::RecordIndex)
+    # A plain vector, since `u[ri.idxs]` depends on how `u` allocates a slice of itself.
+    leaves = eltype(u)[u[i] for i in ri.idxs]
+    return record_node_value(ri.root, ri.root, leaves)
 end
 
-function Base.setindex!(u::Union{StridedVector, StaticVector}, val, ri::RecordIndex)
+Base.setindex!(u::RecordStateVector, val, ri::RecordIndex) = set_record!(u, val, ri)
+# `ExtendedJumpArray` leaves its own indices untyped, so it needs an exact method.
+Base.setindex!(u::ExtendedJumpArray, val, ri::RecordIndex) = set_record!(u, val, ri)
+
+"Scatter the fields of the record `val` over the entries of `u` that `ri` refers to."
+function set_record!(u::AbstractVector, val, ri::RecordIndex)
     cval = BSImpl.Const{VartypeT}(val)
     for (i, leaf) in enumerate(record_leaves(ri.root))
         u[ri.idxs[i]] = unwrap_const(record_leaf_entry(leaf, ri.root, cval))
@@ -668,18 +686,19 @@ function SymbolicIndexingInterface.parameter_index(ic::IndexCache, sym::Symbolic
         ParameterIndex(NONNUMERIC_PORTION, idx, validate_size)
     elseif (idx = check_index_map(ic.caches_idx, sym)) !== nothing
         ParameterIndex(SciMLStructures.Caches(), idx, validate_size)
-    elseif iscall(sym) && operation(sym) == getindex
-        args = arguments(sym)
-        pidx = parameter_index(ic, args[1])
+    elseif (elem = split_indexed_var_indices(sym)) !== nothing
+        # `p[i]` or an operator-wrapped element such as `Sample(clk)(x[i])`
+        arr, idxs = elem
+        pidx = parameter_index(ic, arr)
         pidx === nothing && return nothing
         if pidx.portion == SciMLStructures.Tunable()
             ParameterIndex(
                 pidx.portion,
-                Origin(first.(axes((args[1]))))(reshape(pidx.idx, size(args[1])))[value.(args[2:end])...],
+                Origin(first.(axes(arr)))(reshape(pidx.idx, size(arr)))[value.(idxs)...],
                 pidx.validate_size
             )
         else
-            ParameterIndex(pidx.portion, (pidx.idx..., value.(args[2:end])...), pidx.validate_size)
+            ParameterIndex(pidx.portion, (pidx.idx..., value.(idxs)...), pidx.validate_size)
         end
     end
 end
@@ -700,12 +719,14 @@ function SymbolicIndexingInterface.timeseries_parameter_index(ic::IndexCache, sy
     idx = check_index_map(ic.discrete_idx, sym)
     idx === nothing ||
         return ParameterTimeseriesIndex(idx.clock_idx, (idx.buffer_idx, idx.idx_in_clock))
-    iscall(sym) && operation(sym) == getindex || return nothing
-    args = arguments(sym)
-    idx = timeseries_parameter_index(ic, args[1])
+    sym isa SymbolicT || return nothing
+    elem = split_indexed_var_indices(sym)
+    elem === nothing && return nothing
+    arr, idxs = elem
+    idx = timeseries_parameter_index(ic, arr)
     idx === nothing && return nothing
     return ParameterTimeseriesIndex(
-        idx.timeseries_idx, (idx.parameter_idx..., value.(args[2:end])...)
+        idx.timeseries_idx, (idx.parameter_idx..., value.(idxs)...)
     )
 end
 
