@@ -505,11 +505,16 @@ Calculate the gradient of the equations of `sys` with respect to the independent
 function calculate_tgrad(sys::System; simplify = false)
     check_symbolic_ad_allowed(sys)
     iv = get_iv(sys)
-    # With `split = false`, array parameters can be listed as elements `p(t)[i]`. Keep the
-    # ones that `detime_dvs` would otherwise turn into bare names.
-    ps = unique!(map(p -> first(split_indexed_var(p)), parameters(sys)))
-    filter!(p -> iscall(p) && issym(operation(p)), ps)
-    xs = [flat_unknowns(sys); ps]
+    # Whole-array operations can refer to an array whose elements are stored separately.
+    # Keep those array parents alongside the scalar unknowns.
+    xs = flat_unknowns(sys)
+    extra = map(p -> first(split_indexed_var(p)), parameters(sys))
+    for x in xs
+        parent, indexed = split_indexed_var(x)
+        indexed && push!(extra, parent)
+    end
+    filter!(x -> iscall(x) && issym(operation(x)), extra)
+    xs = [xs; unique!(extra)]
     # Hold the unknowns and time-dependent parameters fixed, so that `u(t) * t` gives
     # `u(t)` instead of `u'(t) * t + u(t)`. Each is replaced by a fresh symbol, not by its
     # bare name, which can be the name of `iv`. User-chosen names can also match `gensym`.

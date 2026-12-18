@@ -1923,3 +1923,20 @@ tgrad_no_rule(a, s) = a * s^2
     sys = mtkcompile(sys)
     @test isequal(calculate_tgrad(sys), calculate_tgrad(sys))
 end
+
+@testset "Time gradients of whole-array state operations" begin
+    @variables y(t) = 0.0 z(t)[1:2] = [3.0, 4.0]
+    @testset "$op" for (op, rhs, expected) in (
+            (dot, dot(z, t .* z), [25.0, 0.0, 0.0]),
+            (norm, norm(t .* z), [5.0, 0.0, 0.0]),
+        )
+        @named sys = System([D(y) ~ rhs; D(z) ~ -z], t, [y, z], [])
+        prob = ODEProblem(mtkcompile(sys), [], (0.0, 1.0); tgrad = true)
+        @test prob.f.tgrad(prob.u0, prob.p, 0.4) ≈ expected
+        @test begin
+            result = fill(NaN, length(prob.u0))
+            prob.f.tgrad(result, prob.u0, prob.p, 0.4)
+            result ≈ expected
+        end
+    end
+end
