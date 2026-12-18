@@ -237,9 +237,8 @@ inputs, parameters, and independent variable.
     every call. `similarto = SArray` (from StaticArrays.jl) generates a function that
     returns an `SVector` of statically known length independently of the array types of
     the arguments, so that the evaluation of `f_oop` does not allocate. This is relevant when the dynamics are
-    evaluated in a loop that must not allocate, such as a real-time controller, a
-    model-predictive controller or a state estimator. The in-place function `f_iip` is
-    unaffected by this option.
+    evaluated in a loop that must not allocate, such as a real-time controller or a state estimator.
+    The in-place function `f_iip` is unaffected by this option.
 
 # Returns
 
