@@ -899,12 +899,14 @@ function check_scalar_bigfloat_updates(indp::AbstractSystem, oldbuf::MTKParamete
         isequal(convert(T, val), val) && continue
 
         if lossy === nothing
-            lossy = OrderedDict{Tuple{Bool, Int, Int}, Tuple{Type, BigFloat}}()
+            lossy = OrderedDict{Tuple{Bool, Int, Int}, BigFloat}()
         end
-        lossy[key] = (T, val)
+        lossy[key] = val
     end
     if lossy !== nothing && !isempty(lossy)
-        T, val = first(values(lossy))
+        (discrete, buffer, _), val = first(lossy)
+        buffers = discrete ? oldbuf.discrete : oldbuf.constant
+        T = eltype(buffers[buffer])
         throw(InexactError(:setp_oop, T, val))
     end
     return nothing
