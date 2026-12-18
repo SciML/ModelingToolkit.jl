@@ -228,7 +228,17 @@ inputs, parameters, and independent variable.
 - `eval_module::Module = @__MODULE__`: Module used when `eval_expression = true`.
 - `disturbance_argument = false`: Deprecated compatibility option. Use
   `known_disturbance_inputs` instead.
-- `kwargs...`: Forwarded to `Symbolics.CodegenFunctionOptions`.
+- `kwargs...`: Code-generation options forwarded to `Symbolics.CodegenFunctionOptions`,
+  for example:
+  - `similarto = nothing`: The array type of the value returned by the out-of-place
+    function `f_oop`. With the default `nothing`, the output has the array type of the
+    state argument `x`, so a `Vector` state produces a heap-allocated `Vector` on every
+    call. `similarto = SArray` (from StaticArrays.jl) generates a function that returns an
+    `SVector` of statically known length also when `x`, `u` and `p` are `Vector`s, so
+    that a call to `f_oop` does not allocate. This is relevant when the dynamics are
+    evaluated in a loop that must not allocate, such as a real-time controller, a
+    model-predictive controller or a state estimator. The in-place function `f_iip` is
+    unaffected by this option.
 
 # Returns
 
@@ -254,6 +264,10 @@ import ModelingToolkitBase: t_nounits as t, D_nounits as D
 (; f, dvs, ps, io_sys) = generate_control_function(sys, [u]; simplify = true)
 p = [2.0]
 f[1]([1.0], [3.0], p, 0.0) # [-8.0]
+
+using StaticArrays
+(; f) = generate_control_function(sys, [u]; simplify = true, similarto = SArray)
+f[1]([1.0], [3.0], p, 0.0) # SVector{1, Float64}([-8.0]), the call does not allocate
 ```
 """
 function generate_control_function(
