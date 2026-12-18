@@ -1056,8 +1056,14 @@ function collect_vars!(unknowns::OrderedSet{SymbolicT}, parameters::OrderedSet{S
             BSImpl.Const() => nothing
             BSImpl.Term(; f, args) && if f isa op end => begin
                 validate_operator(f, args, iv; context = expr)
-                isempty(args) && continue
-                union!(vars, args)
+                # An argument can be an expression, such as `v + w` in
+                # `Hold(v + w)`. Add the variables in each argument to
+                # `vars`, and this loop then processes them.
+                for arg in args
+                    SU.search_variables!(
+                        vars, arg; is_atomic = OperatorIsAtomic{op}()
+                    )
+                end
             end
             BSImpl.Term(; f, args) && if iv isa SymbolicT && f isa SymbolicT && !isequal(args[1], iv) end => begin
                 # We know this isn't a called function symbolic, since our `is_atomic` filter

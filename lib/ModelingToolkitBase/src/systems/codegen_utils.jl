@@ -1267,6 +1267,11 @@ end
 
 function (gfw::GeneratedFunctionWrapper{Tuple{PIdx, NArgs, Split}})(args::Vararg{Any, NArgs}) where {PIdx, NArgs, Split}
     if args[PIdx] isa SciMLBase.DespecializedParameters
+        if PIdx == 1
+            # Parameter-only readers can dispatch without rebuilding the argument tuple.
+            p = SciMLBase.unwrap_parameters(args[1])
+            return gfw.f_oop(p, Base.tail(args)...)
+        end
         return SciMLBase.invoke_with_despecialized_parameters(
             gfw.f_oop, args, args[PIdx], Val(PIdx)
         )
