@@ -152,7 +152,16 @@ function ChainRulesCore.rrule(
                 tunable, initials, discrete, constant, nonnumeric
             )
             idxs′ = NoTangent()
-            vals′ = map(i -> MTK._ducktyped_parameter_values(buf′, i), idxs)
+            # The cotangent of an array parameter is a view into `buf′`; copy it, since
+            # Mooncake's `@from_rrule` accumulates plain arrays only.
+            vals′ = map(idxs) do i
+                val′ = MTK._ducktyped_parameter_values(buf′, i)
+                val′ isa SubArray ? copy(val′) : val′
+            end
+            # Mooncake and Zygote both need a `Tuple` cotangent for a `Tuple` of values.
+            if vals isa Tuple
+                vals′ = Tuple(vals′)
+            end
             return f′, indp′, oldbuf′, idxs′, vals′
         end
     end
@@ -170,10 +179,11 @@ end
 function ChainRulesCore.rrule(siu::MTK.SetInitialUnknowns, p::MTKParameters, u0)
     p2 = copy(p)
     primal = siu(p2, u0)
-    pullback = let siu = siu, p = p, otheridxs = setdiff(eachindex(p.initials), siu.idxs_in_initials)
+    pullback = let siu = siu, p = p
         function __pullback(ps′)
             ps′ = unthunk(ps′)
-            initials′ = selected_tangents(ps′.initials, otheridxs)
+            # `u0` overwrites these entries, so they get no cotangent.
+            initials′ = selected_tangents(ps′.initials, siu.idxs_in_initials)
             p′ = Tangent{typeof(p)}(; tunable = ps′.tunable, initials = initials′, discrete = ps′.discrete, constant = ps′.constant, nonnumeric = ps′.nonnumeric)
             u0′ = if ps′.initials isa ZeroTangent
                 ZeroTangent()
@@ -189,10 +199,10 @@ end
 function ChainRulesCore.rrule(siu::MTK.SetInitialUnknowns, p::AbstractVector, u0)
     p2 = copy(p)
     primal = siu(p2, u0)
-    pullback = let siu = siu, p = p, otheridxs = setdiff(eachindex(p), siu.idxs_in_initials)
+    pullback = let siu = siu
         function __pullback(ps′)
             ps′ = unthunk(ps′)
-            p′ = selected_tangents(ps′, otheridxs)
+            p′ = selected_tangents(ps′, siu.idxs_in_initials)
             u0′ = if ps′ isa ZeroTangent
                 ZeroTangent()
             else
