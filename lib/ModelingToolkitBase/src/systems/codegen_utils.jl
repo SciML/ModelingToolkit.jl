@@ -535,6 +535,88 @@ function array_variable_assignments(
     return array_variable_buffer_idxs_to_assignments(var_to_arridxs; argument_name, buffer_offset, filter_vars)
 end
 
+function _collect_partial_arrvars(
+        required_arrvars::Set{SymbolicT},
+        dicts::Dict{SymbolicT, Vector{Tuple{Int, Int}}}...
+    )
+    partial = nothing
+    for arrvar in required_arrvars
+        for dict in dicts
+            idxs = get(dict, arrvar, nothing)
+            idxs === nothing && continue
+            if any(iszero ∘ first, idxs)
+                if partial === nothing
+                    partial = Dict{SymbolicT, Vector{Tuple{Int, Int}}}()
+                end
+                partial[arrvar] = idxs
+            end
+            break
+        end
+    end
+    return partial
+end
+
+function lower_partial_array_slices(
+        ir::IRStructure{VartypeT}, expr,
+        partial_var_to_arridxs::Dict{SymbolicT, Vector{Tuple{Int, Int}}}
+    )
+    slices = Set{SymbolicT}()
+    is_partial_slice = let partial = partial_var_to_arridxs
+        function (ex::SymbolicT)
+            SU.iscall(ex) && SU.operation(ex) === getindex || return false
+            targs = SU.arguments(ex)
+            length(targs) >= 2 && haskey(partial, targs[1]) || return false
+            sh = SU.shape(ex)
+            return SU.is_array_shape(sh) && !(sh isa SU.Unknown) && all(SU.isconst, @view(targs[2:end]))
+        end
+    end
+    slice_buf = SU.IRStructureSearchBuffer(ir, slices)
+    SU.search_variables!(slice_buf, expr; is_atomic = is_partial_slice, recurse = find_arrvars_recurse)
+    isempty(slices) && return expr
+
+    slice_subs = Dict{SymbolicT, SymbolicT}()
+    for s in slices
+        targs = arguments(s)
+        arrvar = targs[1]
+        idxs = partial_var_to_arridxs[arrvar]
+        parent_sh = SU.shape(arrvar)::SU.ShapeVecT
+        parent_axes = Tuple(parent_sh)
+        cis = CartesianIndices(parent_axes)
+        if any(!isone ∘ first, parent_sh)
+            cis = Origin(map(first, parent_axes)...)(cis)
+        end
+        raw_idxs = ntuple(i -> unwrap_const(targs[i + 1]), length(targs) - 1)
+        checkbounds(Bool, cis, raw_idxs...) || continue
+        sel = cis[raw_idxs...]
+        arrargs = Symbolics.SArgsT()
+        sizehint!(arrargs, length(sel) + 1)
+        push!(arrargs, SU.Const{VartypeT}(size(sel)))
+        all_present = true
+        for ci in sel
+            lin = SU.as_linear_idx(parent_sh, SU.StableIndex(collect(Tuple(ci))))
+            if iszero(first(idxs[lin]))
+                all_present = false
+                break
+            end
+            push!(arrargs, arrvar[Tuple(ci)...])
+        end
+        all_present || continue
+        sh_s = SU.shape(s)::SU.ShapeVecT
+        lit = Symbolics.STerm(
+            SU.array_literal, arrargs; type = symtype(s), shape = sh_s
+        )
+        if any(!isone ∘ first, sh_s)
+            origin = Origin(map(first, sh_s)...)
+            lit = Symbolics.STerm(
+                origin, Symbolics.SArgsT((lit,)); type = symtype(s), shape = sh_s
+            )
+        end
+        slice_subs[s] = lit
+    end
+    isempty(slice_subs) && return expr
+    return SU.IRSubstituter{false}(ir, slice_subs)(expr)
+end
+
 function find_recordvars_is_atomic(ex::SymbolicT)
     return SU.default_is_atomic(ex) && Symbolics.issymstruct(ex)
 end
@@ -1118,7 +1200,13 @@ Base.@nospecializeinfer function build_function_wrapper(
 
     # assignments for reconstructing scalarized array symbolics
     if non_standard_param_layout
-        append!(assignments, array_variable_assignments(args...; filter_vars = required_arrvars, argument_name = u_argument_name))
+        var_to_arridxs = compute_array_variable_buffer_idxs(args)
+        append!(
+            assignments, array_variable_buffer_idxs_to_assignments(
+                var_to_arridxs; filter_vars = required_arrvars, argument_name = u_argument_name
+            )
+        )
+        partial_var_to_arridxs = _collect_partial_arrvars(required_arrvars, var_to_arridxs)
     else
         # `n_param_buffers` marks the boundary between the `reorder_parameters` buffers and
         # any `cachesyms` the caller appended to the parameter slice (cachesyms are always a
@@ -1153,8 +1241,21 @@ Base.@nospecializeinfer function build_function_wrapper(
                 param_var_to_arridxs; buffer_offset = p_start - 1, filter_vars = required_arrvars
             )
         )
-        other_assigns = array_variable_assignments(args...; ignore_vars = keys(param_var_to_arridxs), filter_vars = required_arrvars, argument_name = u_argument_name, ignore_arg_idxs = p_start:p_end)
-        append!(assignments, other_assigns)
+        other_var_to_arridxs = compute_array_variable_buffer_idxs(
+            args; ignore_vars = keys(param_var_to_arridxs), ignore_arg_idxs = p_start:p_end
+        )
+        append!(
+            assignments, array_variable_buffer_idxs_to_assignments(
+                other_var_to_arridxs; filter_vars = required_arrvars, argument_name = u_argument_name
+            )
+        )
+        partial_var_to_arridxs = _collect_partial_arrvars(
+            required_arrvars, param_var_to_arridxs, other_var_to_arridxs
+        )
+    end
+
+    if partial_var_to_arridxs !== nothing
+        expr = lower_partial_array_slices(ir, expr, partial_var_to_arridxs)
     end
 
     append!(assignments, extra_assignments)
