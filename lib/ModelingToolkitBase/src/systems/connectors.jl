@@ -374,7 +374,6 @@ Symbolics.@register_derivative _positivemax(m, si) 2 SU.Const{VartypeT}(
     ifelse((si > 0) & (si < STREAM_EPS), 6 * si / STREAM_EPS^2 * (1 - si / STREAM_EPS), 0) *
         (max(m, 0) - STREAM_EPS)
 )
-positivemax(m, ::Any; tol = nothing) = _positivemax(m, tol)
 mydiv(num, den) =
 if den == 0
     error()
@@ -1444,21 +1443,21 @@ function expand_instream(
 
                 empty!(add_buffer)
                 for (fvar, svar) in zip(inner_flowvars, inner_streamvars)
-                    push!(add_buffer, positivemax(-fvar, sq; tol) * svar)
+                    push!(add_buffer, _positivemax(-fvar, sq) * svar)
                 end
                 for (i, (fvar, svar)) in enumerate(zip(outer_flowvars, outer_streamvars))
                     i == q && continue
-                    push!(add_buffer, positivemax(fvar, sq; tol) * instream(svar))
+                    push!(add_buffer, _positivemax(fvar, sq) * instream(svar))
                 end
                 num = SU.add_worker(VartypeT, add_buffer)
 
                 empty!(add_buffer)
                 for fvar in inner_flowvars
-                    push!(add_buffer, positivemax(-fvar, sq; tol))
+                    push!(add_buffer, _positivemax(-fvar, sq))
                 end
                 for (i, fvar) in enumerate(outer_flowvars)
                     i == q && continue
-                    push!(add_buffer, positivemax(fvar, sq; tol))
+                    push!(add_buffer, _positivemax(fvar, sq))
                 end
                 den = SU.add_worker(VartypeT, add_buffer)
 

@@ -843,4 +843,36 @@ end
     end
 end
 
+@testset "Issue#5218: outer stream mixing is weighted by flow" begin
+    @connector function SPort5218(; name)
+        @variables p(t) m(t) [connect = Flow] h(t) [connect = Stream]
+        System(Equation[], t, [p, m, h], []; name)
+    end
+
+    function Src5218(; name, rate, h0)
+        @named port = SPort5218()
+        @variables x(t) = h0
+        System([port.m ~ -rate, port.h ~ x, D(x) ~ 0], t; name, systems = [port])
+    end
+
+    function Recv5218(; name)
+        @named port = SPort5218()
+        @variables z(t) = 0.0
+        System(
+            [port.p ~ 1.0, port.h ~ z, D(z) ~ instream(port.h) - z], t;
+            name, systems = [port]
+        )
+    end
+
+    @named gp = SPort5218()
+    @named s1 = Src5218(rate = 1.0, h0 = 2.0)
+    @named s2 = Src5218(rate = 2.0, h0 = 8.0)
+    @named g = System([connect(gp, s1.port, s2.port)], t; systems = [gp, s1, s2])
+    @named c = Recv5218()
+    @named model = System([connect(g.gp, c.port)], t; systems = [g, c])
+    sys = mtkcompile(model)
+    prob = ODEProblem(sys, [], (0.0, 1.0))
+    @test getu(prob, sys.g.gp.h)(prob) ≈ (1 * 2 + 2 * 8) / 3
+end
+
 include("instream_jacobian.jl")
