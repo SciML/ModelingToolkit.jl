@@ -103,6 +103,10 @@ Mark a system constructor function as building a connector. For example,
 end
 ```
 
+Use `@connector :despecialize function ... end` to opt a constructor into
+minimum compilation on Julia versions that support method-local compiler options.
+Older Julia versions accept this syntax and use ordinary compilation.
+
 Since connectors only declare variables, if `SciCompDSL.jl` is loaded the equivalent
 shorthand syntax can also be used:
 
@@ -122,6 +126,10 @@ See also: [`@component`](@ref).
 """
 macro connector(expr)
     return esc(component_post_processing(__source__, expr, true))
+end
+
+macro connector(option::QuoteNode, expr)
+    return esc(component_post_processing(__source__, expr, true, option))
 end
 
 function __mtkmodel_connector(_...)
