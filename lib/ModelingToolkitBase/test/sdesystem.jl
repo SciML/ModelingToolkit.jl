@@ -702,6 +702,13 @@ noise_eqs = [sqrt(p), -sqrt(d * X)]
 noise_eqs = reshape([sqrt(p), -sqrt(d * X)], 1, 2)
 ssys = SDESystem(eqs, noise_eqs, t, [X], [p, d]; name = :ssys)
 
+@testset "Parameter-dependent diffusion coefficients" begin
+    prob = SDEProblem(complete(ssys), [X => 9.0, p => 4.0, d => 1.0], (0.0, 1.0))
+    diffusion = prob.f.g(prob.u0, prob.p, 0.0)
+    @test size(diffusion) == (1, 2)
+    @test diffusion == [2.0 -3.0]
+end
+
 # SDEProblem construction with StaticArrays
 # Issue#2814
 @parameters p d
