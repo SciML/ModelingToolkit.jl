@@ -244,6 +244,33 @@ end
         setter = setp_oop(sys, (r, s, r))
         @test_throws InexactError(:setp_oop, Float64, big"0.2") setter(ps, (big"0.1", big"0.2", big"0.3"))
     end
+
+    @testset "BigFloat views of tunable updates" begin
+        tunables = [only(@parameters $(Symbol(:tunable, i))) for i in 1:256]
+        @parameters fixed::Real [tunable = false]
+        tunable_sys = complete(System(Equation[], t, [], vcat(tunables, fixed); name = :view_updates))
+        defaults = Dict{Any, Any}(param => big"1.0" for param in tunables)
+        defaults[fixed] = 1.0
+        tunable_ps = MTKParameters(tunable_sys, defaults; floatT = Float64)
+        values = fill(big"0.5", length(tunables))
+        view_values = view(values, :)
+        set = setp_oop(tunable_sys, tunables)
+        get = getp(tunable_sys, tunables)
+        @test get(set(tunable_ps, values)) == get(set(tunable_ps, view_values)) == values
+        @test all(isone, get(tunable_ps))
+
+        allocated(setter, buffer, input) = @allocated setter(buffer, input)
+        vector_bytes = allocated(set, tunable_ps, values)
+        view_bytes = allocated(set, tunable_ps, view_values)
+        @test view_bytes <= vector_bytes + 1024
+
+        indices = ModelingToolkitBase.ParameterIndex[
+            parameter_index(tunable_sys, first(tunables)), parameter_index(tunable_sys, fixed),
+        ]
+        mixed_values = view(BigFloat[big"0.5", big"0.1"], :)
+        @test_throws InexactError remake_buffer(tunable_sys, tunable_ps, indices, mixed_values)
+        @test getp(tunable_sys, fixed)(tunable_ps) === 1.0
+    end
 end
 
 ps = MTKParameters(sys, ivs)

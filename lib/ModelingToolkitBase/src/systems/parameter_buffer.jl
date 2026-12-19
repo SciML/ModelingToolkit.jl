@@ -989,7 +989,12 @@ end
         bufT
     end
 
+    scalar_indices = Union{
+        ParameterIndex{SciMLStructures.Constants, Tuple{Int, Int}},
+        ParameterIndex{SciMLStructures.Discrete, Tuple{Int, Int}},
+    }
     check_bigfloat = indp <: AbstractSystem &&
+        any(idxT -> typeintersect(idxT, scalar_indices) !== Union{}, idxtypes) &&
         (vals <: AbstractArray ? eltype(vals) === BigFloat : any(T -> BigFloat <: T, fieldtypes(vals)))
     cache_updates = check_bigfloat && !(idxs <: Union{Array, Tuple} && vals <: Union{Array, Tuple})
     expr = quote
