@@ -114,8 +114,8 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     :filter, :map, :reverse,
     # Base
     Symbol("@__doc__"), :Callable, :Cartesian, :deepcopy_internal, :Experimental,
-    :HasEltype, :JLOptions, :literal_pow, Symbol("@nospecializeinfer"), Symbol("@ntuple"),
-    :ReinterpretArray, :ReshapedArray, :setindex,
+    :HasEltype, :JLOptions, :literal_pow, :mightalias, Symbol("@nospecializeinfer"),
+    Symbol("@ntuple"), :ReinterpretArray, :ReshapedArray, :setindex,
     # Base.Cartesian
     :poplinenum,
     # Base.Experimental
