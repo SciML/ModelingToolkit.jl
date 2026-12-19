@@ -154,6 +154,7 @@ import BipartiteGraphs
 using BipartiteGraphs: BipartiteGraph, DiCMOBiGraph, HyperGraph, Matching, Unassigned,
     𝑑neighbors, 𝑠neighbors, 𝑠vertices
 import Random: AbstractRNG
+import SHA: sha256
 # To handle `Integral` in a type-stable manner
 import DomainSets
 # `DomainSets` re-exports IntervalSets' `endpoints`; reach it through its owner.
