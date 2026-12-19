@@ -817,6 +817,7 @@ struct BuildFunctionWrapperOptions
     extra_assignments::Vector{Assignment}
     n_param_buffers::Union{Nothing, Int}
     chunk_size::Int
+    override_ir::Union{IRStructure{VartypeT}, Nothing}
     codegen::Symbolics.CodegenFunctionOptions
 end
 
@@ -826,7 +827,7 @@ function BuildFunctionWrapperOptions(;
         histfn = DDE_HISTORY_FUN, histfn_symbolic = histfn,
         create_bindings = false, output_type = nothing, mkarray = nothing,
         wrap_mtkparameters = true, extra_assignments = Assignment[],
-        n_param_buffers = nothing, chunk_size::Integer = 0,
+        n_param_buffers = nothing, chunk_size::Integer = 0, override_ir = nothing,
         codegen_function_options::Symbolics.CodegenFunctionOptions = Symbolics.CodegenFunctionOptions()
     )
     # The constructor only accepts valid `build_function_wrapper` options; there is no
@@ -838,7 +839,7 @@ function BuildFunctionWrapperOptions(;
     return BuildFunctionWrapperOptions(
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn, histfn_symbolic, create_bindings, output_type, mkarray,
-        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_size,
+        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_size, override_ir,
         codegen_function_options
     )
 end
@@ -1011,7 +1012,7 @@ Base.@nospecializeinfer function build_function_wrapper(
     (;
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn_symbolic, create_bindings, output_type, mkarray, wrap_mtkparameters,
-        extra_assignments, n_param_buffers, chunk_size,
+        extra_assignments, n_param_buffers, chunk_size, override_ir,
     ) = opts
     orig_args = args
     # Resolve the `sys`/`args`-dependent defaults (left as `nothing` when constructing the
@@ -1066,10 +1067,14 @@ Base.@nospecializeinfer function build_function_wrapper(
     end
 
     ir_info = get_ir_info(sys)
-    ir = get_irstructure(sys)
+    ir = @something(override_ir, get_irstructure(sys))
     pref = has_preface(sys) ? preface(sys) : nothing
-    expr = ir_info.obs_subber(expr)
-    expr = lower_codegen_record_arguments(ir, expr, args, extra_assignments, pref, ir_info.obs_subber)
+    # Can't use `obs_subber` with expressions from a completely different `IRStructure`,
+    # it might not even be canonical.
+    if override_ir === nothing
+        expr = ir_info.obs_subber(expr)
+        expr = lower_codegen_record_arguments(ir, expr, args, extra_assignments, pref, ir_info.obs_subber)
+    end
     stmts = SU.IRStructureSearchBuffer(ir, Set{SymbolicT}())
     SU.search_variables!(stmts, expr; is_atomic = Returns(true))
     for subexpr in stmts
