@@ -676,8 +676,12 @@ function validate_parameter_type(ic::IndexCache, idx::ParameterIndex, val)
     if (
             idx.portion == SciMLStructures.Tunable() ||
                 idx.portion == SciMLStructures.Initials()
-        ) && !(idx.idx isa Int)
-        stype = AbstractArray{<:stype}
+        )
+        idx.idx isa Int || (stype = AbstractArray{<:stype})
+    elseif idx.idx isa Tuple && length(idx.idx) > 2 && stype <: AbstractArray
+        # `(buffer, position, element...)` addresses one element of an array parameter,
+        # so the value must match the element type rather than the whole array.
+        stype = eltype(stype)
     end
     return validate_parameter_type(
         ic, stype, SU.Unknown(-1), nothing, idx, val
@@ -755,6 +759,33 @@ function _remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = true
     return __remake_buffer(indp, oldbuf, idxs, vals; validate)
 end
 
+"""
+    $(TYPEDSIGNATURES)
+
+Before one element of an array parameter is written into `newbuf` (whose discrete, constant
+and nonnumeric buffers start out unassigned in `__remake_buffer`), store a copy of the
+whole array from `oldbuf` in its slot so the remaining elements are kept and `oldbuf` is
+not mutated.
+"""
+function seed_array_element_slot!(newbuf::MTKParameters, oldbuf::MTKParameters, idx::ParameterIndex)
+    (; portion) = idx
+    pidx = idx.idx
+    pidx isa Tuple && length(pidx) > 2 || return nothing
+    bufs_new, bufs_old = if portion isa SciMLStructures.Discrete
+        newbuf.discrete, oldbuf.discrete
+    elseif portion isa SciMLStructures.Constants
+        newbuf.constant, oldbuf.constant
+    elseif portion isa Nonnumeric
+        newbuf.nonnumeric, oldbuf.nonnumeric
+    else
+        return nothing
+    end
+    i, j = pidx[1], pidx[2]
+    newb = bufs_new[i]
+    isassigned(newb, j) || (newb[j] = copy(bufs_old[i][j]))
+    return nothing
+end
+
 function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = true)
     newbuf = @set oldbuf.tunable = similar(oldbuf.tunable, Any)
     @set! newbuf.initials = similar(oldbuf.initials, Any)
@@ -770,6 +801,8 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
                 validate_parameter_type(ic, sym, idx, val)
             end
         end
+        pidx = idx isa ParameterIndex ? idx : parameter_index(ic, idx)
+        pidx isa ParameterIndex && seed_array_element_slot!(newbuf, oldbuf, pidx)
         # `ParameterIndex(idx)` turns off size validation since it relies on there
         # being an existing value
         return set_parameter!(newbuf, val, ParameterIndex(idx))
