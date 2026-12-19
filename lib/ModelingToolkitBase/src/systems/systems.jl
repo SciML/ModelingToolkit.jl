@@ -648,6 +648,14 @@ end
     ndims = ndims(arr)
 end
 
+positional_array(arr) = no_offset_view(arr)
+
+@register_array_symbolic positional_array(arr::AbstractArray) begin
+    size = size(arr)
+    eltype = eltype(arr)
+    ndims = ndims(arr)
+end
+
 struct ScalarizedArrayObserved <: ReversibleTransformations
     arrvars::Set{SymbolicT}
 end

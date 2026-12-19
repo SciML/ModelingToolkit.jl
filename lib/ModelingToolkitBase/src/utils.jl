@@ -779,9 +779,17 @@ function array_derivative_expansion(term::SymbolicT)
     for idx in SU.stable_eachindex(arg)
         push!(arrargs, op(arg[idx]))
     end
-    return Symbolics.STerm(
+    result = Symbolics.STerm(
         SU.array_literal, arrargs; type = symtype(arg), shape = sh
     )
+    origin = Tuple(first(ax) for ax in sh)
+    if !all(isone, origin)
+        result = Symbolics.STerm(
+            offset_array, Symbolics.SArgsT((Symbolics.SConst(origin), result));
+            type = symtype(arg), shape = sh
+        )
+    end
+    return result
 end
 
 function array_derivative_expansion_map(terms)
