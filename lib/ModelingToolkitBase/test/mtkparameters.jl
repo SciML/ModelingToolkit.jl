@@ -563,6 +563,145 @@ end
     @test isbits(prob.f.initialization_data.initializeprob.p)
 end
 
+@testset "Static buffers survive `remake_buffer`" begin
+    # A callback-updated discrete is stored in a `BlockedArray`, which used to make the
+    # whole `MTKParameters` report as mutable, so the rebuilt buffers stayed `MVector`s.
+    @variables x(t) = 1.0
+    @parameters k = 2.0
+    @discretes g(t) = 1.0
+    event = ModelingToolkitBase.SymbolicContinuousCallback(
+        [x ~ 0.5], [g ~ Pre(g) + 1]; discrete_parameters = [g]
+    )
+    @named sys = System([D(x) ~ -k * g * x], t, [x], [k, g]; continuous_events = [event])
+    sys = mtkcompile(sys)
+    static_constructor(x) = SVector{length(x)}(x)
+    prob = ODEProblem(
+        sys, [], (0.0, 2.0);
+        u0_constructor = static_constructor, p_constructor = static_constructor
+    )
+    @test prob.p.discrete isa Tuple{<:BlockedVector{Float64, <:SVector}}
+    @test !ModelingToolkitBase.ArrayInterface.ismutable(prob.p)
+
+    @testset "Type-stable path (`setp_oop`)" begin
+        for (sym, val) in ((k, 1.5), (g, 3.0))
+            newp = setp_oop(sys, [sym])(prob.p, SA[val])
+            @test typeof(newp) == typeof(prob.p)
+            @test getp(sys, sym)(newp) == val
+        end
+        _, newp = setsym_oop(sys, [k])(prob, SA[1.5])
+        @test typeof(newp) == typeof(prob.p)
+        @test typeof(remake(prob; p = newp, lazy_initialization = true).p) == typeof(prob.p)
+    end
+    @testset "Generic path" begin
+        newp = remake_buffer(sys, prob.p, Any[k, g], Any[1.5, 3.0])
+        @test typeof(newp) == typeof(prob.p)
+        @test getp(sys, k)(newp) == 1.5
+        @test getp(sys, g)(newp) == 3.0
+    end
+    @testset "`FullSpecialize` initialization map infers" begin
+        fprob = ODEProblem{false, SciMLBase.FullSpecialize}(
+            sys, [], (0.0, 2.0);
+            u0_constructor = static_constructor, p_constructor = static_constructor
+        )
+        initdata = fprob.f.initialization_data
+        pmap_T = only(
+            Base.return_types(
+                initdata.initializeprobpmap, (typeof(fprob), typeof(initdata.initializeprob))
+            )
+        )
+        @test pmap_T == typeof(fprob.p)
+    end
+end
+
+@testset "Discrete parameter updates on a remade static ODE" begin
+    @variables x(t) = 1.0
+    @parameters k = 2.0
+    @discretes g(t) = 1.0
+    event = ModelingToolkitBase.SymbolicDiscreteCallback(
+        [0.4], [g ~ Pre(g) + 1]; discrete_parameters = [g]
+    )
+    @mtkcompile sys = System([D(x) ~ -k * g * x], t, [x], [k, g]; discrete_events = [event])
+    static_buffer(x) = SVector{length(x)}(x)
+
+    specializations = (SciMLBase.AutoDespecialize, SciMLBase.FullSpecialize)
+    @testset "$specialization, $constructor" for specialization in specializations,
+            constructor in (static_buffer, identity)
+        prob = ODEProblem{false, specialization}(
+            sys, [], (0.0, 1.0); u0_constructor = static_buffer, p_constructor = constructor
+        )
+        newp = setp_oop(sys, k)(prob.p, 1.5)
+        remade = remake(prob; p = newp, lazy_initialization = true)
+        @test remade.u0 isa SVector
+        @test typeof(remade.p) === typeof(prob.p)
+        if constructor === static_buffer
+            @test remade.p.discrete isa Tuple{<:BlockedVector{Float64, <:SVector}}
+        end
+        @test getp(sys, k)(remade) == 1.5
+        integ = init(remade, Tsit5(); abstol = 1.0e-11, reltol = 1.0e-11)
+        solve!(integ)
+        @test SciMLBase.successful_retcode(integ.sol)
+        @test typeof(SciMLBase.unwrap_parameters(integ.p)) ===
+            typeof(SciMLBase.unwrap_parameters(remade.p))
+        @test getp(sys, g)(integ) == 2.0
+        if constructor === static_buffer
+            @test getp(sys, g)(remade) == 1.0
+        end
+        @test integ.sol.ps[g] == [1.0, 2.0]
+        @test integ.sol(0.2; idxs = g) == 1.0
+        @test integ.sol(0.6; idxs = g) == 2.0
+        @test integ.sol[x][end] ≈ exp(-1.5 * 0.4 - 3.0 * 0.6) rtol = 1.0e-8
+    end
+end
+
+@testset "Indexed callback updates on a remade static ODE" begin
+    @variables x(t) = 1.0
+    @parameters k = 2.0
+    @discretes g(t)[1:2] = [1.0, 3.0]
+    event = ModelingToolkitBase.SymbolicDiscreteCallback(
+        [0.4], [g[1] ~ Pre(g[1]) + 1]; discrete_parameters = [g[1]]
+    )
+    @mtkcompile sys = System(
+        [D(x) ~ -k * (g[1] + g[2]) * x], t, [x], [k, g]; discrete_events = [event]
+    )
+    static_buffer(x) = SVector{length(x)}(x)
+    prob = ODEProblem{false}(
+        sys, [], (0.0, 1.0); u0_constructor = static_buffer, p_constructor = static_buffer
+    )
+    newp = setp_oop(sys, k)(prob.p, 1.5)
+    remade = remake(prob; p = newp, lazy_initialization = true)
+    @test getp(sys, g)(remade) isa SVector
+    integ = init(remade, Tsit5(); abstol = 1.0e-11, reltol = 1.0e-11)
+    solve!(integ)
+    @test SciMLBase.successful_retcode(integ.sol)
+    @test typeof(SciMLBase.unwrap_parameters(integ.p)) ===
+        typeof(SciMLBase.unwrap_parameters(remade.p))
+    @test getp(sys, g)(integ) isa SVector
+    @test getp(sys, g)(integ) == SA[2.0, 3.0]
+    @test getp(sys, g)(remade) == SA[1.0, 3.0]
+    @test integ.sol.ps[g] == [SA[1.0, 3.0], SA[2.0, 3.0]]
+    @test integ.sol[x][end] ≈ exp(-1.5 * (4 * 0.4 + 5 * 0.6)) rtol = 1.0e-8
+end
+
+@testset "Indexed writes with heterogeneous discrete buffers" begin
+    discrete = (
+        BlockedArray([[1.0, 2.0]], [1]),
+        BlockedArray([Float32[1, 2]], [1]),
+        BlockedArray([Int32[1, 2]], [1]),
+        BlockedArray([SA[1.0, 2.0]], [1]),
+    )
+    p = MTKParameters(Float64[], Float64[], discrete, (), (), ())
+    write_allocs(p, val, idx) = @allocated set_parameter!(p, val, idx)
+    for i in eachindex(discrete)
+        idx = ModelingToolkitBase.ParameterIndex(Discrete(), (i, 1, 1))
+        sibling = ModelingToolkitBase.ParameterIndex(Discrete(), (i, 1, 2))
+        write_allocs(p, 3, idx)
+        @test write_allocs(p, 4, idx) == 0
+        @test parameter_values(p, idx) == 4
+        @test parameter_values(p, sibling) == 2
+    end
+    @test p.discrete[4][1] isa SVector{2, Float64}
+end
+
 @testset "`anyeltypedual`" begin
     @variables x(t)
     @parameters p
