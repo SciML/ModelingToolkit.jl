@@ -34,7 +34,9 @@ end
 
 @testset "Arrays are atomic" begin
     @variables x(t)[1:2]
-    @test_throws ModelingToolkitBase.IndexedArrayKeyError System(D(x) ~ x, t; bindings = [x[1] => x[2]], name = :a)
+    # Element-wise bindings are folded into the whole array (#5210), so every element
+    # must be bound. Binding only `x[1]` is rejected.
+    @test_throws ModelingToolkitBase.PartialArrayBindingError System(D(x) ~ x, t; bindings = [x[1] => x[2]], name = :a)
     @test_throws ModelingToolkitBase.IndexedArrayKeyError System(D(x) ~ x, t; initial_conditions = [x[1] => 1], name = :a)
     @test_throws ModelingToolkitBase.IndexedArrayKeyError System(D(x) ~ x, t; guesses = [x[1] => 1], name = :a)
 end
