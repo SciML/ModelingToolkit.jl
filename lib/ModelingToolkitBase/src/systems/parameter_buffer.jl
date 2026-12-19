@@ -873,6 +873,45 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
     return newbuf
 end
 
+# Tuple setters read by position. Array setters pair values by iteration.
+parameter_update_pairs(idxs::Tuple, vals) = ((idxs[i], vals[i]) for i in eachindex(idxs))
+parameter_update_pairs(idxs::AbstractArray, vals) = zip(idxs, vals)
+
+function check_scalar_bigfloat_updates(indp::AbstractSystem, oldbuf::MTKParameters, updates)
+    has_index_cache(indp) || return nothing
+    ic = get_index_cache(indp)
+    ic isa IndexCache || return nothing
+
+    lossy = nothing
+    for (idx, val) in updates
+        (val isa BigFloat || lossy !== nothing) && idx.idx isa Tuple{Int, Int} || continue
+        discrete = idx.portion isa SciMLStructures.Discrete
+        discrete || idx.portion isa SciMLStructures.Constants || continue
+        buffer, slot = idx.idx
+        key = (discrete, buffer, slot)
+        # Any later write supersedes the earlier one, even when it is not a BigFloat.
+        lossy === nothing || delete!(lossy, key)
+        val isa BigFloat || continue
+        get_buffer_template(ic, idx).type === Real || continue
+        buffers = discrete ? oldbuf.discrete : oldbuf.constant
+        T = eltype(buffers[buffer])
+        T <: Union{Float16, Float32, Float64} || continue
+        isequal(convert(T, val), val) && continue
+
+        if lossy === nothing
+            lossy = OrderedDict{Tuple{Bool, Int, Int}, BigFloat}()
+        end
+        lossy[key] = val
+    end
+    if lossy !== nothing && !isempty(lossy)
+        (discrete, buffer, _), val = first(lossy)
+        buffers = discrete ? oldbuf.discrete : oldbuf.constant
+        T = eltype(buffers[buffer])
+        throw(InexactError(:setp_oop, T, val))
+    end
+    return nothing
+end
+
 # For type-inference when using `SII.setp_oop`
 @generated function _remake_buffer(
         indp, oldbuf::MTKParameters{T, I, D, C, N, H},
@@ -950,7 +989,23 @@ end
         bufT
     end
 
+    scalar_indices = Union{
+        ParameterIndex{SciMLStructures.Constants, Tuple{Int, Int}},
+        ParameterIndex{SciMLStructures.Discrete, Tuple{Int, Int}},
+    }
+    check_bigfloat = indp <: AbstractSystem &&
+        any(idxT -> typeintersect(idxT, scalar_indices) !== Union{}, idxtypes) &&
+        (vals <: AbstractArray ? eltype(vals) === BigFloat : any(T -> BigFloat <: T, fieldtypes(vals)))
+    cache_updates = check_bigfloat && !(idxs <: Union{Array, Tuple} && vals <: Union{Array, Tuple})
     expr = quote
+        if $check_bigfloat
+            updates = $parameter_update_pairs(idxs, vals)
+            if $cache_updates
+                # Collect by iteration to reuse validated values from arrays with custom indexing.
+                updates = collect(Iterators.filter(Returns(true), updates))
+            end
+            $check_scalar_bigfloat_updates(indp, oldbuf, updates)
+        end
         tunables = $similar(oldbuf.tunable, $tunablesT)
         copyto!(tunables, oldbuf.tunable)
         initials = $similar(oldbuf.initials, $initialsT)
@@ -1005,10 +1060,11 @@ end
             tunables, initials, discretes, constants, nonnumerics, caches
         )
     end
-    if idxs <: AbstractArray
+    if idxs <: AbstractArray || cache_updates
+        writes = cache_updates ? :updates : :(zip(idxs, vals))
         push!(
             expr.args, :(
-                for (idx, val) in zip(idxs, vals)
+                for (idx, val) in $writes
                     $setindex!(newbuf, val, idx)
                 end
             )
