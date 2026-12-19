@@ -382,6 +382,38 @@ The analysis-point functions [`get_sensitivity`](@ref), [`get_comp_sensitivity`]
 `HybridLinearization` instead of the continuous linearization, and `linearize_hybrid` accepts
 analysis points as inputs and outputs in the same way as `linearize`.
 
+## Sparse descriptor form
+
+`linearize` returns dense matrices of the simplified system, whose algebraic part has been
+eliminated. For a model with a large linear block, [`DescriptorForm`](@ref) instead builds
+the sparse descriptor form `E x' = A x + B u + g(t, p)`, `y = C x + D u` of the model as
+written: `E`, `A` and `B` are the sparse Jacobians of the residuals with respect to `x'`,
+`x` and `u`, and `E` is singular when there are algebraic equations. It works on a
+compiled system or on one that is only completed with `complete(sys)`:
+
+```julia
+ds = DescriptorForm(mtkcompile(sys; inputs = [u], outputs = [y]), [u], [y])
+E, A, B, C, D = ds()            # sparse matrices; `ds(p)` for other parameter values
+H(s) = C * ((s * E - A) \ Matrix(B)) + D
+```
+
+With an operating point `op`, equations that are not affine are linearised at it and
+returned in the same sparse form. Systems with jumps, noise or events, operators other than
+first derivatives of unknowns, coefficients depending on time and outputs that are not
+affine are refused; see the docstring for the full list.
+
+[`DescriptorTransfer`](@ref) evaluates the transfer function `G(s) = C (sE - A)^{-1} B + D`
+of the form: `G = DescriptorTransfer(ds)` once, then `G(s)` at each complex `s`. When `E = I`
+and `A` is small or dense it first reduces `A` to the Hessenberg form `Q' A Q`, after which
+each `G(s)` is an O(n^2) Hessenberg solve; otherwise it factorizes the sparse `sE - A` at
+every `s`. The Hessenberg form of a sparse `A` is dense, O(n^2) memory and O(n^3) time to
+build once, so it pays off only for many frequencies and a modest number of unknowns; the
+docstring gives the threshold and `method = :sparse` or `method = :hessenberg` forces a path.
+
+With `using DescriptorSystems`, [`descriptor_system`](@ref) converts the form to a sparse
+`DescriptorSystems.dss` model for that package's analyses; its dense `freqresp` reduces
+the pencil to Hessenberg-triangular form, which also covers a singular `E`.
+
 ## Docstrings
 
 ```@index
@@ -398,4 +430,7 @@ linearize_hybrid
 HybridLinearization
 ClockPartitionLinearization
 clock_boundary
+DescriptorForm
+DescriptorTransfer
+descriptor_system
 ```
