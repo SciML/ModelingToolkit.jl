@@ -7,6 +7,29 @@ end
 struct SymbolicAffect
     affect::Vector{Equation}
     discrete_parameters::Vector{SymbolicT}
+    # Pair targets retained for discrete declaration inference and compilation.
+    assignment_targets::Vector{SymbolicT}
+    # Keep the original declarations for equality when inference allocates a merged vector.
+    discrete_parameter_source::Vector{SymbolicT}
+end
+
+SymbolicAffect(affect, discrete_parameters) = SymbolicAffect(affect, discrete_parameters, SymbolicT[])
+SymbolicAffect(affect, discrete_parameters, assignment_targets) =
+    SymbolicAffect(affect, discrete_parameters, assignment_targets, discrete_parameters)
+
+function Base.isequal(a::SymbolicAffect, b::SymbolicAffect)
+    return a.affect === b.affect &&
+        isequal(a.assignment_targets, b.assignment_targets) &&
+        a.discrete_parameter_source === b.discrete_parameter_source &&
+        isequal(a.discrete_parameters, b.discrete_parameters)
+end
+
+Base.:(==)(a::SymbolicAffect, b::SymbolicAffect) = isequal(a, b)
+
+function Base.hash(a::SymbolicAffect, h::UInt)
+    return hash(
+        (objectid(a.affect), a.assignment_targets, objectid(a.discrete_parameter_source)), h
+    )
 end
 
 @noinline function depwarn_alg_eqs()
@@ -39,8 +62,21 @@ function SymbolicAffect(
     return SymbolicAffect(affect, discrete_parameters)
 end
 function SymbolicAffect(affect::SymbolicAffect; kwargs...)
-    return SymbolicAffect(
+    spec = SymbolicAffect(
         affect.affect; discrete_parameters = affect.discrete_parameters, kwargs...
+    )
+    inferred_discretes = filter(affect.assignment_targets) do target
+        any(isequal(target), spec.discrete_parameters) && return false
+        root, _ = split_indexed_var(target)
+        source = getmetadata(root, Symbolics.VariableSource, nothing)
+        return source !== nothing && first(source) === :discretes
+    end
+    discrete_parameters = isempty(inferred_discretes) ?
+        spec.discrete_parameters : union(spec.discrete_parameters, inferred_discretes)
+    discrete_parameter_source = spec.discrete_parameters === affect.discrete_parameters ?
+        affect.discrete_parameter_source : spec.discrete_parameters
+    return SymbolicAffect(
+        spec.affect, discrete_parameters, affect.assignment_targets, discrete_parameter_source
     )
 end
 SymbolicAffect(affect; kwargs...) = make_affect(affect; kwargs...)
@@ -58,16 +94,19 @@ events.
 """
 function AssignmentAffect(affect::AbstractArray{T}) where {T <: Pair}
     discrete_parameters = SymbolicT[]
+    assignment_targets = SymbolicT[]
     new_affect = Equation[]
     for (lhs, rhs) in affect
         lhs = unwrap(lhs)::SymbolicT
         rhs = unwrap(rhs)
-        push!(new_affect, lhs ~ Pre(rhs))
-        if first(getmetadata(lhs, Symbolics.VariableSource)::NTuple{2, Symbol}) == :discretes
+        target, _ = split_indexed_var(lhs)
+        if first(getmetadata(target, Symbolics.VariableSource)::NTuple{2, Symbol}) == :discretes
             push!(discrete_parameters, lhs)
         end
+        push!(assignment_targets, lhs)
+        push!(new_affect, lhs ~ Pre(rhs))
     end
-    return SymbolicAffect(new_affect; discrete_parameters)
+    return SymbolicAffect(new_affect, discrete_parameters, assignment_targets)
 end
 
 function SymbolicAffect(affect::Vector; discrete_parameters = SymbolicT[], kwargs...)
@@ -89,12 +128,15 @@ function SymbolicAffect(affect::Vector; discrete_parameters = SymbolicT[], kwarg
         end
     end
     aff1 = SymbolicAffect(eqs; discrete_parameters, kwargs...)
-    aff2 = AssignmentAffect(assigns; kwargs...)
-    return SymbolicAffect([aff1.affect; aff2.affect], [aff1.discrete_parameters; aff2.discrete_parameters])
+    aff2 = AssignmentAffect(assigns)
+    return SymbolicAffect(
+        [aff1.affect; aff2.affect], [aff1.discrete_parameters; aff2.discrete_parameters],
+        aff2.assignment_targets
+    )
 end
 
 function (s::SymbolicUtils.Substituter)(aff::SymbolicAffect)
-    return SymbolicAffect(s(aff.affect), s(aff.discrete_parameters))
+    return SymbolicAffect(s(aff.affect), s(aff.discrete_parameters), s(aff.assignment_targets))
 end
 
 discretes(affect::SymbolicAffect) = affect.discrete_parameters
@@ -124,18 +166,47 @@ function (s::SymbolicUtils.Substituter)(aff::AffectSystem)
     return AffectSystem(sys, s(aff.unknowns), s(aff.parameters), s(aff.discretes))
 end
 
-function AffectSystem(spec::SymbolicAffect; iv = nothing, alg_eqs = Equation[], kwargs...)
+function AffectSystem(spec::SymbolicAffect, declaration_sys = nothing; iv = nothing, alg_eqs = Equation[], kwargs...)
     affect = spec.affect
     if !isempty(alg_eqs)
         depwarn_alg_eqs()
         affect = [affect; alg_eqs]
     end
-    return AffectSystem(affect; iv, discrete_parameters = spec.discrete_parameters, kwargs...)
+    return AffectSystem(
+        affect, spec.assignment_targets, declaration_sys;
+        iv, discrete_parameters = spec.discrete_parameters, kwargs...
+    )
+end
+
+function AffectSystem(affect::Vector{Equation}; kwargs...)
+    return AffectSystem(affect, SymbolicT[]; kwargs...)
+end
+
+function validate_assignment_targets(targets, parent_states, declaration_sys, discrete_parameters)
+    states = Set{SymbolicT}(parent_states)
+    declared_parameters = Set{SymbolicT}(parameters(declaration_sys))
+    binding_graph = get_parameter_bindings_graph(declaration_sys)
+    binding_graph === nothing || union!(declared_parameters, binding_graph.bound_ps)
+    for assignment_target in targets
+        root, indexed = split_indexed_var(assignment_target)
+        shape = SU.shape(assignment_target)
+        covered_targets = !indexed && shape isa SU.ShapeVecT && !isempty(shape) ?
+            (assignment_target[i] for i in SU.stable_eachindex(assignment_target)) :
+            (assignment_target,)
+        for target in covered_targets
+            (target in states || root in states) && continue
+            if (target in declared_parameters || root in declared_parameters) &&
+                    !(target in discrete_parameters || root in discrete_parameters)
+                throw(ArgumentError(lazy"Cannot assign to non-discrete parameter $target in a callback. Declare the target with `@discretes`."))
+            end
+        end
+    end
+    return nothing
 end
 
 function AffectSystem(
-        affect::Vector{Equation}; discrete_parameters = SymbolicT[],
-        iv = nothing, parent_sys, kwargs...
+        affect::Vector{Equation}, assignment_targets::Vector{SymbolicT}, declaration_sys = nothing;
+        discrete_parameters = SymbolicT[], iv = nothing, parent_sys, kwargs...
     )
     isempty(affect) && return nothing
     if isnothing(iv)
@@ -156,18 +227,15 @@ function AffectSystem(
             error("Non-time dependent parameter $p passed in as a discrete. Must be declared as @parameters $p(t).")
     end
 
+    parent_states = [unknowns(parent_sys); observables(parent_sys)]
+    # Affect equation analysis also needs array roots. Pair validation uses the declared roles.
     parent_dvs = Set{SymbolicT}()
-    for var in [unknowns(parent_sys); observables(parent_sys)]
+    for var in parent_states
         push!(parent_dvs, var)
         push!(parent_dvs, split_indexed_var(var)[1])
     end
     for var in values(analytically_integrated(parent_sys))
         push!(discrete_parameters, var)
-    end
-    parent_ps = Set{SymbolicT}(parameters(parent_sys))
-    for p in parameters(parent_sys)
-        p in parent_dvs && continue
-        push!(parent_ps, split_indexed_var(p)[1])
     end
     iv = get_iv(parent_sys)::SymbolicT
 
@@ -201,6 +269,12 @@ function AffectSystem(
     pre_params = filter(haspre, params)
     sys_params = SymbolicT[]
     disc_ps_set = Set{SymbolicT}(discrete_parameters)
+    if !isempty(assignment_targets)
+        validate_assignment_targets(
+            assignment_targets, parent_states, isnothing(declaration_sys) ? parent_sys : declaration_sys,
+            disc_ps_set
+        )
+    end
     disc_ps_set = gather_array_params(disc_ps_set)
     discrete_parameters = collect(disc_ps_set)
     for p in params
@@ -474,16 +548,20 @@ function SymbolicContinuousCallback(cb::Tuple, args...; kwargs...)
     end
 end
 
-function complete(cb::SymbolicContinuousCallback; kwargs...)
+function complete(cb::SymbolicContinuousCallback, declaration_sys = nothing; kwargs...)
     return SymbolicContinuousCallback(
-        cb.conditions, make_affect(cb.affect; kwargs...),
-        make_affect(cb.affect_neg; kwargs...), make_affect(cb.initialize; kwargs...),
-        make_affect(cb.finalize; kwargs...), cb.rootfind, cb.reinitializealg,
+        cb.conditions, make_affect(cb.affect, declaration_sys; kwargs...),
+        make_affect(cb.affect_neg, declaration_sys; kwargs...),
+        make_affect(cb.initialize, declaration_sys; kwargs...),
+        make_affect(cb.finalize, declaration_sys; kwargs...), cb.rootfind, cb.reinitializealg,
         cb.zero_crossing_id, cb.initialize_save_discretes
     )
 end
 
-make_affect(affect::SymbolicAffect; kwargs...) = AffectSystem(affect; kwargs...)
+make_affect(affect, declaration_sys; kwargs...) = make_affect(affect; kwargs...)
+make_affect(affect::SymbolicAffect, declaration_sys = nothing; kwargs...) =
+    AffectSystem(affect, declaration_sys; kwargs...)
+
 make_affect(affect::Nothing; kwargs...) = nothing
 make_affect(affect::Tuple; kwargs...) = ImperativeAffect(affect...)
 make_affect(affect::NamedTuple; kwargs...) = ImperativeAffect(; affect...)
@@ -651,11 +729,11 @@ function SymbolicDiscreteCallback(cb::Tuple, args...; kwargs...)
     end
 end
 
-function complete(cb::SymbolicDiscreteCallback; kwargs...)
+function complete(cb::SymbolicDiscreteCallback, declaration_sys = nothing; kwargs...)
     return SymbolicDiscreteCallback(
-        cb.conditions, make_affect(cb.affect; kwargs...),
-        make_affect(cb.initialize; kwargs...),
-        make_affect(cb.finalize; kwargs...), cb.reinitializealg,
+        cb.conditions, make_affect(cb.affect, declaration_sys; kwargs...),
+        make_affect(cb.initialize, declaration_sys; kwargs...),
+        make_affect(cb.finalize, declaration_sys; kwargs...), cb.reinitializealg,
         cb.initialize_save_discretes
     )
 end
@@ -716,7 +794,8 @@ end
 function namespace_affects(affect::SymbolicAffect, s)
     return SymbolicAffect(
         namespace_equation.(affect.affect, (s,)),
-        renamespace.((s,), affect.discrete_parameters)
+        renamespace.((s,), affect.discrete_parameters),
+        renamespace.((s,), affect.assignment_targets)
     )
 end
 
