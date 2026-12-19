@@ -108,6 +108,97 @@ sol_map = solve(prob_map, FunctionMap());
 @test sol_map[S] isa Vector
 @test sol_map[S(k - 1)] isa Vector
 
+@testset "Discrete step time types" begin
+    @variables x(t)
+    k = ShiftIndex(t)
+    @mtkcompile doubling = System([x(k) ~ 2x(k - 1)], t)
+    # The recurrence is evaluated once to initialize x at the start of the span.
+    history = [x(k - 1) => 0.5]
+    expected_times = [0.0, 0.25, 0.5, 0.75, 1.0]
+    expected_values = [1, 2, 4, 8, 16]
+
+    @testset "Fractional step, tspan = $tspan" for tspan in ((0.0, 1.0), (0, 1), [0, 1])
+        sol = solve(DiscreteProblem(doubling, history, tspan; dt = 0.25), FunctionMap())
+        @test sol.t == expected_times
+        @test sol[x] == expected_values
+    end
+
+    @testset "Unsigned step with a negative endpoint" begin
+        prob = DiscreteProblem(doubling, history, (-1, 1); dt = UInt(1))
+        @test prob.tspan === (-1, 1)
+        sol = solve(prob, FunctionMap())
+        @test sol.t == [-1, 0, 1]
+        @test sol[x] == [1, 2, 4]
+    end
+
+    @testset "Integral floating-point step with large integer endpoints" begin
+        tspan = (9_007_199_254_740_992, 9_007_199_254_740_993)
+        prob = DiscreteProblem(doubling, history, tspan; dt = 1.0)
+        @test prob.tspan === tspan
+        sol = solve(prob, FunctionMap())
+        @test sol.t == [9_007_199_254_740_992, 9_007_199_254_740_993]
+        @test sol[x] == [1, 2]
+    end
+
+    @testset "The solver clips the last rational step" for span in (
+            ((typemax(Int) - 1) // 1, typemax(Int) // 1),
+            (typemax(Int) - 1, typemax(Int)),
+        )
+        sol = solve(DiscreteProblem(doubling, history, span; dt = 3 // 2), FunctionMap())
+        @test sol.t == [(typemax(Int) - 1) // 1, typemax(Int) // 1]
+        @test sol[x] == [1, 2]
+    end
+
+    @testset "A floating-point endpoint near the precision limit" begin
+        span = (9_007_199_254_740_994.0, 9_007_199_254_740_996.0)
+        sol = solve(DiscreteProblem(doubling, history, span; dt = 1.0), FunctionMap())
+        @test sol.t == [9_007_199_254_740_994.0, 9_007_199_254_740_996.0]
+    end
+
+    @testset "Widening would round an endpoint" begin
+        tspan = (9_007_199_254_740_992, 9_007_199_254_740_993)
+        prob = DiscreteProblem(doubling, history, tspan; dt = 0.25)
+        @test prob.tspan === tspan
+        @test_throws InexactError solve(prob, FunctionMap())
+    end
+
+    @testset "Exactly representable endpoints with an unresolvable step" begin
+        tspan = (9_007_199_254_740_992, 9_007_199_254_740_994)
+        prob = DiscreteProblem(doubling, history, tspan; dt = 0.25)
+        @test_throws ArgumentError("dt = 0.25 cannot advance across tspan = $tspan in Float64") solve(prob, FunctionMap())
+        sol = solve(prob, FunctionMap(); dt = 1)
+        @test sol.t == [9_007_199_254_740_992, 9_007_199_254_740_993, 9_007_199_254_740_994]
+        @test sol[x] == [1, 2, 4]
+
+        half_ulp_span = (4_503_599_627_370_497, 4_503_599_627_370_500)
+        @test_throws ArgumentError solve(DiscreteProblem(doubling, history, half_ulp_span; dt = 0.5), FunctionMap())
+    end
+
+    @testset "A step within the solver's endpoint tolerance is rejected" for (span, dt) in (
+            ((128, 129), Float16(0.25)), ((2^46, 2^46 + 1), 0.25),
+        )
+        @test_throws ArgumentError solve(DiscreteProblem(doubling, history, span; dt), FunctionMap())
+    end
+
+    @testset "A step wider than the endpoint tolerance is resolved" begin
+        sol = solve(DiscreteProblem(doubling, history, (2^40, 2^40 + 1); dt = 0.25), FunctionMap())
+        @test sol.t == [2.0^40 + k / 4 for k in 0:4]
+        @test sol[x] == [1, 2, 4, 8, 16]
+    end
+
+    @testset "A solve-time rational step selects the time type" begin
+        prob = DiscreteProblem(doubling, history, (0, 1); dt = Float16(0.25))
+        sol = solve(prob, FunctionMap(); dt = 1 // 10)
+        @test eltype(sol.t) === Rational{Int}
+        @test sol.t == [0 // 1, 1 // 10, 1 // 5, 3 // 10, 2 // 5, 1 // 2, 3 // 5, 7 // 10, 4 // 5, 9 // 10, 1 // 1]
+        @test sol[x] == [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
+    end
+
+    sol = solve(DiscreteProblem(doubling, history, (0, 1)), FunctionMap())
+    @test sol.t == [0, 1]
+    @test sol[x] == [1, 2]
+end
+
 # Using defaults constructor
 @parameters c = 10.0 nsteps = 400 δt = 0.1 β = 0.05 γ = 0.25
 @variables S(t) = 990.0 I(t) = 10.0 R(t) = 0.0 R2(t)
