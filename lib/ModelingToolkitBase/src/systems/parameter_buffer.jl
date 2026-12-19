@@ -873,6 +873,35 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
     return newbuf
 end
 
+# `copyto!` in `_remake_buffer` shares the arrays held in array-valued buffers with the
+# input, so the first write into one of them must give the new buffer its own copy of
+# that entry. Entries that are not written stay shared. If the copy doesn't fit the
+# buffer's element type (e.g. a buffer of views) the entry stays shared, as it always was.
+@inline _own_entry!(newbufs::Tuple{}, oldbufs::Tuple{}, i::Int, j) = throw(BoundsError(newbufs, i))
+@inline function _own_entry!(newbufs::Tuple, oldbufs::Tuple, i::Int, j)
+    if i === 1
+        buf = first(newbufs)
+        if buf[j] === first(oldbufs)[j]
+            entry = copy(buf[j])
+            entry isa eltype(buf) && (buf[j] = entry)
+        end
+        return nothing
+    end
+    return _own_entry!(Base.tail(newbufs), Base.tail(oldbufs), i - 1, j)
+end
+
+function _remake_setindex!(newbuf::MTKParameters, oldbuf::MTKParameters, val, pidx::ParameterIndex)
+    @unpack portion, idx = pidx
+    if portion isa SciMLStructures.Constants
+        i, j, k... = idx
+        isempty(k) || _own_entry!(newbuf.constant, oldbuf.constant, i, j)
+    elseif portion isa SciMLStructures.Discrete
+        i, j, k... = idx
+        isempty(k) || _own_entry!(newbuf.discrete, oldbuf.discrete, i, j)
+    end
+    return set_parameter!(newbuf, val, pidx)
+end
+
 # For type-inference when using `SII.setp_oop`
 @generated function _remake_buffer(
         indp, oldbuf::MTKParameters{T, I, D, C, N, H},
@@ -1009,13 +1038,13 @@ end
         push!(
             expr.args, :(
                 for (idx, val) in zip(idxs, vals)
-                    $setindex!(newbuf, val, idx)
+                    $_remake_setindex!(newbuf, oldbuf, val, idx)
                 end
             )
         )
     else
         for i in 1:fieldcount(idxs)
-            push!(expr.args, :($setindex!(newbuf, vals[$i], idxs[$i])))
+            push!(expr.args, :($_remake_setindex!(newbuf, oldbuf, vals[$i], idxs[$i])))
         end
     end
     if !ArrayInterface.ismutable(oldbuf)
