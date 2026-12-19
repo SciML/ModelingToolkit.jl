@@ -632,8 +632,31 @@ function restore_static_buffers(oldbufs::Tuple, newbufs::Tuple)
     end
 end
 
+const HardwareFloat = Union{Float16, Float32, Float64}
+
+# Whether promoting `T1` and `T2` is exact and keeps the structure: two hardware floats or two
+# dense arrays of hardware floats with the same dimension.
+function _is_exact_float_promotion(::Type{T1}, ::Type{T2}) where {T1, T2}
+    if T1 <: AbstractArray || T2 <: AbstractArray
+        return T1 <: Array{<:HardwareFloat} && T2 <: Array{<:HardwareFloat} &&
+            ndims(T1) == ndims(T2)
+    end
+    return T1 <: HardwareFloat && T2 <: HardwareFloat
+end
+
+# Whether converting `val` to `type` (see `_is_exact_float_promotion`) keeps every entry.
+_converts_exactly(::Type{T}, val::Number) where {T <: Number} = isequal(convert(T, val), val)
+function _converts_exactly(::Type{<:AbstractArray{T}}, val::AbstractArray) where {T}
+    return all(x -> isequal(convert(T, x), x), val)
+end
+
+# If `keep_untouched`, the narrowed type is promoted with the type of an untouched old value that
+# would round when converted to it, when both are hardware floats or dense arrays of the same
+# dimension, so that no untouched value is rounded. Otherwise the narrowed type is kept. This is for the
+# constants buffer, whose entries are whole parameters. `tunable`, `initials` and `discrete` are
+# flat numeric vectors consumed as one array by solvers and keep the narrowed type.
 function narrow_buffer_type_and_fallback_undefs(
-        oldbuf::AbstractVector, newbuf::AbstractVector
+        oldbuf::AbstractVector, newbuf::AbstractVector; keep_untouched = false
     )
     type = Union{}
     for i in eachindex(newbuf)
@@ -642,6 +665,16 @@ function narrow_buffer_type_and_fallback_undefs(
     end
     if type == Union{}
         type = eltype(oldbuf)
+    elseif keep_untouched
+        for i in eachindex(newbuf)
+            isassigned(newbuf, i) && continue
+            typeof(oldbuf[i]) <: type && continue
+            # Only widening between hardware floats is exact (not integers, nor BigFloat at a low precision); integer replacements keep the narrowed type.
+            _is_exact_float_promotion(type, typeof(oldbuf[i])) || continue
+            _converts_exactly(type, oldbuf[i]) && continue
+            promoted = promote_type(type, typeof(oldbuf[i]))
+            isconcretetype(promoted) && (type = promoted)
+        end
     end
     newerbuf = similar(newbuf, type)
     for i in eachindex(newbuf)
@@ -852,7 +885,7 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
         oldbuf.discrete, newbuf.discrete
     )
     @set! newbuf.constant = narrow_buffer_type_and_fallback_undefs.(
-        oldbuf.constant, newbuf.constant
+        oldbuf.constant, newbuf.constant; keep_untouched = true
     )
     for (oldv, newv) in zip(oldbuf.nonnumeric, newbuf.nonnumeric)
         for i in eachindex(oldv)
