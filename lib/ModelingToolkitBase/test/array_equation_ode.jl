@@ -247,6 +247,20 @@ end
     @test du ≈ -ones(4)
 end
 
+@testset "Time gradient of a whole array unknown (#5394)" begin
+    @independent_variables t
+    D = Differential(t)
+    @variables x(t) = 1.0 v(t)[1:2] = [1.0, 2.0]
+    @named sys = System([D(x) ~ sum(v) * t, D(v) ~ -v], t)
+    prob = ODEProblem(mtkcompile(sys), [], (0.0, 1.0); tgrad = true)
+
+    expected = [3.0, 0.0, 0.0]
+    @test prob.f.tgrad(prob.u0, prob.p, 0.4) == expected
+    grad = similar(prob.u0)
+    prob.f.tgrad(grad, prob.u0, prob.p, 0.4)
+    @test grad == expected
+end
+
 @testset "Declared bounds on a whole-array ODE" begin
     @independent_variables t
     D = Differential(t)
