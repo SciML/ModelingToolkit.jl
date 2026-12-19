@@ -600,3 +600,26 @@ end
     err = ModelingToolkitBase.IncompleteInitializationError(Any[Hold(b)], ssys)
     @test occursin("Hold", sprint(showerror, err))
 end
+
+@testset "Issue#5293: inputs keep the given order with `Bool` inputs" begin
+    @variables x(t) = 0.0 u(t) [input = true] w(t) [input = true]
+    @variables on(t)::Bool [input = true] hw(t)::Bool [input = true]
+    @parameters a = 1.0
+    @named sys = System([D(x) ~ -a * x + ifelse(on, u, 0.0) + ifelse(hw, w, 0.0)], t)
+    vals = Dict(u => 2.0, w => 3.0, on => true, hw => false)
+    @testset "inputs = $inps" for inps in (
+            [u, w, on, hw], [u, w, hw, on], [on, hw, u, w], [hw, u, on, w], [w, on, u, hw],
+        )
+        ssys = mtkcompile(sys; inputs = inps)
+        @test isequal(inputs(ssys), inps)
+
+        f, dvs, ps, io_sys = ModelingToolkitBase.generate_control_function(sys, inps)
+        @test isequal(inputs(io_sys), inps)
+        p = MTKParameters(io_sys, [u => 0.0, w => 0.0, on => false, hw => false])
+        uvals = Tuple(vals[i] for i in inps)
+        @test f[1]([0.5], uvals, p, 0.0) ≈ [-0.5 + 2.0]
+        # with `on` and `hw` swapped, only `w` reaches the dynamics
+        swapped = Tuple(isequal(i, on) ? false : isequal(i, hw) ? true : vals[i] for i in inps)
+        @test f[1]([0.5], swapped, p, 0.0) ≈ [-0.5 + 3.0]
+    end
+end
