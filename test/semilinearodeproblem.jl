@@ -234,3 +234,83 @@ using ModelingToolkit: t_nounits as t, D_nounits as D
         end
     end
 end
+
+@testset "In-place split with a missing quadratic row" begin
+    @variables x(t) = 0.5 y(t) = 0.75
+    tspan = (0.0, 1.0)
+    @mtkcompile sys = System([D(x) ~ -x + x * y, D(y) ~ -2y], t)
+    x_idx = SciMLBase.variable_index(sys, x)
+    y_idx = SciMLBase.variable_index(sys, y)
+
+    for stiff_quadratic in (false, true), jac in (false, true)
+        prob = SemilinearODEProblem(
+            sys, nothing, tspan; stiff_linear = !stiff_quadratic, stiff_quadratic, jac
+        )
+        quadratic! = stiff_quadratic ? prob.f.f1 : prob.f.f2
+        du = fill(17.0, length(prob.u0))
+        quadratic!(du, prob.u0, prob.p, first(tspan))
+        @test du[x_idx] == 0.5 * 0.75
+        @test iszero(du[y_idx])
+    end
+
+    @mtkcompile mixed = System([D(x) ~ -x + x * y, D(y) ~ -2y + sin(y)], t)
+    x_idx = SciMLBase.variable_index(mixed, x)
+    y_idx = SciMLBase.variable_index(mixed, y)
+
+    for stiff_nonlinear in (false, true)
+        prob = SemilinearODEProblem(
+            mixed, nothing, tspan; stiff_linear = !stiff_nonlinear, stiff_nonlinear
+        )
+        du = fill(17.0, length(prob.u0))
+        prob.f.f2(du, prob.u0, prob.p, first(tspan))
+        if stiff_nonlinear
+            @test du[x_idx] == -0.5 + 0.5 * 0.75
+            @test du[y_idx] == -2 * 0.75
+        else
+            @test du[x_idx] == 0.5 * 0.75
+            @test du[y_idx] ≈ sin(0.75)
+        end
+    end
+end
+
+@testset "Remaking a semilinear problem with symbolic coefficients" begin
+    @variables x(t) = 0.5 y(t) = 0.75
+    @parameters k = 2.0
+    tspan = (0.0, 1.0)
+    @mtkcompile sys = System([D(x) ~ -k * x + k * x * y, D(y) ~ -2y], t)
+    x_idx = SciMLBase.variable_index(sys, x)
+    y_idx = SciMLBase.variable_index(sys, y)
+
+    prob = SemilinearODEProblem(sys, nothing, tspan)
+    remade = remake(prob; p = [k => 3.0])
+    du = fill(17.0, length(remade.u0))
+    remade.f.f1(du, remade.u0, remade.p, first(tspan))
+    @test du[x_idx] == -3 * 0.5
+    @test du[y_idx] == -2 * 0.75
+    remade.f.f2(du, remade.u0, remade.p, first(tspan))
+    @test du[x_idx] == 3 * 0.5 * 0.75
+    @test iszero(du[y_idx])
+end
+
+@testset "Issue #4257: SemilinearODEProblem with quadratic terms (Lorenz)" begin
+    @variables x(t) = 0.1 y(t) = 0.1 z(t) = 0.1
+    @parameters σ = 10.0 ρ = 28.0 β = 8 / 3
+
+    eqs = [
+        D(x) ~ σ * (y - x),
+        D(y) ~ x * (ρ - z) - y,
+        D(z) ~ x * y - β * z,
+    ]
+
+    @mtkcompile sys = System(eqs, t)
+    tspan = (0.0, 10.0)
+
+    prob = SemilinearODEProblem(sys, nothing, tspan)
+    sol = solve(prob, KenCarp47(); abstol = 1.0e-10, reltol = 1.0e-10)
+    @test SciMLBase.successful_retcode(sol)
+
+    ref_prob = ODEProblem(sys, nothing, tspan)
+    ref_sol = solve(ref_prob, Vern9(); abstol = 1.0e-12, reltol = 1.0e-12)
+    @test SciMLBase.successful_retcode(ref_sol)
+    @test sol(1.0) ≈ ref_sol(1.0) atol = 1.0e-4 rtol = 1.0e-4
+end

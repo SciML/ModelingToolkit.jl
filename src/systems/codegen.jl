@@ -251,8 +251,11 @@ function generate_semiquadratic_functions(
     # B
     if B !== nothing
         B_ir = stiff_quadratic ? f1_iip_ir : f2_iip_ir
+        shares_nonlinear_buffer = C !== nothing && stiff_quadratic == stiff_nonlinear
         B_vals = map(eachindex(eqs)) do i
-            B[i] === nothing && return nothing
+            if B[i] === nothing
+                return shares_nonlinear_buffer ? nothing : AtIndex(i, 0)
+            end
             tmp_buf = term(
                 PreallocationTools.get_tmp, diffcache_par, Symbolics.DEFAULT_OUTSYM;
                 type = Vector{Real}, shape
@@ -264,7 +267,7 @@ function generate_semiquadratic_functions(
                 :__tmp_B_1; type = Vector{Real}, shape
             )
             # if both write to the same buffer, don't overwrite
-            if stiff_quadratic == stiff_nonlinear && C !== nothing
+            if shares_nonlinear_buffer
                 result = term(
                     +, result, term(
                         getindex, Symbolics.DEFAULT_OUTSYM, i;
