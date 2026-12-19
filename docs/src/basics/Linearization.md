@@ -161,6 +161,10 @@ clock plus the continuous partition, and every partition is linearized separatel
 that crosses a clock boundary becomes an input of the partition it enters and an output of
 the partition it leaves, in addition to the inputs and outputs requested by the user.
 
+[`has_clocked_partitions`](@ref) determines from the unsimplified model whether it has
+clocked partitions and is linearized with `linearize_hybrid`. A clocked input is sufficient,
+even when all equations are continuous.
+
 ```julia
 using ModelingToolkit
 using ModelingToolkit: t_nounits as t, D_nounits as D
@@ -395,6 +399,7 @@ ModelingToolkit.linearization_function
 ModelingToolkit.LinearizationProblem
 ModelingToolkit.LinearizationOpPoint
 linearize_hybrid
+has_clocked_partitions
 HybridLinearization
 ClockPartitionLinearization
 clock_boundary

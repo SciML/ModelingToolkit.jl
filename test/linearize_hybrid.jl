@@ -19,6 +19,9 @@ const dt = 0.1
 @testset "Continuous-only model" begin
     @variables x(t) u(t) y(t)
     @named sys = System([D(x) ~ -x + u, y ~ 2x], t)
+    @test !has_clocked_partitions(sys)
+    @test !has_clocked_partitions(complete(sys))
+    @test_throws ArgumentError has_clocked_partitions(mtkcompile(sys; inputs = [u]))
     op = Dict(x => 0.0, u => 0.0)
     hl = linearize_hybrid(sys, [u], [y]; op)
     @test length(hl.partitions) == 1
@@ -40,6 +43,46 @@ const dt = 0.1
     @test p.x0 == [0.0]
 end
 
+@testset "Completed and composed models" begin
+    @variables x(t) z(t)
+    @named plant = System([D(x) ~ -x], t)
+    k = ShiftIndex(Clock(dt))
+    @named discrete = System([z(k) ~ 0.5z(k - 1)], t)
+    @test has_clocked_partitions(discrete)
+    @test has_clocked_partitions(complete(discrete))
+    h = compose(expand_connections(plant), discrete)
+    @test has_clocked_partitions(h)
+    @test has_clocked_partitions(complete(h))
+    # Shifts with respect to the independent variable do not define a clock
+    kt = ShiftIndex(t)
+    @named unclocked = System([z ~ 0.5z(kt - 1)], t)
+    @test !has_clocked_partitions(unclocked)
+end
+
+@testset "Clocked input without a defining equation" begin
+    k = ShiftIndex(Clock(dt))
+    @variables x(t) u(t)
+    @named sys = System([D(x) ~ -x + Hold(u(k))], t)
+    @test has_clocked_partitions(sys)
+end
+
+struct LinearizationRecord
+    x::Float64
+    y::Float64
+end
+@symstruct LinearizationRecord
+
+@testset "Record equations" begin
+    @variables p(t)::LinearizationRecord q(t)::LinearizationRecord u(t) z(t)
+    @parameters a = 2.0
+    eqs = [D(p.x) ~ -p.x + u, D(p.y) ~ -a * p.y, q ~ p]
+    @named continuous = System(eqs, t, [p, q, u], [a])
+    @test !has_clocked_partitions(continuous)
+
+    @named hybrid = System([eqs; u ~ Hold(z); z ~ Sample(dt)(q.x)], t, [p, q, u, z], [a])
+    @test has_clocked_partitions(hybrid)
+end
+
 @testset "Single clock hybrid loop" begin
     @variables x(t) y(t) u(t) d(t) yd(t) ud(t) r(t)
     @parameters kp = 2.0
@@ -52,6 +95,7 @@ end
         y ~ x
     ]
     @named sys = System(eqs, t)
+    @test has_clocked_partitions(sys)
     hl = @test_nowarn linearize_hybrid(sys, [d], [x]; op = Dict(x => 0.0, d => 0.0))
     @test length(hl.partitions) == 2
     @test hl.continuous_index == 1
@@ -114,6 +158,7 @@ end
     @variables xd(t) ud(t) yd(t)
     eqs = [xd(k) ~ 0.5xd(k - 1) + ud(k), yd ~ xd]
     @named sys = System(eqs, t)
+    @test has_clocked_partitions(sys)
     hl = linearize_hybrid(sys, [ud], [yd]; op = Dict(xd => 0.0, ud => 0.0))
     @test length(hl.partitions) == 1
     @test hl.continuous_index === nothing
@@ -206,6 +251,7 @@ end
         z(k2) ~ 0.9z(k2 - 1) - 0.1Sample(dt2)(Hold(w))
     ]
     @named sys = System(eqs, t)
+    @test has_clocked_partitions(sys)
     hl = @test_nowarn linearize_hybrid(sys, [d], [xc]; op = Dict(xc => 0.0, d => 0.0, w => 0.0, z => 0.0))
     @test length(hl.partitions) == 3
     @test hl.continuous_index == 1
@@ -634,6 +680,7 @@ end
     op = Dict(x => 0.0)
 
     @testset "linearize_hybrid with analysis points" begin
+        @test has_clocked_partitions(sys)
         hl = linearize_hybrid(sys, :plant_input, [y]; op)
         cont = hl.partitions[hl.continuous_index]
         @test cont.nu_user == 1
