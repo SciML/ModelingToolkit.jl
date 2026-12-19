@@ -455,6 +455,29 @@ end
     end
 end
 
+@testset "A single linear SCC validates user Initial values" begin
+    @variables x [irreducible = true]
+    @mtkcompile sys = System([0 ~ x - 2])
+    op = [x => 0.0, Initial(x) => 7.0]
+    @test getp(sys, Initial(x))(LinearProblem(sys, op)) == 7.0
+    prob = SCCNonlinearProblem(sys, op)
+    @test only(prob.probs) isa LinearProblem
+    @test getp(sys, Initial(x))(prob) == 7.0
+
+    @variables y[1:2] [irreducible = true]
+    @mtkcompile array_sys = System([0 ~ y[1] + y[2] - 2, 0 ~ y[1] - y[2]])
+    op = [y => [1.0, 1.0], Initial(y[1]) => 7.0]
+    @test_throws "Partial `Initial` array override" LinearProblem(array_sys, op)
+    @test_throws "Partial `Initial` array override" SCCNonlinearProblem(array_sys, op)
+    for constructor in (LinearProblem, SCCNonlinearProblem)
+        complete_prob = constructor(array_sys, [op; Initial(y[2]) => 8.0])
+        @test getp(array_sys, Initial(y[1]))(complete_prob) == 7.0
+        @test getp(array_sys, Initial(y[2]))(complete_prob) == 8.0
+    end
+    prob = SCCNonlinearProblem(array_sys, op; is_initializeprob = true)
+    @test only(prob.probs) isa LinearProblem
+end
+
 @testset "Initialization `SCCNonlinearProblem` blocks are despecialized and wrapped once" begin
     @variables a(t) b(t) c(t) d(t)
     @mtkcompile sys1 = System(
