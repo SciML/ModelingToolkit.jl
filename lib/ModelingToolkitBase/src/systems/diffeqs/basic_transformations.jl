@@ -901,7 +901,7 @@ function noise_to_brownians(sys::System; names::Union{Symbol, Vector{Symbol}} = 
     end
 
     eqs = Equation[]
-    for (eq, term) in zip(get_eqs(sys), terms)
+    for (eq, term) in zip(scalarize_array_equations(get_eqs(sys)), terms)
         push!(eqs, eq.lhs ~ eq.rhs + term)
     end
 
