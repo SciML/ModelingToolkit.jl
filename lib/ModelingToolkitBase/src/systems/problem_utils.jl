@@ -1290,6 +1290,15 @@ function _unwrap_initial_symbols!(initsyms, srcsys)
     return initsyms
 end
 
+_has_forwarddiff_dual(::Any) = false
+_has_forwarddiff_dual(::ForwardDiff.Dual) = true
+function _has_forwarddiff_dual(x::AbstractArray)
+    T = eltype(x)
+    T <: ForwardDiff.Dual && return true
+    (T <: AbstractArray || !isconcretetype(T)) && return any(_has_forwarddiff_dual, x)
+    return false
+end
+
 # TODO: make this infer when the nonnumerics are non-trivial
 function (recon::MTKParametersReconstructor)(src, dst)
     return recon(src, parameter_values(dst))
@@ -1320,12 +1329,17 @@ function (recon::MTKParametersReconstructor)(src, dst_ps::MTKParameters)
     if !iszero(diffcache_buffer_idx)
         @set! caches[diffcache_buffer_idx] = DiffCacheAllocatorAPIWrapper{ForwardDiff.valtype(eltype(initialvals))}.(caches[diffcache_buffer_idx])
     end
-    # This `convert` exists because a `Real` discrete might get its value from an
-    # integer function of integer parameters/discretes. This ends up creating a
-    # `BlockedArray{Int, ...}` instead of a `BlockedArray{Float64, ...}`.
+    discretes = map(recon.discretes_fn(src), dst_ps.discrete) do src_discrete, dst_discrete
+        # Convert ordinary numeric buffers to the destination block type, but preserve
+        # ForwardDiff.Dual-bearing buffers whose tangents the destination cannot represent.
+        if !(eltype(src_discrete) <: eltype(dst_discrete)) && _has_forwarddiff_dual(src_discrete)
+            return src_discrete
+        end
+        return convert(typeof(dst_discrete), src_discrete)
+    end
     return MTKParameters(
         tunablevals, initialvals,
-        convert(typeof(dst_ps.discrete), recon.discretes_fn(src)),
+        discretes,
         recon.consts_fn(src), nonnumerics, caches
     )
 end

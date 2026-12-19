@@ -499,6 +499,46 @@ if !@isdefined(ModelingToolkit)
         @test_nowarn solve(prob, Tsit5())
     end
 
+    @testset "Typed `Float32` and `Float64` discretes preserve declared eltype" begin
+        @variables x(t)
+        @parameters a::Int b
+        @discretes d32(t)::Float32
+        ev32 = ModelingToolkitBase.SymbolicDiscreteCallback(
+            0.5 => [d32 ~ Pre(d32) + 1]; discrete_parameters = d32
+        )
+        @mtkcompile sys32 = System(
+            [D(x) ~ d32 + b], t;
+            bindings = [d32 => sqrt(a), b => missing],
+            discrete_events = [ev32],
+            initialization_eqs = [b^2 ~ 4]
+        )
+        prob32 = ODEProblem(
+            sys32, [x => 1.0, a => 2], (0.0, 1.0); guesses = [b => 2.0]
+        )
+        sol32 = solve(prob32, Tsit5(); abstol = 1.0e-12, reltol = 1.0e-12)
+        @test sol32.retcode == SciMLBase.ReturnCode.Success
+        @test eltype(sol32.discretes[1].u[1]) === Float32
+        @test sol32[x][end] ≈ 3.5 + sqrt(2) rtol = 1.0e-6
+
+        @discretes d64(t)::Float64
+        ev64 = ModelingToolkitBase.SymbolicDiscreteCallback(
+            0.5 => [d64 ~ Pre(d64) + 1]; discrete_parameters = d64
+        )
+        @mtkcompile sys64 = System(
+            [D(x) ~ d64 + b], t;
+            bindings = [d64 => big(1), b => missing],
+            discrete_events = [ev64],
+            initialization_eqs = [b^2 ~ 4]
+        )
+        prob64 = ODEProblem(
+            sys64, [x => 1.0], (0.0, 1.0); guesses = [b => 2.0]
+        )
+        sol64 = solve(prob64, Tsit5(); abstol = 1.0e-12, reltol = 1.0e-12)
+        @test sol64.retcode == SciMLBase.ReturnCode.Success
+        @test eltype(sol64.discretes[1].u[1]) === Float64
+        @test sol64[x][end] ≈ 4.5 rtol = 1.0e-6
+    end
+
     @testset "`CopyParamsByTemplate` with single `IndepVarTemplate`" begin
         @mtkcomplete sys = System(Equation[], t)
         fn = ModelingToolkitBase.CopyParamsByTemplate(sys, Symbolics.SymbolicT[t])
