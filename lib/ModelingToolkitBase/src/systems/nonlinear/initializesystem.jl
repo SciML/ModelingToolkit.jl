@@ -797,7 +797,8 @@ function _remake_initialization_data_impl(
     )
     kws = maybe_build_initialization_problem(
         sys, SciMLBase.isinplace(odefn), op, t0, guesses, opts;
-        specialize = initialization_specialization(SciMLBase.specialization(typeof(odefn)))
+        specialize = initialization_specialization(SciMLBase.specialization(typeof(odefn))),
+        linear_initialization_verbosity = meta.linear_initialization_verbosity,
     )
 
     odefn = remake(odefn; kws...)
