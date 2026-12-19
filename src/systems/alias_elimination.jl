@@ -232,7 +232,11 @@ function __substitute_and_update_incidence!(
         # introduces new vars, so the new incidence is a subset of the old —
         # prune the row to entries actually present in the simplified RHS.
         empty!(new_vars)
-        SU.search_variables!(new_vars, eqs[e])
+        # A runtime index can read any element, so keep the parent array in the row.
+        SU.search_variables!(
+            new_vars, eqs[e];
+            is_atomic = v -> SU.default_is_atomic(v) && !MTKBase.is_symbolically_indexed(v)
+        )
         new_row = filter(
             v_idx -> fullvars[v_idx] in new_vars || split_indexed_var(fullvars[v_idx])[1] in new_vars,
             𝑠neighbors(graph, e)
