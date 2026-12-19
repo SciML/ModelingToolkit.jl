@@ -386,7 +386,9 @@ function generate_initializesystem_timeindependent(
     # the `Dict`, which moves its keys to new slots, and an iteration in progress then yields
     # some keys twice and skips others.
     for (k, v) in collect(op)
-        if is_variable(sys, k) || has_observed_with_lhs(sys, k) ||
+        # An atomic array key may stand for only some of its elements in the system.
+        if (k in og_dvs && SU.is_array_shape(SU.shape(k))) ||
+                is_variable(sys, k) || has_observed_with_lhs(sys, k) ||
                 Moshi.Match.@match k begin
                 BSImpl.Term(; f, args) && if f isa Differential end => is_variable(sys, args[1])
                 _ => false
