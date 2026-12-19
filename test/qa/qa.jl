@@ -108,7 +108,8 @@ const REEXPORTED_API = (
     :generate_multiobjective_hessian, :generate_multiobjective_jacobian,
     :generate_paramjac, :generate_rhs,
     :generate_tgrad,
-    :generate_trajectory, :generate_W, :get_alg_eqs, :get_analytically_integrated,
+    :generate_trajectory, :generate_W, :get_alg_eqs, :get_analytic, :get_analytic_func,
+    :get_analytically_integrated,
     :get_assertions, :get_bcs, :get_bindings, :get_brownians, :get_connector_type,
     :get_consolidate, :get_constraints, :get_continuous_events, :get_costs,
     :get_description, :get_diff_eqs, :get_discrete_events,
@@ -124,6 +125,7 @@ const REEXPORTED_API = (
     :getdefault, :getdescription, :getdist, :getguess, :getmisc, :getnominal,
     :getpoissonianrate, :getunit,
     :Girsanov_transform, :GlobalScope, :guesses, :has_alg_eqs, :has_alg_equations,
+    :has_analytic, :has_analytic_func,
     :has_analytically_integrated, :has_assertions, :has_bcs, :has_bindings, :has_brownians,
     :has_connector_type, :has_consolidate, :has_constraints, :has_continuous_events,
     :has_costs, :has_description, :has_diff_eqs, :has_diff_equations, :has_discrete_events,
@@ -261,7 +263,7 @@ const REEXPORTED_API = (
 #   (`JuliaTarget`, `CTarget`, ...), and the IR-walking helpers used by alias elimination
 #   and SCC construction. There is no public spelling for any of them.
 #
-#   SciMLBase, Moshi, OffsetArrays and Base. Eight leftovers: SciMLBase's `handle_varmap`,
+#   SciMLBase, Moshi, OffsetArrays and Base. SciMLBase's `handle_varmap`,
 #   `Void`, `ODENLStepData` and `ParamJacobianWrapper`, Moshi's `Match` (the `@match` entry
 #   point), `OffsetArrays.Origin` (imported only to pin invalidations), `Base.RefValue`,
 #   which has no public spelling at all, and `Iterators.map`, which has one only from Julia
@@ -311,6 +313,8 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     # Julia 1.12, so it is still a finding on the `lts` half of the QA matrix; it is used
     # deliberately in alias elimination because a generator would build a closure.
     :map, :RefValue,
+    # Base has no public API for marking a type binding as deprecated.
+    Symbol("@deprecate_binding"),
     # ModelingToolkitBase. `Type` here is the Moshi ADT constructor of
     # `ModelingToolkitBase.StructuralHint`; `Base.Type` is public and is not affected.
     :AnalysisVariable, :apply_limited_lowering, :attach_stage_limiters,
