@@ -6,7 +6,7 @@ using UnPack
 using NaNMath
 using Setfield
 using OrderedCollections: OrderedSet
-using PythonCall: pyconvert, pyfunc
+using PythonCall: pyconvert, pyfunc, pyimport
 using Symbolics: Num, SymbolicT, unwrap, ≲, ≳
 import SymbolicUtils as SU
 const MTK = ModelingToolkitBase
@@ -282,9 +282,29 @@ function MTK.prepare_and_optimize!(
         scheme = Pyomo.scheme_string(dm)
     )
 
-    solver = SolverFactory(string(collocation.solver))
-    results = solver.solve(solver_m, tee = true)
+    name = string(collocation.solver)
+    solver = SolverFactory(name)
+    solve_model() = solver.solve(solver_m, tee = true)
+    is_ipopt = first(splitext(basename(name))) == "ipopt"
+    results = is_ipopt ? with_default_omp_num_threads(solve_model) : solve_model()
     return PyomoOutput(results, solver_m)
+end
+
+# OpenMP builds of the `ipopt` executable otherwise start a thread per visible CPU, even
+# when the process may only use a few of them. Pyomo passes Python's `os.environ` to the
+# subprocess, which does not see changes made to `ENV` after Python started.
+function with_default_omp_num_threads(f)
+    environ = pyimport("os").environ
+    pyconvert(Bool, environ.__contains__("OMP_NUM_THREADS")) && return f()
+    julia_value = get(ENV, "OMP_NUM_THREADS", nothing)
+    environ["OMP_NUM_THREADS"] = something(julia_value, "1")
+    try
+        return f()
+    finally
+        environ.pop("OMP_NUM_THREADS")
+        # Popping from `os.environ` also unsets the process variable backing `ENV`
+        julia_value === nothing || (ENV["OMP_NUM_THREADS"] = julia_value)
+    end
 end
 
 struct PyomoOutput
