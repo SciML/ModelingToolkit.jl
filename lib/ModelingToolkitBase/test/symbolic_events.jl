@@ -881,6 +881,105 @@ end
     @test sign.(cos.(3 * (required_crossings_c2 .+ 1.0e-6))) == sign.(last.(cr2))
 end
 
+@testset "ImperativeAffect with array-valued observed" begin
+    # An affect whose `observed` clause reads a whole array-valued variable must compile.
+    # A flattened system stores an array as its scalar elements, so `invalid_variables`
+    # has to scalarize the array symbol before checking it against the system's symbols
+    # (mirroring `unassignable_variables`); reading the bare array previously errored.
+    @variables x(t) = 1.0
+    @variables arr(t)[1:2] = [2.0, 3.0]
+    recorded = Vector{Float64}[]
+    function record_array(mod, obs, ctx, integ)
+        push!(ctx, collect(obs.a))
+        return (;)
+    end
+    evt = ModelingToolkitBase.SymbolicDiscreteCallback(
+        1.0, (f = record_array, observed = (; a = arr), ctx = recorded)
+    )
+    @named sys = System([D(x) ~ -x, D(arr) ~ -arr], t; discrete_events = [evt])
+    ssys = mtkcompile(sys)
+    prob = ODEProblem(ssys, [], (0.0, 3.0))
+    sol = solve(prob, @isdefined(ModelingToolkit) ? Tsit5() : Rodas5P())
+    @test SciMLBase.successful_retcode(sol)
+    # The affect fired and recorded the whole array (`arr(t) = [2, 3] .* exp(-t)`).
+    @test !isempty(recorded)
+    @test all(v -> length(v) == 2, recorded)
+    @test recorded[1] ≈ [2.0, 3.0] .* exp(-1.0) rtol = 1.0e-3
+
+    # Unit-level: `invalid_variables` scalarizes array symbols and only flags genuinely
+    # missing variables (and returns `Bool`-valued membership, not a symbolic `==`).
+    @variables missingvar(t)
+    @test isempty(ModelingToolkitBase.invalid_variables(ssys, Symbolics.unwrap(arr)))
+    @test isempty(ModelingToolkitBase.invalid_variables(ssys, Symbolics.unwrap(x)))
+    @test !isempty(ModelingToolkitBase.invalid_variables(ssys, Symbolics.unwrap(missingvar)))
+end
+
+@testset "Scalar observation with a runtime-sized parameter" begin
+    @variables x(t)
+    @parameters p::Vector{Float64}
+    recorded = Float64[]
+    function record_scalar(mod, obs, ctx, integ)
+        push!(ctx, obs.x)
+        return (;)
+    end
+    evt = SymbolicDiscreteCallback(
+        [1.0], (f = record_scalar, observed = (; x), ctx = recorded)
+    )
+    @named sys = System([D(x) ~ p[1] + p[2]], t, [x], [p]; discrete_events = [evt])
+    ssys = complete(sys)
+    prob = ODEProblem(ssys, [x => 0.0, p => [2.0, 3.0]], (0.0, 2.0))
+
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test length(recorded) == 1
+    @test only(recorded) ≈ 5.0
+
+    empty!(recorded)
+    prob.ps[p] = [4.0, 5.0]
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test length(recorded) == 1
+    @test only(recorded) ≈ 9.0
+end
+
+@testset "Array membership in imperative observations" begin
+    @variables a(t)[1:2, 1:2]
+    @parameters runtime::Vector{Float64}
+    @named partial = System(Equation[], t, [a[1, 1], a[2, 1], a[2, 2]], [])
+    @test isequal(
+        ModelingToolkitBase.invalid_variables(partial, Symbolics.unwrap(a)),
+        [Symbolics.unwrap(a[1, 2])]
+    )
+    @named whole = System(Equation[], t, [a], [])
+    @test isempty(ModelingToolkitBase.invalid_variables(whole, Symbolics.unwrap(a[2, 2])))
+    @named runtime_array = System(Equation[], t, [], [runtime])
+    @test isempty(ModelingToolkitBase.invalid_variables(runtime_array, Symbolics.unwrap(runtime[1])))
+end
+
+@testset "Undeclared empty imperative observation" begin
+    @variables x(t) = 0.0 undeclared(t)[1:0]
+    evt = SymbolicDiscreteCallback(
+        [1.0], (f = (mod, obs, ctx, integ) -> (;), observed = (; undeclared))
+    )
+    @named sys = System([D(x) ~ 1], t; discrete_events = [evt])
+    ssys = mtkcompile(sys)
+    @test_throws r"missing variable\(s\).*undeclared" ODEProblem(ssys, [], (0.0, 2.0))
+end
+
+@testset "Scalar observation validation allocations" begin
+    @variables x(t)
+    @parameters small[1:2, 1:2] large[1:150, 1:150]
+    function observation_allocations(sys, x)
+        ModelingToolkitBase.invalid_variables(sys, x)
+        return @allocated ModelingToolkitBase.invalid_variables(sys, x)
+    end
+    @named small_array = System([D(x) ~ 1], t, [x], [small])
+    @named large_array = System([D(x) ~ 1], t, [x], [large])
+    small_bytes = observation_allocations(small_array, Symbolics.unwrap(x))
+    large_bytes = observation_allocations(large_array, Symbolics.unwrap(x))
+    @test large_bytes <= small_bytes + 4096
+end
+
 if @isdefined(ModelingToolkit)
     @testset "Discrete event reinitialization (#3142)" begin
         @connector function LiquidPort(; name, p = nothing, Vdot = nothing)
