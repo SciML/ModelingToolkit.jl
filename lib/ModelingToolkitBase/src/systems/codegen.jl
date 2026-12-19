@@ -544,14 +544,24 @@ Generate the jacobian function for the equations of a [`System`](@ref).
 
 $GENERATE_X_KWARGS
 - `simplify`, `sparse`: Forwarded to [`calculate_jacobian`](@ref).
+- `chunk_size`: For sparse Jacobians, controls splitting the in-place writer into helpers
+  when `expression = Val{false}` or `wrap_gfw = Val{true}`. Each helper fills a slice
+  of the stored values. The default, `-1`, splits very large Jacobians
+  automatically. `0` never splits. A positive value is the target number of symbolic
+  statements per helper. Unwrapped expressions use the whole-matrix writer.
+
 - `checkbounds`: Whether to check correctness of indices at runtime if `sparse`.
   Also forwarded to `build_function_wrapper`.
+
+The chunked sparse writer uses the whole-matrix function if it cannot establish that
+the stored values are disjoint from state and parameter storage, including split
+parameter buffers.
 
 All other keyword arguments are forwarded to [`build_function_wrapper`](@ref).
 """
 function generate_jacobian(
         sys::System, opts::GeneratedFunctionOptions;
-        simplify::Bool = false, sparse::Bool = false
+        simplify::Bool = false, sparse::Bool = false, chunk_size::Integer = -1
     )
     (; eval_expression, eval_module, compiler_options) = opts
     expression = expression_val(opts)
@@ -564,27 +574,158 @@ function generate_jacobian(
     jac = calculate_jacobian(sys; simplify, sparse, dvs)
     p = reorder_parameters(sys)
     t = get_iv(sys)
-    if t !== nothing && sparse && opts.codegen.checkbounds
-        wrap_code = assert_jac_length_header(sys) # checking sparse J indices at runtime is expensive for large systems
-    else
-        wrap_code = (identity, identity)
-    end
     args = (dvs, p...)
     nargs = 2
     if is_time_dependent(sys)
         args = (args..., t)
         nargs = 3
     end
-    res = build_function_wrapper(
-        sys, jac, collect(Any, args), BuildFunctionWrapperOptions(;
-            u_arg = 1,
-            codegen_function_options = setproperties(opts.codegen, (; wrap_code))
+    res = nothing
+    if jac isa SparseMatrixCSC
+        res = chunked_sparse_jacobian(sys, jac, collect(Any, args), opts, chunk_size)
+    end
+    if res === nothing
+        if t !== nothing && sparse && opts.codegen.checkbounds
+            wrap_code = assert_jac_length_header(sys) # checking sparse J indices at runtime is expensive for large systems
+        else
+            wrap_code = (identity, identity)
+        end
+        res = build_function_wrapper(
+            sys, jac, collect(Any, args), BuildFunctionWrapperOptions(;
+                u_arg = 1,
+                codegen_function_options = setproperties(opts.codegen, (; wrap_code))
+            )
         )
-    )
+    end
     return maybe_compile_function(
         expression, wrap_gfw, (2, nargs, is_split(sys)), res;
         compiler_options, eval_expression, eval_module
     )
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+The in-place function of a sparse Jacobian, given `fill_vals`, the in-place function that
+fills a vector with its stored values in the order they are stored. It has the signature
+of `fill_vals`, checks the sparsity pattern of its output if `checkbounds`, and returns
+the output. It calls `fill_vals` when the stored values are disjoint from the state and
+parameter storage. Otherwise `matrix_iip` finishes computing entries before writing.
+Returns `nothing` if the signature does not support the fast writer.
+"""
+function sparse_jacobian_iip(
+        sys::System, fill_vals::Expr, matrix_iip::Expr, opts::GeneratedFunctionOptions
+    )
+    signature = fill_vals.args[1]
+    all(arg -> arg isa Symbol, signature.args) || return nothing
+    out = signature.args[1]::Symbol
+
+    nzval = Expr(:., out, QuoteNode(:nzval))
+    write_values = if VERSION < v"1.11" && !opts.eval_expression && expression_val(opts) === Val{false}
+        # Julia 1.10 boxes scalar arithmetic inside the opaque closures for the chunks.
+        (; eval_module, compiler_options) = opts
+        for call in @view fill_vals.args[2].args[1:(end - 1)]
+            call.args[1] = eval_or_rgf(call.args[1]; eval_module, compiler_options)
+        end
+        Expr(:let, Expr(:(=), out, nzval), fill_vals.args[2])
+    else
+        call = Expr(:call, fill_vals, nzval)
+        append!(call.args, @view signature.args[2:end])
+        call
+    end
+    if get_iv(sys) !== nothing && opts.codegen.checkbounds
+        # checking the indices of a sparse `J` at runtime is expensive for large systems
+        I, J, _ = findnz(W_sparsity(sys))
+        write_values = Expr(:block, Expr(:call, assert_jac_length, out, I, J), write_values)
+    end
+    body = Expr(:block, sparse_jacobian_alias_guard(signature, nzval, write_values), out)
+    return jacobian_with_fallback(signature, body, matrix_iip, opts)
+end
+
+const JACOBIAN_FALLBACK_ARG = :__mtk_jacobian_fallback
+
+function jacobian_with_fallback(signature, body, matrix_iip, opts)
+    JACOBIAN_FALLBACK_ARG in signature.args && return nothing
+    fast_signature = Expr(:tuple, JACOBIAN_FALLBACK_ARG)
+    append!(fast_signature.args, signature.args)
+    return GeneratedFunctionWithFallbackExpr{length(signature.args)}(
+        Expr(:function, fast_signature, body), LazyGeneratedFunction(matrix_iip, opts)
+    )
+end
+
+# Containers with indirect storage use the whole-matrix writer unless each buffer is disjoint.
+sparse_jacobian_input_disjoint(nzval, input) = false
+sparse_jacobian_input_disjoint(nzval, ::Nothing) = true
+sparse_jacobian_input_disjoint(nzval, input::Union{Number, StaticArrays.SArray}) = isbits(input)
+
+function sparse_jacobian_input_disjoint(nzval::Vector{T}, input::Array{S}) where {T, S}
+    isempty(input) && return true
+    isbitstype(T) && isbitstype(S) || return false
+    return GC.@preserve nzval input begin
+        out_start = UInt(pointer(nzval))
+        in_start = UInt(pointer(input))
+        out_start <= in_start ? in_start - out_start >= sizeof(nzval) :
+            out_start - in_start >= sizeof(input)
+    end
+end
+
+function sparse_jacobian_input_disjoint(nzval, inputs::Tuple)
+    return all(Base.Fix1(sparse_jacobian_input_disjoint, nzval), inputs)
+end
+
+function sparse_jacobian_input_disjoint(nzval, p::MTKParameters)
+    return sparse_jacobian_input_disjoint(
+        nzval, (p.tunable, p.initials, p.discrete, p.constant, p.nonnumeric, p.caches)
+    )
+end
+
+function sparse_jacobian_alias_guard(signature, nzval, fast)
+    state_disjoint = Expr(:call, sparse_jacobian_input_disjoint, nzval, signature.args[2])
+    parameters_disjoint = Expr(:call, sparse_jacobian_input_disjoint, nzval, signature.args[3])
+    slow = Expr(:call, JACOBIAN_FALLBACK_ARG)
+    append!(slow.args, signature.args)
+    return Expr(:if, Expr(:&&, state_disjoint, parameters_disjoint), fast, slow)
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+The out-of-place and in-place functions of the sparse Jacobian `jac`, with the in-place one
+chunked, or `nothing` if it is not to be chunked (see the `chunk_size` option of
+[`BuildFunctionWrapperOptions`](@ref)).
+
+Chunking splits a vector of expressions, so what is generated in chunks is the function
+that fills the stored values of the Jacobian, in the order they are stored. The in-place
+function of the Jacobian calls it on the stored values of its output. The out-of-place
+function is the ordinary one: it is only compiled if it is called.
+"""
+function chunked_sparse_jacobian(
+        sys::System, jac::SparseMatrixCSC, args::Vector{Any},
+        opts::GeneratedFunctionOptions, chunk_size::Integer
+    )
+    chunk_size == 0 && return nothing
+    opts.codegen.iip_config[2] || return nothing
+    # Optimization rules given by the caller are written for the sparse matrix.
+    opts.codegen.optimize === nothing || return nothing
+    vals = SymbolicT[unwrap(val) for val in nonzeros(jac)]
+    chunked = build_function_wrapper(
+        sys, vals, copy(args), BuildFunctionWrapperOptions(;
+            u_arg = 1, chunk_size, require_chunking = true,
+            # the out-of-place function is generated from the sparse matrix below
+            codegen_function_options = setproperties(opts.codegen, (; iip_config = (false, true)))
+        )
+    )
+    chunked === nothing && return nothing
+    codegen_function_options = opts.codegen
+    if get_iv(sys) !== nothing && opts.codegen.checkbounds
+        codegen_function_options = setproperties(opts.codegen, (; wrap_code = assert_jac_length_header(sys)))
+    end
+    oop, matrix_iip = build_function_wrapper(
+        sys, jac, copy(args), BuildFunctionWrapperOptions(; u_arg = 1, codegen_function_options)
+    )
+    iip = sparse_jacobian_iip(sys, chunked[2], matrix_iip, opts)
+    iip === nothing && return nothing
+    return oop, iip
 end
 
 function assert_jac_length(arr::SparseMatrixCSC, I::Vector{<:Integer}, J::Vector{<:Integer})
