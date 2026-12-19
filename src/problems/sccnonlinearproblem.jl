@@ -13,6 +13,12 @@ const SCCCacheVarsExprsElT = Dict{TypeT, Vector{SymbolicT}}
 
 const SCC_EXPLICITFUN_CACHE_OUT = unwrap(only(@parameters __outₘₜₖ::Vector{Vector{Any}}))
 
+# The SCC cache buffers sit after the persistent `DiffCache` buffers in `p.caches`.
+function scc_cache_offset(sys::AbstractSystem)
+    has_index_cache(sys) && get_index_cache(sys) !== nothing || return 0
+    return length(get_index_cache(sys).caches_buffer_sizes)
+end
+
 function CacheWriter(
         sys::AbstractSystem, buffer_types::Vector{TypeT},
         exprs::SCCCacheVarsExprsElT, solsyms, opts::GeneratedFunctionOptions;
@@ -20,12 +26,7 @@ function CacheWriter(
     )
     (; eval_expression, eval_module) = opts
     rps = reorder_parameters(sys)  # 1 arg to use the cached version
-    # The SCC cache buffers sit after the persistent `DiffCache` buffers in `p.caches`.
-    cache_offset = if has_index_cache(sys) && get_index_cache(sys) !== nothing
-        length(get_index_cache(sys).caches_buffer_sizes)
-    else
-        0
-    end
+    cache_offset = scc_cache_offset(sys)
     cache_writes = SymbolicT[]
     for (i, T) in enumerate(buffer_types)
         regions = SU.RegionsT()
@@ -90,9 +91,14 @@ end
     return nothing
 end
 
-function __explicitfun_copy_states(@nospecialize(p), sols)
-    buffer_idx = findfirst(Base.Fix2(==, eltype(sols[1].u)) ∘ eltype, p.caches)::Int
-    buffer = p.caches[buffer_idx]::Vector{eltype(sols[1].u)}
+# Several cache buffers can have the element type of the states, so the destination is
+# identified by its position in `p.caches`.
+struct CopyStatesWriter
+    buffer_idx::Int
+end
+
+function (w::CopyStatesWriter)(@nospecialize(p), sols)
+    buffer = p.caches[w.buffer_idx]::Vector{eltype(sols[1].u)}
     __explicitfun_copy_states_helper(buffer, sols)
     return nothing
 end
@@ -402,18 +408,23 @@ function build_caches!(sys::System, decomposition::SCCDecomposition)
         push!(decomposition.scc_cachevars, cachevars)
         push!(decomposition.scc_cacheexprs, cacheexprs)
 
-        for (k, v) in state
+        # `state` values are named `__cached_N` in discovery order, which unlike the
+        # iteration order of `state` does not depend on hashes.
+        discovery_index(kv) = parse(Int, chopprefix(String(nameof(kv[2])), "__cached_"))
+        cache_types = TypeT[]
+        for (k, v) in sort!(collect(state); by = discovery_index)
             k = unwrap(k)
             v = unwrap(v)
             T = symtype(k)
+            haskey(cachevars, T) || push!(cache_types, T)
             buf = get!(() -> SymbolicT[], cachevars, T)
             push!(buf, v)
             buf = get!(() -> SymbolicT[], cacheexprs, T)
             push!(buf, k)
         end
-        all_cacheexprs = reduce(vcat, values(cacheexprs); init = SymbolicT[])
         # update the sizes of cache buffers
-        for (T, buf) in cachevars
+        for T in cache_types
+            buf = cachevars[T]
             idx = findfirst(isequal(T), decomposition.cachetypes)
             if idx === nothing
                 push!(decomposition.cachetypes, T)
@@ -643,7 +654,7 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
     )
     op = calculate_op_from_u0_p(sys, u0, p)
 
-    explicitfuns = Union{Returns{Nothing}, CacheWriter{Any}, typeof(__explicitfun_copy_states)}[]
+    explicitfuns = Union{Returns{Nothing}, CacheWriter{Any}, CopyStatesWriter}[]
     nlfuns = []
     decomposition = SCCDecomposition(sys, var_sccs, eq_sccs; combine_sccs)
 
@@ -687,7 +698,8 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
         if isempty(cachevars)
             push!(explicitfuns, Returns(nothing))
         elseif decomposition.islinear[i]
-            push!(explicitfuns, __explicitfun_copy_states)
+            real_idx = findfirst(isequal(Real), decomposition.cachetypes)::Int
+            push!(explicitfuns, CopyStatesWriter(scc_cache_offset(sys) + real_idx))
         else
             solsyms = view.((dvs,), view(decomposition.var_sccs, 1:(i - 1)))
             push!(
