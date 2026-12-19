@@ -116,6 +116,8 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     Symbol("@__doc__"), :Callable, :Cartesian, :deepcopy_internal, :Experimental,
     :HasEltype, :JLOptions, :literal_pow, Symbol("@nospecializeinfer"), Symbol("@ntuple"),
     :ReinterpretArray, :ReshapedArray, :setindex,
+    # Optional dependency loading by package identity in generated unit source
+    :PkgId, :require,
     # Base.Cartesian
     :poplinenum,
     # Base.Experimental
