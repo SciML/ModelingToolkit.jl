@@ -74,7 +74,13 @@ macro statuscheck(expr)
         result = try
             $expr
         catch
-            reset_instance!(wrapper)
+            # FMIImport may throw before returning a status. Free directly because a
+            # fatal status forbids termination and every other call on the instance.
+            if wrapper.instance !== nothing
+                $fmiFreeInstance!(wrapper.instance)
+                wrapper.instance = nothing
+            end
+            wrapper.initial_event_pending = false
             rethrow()
         end
         status = result isa Tuple ? result[1] : result
