@@ -379,6 +379,17 @@ end
     @variables clock(t) = 0.0
     @mtkcompile sys = System([D(clock) ~ 1.0], t; systems = [ball])
     prob = ODEProblem(sys, [ball.h => 0.0, ball.v => -1.0], (0.0, 0.02))
+    ext = Base.get_extension(MTK, :MTKFMIExt)
+    par = only(p for p in parameters(sys) if MTK.hasmetadata(p, ext.FMUEventMetadata))
+    first = init(prob, Tsit5())
+    second = init(remake(prob), Tsit5())
+    w1 = ext.SII.getp(sys, par)(first)
+    w2 = ext.SII.getp(sys, par)(second)
+    @test w1 !== w2
+    @test w1.event_state_scratch !== w2.event_state_scratch
+    @test w1.event_input_scratch !== w2.event_input_scratch
+    ext.reset_instance!(w1)
+    ext.reset_instance!(w2)
     for problem in (prob, remake(prob))
         sol = solve(problem, Tsit5(); abstol = 1e-10, reltol = 1e-10)
         @test SciMLBase.successful_retcode(sol)
@@ -413,5 +424,26 @@ end
     finally
         setproperty!(fmu, field, original)
         ext.reset_instance!(wrapper)
+    end
+end
+
+@testset "Rejected CS early return clears wrapper" begin
+    ext = Base.get_extension(MTK, :MTKFMIExt)
+    fmu = load_feedthrough()
+    @named feed = MTK.FMIComponent(Val(3); fmu, type = :CS, communication_step_size = 0.01)
+    wrapper = MTK.getdefault(only(p for p in parameters(feed) if MTK.getname(p) == :wrapper))
+    hook = feedthrough_step_hook(+; early_return = true)
+    original = fmu.cDoStep
+    GC.@preserve hook begin
+        try
+            fmu.cDoStep = Base.unsafe_convert(Ptr{Cvoid}, hook)
+            ext.get_instance_CS!(wrapper, Float64[], zeros(length(wrapper.input_value_references)),
+                zeros(length(wrapper.param_value_references)), 0.0, nothing)
+            @test_throws "early_return" ext.do_cs_step!(wrapper, 0.0, 0.01)
+            @test wrapper.instance === nothing
+        finally
+            fmu.cDoStep = original
+            ext.reset_instance!(wrapper)
+        end
     end
 end

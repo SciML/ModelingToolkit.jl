@@ -300,10 +300,10 @@ function build_fmu_me_callbacks(
     # would otherwise box them in the capture.
     return let get_wrapper = get_wrapper, wrapper_param = wrapper_param,
             no_event_access = no_event_access, get_inputs = get_inputs,
-            state_idxs = state_idxs, input_names = input_names
+            state_idxs = state_idxs
         function push_fmu_event_state!(wrapper, u, p, t)
-            state_buffer = Vector{Float64}(undef, length(state_idxs))
-            input_buffer = zeros(Float64, length(input_names))
+            state_buffer = wrapper.event_state_scratch
+            input_buffer = wrapper.event_input_scratch
             for (i, idx) in enumerate(state_idxs)
                 state_buffer[i] = u[idx]
             end
@@ -1003,6 +1003,8 @@ mutable struct FMI2InstanceWrapper
     const res_buffer::Vector{FMI.fmi2Real}
     "Buffer for the continuous states, re-read when an event iteration reports them changed."
     const event_states_buffer::Vector{FMI.fmi2Real}
+    const event_state_scratch::Vector{FMI.fmi2Real}
+    const event_input_scratch::Vector{FMI.fmi2Real}
 end
 
 """
@@ -1011,7 +1013,7 @@ end
 Create an `FMI2InstanceWrapper` with no instance.
 """
 function FMI2InstanceWrapper(fmu, ders, states, outputs, params, inputs, tolerance, states_settable_after_init = true, ignore_time_events = false, max_event_iterations = 100)
-    return FMI2InstanceWrapper(fmu, ders, states, outputs, params, inputs, tolerance, states_settable_after_init, ignore_time_events, max_event_iterations, nothing, nothing, false, false, zeros(FMI.fmi2Real, length(states)), zeros(FMI.fmi2Real, length(outputs)), zeros(FMI.fmi2Real, length(states) + length(outputs)), zeros(FMI.fmi2Real, length(states)))
+    return FMI2InstanceWrapper(fmu, ders, states, outputs, params, inputs, tolerance, states_settable_after_init, ignore_time_events, max_event_iterations, nothing, nothing, false, false, zeros(FMI.fmi2Real, length(states)), zeros(FMI.fmi2Real, length(outputs)), zeros(FMI.fmi2Real, length(states) + length(outputs)), zeros(FMI.fmi2Real, length(states)), zeros(FMI.fmi2Real, length(states)), zeros(FMI.fmi2Real, length(inputs)))
 end
 
 Base.nameof(::FMI2InstanceWrapper) = :FMI2InstanceWrapper
@@ -1317,6 +1319,8 @@ mutable struct FMI3InstanceWrapper
     const res_buffer::Vector{FMI.fmi3Float64}
     "Buffer for the continuous states, re-read when an event iteration reports them changed."
     const event_states_buffer::Vector{FMI.fmi3Float64}
+    const event_state_scratch::Vector{FMI.fmi3Float64}
+    const event_input_scratch::Vector{FMI.fmi3Float64}
 end
 
 """
@@ -1325,7 +1329,7 @@ end
 Create an `FMI3InstanceWrapper` with no instance.
 """
 function FMI3InstanceWrapper(fmu, ders, states, outputs, params, inputs, states_settable_after_init = true, ignore_time_events = false, max_event_iterations = 100)
-    return FMI3InstanceWrapper(fmu, ders, states, outputs, params, inputs, states_settable_after_init, ignore_time_events, max_event_iterations, nothing, nothing, false, false, zeros(FMI.fmi3Float64, length(states)), zeros(FMI.fmi3Float64, length(outputs)), zeros(FMI.fmi3Float64, length(states) + length(outputs)), zeros(FMI.fmi3Float64, length(states)))
+    return FMI3InstanceWrapper(fmu, ders, states, outputs, params, inputs, states_settable_after_init, ignore_time_events, max_event_iterations, nothing, nothing, false, false, zeros(FMI.fmi3Float64, length(states)), zeros(FMI.fmi3Float64, length(outputs)), zeros(FMI.fmi3Float64, length(states) + length(outputs)), zeros(FMI.fmi3Float64, length(states)), zeros(FMI.fmi3Float64, length(states)), zeros(FMI.fmi3Float64, length(inputs)))
 end
 
 Base.nameof(::FMI3InstanceWrapper) = :FMI3InstanceWrapper
@@ -1870,7 +1874,7 @@ function do_cs_step!(wrapper::FMI3InstanceWrapper, from, h)
     )
     if early_return[] == FMI.fmi3True
         reset_instance!(wrapper)
-        # `early_returnAllowed` is derived by FMIImport from the model description, so early
+        # `earlyReturnAllowed` is derived by FMIImport from the model description, so early
         # return cannot be prevented from here, only rejected
         error(
             "FMU $(FMI.getModelName(wrapper.fmu)) returned early from `fmi3DoStep` at \
