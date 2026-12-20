@@ -949,8 +949,6 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   `out` of another type, such as a `ComponentArray`, always takes this copying path. Not
   covered: global state read by registered functions or held in modules, raw addresses held
   as integers or wrapped by `unsafe_wrap`, and separate `mmap` views of the same file.
-  Automatic chunking (`chunk_size = -1`) without `require_chunking` writes `out` directly
-  and requires `out` to share no memory with the inputs.
 - `chunk_sharing`: `:recompute` (default) recomputes shared work in each helper.
   `:scratch` computes shared real scalar values once and passes them through scratch. It does
   not split a function with explicit `outputidxs`, since its helpers reorder the writes.
