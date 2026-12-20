@@ -6,11 +6,11 @@ import ModelingToolkitBase as MTKBase
     calls = Ref(0)
     rhs = x -> (calls[] += 1; -x)
     @parameters (f::Any)(..)
-    @variables x(t) [irreducible = true] a(t)
+    @variables x(t) [irreducible = true] a(t) [irreducible = true]
     @mtkcompile sys = System([D(x) ~ a, a ~ f(x)], t)
     prob = ODEProblem(sys, [x => 1.0, f => rhs], (0.0, 0.1))
     @test calls[] == 0
-    sol = solve(prob, Tsit5(); abstol = 1e-9, reltol = 1e-9)
+    sol = solve(prob, Rodas5P(); abstol = 1e-9, reltol = 1e-9)
     @test SciMLBase.successful_retcode(sol)
     @test isapprox(sol(0.1; idxs = x), exp(-0.1); atol = 1e-7)
 
