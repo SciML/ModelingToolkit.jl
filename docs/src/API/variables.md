@@ -339,13 +339,22 @@ ModelingToolkit.MTKVariableTypeCtx
 ModelingToolkit.isparameter
 ```
 
-The `@parameters` and `@brownians` macros set this metadata on the variables they declare.
-The same can be done to an existing symbolic variable, which is useful when generating
-variables programmatically.
+The `@parameters`, `@brownians` and `@poissonians` macros set this metadata on the variables
+they declare. The same can be done to an existing symbolic variable, which is useful when
+generating variables programmatically.
 
 ```@docs
 ModelingToolkitBase.toparam
+ModelingToolkitBase.tovar
 ModelingToolkitBase.tobrownian
+ModelingToolkitBase.topoissonian
+```
+
+A poissonian also stores its rate expression as metadata, which can be queried with
+`getpoissonianrate`.
+
+```@docs
+ModelingToolkitBase.getpoissonianrate
 ```
 
 ## Miscellaneous metadata
@@ -379,11 +388,13 @@ For systems that contain parameters with metadata like described above, have som
 In the example below, we define a system with tunable parameters and extract bounds vectors
 
 ```@example metadata
-@variables x(t)=0 u(t)=0 [input=true] y(t)=0 [output=true]
+@variables x(t) = 0 u(t) = 0 [input = true] y(t) = 0 [output = true]
 @parameters T [tunable = true, bounds = (0, Inf)]
 @parameters k [tunable = true, bounds = (0, Inf)]
-eqs = [D(x) ~ (-x + k * u) / T # A first-order system with time constant T and gain k
-       y ~ x]
+eqs = [
+    D(x) ~ (-x + k * u) / T # A first-order system with time constant T and gain k
+    y ~ x
+]
 sys = System(eqs, t, name = :tunable_first_order)
 ```
 
@@ -414,6 +425,11 @@ to symbolic variables. The most common operator is the
 [Differential operator](https://docs.sciml.ai/Symbolics/stable/manual/derivatives/), defined
 in Symbolics.jl.
 
+With Symbolics.jl 7.49 or later, ModelingToolkit and ModelingToolkitBase also re-export
+`Curl`, `Divergence`, `Grad`, `Laplacian`, and `NormalDerivative`.
+See the [Symbolics.jl derivative reference](https://docs.sciml.ai/Symbolics/stable/manual/derivatives/)
+for their definitions and examples.
+
 ModelingToolkit also defines a plethora of custom operators.
 
 ```@docs
@@ -436,7 +452,7 @@ The following operators are used in hybrid ODE systems, where part of the dynami
 system happen at discrete intervals on a clock. While ModelingToolkit cannot yet simulate
 such systems, it has the capability to represent them.
 
-!!! warn
+!!! warning
 
     These operators are considered experimental API.
 

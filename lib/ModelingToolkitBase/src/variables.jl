@@ -300,7 +300,7 @@ function shift2term(var::SymbolicT)
                     if metadata === nothing
                         metadata = Base.ImmutableDict{DataType, Any}(VariableUnshifted, unshifted)
                     elseif metadata isa Base.ImmutableDict{DataType, Any}
-                        metadata = Base.ImmutableDict(metadata, VariableUnshifted, unshifted)
+                        metadata = Base.ImmutableDict(metadata, VariableUnshifted => unshifted)
                     end
                     return BSImpl.Term{VartypeT}(getindex, newargs; type, shape, metadata)
                 end
@@ -450,8 +450,11 @@ function getbounds(x::SymbolicT)
     bounds = getmetadata(arrx, VariableBounds, nothing)::NTuple{2, Any}
     idxs = @views unwrap_const.(arguments(x)[2:end])
     return map(bounds) do b
-        @assert !symbolic_has_known_size(arrx) || SU.shape(arrx) == SU.shape(b)
-        return b[idxs...]
+        if SU.is_array_shape(SU.shape(b))
+            @assert !symbolic_has_known_size(arrx) || SU.shape(arrx) == SU.shape(b)
+            return b[idxs...]
+        end
+        return b
     end
 end
 
@@ -614,7 +617,7 @@ end
 ## System interface
 
 """
-    tunable_parameters(sys, p = parameters(sys; initial_parameters = true); default=true)
+    tunable_parameters(sys, p = parameters(sys; initial_parameters = true); default = true)
 
 Get all parameters of `sys` that are marked as `tunable`.
 

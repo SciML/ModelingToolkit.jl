@@ -20,6 +20,7 @@ constraints
 ModelingToolkit.has_costs
 ModelingToolkit.get_costs
 cost
+costs
 ModelingToolkit.has_consolidate
 ModelingToolkit.get_consolidate
 ModelingToolkit.has_unknowns
@@ -46,6 +47,7 @@ ModelingToolkit.get_brownians
 brownians
 ModelingToolkit.has_poissonians
 ModelingToolkit.get_poissonians
+poissonians
 ModelingToolkit.has_iv
 ModelingToolkit.get_iv
 ModelingToolkitBase.independent_variable
@@ -140,6 +142,10 @@ ModelingToolkit.has_bcs
 ModelingToolkit.get_bcs
 ModelingToolkit.has_domain
 ModelingToolkit.get_domain
+ModelingToolkit.has_analytic
+ModelingToolkit.get_analytic
+ModelingToolkit.has_analytic_func
+ModelingToolkit.get_analytic_func
 ModelingToolkit.has_var_to_name
 ModelingToolkit.get_var_to_name
 ModelingToolkit.has_gui_metadata

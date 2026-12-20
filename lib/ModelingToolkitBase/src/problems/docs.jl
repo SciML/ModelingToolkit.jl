@@ -17,7 +17,11 @@ const EVAL_EXPR_MOD_KWARGS = """
 const INITIALIZEPROB_KWARGS = """
 - `guesses`: The guesses for variables in the system, used as initial values for the
   initialization problem.
-- `warn_initialize_determined`: Warn if the initialization system is under/over-determined.
+- `warn_initialize_determined`: (deprecated) Warn if the initialization system is
+  under/over-determined. Use `verbose` and the `singular_initialization`/
+  `overdetermined_initialization`/`underdetermined_initialization` toggles of
+  [`MTKVerbosity`](@ref) instead; when explicitly passed, this boolean overrides those
+  toggles.
 - `initialization_eqs`: Extra equations to use in the initialization problem.
 - `fully_determined`: Override whether the initialization system is fully determined.
 - `use_scc`: Whether to use `SCCNonlinearProblem` for initialization if the system is fully
@@ -38,12 +42,22 @@ $INITIALIZEPROB_KWARGS
   to construct the final `u0` value.
 - `p_constructor`: A function to apply to each array buffer created when constructing the
   parameter object.
-- `warn_cyclic_dependency`: Whether to emit a warning listing out cycles in initial
-  conditions provided for unknowns and parameters.
+- `verbose`: Controls diagnostic output during problem construction. Accepts an
+  [`MTKVerbosity`](@ref) specifier (used by ModelingToolkit; only its solver
+  sub-specifier for the problem type is placed in `prob.kwargs`), a `SciMLLogging` preset
+  or `Bool` (used by ModelingToolkit *and* forwarded to the solver via `prob.kwargs`, as
+  before), or a solver verbosity specifier (forwarded untouched). For
+  `InitializationProblem`, the forwarded value is the solver verbosity of the returned
+  problem; for other problems, the `initialization_verbosity` of an `MTKVerbosity` is the
+  solver verbosity of the initialization problem.
+- `warn_cyclic_dependency`: (deprecated) Whether to emit a warning listing out cycles in
+  initial conditions provided for unknowns and parameters. Use `verbose` and the
+  `cyclic_dependency` toggle of [`MTKVerbosity`](@ref) instead; when explicitly passed,
+  this boolean overrides that toggle.
 - `circular_dependency_max_cycle_length`: Maximum length of cycle to check for. Only
-  applicable if `warn_cyclic_dependency == true`.
+  applicable if cyclic-dependency reporting is enabled.
 - `circular_dependency_max_cycles`: Maximum number of cycles to check for. Only applicable
-  if `warn_cyclic_dependency == true`.
+  if cyclic-dependency reporting is enabled.
 - `substitution_limit`: The number times to substitute initial conditions into each other
   to attempt to arrive at a numeric value.
 - `missing_guess_value`: An instance of [`MissingGuessValue`](@ref) which indicates what
@@ -52,9 +66,39 @@ $INITIALIZEPROB_KWARGS
   when it is called on the initialization system.
 """
 
+const TSPAN_DEFAULT_DOCS = """
+`tspan` is optional. When omitted, the timespan stored in `sys` is used - the one given by
+the `tspan` keyword argument of [`System`](@ref) and returned by
+[`ModelingToolkitBase.get_tspan`](@ref). Omitting it for a system that has no timespan throws
+an error.
+"""
+
 const TIME_DEPENDENT_PROBLEM_KWARGS = """
 - `callback`: An extra callback or `CallbackSet` to add to the problem, in addition to the
   ones defined symbolically in the system.
+- `affect_transform`: A function `(affect, event, sys; role) -> affect` applied to every
+  compiled affect of the system's symbolic events before it is put in its callback, for
+  packages that run affects somewhere other than the integrator they were compiled for
+  (e.g. a GPU kernel). `affect` is the compiled callable, called with the integrator, and
+  `role` is the slot it fills: one of `:affect`, `:affect_neg`, `:initialize` and
+  `:finalize`. `event` is the `SymbolicContinuousCallback` or `SymbolicDiscreteCallback`.
+  The transform runs once per slot, also when an event uses one affect for both edges, and
+  only for slots the event defines: a slot without an affect keeps the placeholder the
+  callback uses for it (`EMPTY_AFFECT`, `SciMLBase.INITIALIZE_DEFAULT` or `nothing`). The
+  callbacks themselves (event timing, root finding, reinitialization) are built as usual.
+  See also `without_parameter_hooks` and `functional_affect_parts`.
+- `save_discretes`: Whether events save the values of the discrete parameters they update,
+  as the timeseries of `sol.ps[...]`. It is stored on the problem and passed to `solve` as
+  the integrator option of the same name, so a value passed to `solve` takes precedence; the
+  callbacks are built the same way either way. `false` disables the saves the events make,
+  so the timeseries of the discretes are empty, and reading a value that needs one of them
+  at some time (e.g. `sol[z]` or `sol(t; idxs = z)` for an observed `z` that depends on
+  one) throws an error. Building the solution still reads and copies the parameter object
+  once, to set up those timeseries. The option also applies to the callbacks passed with
+  `callback`. It needs a solver that supports it. OrdinaryDiffEq does, though before
+  OrdinaryDiffEqCore 4.19 it still saves the discretes at initialization, as DelayDiffEq
+  does before 6.4.3. JumpProcesses' `SSAStepper` ignores the value stored on the problem,
+  so it saves the discretes anyway, and throws a `MethodError` when it is passed to `solve`.
 """
 
 const PROBLEM_INTERNALS_HEADER = """
@@ -68,7 +112,8 @@ const INTERNAL_INITIALIZEPROB_KWARGS = """
 - `time_dependent_init`: Whether to build a time-dependent initialization for the problem. A
   time-dependent initialization solves for a consistent `u0`, whereas a time-independent one
   only runs parameter initialization.
-- `algebraic_only`: Whether to build the initialization problem using only algebraic equations.
+- `algebraic_only`: Whether to build the initialization problem without the initialization
+  equations of the system. Equations passed via `initialization_eqs` are used regardless.
 - `allow_incomplete`: Whether to allow incomplete initialization problems.
 """
 
@@ -81,12 +126,13 @@ const PROBLEM_INTERNAL_KWARGS = """
 $INTERNAL_INITIALIZEPROB_KWARGS
 """
 
-function problem_ctors(prob, istd)
+function problem_ctors(prob, istd, tspan_default = istd)
     return if istd
+        tsp = tspan_default ? "[tspan::NTuple{2}]" : "tspan::NTuple{2}"
         """
-            SciMLBase.$prob(sys::System, op, tspan::NTuple{2}; kwargs...)
-            SciMLBase.$prob{iip}(sys::System, op, tspan::NTuple{2}; kwargs...)
-            SciMLBase.$prob{iip, specialize}(sys::System, op, tspan::NTuple{2}; kwargs...)
+            SciMLBase.$prob(sys::System, op, $tsp; kwargs...)
+            SciMLBase.$prob{iip}(sys::System, op, $tsp; kwargs...)
+            SciMLBase.$prob{iip, specialize}(sys::System, op, $tsp; kwargs...)
         """
     else
         """
@@ -110,13 +156,13 @@ end
 
 function problem_docstring(
         prob, func, istd; init = true, extra_body = "",
-        extra_kwargs = "", extra_kwargs_desc = ""
+        extra_kwargs = "", extra_kwargs_desc = "", tspan_default = istd
     )
     if func isa DataType
         func = "`$func`"
     end
     return """
-    $(problem_ctors(prob, istd))
+    $(problem_ctors(prob, istd, tspan_default))
 
     Build a `$prob` given a system `sys` and operating point `op`
     $(istd ? " and timespan `tspan`" : ""). `iip` is a boolean indicating whether the
@@ -125,6 +171,8 @@ function problem_docstring(
     iterable collection of key-value pairs mapping variables/parameters in the system to the
     (initial) values they should take in `$prob`. Any values not provided will fallback to
     the corresponding default (if present).
+
+    $(tspan_default ? TSPAN_DEFAULT_DOCS : "")
 
     $(init ? istd ? TIME_DEPENDENT_INIT : TIME_INDEPENDENT_INIT : "")
 
@@ -278,9 +326,44 @@ const CONSJ_KWARGS = """
   constraints.
 """
 
+const WEIGHTS_KWARGS = """
+- `weights`: An optional vector of weights for scalarizing a system with multiple costs.
+  If provided, the generated objective is `sum(weights .* get_costs(sys))` plus the
+  recursively consolidated costs of all subsystems, replacing the system's `consolidate`
+  function for this lowering. `weights` must have one entry per top-level cost of `sys`.
+  Entries may be real numbers or symbolic parameters of `sys`; symbolic weights must be
+  declared as `@parameters` of the system so that they are part of the parameter object
+  and can be updated via `remake` between solves.
+"""
+
 const CONSSPARSE_KWARGS = """
 - `cons_sparse`: Identical to the `sparse` keyword, but specifically for jacobian/hessian
   functions of the constraints.
+"""
+
+const ADTYPE_KWARGS = """
+- `adtype`: The choice of AD backend to use for derivatives of the objective and
+  constraints, given as an `ADTypes.AbstractADType` such as `AutoForwardDiff()` or
+  `AutoEnzyme()`. This is stored as the `adtype` field of the resulting function, which
+  `Optimization.jl` dispatches on when instantiating it for a solver. Defaults to
+  `SciMLBase.NoAD()`, which defers the choice of backend to the solver. `adtype` can also
+  be passed as the second positional argument of `OptimizationFunction`, matching the
+  `SciMLBase.OptimizationFunction` constructor. It is independent of `grad`, `hess`,
+  `cons_j` and `cons_h`, which control symbolic generation of derivative functions.
+"""
+
+const MULTIOBJECTIVE_KWARGS = """
+- `multiobjective`: Whether to build a `SciMLBase.MultiObjectiveOptimizationFunction`
+  instead of an `OptimizationFunction`. The generated objective is vector-valued and
+  returns [`costs`](@ref) elementwise - each of the system's own costs followed by the
+  consolidated cost of each subsystem - rather than scalarizing them through the
+  system's `consolidate` function. `weights` cannot be combined with
+  `multiobjective = true`.
+"""
+
+const ADTYPE_PROBLEM_KWARGS = """
+- `adtype`: Forwarded to the `OptimizationFunction` constructor; sets the `adtype` field
+  of the resulting function.
 """
 
 const INPUTFN_KWARGS = """
@@ -295,6 +378,13 @@ const CONTROLJAC_KWARGS = """
   the ODE with respect to the inputs.
 """
 
+const PARAMJAC_KWARGS = """
+- `paramjac`: Whether to symbolically compute and generate code for the jacobian of the
+  ODE right-hand side with respect to the parameters. Column `j` of the result is the
+  derivative with respect to entry `j` of
+  `SciMLStructures.canonicalize(SciMLStructures.Tunable(), p)[1]`.
+"""
+
 const OPTIONAL_FN_KWARGS_DICT = Dict(
     :jac => JAC_KWARGS,
     :tgrad => TGRAD_KWARGS,
@@ -305,8 +395,10 @@ const OPTIONAL_FN_KWARGS_DICT = Dict(
     :cons_h => CONSH_KWARGS,
     :cons_j => CONSJ_KWARGS,
     :cons_sparse => CONSSPARSE_KWARGS,
+    :adtype => ADTYPE_KWARGS,
     :inputfn => INPUTFN_KWARGS,
-    :controljac => CONTROLJAC_KWARGS
+    :controljac => CONTROLJAC_KWARGS,
+    :paramjac => PARAMJAC_KWARGS
 )
 
 const SPARSITY_OPTIONALS = Set([:jac, :hess, :cons_h, :cons_j, :controljac])

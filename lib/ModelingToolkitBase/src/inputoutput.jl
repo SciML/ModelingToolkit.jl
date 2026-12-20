@@ -199,8 +199,10 @@ has_var(ex, x) = x ∈ Set(get_variables(ex))
 # Build control function
 
 """
-    generate_control_function(sys, inputs = default_codegen_inputs(sys),
-        disturbance_inputs = disturbances(sys); kwargs...) -> (; f, dvs, ps, io_sys)
+    generate_control_function(
+            sys, inputs = default_codegen_inputs(sys),
+            disturbance_inputs = disturbances(sys); kwargs...
+        ) -> (; f, dvs, ps, io_sys)
 
 Generate the dynamics of an input-output system as callable functions of its state,
 inputs, parameters, and independent variable.
@@ -226,7 +228,17 @@ inputs, parameters, and independent variable.
 - `eval_module::Module = @__MODULE__`: Module used when `eval_expression = true`.
 - `disturbance_argument = false`: Deprecated compatibility option. Use
   `known_disturbance_inputs` instead.
-- `kwargs...`: Forwarded to `Symbolics.CodegenFunctionOptions`.
+- `kwargs...`: Code-generation options forwarded to `Symbolics.CodegenFunctionOptions`,
+  for example:
+  - `similarto = nothing`: The array type of the value returned by the out-of-place
+    function `f_oop`. With the default `nothing`, the array type of the output is
+    determined by the type of the first array argument (`x`, or `dx` when
+    `implicit_dae = true`), so a `Vector` state produces a heap-allocated `Vector` on
+    every call. `similarto = SArray` (from StaticArrays.jl) generates a function that
+    returns an `SVector` of statically known length independently of the array types of
+    the arguments, so that the evaluation of `f_oop` does not allocate. This is relevant when the dynamics are
+    evaluated in a loop that must not allocate, such as a real-time controller or a state estimator.
+    The in-place function `f_iip` is unaffected by this option.
 
 # Returns
 
@@ -252,6 +264,10 @@ import ModelingToolkitBase: t_nounits as t, D_nounits as D
 (; f, dvs, ps, io_sys) = generate_control_function(sys, [u]; simplify = true)
 p = [2.0]
 f[1]([1.0], [3.0], p, 0.0) # [-8.0]
+
+using StaticArrays
+(; f) = generate_control_function(sys, [u]; simplify = true, similarto = SArray)
+f[1]([1.0], [3.0], p, 0.0) # SVector{1, Float64}([-8.0]), returned without allocation
 ```
 """
 function generate_control_function(
@@ -260,10 +276,14 @@ function generate_control_function(
         disturbance_argument = false,
         implicit_dae = false,
         simplify = false,
-        split = true
+        split = true,
+        verbose = DEFAULT_MTK_VERBOSE
     )
     (; eval_expression, eval_module) = opts
-    isempty(inputs) && @warn("No unbound inputs were found in system.")
+    verbose = _route_problem_verbose(verbose)
+    isempty(inputs) && @SciMLMessage(
+        "No unbound inputs were found in system.", verbose, :no_unbound_inputs
+    )
 
     # Handle backward compatibility for disturbance_argument
     if disturbance_argument
@@ -287,7 +307,9 @@ function generate_control_function(
     )
 
     if !isscheduled(sys)
-        sys = mtkcompile(sys; inputs, disturbance_inputs = all_disturbances, split, simplify)
+        sys = mtkcompile(
+            sys; inputs, disturbance_inputs = all_disturbances, split, simplify, verbose
+        )
     end
 
     # Add all disturbances to inputs for the purposes of io processing

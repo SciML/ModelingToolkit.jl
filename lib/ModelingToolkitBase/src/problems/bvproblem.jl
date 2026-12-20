@@ -15,7 +15,7 @@ end
 
 """$(problem_docstring(SciMLBase.BVProblem, ODEFunction, true; init = false, extra_body = BV_EXTRA_BODY))"""
 @fallback_iip_specialize function SciMLBase.BVProblem{iip, spec}(
-        sys::System, op, tspan;
+        sys::System, op, tspan = default_tspan(sys);
         check_compatibility = true,
         checkbounds = false, eval_expression = false, eval_module = @__MODULE__,
         expression = Val{false}, guesses = Dict(), callback = nothing,
@@ -26,7 +26,7 @@ end
     isnothing(callback) || error("BVP solvers do not support callbacks.")
 
     _iip = resolve_iip(iip, op)
-    dvs = unknowns(sys)
+    dvs = flat_unknowns(sys)
     ctrls = inputs(sys)
     op = to_varmap(op, dvs)
     # Optimal-control BVPs (systems carrying a cost) deliberately pin only the
@@ -47,6 +47,7 @@ end
             checkbounds, time_dependent_init = false, expression, kwargs...
         )
         f_prototype = nothing
+        mass_matrix = nothing
     else
         # Like `process_DynamicOptProblem`: a plain `ODEFunction` on a compiled
         # system would freeze the inputs at their operating-point parameter values
@@ -106,7 +107,12 @@ end
     end
 
     if (length(constraints(sys)) + length(op) > length(dvs))
-        @warn "The BVProblem is overdetermined. The total number of conditions (# constraints + # fixed initial values given by op) exceeds the total number of states. The BVP solvers will default to doing a nonlinear least-squares optimization."
+        # Peek at `verbose` without consuming it: `process_SciMLProblem` (via `kwargs...`)
+        # is the consumer of record, and `filter_kwargs` handles solver forwarding.
+        verbosity = _problem_verbosity(kwargs)
+        @SciMLMessage(verbosity, :overdetermined_constraints) do
+            "The BVProblem is overdetermined. The total number of conditions (# constraints + # fixed initial values given by op) exceeds the total number of states. The BVP solvers will default to doing a nonlinear least-squares optimization."
+        end
     end
 
     kwargs = process_kwargs(sys; expression, tspan, kwargs...)
