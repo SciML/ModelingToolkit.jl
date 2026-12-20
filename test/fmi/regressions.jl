@@ -490,10 +490,11 @@ end
         fmu = loadFMU(joinpath(FIXTURE_FMUS, "BouncingBall$ver.fmu"); type = :ME)
         @named ball = MTK.FMIComponent(Val(ver); fmu, type = :ME)
         wrapper = MTK.getdefault(only(p for p in parameters(ball) if MTK.getname(p) == :wrapper))
+        params = Float64[FMI.getStartValue(fmu, ref) for ref in wrapper.param_value_references]
         try
-            wrapper([0.0, -1.0], Float64[], Float64[], 0.0)
+            wrapper([0.0, -1.0], Float64[], params, 0.0)
             @test wrapper.initial_event_pending
-            result = wrapper([1.0, 2.0], Float64[], Float64[], 0.0)
+            result = wrapper([1.0, 2.0], Float64[], params, 0.0)
             @test isapprox(result[1], 2.0)
         finally
             ext.reset_instance!(wrapper)
