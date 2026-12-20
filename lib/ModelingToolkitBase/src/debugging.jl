@@ -191,31 +191,39 @@ observed equations into each other (which `full_equations` does, and which grows
 exponentially with the depth of the observed chain). A term in an equation is then a small
 expression of unknowns, observed variables and parameters.
 """
-mutable struct SingularityAnalysis{S}
+struct SingularityAnalysis{S}
     # substitutes the state the integrator failed from, folding numbers
-    const subber::S
+    subber::S
     # each finding's priority and a function that builds its text, which is only called if
     # the finding is listed
-    const findings::Vector{Tuple{Int, Any}}
+    findings::Vector{Tuple{Int, Any}}
     # subexpressions already checked
-    const visited::IdDict{SymbolicT, Nothing}
+    visited::IdDict{SymbolicT, Nothing}
     # what a subexpression may depend on to evaluate to a number: the analysis has no
     # parameter values, so only subexpressions of the unknowns and the observed variables
     # valued from them can be evaluated
-    const evaluable_atoms::Set{SymbolicT}
-    const evaluable::IdDict{SymbolicT, Bool}
+    evaluable_atoms::Set{SymbolicT}
+    evaluable::IdDict{SymbolicT, Bool}
     # equations in which an evaluation threw; this is reported once per equation
-    const failed::Set{Equation}
+    failed::Set{Equation}
 end
 
 function SingularityAnalysis(sys::AbstractSystem, substitution_map)
     # substituting numbers adds their results to the IR: use a copy, so that the system's
     # IR does not grow with every diagnosis
     # and the observed variables' values are added to a copy of the substitutions
-    subber = SymbolicUtils.IRSubstituter{true}(copy(get_irstructure(sys)), copy(substitution_map))
+    rules = Dict{SymbolicT, SymbolicT}(substitution_map)
+    # a parameter bound to a number has a value without the parameter object
+    for (k, v) in bindings(sys)
+        v = unwrap(v)
+        val = SymbolicUtils.isconst(v) ? unwrap_const(v) : v
+        (val isa Number || (val isa AbstractArray && all(x -> x isa Number, val))) || continue
+        rules[unwrap(k)] = SymbolicUtils.Const{SymReal}(val)
+    end
+    subber = SymbolicUtils.IRSubstituter{true}(copy(get_irstructure(sys)), rules)
     return SingularityAnalysis(
         subber, Tuple{Int, Any}[], IdDict{SymbolicT, Nothing}(),
-        Set{SymbolicT}(keys(substitution_map)), IdDict{SymbolicT, Bool}(), Set{Equation}()
+        Set{SymbolicT}(keys(rules)), IdDict{SymbolicT, Bool}(), Set{Equation}()
     )
 end
 
@@ -239,6 +247,7 @@ function find_singularities(sys::AbstractSystem, substitution_map)
         ctx.subber.rules[unwrap(eq.lhs)] = SymbolicUtils.Const{SymReal}(val)
         push!(ctx.evaluable_atoms, unwrap(eq.lhs))
     end
+    value_observed_arrays!(ctx, obs)
     # what can be evaluated has changed with the observed variables valued
     empty!(ctx.evaluable)
     for (i, eq) in enumerate(eqs), seq in scalarize_array_equations([eq])
@@ -269,36 +278,59 @@ The (scalarized) observed equations in `obs` that the equations `eqs` use, direc
 through other observed equations, in the order of `obs`, each with its index in `obs`.
 """
 function used_observed(eqs, obs)
-    scalar_obs = Tuple{Int, Equation}[]
-    for (i, eq) in enumerate(obs), seq in scalarize_array_equations([eq])
-        push!(scalar_obs, (i, seq))
-    end
     # the observed equations that define each variable: an array variable is defined by
-    # those of its elements
+    # those of its elements, or by an array equation
     defs = Dict{SymbolicT, Vector{Int}}()
-    for (k, (_, eq)) in enumerate(scalar_obs)
+    for (i, eq) in enumerate(obs)
         lhs = unwrap(eq.lhs)
-        push!(get!(() -> Int[], defs, lhs), k)
+        push!(get!(() -> Int[], defs, lhs), i)
         if SU.iscall(lhs) && SU.operation(lhs) === getindex
-            push!(get!(() -> Int[], defs, SU.arguments(lhs)[1]), k)
+            push!(get!(() -> Int[], defs, unwrap(SU.arguments(lhs)[1])), i)
         end
     end
-    used = falses(length(scalar_obs))
+    # an array equation is scalarized only once it is used, since scalarizing every one of
+    # them is slow on systems with large arrays
+    elements = Dict{Int, Vector{Equation}}()
+    element_index = Dict{Int, Dict{SymbolicT, Int}}()
+    function scalarized(i)
+        return get!(elements, i) do
+            seqs = is_array_equation(obs[i]) ? vec(Symbolics.scalarize(obs[i])) : Equation[obs[i]]
+            element_index[i] = Dict{SymbolicT, Int}(
+                unwrap(seq.lhs) => k for (k, seq) in enumerate(seqs)
+            )
+            seqs
+        end
+    end
+    used = Set{Tuple{Int, Int}}()
+    queue = Tuple{Int, Int}[]
+    function use!(i, k)
+        (i, k) in used && return
+        push!(used, (i, k))
+        push!(queue, (i, k))
+        return
+    end
+    use_all!(i) = foreach(k -> use!(i, k), eachindex(scalarized(i)))
     seen = IdDict{SymbolicT, Nothing}()
-    queue = Int[]
     function visit(expr)
         expr = unwrap(expr)
         expr isa SymbolicT || return
         haskey(seen, expr) && return
         seen[expr] = nothing
-        for k in get(defs, expr, ())
-            used[k] || (used[k] = true; push!(queue, k))
-        end
+        foreach(use_all!, get(defs, expr, ()))
         SU.iscall(expr) || return
         args = SU.arguments(expr)
-        if SU.operation(expr) === getindex && haskey(defs, expr)
-            # an element of an observed array variable: only its own equation is used,
-            # not those of the other elements
+        root = SU.operation(expr) === getindex ? unwrap(args[1]) : nothing
+        if root isa SymbolicT && haskey(defs, root)
+            # an element of an observed array variable: only its own equation is used, not
+            # those of the other elements
+            if !haskey(defs, expr)
+                for i in defs[root]
+                    is_array_equation(obs[i]) || continue
+                    scalarized(i)
+                    k = get(element_index[i], expr, nothing)
+                    k === nothing ? use_all!(i) : use!(i, k)
+                end
+            end
             for k in 2:length(args)
                 visit(args[k])
             end
@@ -309,9 +341,38 @@ function used_observed(eqs, obs)
     end
     foreach(eq -> visit(eq.rhs), eqs)
     while !isempty(queue)
-        visit(scalar_obs[pop!(queue)][2].rhs)
+        i, k = pop!(queue)
+        visit(scalarized(i)[k].rhs)
     end
-    return scalar_obs[used]
+    return Tuple{Int, Equation}[(i, scalarized(i)[k]) for (i, k) in sort!(collect(used))]
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Value the observed array variables whose elements in `obs` all have values, so that terms
+that use a whole array, such as `sum(w)`, can be evaluated.
+"""
+function value_observed_arrays!(ctx::SingularityAnalysis, obs)
+    roots = Set{SymbolicT}()
+    for (_, eq) in obs
+        lhs = unwrap(eq.lhs)
+        if SU.iscall(lhs) && SU.operation(lhs) === getindex
+            push!(roots, unwrap(SU.arguments(lhs)[1]))
+        end
+    end
+    rules = ctx.subber.rules
+    for root in roots
+        haskey(rules, root) && continue
+        els = map(unwrap, Symbolics.scalarize(root))
+        all(el -> haskey(rules, el), els) || continue
+        vals = map(el -> unwrap_const(rules[el]), els)
+        all(v -> v isa Number, vals) || continue
+        vals = map(identity, vals)
+        rules[root] = SymbolicUtils.Const{SymReal}(offset_array(first.(axes(root)), vals))
+        push!(ctx.evaluable_atoms, root)
+    end
+    return nothing
 end
 
 # Where a finding is: the equation for its left-hand side, or for an algebraic equation,
@@ -484,7 +545,9 @@ function find_singular_subterms(at::EquationLabel, expr, ctx::SingularityAnalysi
                     "$at: ($(args[1])) raised to power $e with base ≈ $(format_value(b)) going to 0; result diverges."
                 end
             elseif e > 0 && abs(b) > 1
-                add_finding!(ctx, FINDING_AMPLIFIED) do
+                # an amplified term that overflows blows up
+                priority = val isa Number && !isfinite(val) ? FINDING_BLOWS_UP : FINDING_AMPLIFIED
+                add_finding!(ctx, priority) do
                     "$at: ($(args[1]) ≈ $(format_value(b))) raised to power $e - base magnitude is large and being amplified."
                 end
             end

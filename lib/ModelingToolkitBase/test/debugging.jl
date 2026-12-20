@@ -283,6 +283,11 @@ end
     @parameters p = 1.0
     @mtkcompile psys = System([D(x) ~ x / (p - x)], t)
     @test isempty(diagnose(psys, [1.0], [1.0]))
+    # but a parameter bound to a number has a value
+    @parameters pb
+    @mtkcompile bsys = System([D(x) ~ 1 / (x - pb)], t; bindings = [pb => 1.0])
+    @test occursin("division by very small value", diagnose(bsys, [1.0], [1.0]))
+    @test isempty(diagnose(bsys, [3.0], [3.0]))
 
     # a term whose value is not finite although its arguments are
     @mtkcompile esys = System([D(x) ~ exp(y), y ~ 900 + x], t)
@@ -323,6 +328,11 @@ end
     @test occursin("division by very small value r(t) ≈ 0", msg)
     @test count("raised to power", msg) == ModelingToolkitBase.DIAGNOSIS_MAX_FINDINGS - 1
     @test occursin("(and 11 more of these)", msg)
+    # a power that overflows blows up, and is listed with the terms that do
+    @mtkcompile powsys = System([[D(q[i]) ~ -q[i]^2 for i in 1:n]; D(r) ~ -r^400], t)
+    state = [isequal(v, r) ? 10.0 : 2.0 for v in ModelingToolkitBase.flat_unknowns(powsys)]
+    msg = diagnose(powsys, state, state)
+    @test occursin("(r(t) ≈ 10) raised to power 400", msg)
 end
 
 struct UnprintableError <: Exception end
@@ -357,8 +367,9 @@ throws_unprintable(x) = x < 0 ? throw(UnprintableError()) : x
 
     # assertions at a complex state
     @mtkcompile asys = System([D(x) ~ -x], t; assertions = [(x != 0) => "nonzero"])
-    msg = diagnose(asys, [1.0e-12 + 1.0e-12im], [1.0e-12 + 1.0e-12im])
+    msg = diagnose(asys, [0.0 + 0.0im], [0.0 + 0.0im])
     @test occursin("Assertion violated", msg)
+    @test !occursin("Assertion violated", diagnose(asys, [1.0 + 1.0im], [1.0 + 1.0im]))
     @mtkcompile asys = System([D(x) ~ -x], t; assertions = [(x > 0) => "positive"])
     @test !occursin("Assertion violated", diagnose(asys, [1.0 + 1.0im], [1.0 + 1.0im]))
 end
@@ -410,6 +421,23 @@ end
     msg = diagnose(vsys, state, state)
     @test occursin("division by very small value (v(t))[2] ≈ 0", msg)
     @test !occursin("sqrt", msg)
+
+    # a term that uses a whole observed array variable
+    @named ssys = System([D(x) ~ 1 / sum(w)], t, [x], []; observed = [w ~ [x - 1, x - 1]])
+    ssys = complete(ssys)
+    msg = diagnose(ssys, [1.0], [1.0])
+    @test occursin("division by very small value", msg)
+    @test occursin("w(t)", msg)
+    @test isempty(diagnose(ssys, [3.0], [3.0]))
+
+    # an observed array equation that nothing uses is not scalarized, however large
+    @variables big(t)[1:100_000]
+    @named bsys = System([D(x) ~ 1 / x], t, [x], []; observed = [big ~ fill(x, 100_000)])
+    bsys = complete(bsys)
+    diagnose(bsys, [0.0], [0.0])
+    stats = @timed diagnose(bsys, [0.0], [0.0])
+    @test occursin("division by very small value x(t)", stats.value)
+    @test stats.time < 1
 
     # the analysis does not grow the system's IR
     ir = ModelingToolkitBase.get_irstructure(osys)
