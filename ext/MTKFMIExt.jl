@@ -71,18 +71,7 @@ macro statuscheck(expr)
     fmiTerminate = is_v2 ? FMI.fmi2Terminate : FMI.fmi3Terminate
     fmiFreeInstance! = is_v2 ? FMI.fmi2FreeInstance! : FMI.fmi3FreeInstance!
     return quote
-        result = try
-            $expr
-        catch
-            # FMIImport may throw before returning a status. Free directly because a
-            # fatal status forbids termination and every other call on the instance.
-            if wrapper.instance !== nothing
-                $fmiFreeInstance!(wrapper.instance)
-                wrapper.instance = nothing
-            end
-            wrapper.initial_event_pending = false
-            rethrow()
-        end
+        result = $expr
         status = result isa Tuple ? result[1] : result
         if fmu_status_is_error($version, status, $(QuoteNode(fnname)))
             # a fatal status leaves the instance in a state where no further call is allowed
@@ -308,6 +297,8 @@ function build_fmu_me_callbacks(
             no_event_access = no_event_access, get_inputs = get_inputs,
             state_idxs = state_idxs
         function push_fmu_event_state!(wrapper, u, p, t)
+            # Problems built from one system share this wrapper. Deepcopy each
+            # problem before concurrent solves to isolate the FMU and its scratch.
             state_buffer = wrapper.event_state_scratch
             input_buffer = wrapper.event_input_scratch
             for (i, idx) in enumerate(state_idxs)
@@ -555,6 +546,9 @@ function MTK.FMIComponent(
 
     n_event_indicators = Int(something(FMI.getNumberOfEventIndicators(fmu), 0))
 
+    output_varmap = FMI.getOutputValueReferencesAndNames(fmu)
+    output_refs = Set(keys(output_varmap))
+
     # parse states
     fmi_variables_to_mtk_variables!(
         fmu, FMI.getStateValueReferencesAndNames(fmu),
@@ -577,8 +571,19 @@ function MTK.FMIComponent(
             irreducible_var = SymbolicUtils.setmetadata(
                 var, MTKBase.VariableIrreducible, true
             )
+            if value_references[var] in output_refs
+                irreducible_var = MTKBase.setoutput(irreducible_var, true)
+            end
             states[findfirst(isequal(var), states)] = irreducible_var
             diffvars[i] = irreducible_var
+        end
+    else
+        for (i, var) in enumerate(diffvars)
+            if value_references[var] in output_refs
+                marked = MTKBase.setoutput(var, true)
+                states[findfirst(isequal(var), states)] = marked
+                diffvars[i] = marked
+            end
         end
     end
     # create a symbolic variable __mtk_internal_u to pass to the relevant registered
@@ -639,7 +644,6 @@ function MTK.FMIComponent(
     # parse the outputs of the FMU
     outputs = []
     mark_output = v -> MTKBase.setoutput(v, true)
-    output_varmap = FMI.getOutputValueReferencesAndNames(fmu)
     # An FMU may declare a continuous state as an output. The state variable is that output,
     # so it is reused instead of being created again, which would duplicate the equation
     # defining it. Such an output also needs no runtime fetch and stays out of `outputs`
@@ -663,16 +667,6 @@ function MTK.FMIComponent(
         any(isequal(var), states) && continue
         push!(states, var)
         push!(observed, var ~ state_by_value_reference[value_references[var]])
-    end
-    output_refs = Set(keys(state_output_varmap))
-    for vars in (states, diffvars)
-        for i in eachindex(vars)
-            if get(value_references, vars[i], nothing) in output_refs
-                ref = value_references[vars[i]]
-                vars[i] = mark_output(vars[i])
-                value_references[vars[i]] = ref
-            end
-        end
     end
     # create the output buffer. This is only required for CoSimulation to pass it to
     # the callback affect
@@ -1034,6 +1028,28 @@ end
 
 Base.nameof(::FMI2InstanceWrapper) = :FMI2InstanceWrapper
 
+function set_fmu_initial_states!(wrapper, states, version, before)
+    states === nothing && return nothing
+    refs = eltype(wrapper.state_value_references)[]
+    values = Float64[]
+    for (ref, value) in zip(wrapper.state_value_references, states)
+        variables = FMI.modelVariablesForValueReference(wrapper.fmu, ref)
+        allowed = any(variables) do variable
+            before ? FMI.setBeforeInitialization(variable) : FMI.setInInitialization(variable)
+        end
+        allowed || continue
+        push!(refs, ref)
+        push!(values, value)
+    end
+    isempty(refs) && return nothing
+    if version isa Val{2}
+        @statuscheck FMI.fmi2SetReal(wrapper.instance, refs, values)
+    else
+        @statuscheck FMI.fmi3SetFloat64(wrapper.instance, refs, values)
+    end
+    return nothing
+end
+
 """
     $(TYPEDSIGNATURES)
 
@@ -1043,7 +1059,7 @@ a new instance. `inputs` should be in the order of `wrapper.input_value_referenc
 `params` should be in the order of `wrapper.param_value_references`. `t` is the current
 time. Returns the created instance, which is also stored in `wrapper.instance`.
 """
-function get_instance_common!(wrapper::FMI2InstanceWrapper, inputs, params, t, t_end = nothing)
+function get_instance_common!(wrapper::FMI2InstanceWrapper, inputs, params, t, t_end = nothing; states = nothing)
     wrapper.instance = FMI.fmi2Instantiate!(wrapper.fmu)::FMI.FMU2Component
     if !isempty(inputs)
         @statuscheck FMI.fmi2SetReal(
@@ -1062,6 +1078,7 @@ function get_instance_common!(wrapper::FMI2InstanceWrapper, inputs, params, t, t
     @statuscheck FMI.fmi2SetupExperiment(
         wrapper.instance, FMI.fmi2True, wrapper.tolerance, t, stop_time_defined, stop_time
     )
+    set_fmu_initial_states!(wrapper, states, Val(2), true)
     @statuscheck FMI.fmi2EnterInitializationMode(wrapper.instance)
     return wrapper.instance
 end
@@ -1188,12 +1205,10 @@ See `get_instance_common!` for a description of the arguments.
 """
 function get_instance_ME!(wrapper::FMI2InstanceWrapper, inputs, params, t, states = nothing)
     if wrapper.instance === nothing
-        get_instance_common!(wrapper, inputs, params, t)
+        get_instance_common!(wrapper, inputs, params, t; states)
         # leaving initialization mode puts the FMU in Event Mode, so the initial event
         # iteration has to converge before Continuous-Time Mode may be entered
-        if states !== nothing && !isempty(states)
-            @statuscheck FMI.fmi2SetReal(wrapper.instance, wrapper.state_value_references, states)
-        end
+        set_fmu_initial_states!(wrapper, states, Val(2), false)
         @statuscheck FMI.fmi2ExitInitializationMode(wrapper.instance)
         event_result = do_fmu_event_iteration!(wrapper)
         handle_initial_event_iteration!(wrapper, event_result)
@@ -1214,13 +1229,8 @@ See `get_instance_common!` for a description of the arguments.
 """
 function get_instance_CS!(wrapper::FMI2InstanceWrapper, states, inputs, params, t, t_end)
     if wrapper.instance === nothing
-        get_instance_common!(wrapper, inputs, params, t, t_end)
-        if !isempty(states)
-            @statuscheck FMI.fmi2SetReal(
-                wrapper.instance, wrapper.state_value_references,
-                Csize_t(length(wrapper.state_value_references)), states
-            )
-        end
+        get_instance_common!(wrapper, inputs, params, t, t_end; states)
+        set_fmu_initial_states!(wrapper, states, Val(2), false)
         @statuscheck FMI.fmi2ExitInitializationMode(wrapper.instance)
     else
         if !isempty(states) && wrapper.states_settable_after_init
@@ -1359,7 +1369,7 @@ freshly instantiated FMU which needs to be initialized. `inputs` should be in th
 of `wrapper.input_value_references`. `params` should be in the order of
 `wrapper.param_value_references`. `t` is the current time. Returns `wrapper.instance`.
 """
-function get_instance_common!(wrapper::FMI3InstanceWrapper, inputs, params, t, t_end = nothing)
+function get_instance_common!(wrapper::FMI3InstanceWrapper, inputs, params, t, t_end = nothing; states = nothing)
     if !isempty(params)
         @statuscheck FMI.fmi3SetFloat64(
             wrapper.instance, wrapper.param_value_references,
@@ -1368,6 +1378,7 @@ function get_instance_common!(wrapper::FMI3InstanceWrapper, inputs, params, t, t
     end
     stop_time_defined = t_end === nothing ? FMI.fmi3False : FMI.fmi3True
     stop_time = something(t_end, t)
+    set_fmu_initial_states!(wrapper, states, Val(3), true)
     @statuscheck FMI.fmi3EnterInitializationMode(
         wrapper.instance, FMI.fmi3False, zero(FMI.fmi3Float64), t, stop_time_defined, stop_time
     )
@@ -1534,12 +1545,10 @@ See `get_instance_common!` for a description of the arguments.
 function get_instance_ME!(wrapper::FMI3InstanceWrapper, inputs, params, t, states = nothing)
     if wrapper.instance === nothing
         wrapper.instance = FMI.fmi3InstantiateModelExchange!(wrapper.fmu)::FMI.FMU3Instance
-        get_instance_common!(wrapper, inputs, params, t)
+        get_instance_common!(wrapper, inputs, params, t; states)
         # leaving initialization mode puts the FMU in Event Mode, so the initial event
         # iteration has to converge before Continuous-Time Mode may be entered
-        if states !== nothing && !isempty(states)
-            @statuscheck FMI.fmi3SetFloat64(wrapper.instance, wrapper.state_value_references, states)
-        end
+        set_fmu_initial_states!(wrapper, states, Val(3), false)
         @statuscheck FMI.fmi3ExitInitializationMode(wrapper.instance)
         event_result = do_fmu_event_iteration!(wrapper)
         handle_initial_event_iteration!(wrapper, event_result)
@@ -1567,12 +1576,8 @@ function get_instance_CS!(wrapper::FMI3InstanceWrapper, states, inputs, params, 
         wrapper.instance = FMI.fmi3InstantiateCoSimulation!(
             wrapper.fmu; eventModeUsed = event_mode
         )::FMI.FMU3Instance
-        get_instance_common!(wrapper, inputs, params, t, t_end)
-        if !isempty(states)
-            @statuscheck FMI.fmi3SetFloat64(
-                wrapper.instance, wrapper.state_value_references, states
-            )
-        end
+        get_instance_common!(wrapper, inputs, params, t, t_end; states)
+        set_fmu_initial_states!(wrapper, states, Val(3), false)
         @statuscheck FMI.fmi3ExitInitializationMode(wrapper.instance)
         if event_mode
             # an instance using event mode leaves initialization mode in Event Mode, so the
@@ -1652,6 +1657,9 @@ callable struct to enable symbolic registration with an inferred return size.
 function (wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper})(
         states, inputs, params, t
     )
+    # Only the instantiating evaluation uses the post-event state. Later initializer
+    # iterates must evaluate the states supplied by the nonlinear solver.
+    fresh = wrapper.instance === nothing
     instance = get_instance_ME!(wrapper, inputs, params, t, states)
 
     states_buffer = wrapper.states_buffer
@@ -1662,7 +1670,7 @@ function (wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper})(
     # Doesn't seem to be documented, but somehow this is the only way to
     # propagate inputs to the FMU consistently. I have no idea why.
     instance(;
-        x = wrapper.initial_event_pending ? wrapper.event_states_buffer : states, u = inputs, u_refs = wrapper.input_value_references,
+        x = fresh && wrapper.initial_event_pending ? wrapper.event_states_buffer : states, u = inputs, u_refs = wrapper.input_value_references,
         p = params, p_refs = wrapper.param_value_references, t = t
     )
     # the outputs have to be read before the derivatives. An OpenModelica FMU evaluates its
@@ -1894,7 +1902,7 @@ function do_cs_step!(wrapper::FMI3InstanceWrapper, from, h)
         # return cannot be prevented from here, only rejected
         error(
             "FMU $(FMI.getModelName(wrapper.fmu)) returned early from `fmi3DoStep` at \
-            t = $(last_successful_time[]). early_return is not supported by the FMU import."
+            t = $(last_successful_time[]). Early return is not supported by the FMU import."
         )
     end
     if terminate_simulation[] == FMI.fmi3True

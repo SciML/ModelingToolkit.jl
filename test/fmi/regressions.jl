@@ -255,7 +255,7 @@ end
 
     @testset "FMI 3 rejects $diagnostic" for (status, early_return, diagnostic) in (
             (FMI.fmi3StatusError, false, "FMU Error in fmi3DoStep!: status $(FMI.fmi3StatusError)"),
-            (FMI.fmi3StatusOK, true, "early_return"),
+            (FMI.fmi3StatusOK, true, "returned early"),
         )
         fmu = load_feedthrough()
         hook = feedthrough_step_hook(+; status, early_return)
@@ -441,10 +441,61 @@ end
             fmu.cDoStep = Base.unsafe_convert(Ptr{Cvoid}, hook)
             ext.get_instance_CS!(wrapper, Float64[], zeros(length(wrapper.input_value_references)),
                 zeros(length(wrapper.param_value_references)), 0.0, nothing)
-            @test_throws "early_return" ext.do_cs_step!(wrapper, 0.0, 0.01)
+            @test_throws "returned early" ext.do_cs_step!(wrapper, 0.0, 0.01)
             @test wrapper.instance === nothing
         finally
             fmu.cDoStep = original
+            ext.reset_instance!(wrapper)
+        end
+    end
+end
+
+@testset "Calculated FMI3 states are not set during initialization" begin
+    ext = Base.get_extension(MTK, :MTKFMIExt)
+    fmu = loadFMU("SpringPendulum1D", "Dymola", "2023x", "3.0"; type = :ME)
+    @named pendulum = MTK.FMIComponent(Val(3); fmu, type = :ME)
+    wrapper = MTK.getdefault(only(p for p in parameters(pendulum) if MTK.getname(p) == :wrapper))
+    calculated = Set(ref for ref in wrapper.state_value_references if
+        all(v -> v.initial == FMI.fmi3InitialCalculated, FMI.modelVariablesForValueReference(fmu, ref)))
+    @test !isempty(calculated)
+    original = fmu.cSetFloat64
+    forbidden = Ref(0)
+    function strict_set(instance, refs, nrefs, values, nvalues)
+        if any(ref -> ref in calculated, unsafe_wrap(Vector{UInt32}, refs, Int(nrefs)))
+            forbidden[] += 1
+            return Cuint(FMI.fmi3StatusError)
+        end
+        return ccall(original, Cuint,
+            (Ptr{Cvoid}, Ptr{UInt32}, Csize_t, Ptr{Cdouble}, Csize_t),
+            instance, refs, nrefs, values, nvalues)
+    end
+    hook = @cfunction($strict_set, Cuint,
+        (Ptr{Cvoid}, Ptr{UInt32}, Csize_t, Ptr{Cdouble}, Csize_t))
+    GC.@preserve hook begin
+        try
+            fmu.cSetFloat64 = Base.unsafe_convert(Ptr{Cvoid}, hook)
+            ext.get_instance_ME!(wrapper, Float64[], Float64[], 0.0, [0.5, 0.0])
+            @test forbidden[] == 0
+            @test wrapper.instance !== nothing
+        finally
+            fmu.cSetFloat64 = original
+            ext.reset_instance!(wrapper)
+        end
+    end
+end
+
+@testset "Pending initial events do not freeze later state evaluations" begin
+    ext = Base.get_extension(MTK, :MTKFMIExt)
+    for ver in (2, 3)
+        fmu = loadFMU(joinpath(FIXTURE_FMUS, "BouncingBall$ver.fmu"); type = :ME)
+        @named ball = MTK.FMIComponent(Val(ver); fmu, type = :ME)
+        wrapper = MTK.getdefault(only(p for p in parameters(ball) if MTK.getname(p) == :wrapper))
+        try
+            wrapper([0.0, -1.0], Float64[], Float64[], 0.0)
+            @test wrapper.initial_event_pending
+            result = wrapper([1.0, 2.0], Float64[], Float64[], 0.0)
+            @test isapprox(result[1], 2.0)
+        finally
             ext.reset_instance!(wrapper)
         end
     end

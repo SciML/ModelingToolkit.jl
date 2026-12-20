@@ -537,6 +537,10 @@ end
         @test MTK.isoutput(ball.h)
         @test MTK.isoutput(ball.v)
         sys, prob = build_ball_model(ball)
+        for name in MTK.getname.((ball.h, ball.v))
+            state = only(s for s in unknowns(sys) if MTK.getname(s) == name)
+            @test MTK.isoutput(state)
+        end
         unknown_names = MTK.getname.(unknowns(sys))
         @test count(isequal(:ball₊h), unknown_names) == 1
         @test count(isequal(:ball₊v), unknown_names) == 1
