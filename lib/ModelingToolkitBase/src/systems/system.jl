@@ -601,9 +601,8 @@ function System(
         initial_conditions = __legacy_defaults__
     end
 
-    if !(systems isa Vector{System})
-        systems = Vector{System}(systems)
-    end
+    # Keep an independent vector even when the elements are already Systems.
+    systems = Vector{System}(systems)
     if !(eqs isa Vector{Equation})
         eqs = Equation[eqs]
     end
