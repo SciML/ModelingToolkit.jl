@@ -1,6 +1,7 @@
 using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D, MTKParameters
 using SymbolicIndexingInterface, StaticArrays
+using LinearAlgebra: Diagonal, I
 using SciMLStructures: SciMLStructures, canonicalize, Tunable, Discrete, Constants
 using ModelingToolkitStandardLibrary.Electrical, ModelingToolkitStandardLibrary.Blocks
 using BlockArrays: BlockedArray, BlockedVector, Block
@@ -605,4 +606,99 @@ end
     # Values referencing only specified elements still evaluate.
     ps = MTKParameters(sys, Dict(r[1] => 1.0, q => 1.0, p => 2 * r[1]))
     @test ps isa MTKParameters
+end
+
+@testset "`remake_buffer` keeps untouched constants" begin
+    @parameters A[1:2, 1:2]::Float64 [tunable = false] B[1:2, 1:2]::Float64 [tunable = false]
+    @parameters s1::Float64 [tunable = false] s2::Float64 [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ sum(A) * x + sum(B) + s1 + s2], t)
+    sys = complete(sys)
+    for val in (1 + eps(Float64), Float64(pi))
+        ps = MTKParameters(
+            sys, [A => fill(val, 2, 2), B => ones(2, 2), s1 => val, s2 => 1.0, x => 1.0]
+        )
+
+        newps = remake_buffer(sys, ps, [B], Any[fill(1.0f0, 2, 2)])
+        @test getp(sys, A)(newps) isa Matrix{Float64}
+        @test getp(sys, A)(newps) == fill(val, 2, 2)
+        @test getp(sys, B)(newps) == fill(1.0f0, 2, 2)
+        setp(sys, B)(newps, fill(2, 2, 2))
+        @test getp(sys, B)(newps) == fill(2.0, 2, 2)
+
+        newps = remake_buffer(sys, ps, [s2], Any[1.0f0])
+        @test getp(sys, s1)(newps) isa Float64
+        @test getp(sys, s1)(newps) == val
+        @test getp(sys, s2)(newps) == 1.0f0
+        setp(sys, s2)(newps, 2)
+        @test getp(sys, s2)(newps) == 2.0
+    end
+    # integer replacements are not promoted into the float type of untouched constants
+    ps = MTKParameters(sys, [A => ones(2, 2), B => ones(2, 2), s1 => 1.0, s2 => 1.0, x => 1.0])
+    newps = remake_buffer(sys, ps, [s2], Any[2^53 + 1])
+    @test getp(sys, s2)(newps) == 2^53 + 1
+    # a replacement is not rounded to the active BigFloat precision
+    @parameters b1::BigFloat [tunable = false] b2::BigFloat [tunable = false]
+    @named bsys = System([D(x) ~ b1 + b2], t)
+    bsys = complete(bsys)
+    b1_value = 1 + eps(BigFloat)
+    ps = MTKParameters(bsys, [b1 => b1_value, b2 => big(3.0), x => 1.0])
+    newps = remake_buffer(bsys, ps, [b2], Any[1.0f0])
+    @test getp(bsys, b1)(newps) == b1_value
+    @test getp(bsys, b2)(newps) == 1.0f0
+
+    replacement = 1 + eps(Float64)
+    newps = setprecision(BigFloat, 8) do
+        remake_buffer(bsys, ps, [b2], Any[replacement])
+    end
+    @test getp(bsys, b1)(newps) == b1_value
+    @test getp(bsys, b2)(newps) == 1 + eps(Float64)
+
+    newps = setprecision(BigFloat, 8) do
+        remake_buffer(bsys, ps, (parameter_index(bsys, b2),), (replacement,))
+    end
+    @test getp(bsys, b1)(newps) == b1_value
+    @test getp(bsys, b2)(newps) == replacement
+
+    old = BigFloat("1.234567890123456789")
+    ps = MTKParameters(bsys, [b1 => old, b2 => big(3.0), x => 1.0])
+    for new in (2, 9007199254740993, typemin(Int), big(2)^300 + 1, true),
+            idx in ([b2], (parameter_index(bsys, b2),))
+
+        newps = setprecision(() -> remake_buffer(bsys, ps, idx, (new,)), BigFloat, 24)
+        @test getp(bsys, b1)(newps) == old
+        @test getp(bsys, b2)(newps) == new
+    end
+
+    @parameters M1[1:2, 1:2]::BigFloat [tunable = false] M2[1:2, 1:2]::BigFloat [tunable = false]
+    @named msys = System([D(x) ~ sum(M1) + sum(M2)], t)
+    msys = complete(msys)
+    old = BigFloat("1.234567890123456789") .* [1 2; 3 4]
+    ps = MTKParameters(msys, [M1 => old, M2 => ones(BigFloat, 2, 2), x => 1.0])
+    for new in (Float32[1.1 1.2; 1.3 1.4], [1.1 1.2; 1.3 1.4], 2^53 .+ [1 3; 5 7]),
+            idx in ([M2], (parameter_index(msys, M2),))
+
+        newps = setprecision(() -> remake_buffer(msys, ps, idx, (new,)), BigFloat, 24)
+        @test getp(msys, M1)(newps) isa Matrix{BigFloat}
+        @test getp(msys, M1)(newps) == old
+        @test getp(msys, M2)(newps) == new
+    end
+    # different array wrappers are not promoted (that would give an abstract buffer type)
+    # Base copies the untouched matrix into the `Diagonal{Float32}` buffer, which needs
+    # `convert(Diagonal{Float32}, ::Matrix{Float64})`; Julia 1.10 does not define it.
+    diag_convertible = try
+        convert(Diagonal{Float32, Vector{Float32}}, Matrix(1.0I, 2, 2))
+        true
+    catch
+        false
+    end
+    if diag_convertible
+        @parameters D1[1:2, 1:2]::Float64 [tunable = false] D2[1:2, 1:2]::Float64 [tunable = false]
+        @named dsys = System([D(x) ~ sum(D1) + sum(D2)], t)
+        dsys = complete(dsys)
+        ps = MTKParameters(dsys, [D1 => Matrix(1.0I, 2, 2), D2 => Matrix(1.0I, 2, 2), x => 1.0])
+        newps = remake_buffer(dsys, ps, [D2], Any[Diagonal(ones(Float32, 2))])
+        @test all(isconcretetype ∘ eltype, newps.constant)
+        @test getp(dsys, D1)(newps) == Matrix(1.0I, 2, 2)
+    end
 end
