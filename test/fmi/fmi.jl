@@ -534,7 +534,8 @@ end
         fmu = loadFMU(joinpath(FMU_DIR, "BouncingBall$Ver.fmu"); type = :ME)
         @named ball = MTK.FMIComponent(Val(Ver); fmu, type = :ME)
         # the state variable is reused as the output, so it keeps its own causality
-        @test !MTK.isoutput(ball.h)
+        @test MTK.isoutput(ball.h)
+        @test MTK.isoutput(ball.v)
         sys, prob = build_ball_model(ball)
         unknown_names = MTK.getname.(unknowns(sys))
         @test count(isequal(:ball₊h), unknown_names) == 1
@@ -932,9 +933,14 @@ end
         # returns `[D(c), out2, out]`. `out2` is an output no derivative depends on, which an
         # OpenModelica FMU evaluates only when a variable is read, so reading the derivatives
         # first returns the `out2` of the previous evaluation.
-        @test wrapper([1.0], [2.0, 1.0], [1.0], 0.0) ≈ [4.0, 2.0, 4.0]
-        @test wrapper([5.0], [2.0, 1.0], [1.0], 0.0) ≈ [4.0, 10.0, 4.0]
-        @test wrapper([9.0], [4.0, 1.0], [1.0], 0.25) ≈ [6.0, 18.0, 6.0]
+        output_names = getname.(MTK.outputs(adder))
+        for (state, inputs, expected) in ((1.0, [2.0, 1.0], Dict(:out => 4.0, :out2 => 2.0)),
+                (5.0, [2.0, 1.0], Dict(:out => 4.0, :out2 => 10.0)),
+                (9.0, [4.0, 1.0], Dict(:out => 6.0, :out2 => 18.0)))
+            result = wrapper([state], inputs, [1.0], 0.0)
+            @test result[1] ≈ expected[:out]
+            @test result[2:end] ≈ [expected[name] for name in output_names]
+        end
         ext.reset_instance!(wrapper)
     end
 

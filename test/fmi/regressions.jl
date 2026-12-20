@@ -372,3 +372,46 @@ end
         end
     end
 end
+
+@testset "ME initial state events, FMI $ver" for ver in (2, 3)
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "BouncingBall$ver.fmu"); type = :ME)
+    @named ball = MTK.FMIComponent(Val(ver); fmu, type = :ME)
+    @variables clock(t) = 0.0
+    @mtkcompile sys = System([D(clock) ~ 1.0], t; systems = [ball])
+    prob = ODEProblem(sys, [ball.h => 0.0, ball.v => -1.0], (0.0, 0.02))
+    for problem in (prob, remake(prob))
+        sol = solve(problem, Tsit5(); abstol = 1e-10, reltol = 1e-10)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol(0.0; idxs = ball.v) ≈ 0.7
+        @test sol(0.02; idxs = ball.h) ≈ 0.012038 atol = 1e-7
+    end
+end
+
+function discrete_error2(instance, info)
+    return Cuint(FMI.fmi2StatusError)
+end
+function discrete_error3(instance, needs, terminate, nominals, values, defined, time)
+    return Cuint(FMI.fmi3StatusError)
+end
+
+@testset "Event iteration errors clear the instance, FMI $ver" for ver in (2, 3)
+    ext = Base.get_extension(MTK, :MTKFMIExt)
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "BouncingBall$ver.fmu"); type = :ME)
+    @named ball = MTK.FMIComponent(Val(ver); fmu, type = :ME)
+    wrapper = MTK.getdefault(only(p for p in parameters(ball) if MTK.getname(p) == :wrapper))
+    field = ver == 2 ? :cNewDiscreteStates : :cUpdateDiscreteStates
+    original = getproperty(fmu, field)
+    hook = if ver == 2
+        @cfunction(discrete_error2, Cuint, (Ptr{Cvoid}, Ptr{Cvoid}))
+    else
+        @cfunction(discrete_error3, Cuint, (Ptr{Cvoid}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{Cdouble}))
+    end
+    try
+        setproperty!(fmu, field, hook)
+        @test_throws Exception wrapper([1.0, 0.0], Float64[], Float64[], 0.0)
+        @test wrapper.instance === nothing
+    finally
+        setproperty!(fmu, field, original)
+        ext.reset_instance!(wrapper)
+    end
+end

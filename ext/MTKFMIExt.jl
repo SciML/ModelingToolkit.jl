@@ -71,7 +71,12 @@ macro statuscheck(expr)
     fmiTerminate = is_v2 ? FMI.fmi2Terminate : FMI.fmi3Terminate
     fmiFreeInstance! = is_v2 ? FMI.fmi2FreeInstance! : FMI.fmi3FreeInstance!
     return quote
-        result = $expr
+        result = try
+            $expr
+        catch
+            reset_instance!(wrapper)
+            rethrow()
+        end
         status = result isa Tuple ? result[1] : result
         if fmu_status_is_error($version, status, $(QuoteNode(fnname)))
             # a fatal status leaves the instance in a state where no further call is allowed
@@ -289,16 +294,16 @@ function build_fmu_me_callbacks(
     if no_event_access !== nothing && meta.n_event_indicators > 0
         error(no_event_access)
     end
-    state_buffer = zeros(Float64, length(state_idxs))
-    input_buffer = zeros(Float64, length(input_names))
 
     # the closures below are the callbacks. They capture with an explicit `let` because
     # `no_event_access` and `get_inputs` are assigned above after their initialization, which
     # would otherwise box them in the capture.
     return let get_wrapper = get_wrapper, wrapper_param = wrapper_param,
             no_event_access = no_event_access, get_inputs = get_inputs,
-            state_idxs = state_idxs, state_buffer = state_buffer, input_buffer = input_buffer
+            state_idxs = state_idxs, input_names = input_names
         function push_fmu_event_state!(wrapper, u, p, t)
+            state_buffer = Vector{Float64}(undef, length(state_idxs))
+            input_buffer = zeros(Float64, length(input_names))
             for (i, idx) in enumerate(state_idxs)
                 state_buffer[i] = u[idx]
             end
@@ -399,6 +404,13 @@ function build_fmu_me_callbacks(
         end
 
         function fmu_step_initialize(cb, u, t, integrator)
+            wrapper = get_wrapper(integrator)
+            if wrapper.initial_event_pending
+                for (i, idx) in enumerate(state_idxs)
+                    integrator.u[idx] = wrapper.event_states_buffer[i]
+                end
+                wrapper.initial_event_pending = false
+            end
             return fmu_step_completed!(integrator)
         end
 
@@ -635,6 +647,16 @@ function MTK.FMIComponent(
         any(isequal(var), states) && continue
         push!(states, var)
         push!(observed, var ~ state_by_value_reference[value_references[var]])
+    end
+    output_refs = Set(keys(state_output_varmap))
+    for vars in (states, diffvars)
+        for i in eachindex(vars)
+            if get(value_references, vars[i], nothing) in output_refs
+                ref = value_references[vars[i]]
+                vars[i] = mark_output(vars[i])
+                value_references[vars[i]] = ref
+            end
+        end
     end
     # create the output buffer. This is only required for CoSimulation to pass it to
     # the callback affect
@@ -966,6 +988,7 @@ mutable struct FMI2InstanceWrapper
     next_event_time::Union{Nothing, Float64}
     "Whether the ignored-time-event warning has already been emitted for this instance."
     time_event_warned::Bool
+    initial_event_pending::Bool
     """
     Continuous state buffer pre-allocated to avoid simulation allocations.
     """
@@ -988,7 +1011,7 @@ end
 Create an `FMI2InstanceWrapper` with no instance.
 """
 function FMI2InstanceWrapper(fmu, ders, states, outputs, params, inputs, tolerance, states_settable_after_init = true, ignore_time_events = false, max_event_iterations = 100)
-    return FMI2InstanceWrapper(fmu, ders, states, outputs, params, inputs, tolerance, states_settable_after_init, ignore_time_events, max_event_iterations, nothing, nothing, false, zeros(FMI.fmi2Real, length(states)), zeros(FMI.fmi2Real, length(outputs)), zeros(FMI.fmi2Real, length(states) + length(outputs)), zeros(FMI.fmi2Real, length(states)))
+    return FMI2InstanceWrapper(fmu, ders, states, outputs, params, inputs, tolerance, states_settable_after_init, ignore_time_events, max_event_iterations, nothing, nothing, false, false, zeros(FMI.fmi2Real, length(states)), zeros(FMI.fmi2Real, length(outputs)), zeros(FMI.fmi2Real, length(states) + length(outputs)), zeros(FMI.fmi2Real, length(states)))
 end
 
 Base.nameof(::FMI2InstanceWrapper) = :FMI2InstanceWrapper
@@ -1040,7 +1063,8 @@ function do_fmu_event_iteration!(wrapper::FMI2InstanceWrapper)
     next_event_time = nothing
     terminate = false
     for _ in 1:(wrapper.max_event_iterations)
-        eventInfo = FMI.fmi2NewDiscreteStates(wrapper.instance)
+        eventInfo = FMI.fmi2EventInfo()
+        @statuscheck FMI.fmi2NewDiscreteStates!(wrapper.instance, eventInfo)
         values_changed |= eventInfo.valuesOfContinuousStatesChanged == FMI.fmi2True
         nominals_changed |= eventInfo.nominalsOfContinuousStatesChanged == FMI.fmi2True
         if eventInfo.nextEventTimeDefined == FMI.fmi2True
@@ -1144,15 +1168,19 @@ present and create a new one otherwise. Return the instance.
 
 See `get_instance_common!` for a description of the arguments.
 """
-function get_instance_ME!(wrapper::FMI2InstanceWrapper, inputs, params, t)
+function get_instance_ME!(wrapper::FMI2InstanceWrapper, inputs, params, t, states = nothing)
     if wrapper.instance === nothing
         get_instance_common!(wrapper, inputs, params, t)
         # leaving initialization mode puts the FMU in Event Mode, so the initial event
         # iteration has to converge before Continuous-Time Mode may be entered
+        if states !== nothing && !isempty(states)
+            @statuscheck FMI.fmi2SetReal(wrapper.instance, wrapper.state_value_references, states)
+        end
         @statuscheck FMI.fmi2ExitInitializationMode(wrapper.instance)
         event_result = do_fmu_event_iteration!(wrapper)
         handle_initial_event_iteration!(wrapper, event_result)
         leave_fmu_event_mode!(wrapper, event_result.values_changed)
+        wrapper.initial_event_pending = event_result.values_changed
     end
 
     return wrapper.instance
@@ -1216,6 +1244,7 @@ If `wrapper.instance !== nothing`, terminate and free the instance. Also set
 `wrapper.instance` to `nothing`.
 """
 function reset_instance!(wrapper::FMI2InstanceWrapper)
+    wrapper.initial_event_pending = false
     wrapper.instance === nothing && return
     FMI.fmi2Terminate(wrapper.instance)
     FMI.fmi2FreeInstance!(wrapper.instance)
@@ -1273,6 +1302,7 @@ mutable struct FMI3InstanceWrapper
     next_event_time::Union{Nothing, Float64}
     "Whether the ignored-time-event warning has already been emitted for this instance."
     time_event_warned::Bool
+    initial_event_pending::Bool
     """
     Continuous state buffer pre-allocated to avoid simulation allocations.
     """
@@ -1295,7 +1325,7 @@ end
 Create an `FMI3InstanceWrapper` with no instance.
 """
 function FMI3InstanceWrapper(fmu, ders, states, outputs, params, inputs, states_settable_after_init = true, ignore_time_events = false, max_event_iterations = 100)
-    return FMI3InstanceWrapper(fmu, ders, states, outputs, params, inputs, states_settable_after_init, ignore_time_events, max_event_iterations, nothing, nothing, false, zeros(FMI.fmi3Float64, length(states)), zeros(FMI.fmi3Float64, length(outputs)), zeros(FMI.fmi3Float64, length(states) + length(outputs)), zeros(FMI.fmi3Float64, length(states)))
+    return FMI3InstanceWrapper(fmu, ders, states, outputs, params, inputs, states_settable_after_init, ignore_time_events, max_event_iterations, nothing, nothing, false, false, zeros(FMI.fmi3Float64, length(states)), zeros(FMI.fmi3Float64, length(outputs)), zeros(FMI.fmi3Float64, length(states) + length(outputs)), zeros(FMI.fmi3Float64, length(states)))
 end
 
 Base.nameof(::FMI3InstanceWrapper) = :FMI3InstanceWrapper
@@ -1345,9 +1375,12 @@ function do_fmu_event_iteration!(wrapper::FMI3InstanceWrapper)
     next_event_time = nothing
     terminate = false
     for _ in 1:(wrapper.max_event_iterations)
+        refs = ntuple(_ -> Ref(FMI.fmi3False), 5)
+        time_ref = Ref(FMI.fmi3Float64(0))
+        @statuscheck FMI.fmi3UpdateDiscreteStates(wrapper.instance, refs..., time_ref)
         needs_update, terminate_simulation, states_nominals_changed,
-            states_values_changed, event_time_defined,
-            event_time = FMI.fmi3UpdateDiscreteStates(wrapper.instance)
+            states_values_changed, event_time_defined = getindex.(refs)
+        event_time = time_ref[]
         values_changed |= states_values_changed == FMI.fmi3True
         nominals_changed |= states_nominals_changed == FMI.fmi3True
         if event_time_defined == FMI.fmi3True
@@ -1478,16 +1511,20 @@ present and create a new one otherwise. Return the instance.
 
 See `get_instance_common!` for a description of the arguments.
 """
-function get_instance_ME!(wrapper::FMI3InstanceWrapper, inputs, params, t)
+function get_instance_ME!(wrapper::FMI3InstanceWrapper, inputs, params, t, states = nothing)
     if wrapper.instance === nothing
         wrapper.instance = FMI.fmi3InstantiateModelExchange!(wrapper.fmu)::FMI.FMU3Instance
         get_instance_common!(wrapper, inputs, params, t)
         # leaving initialization mode puts the FMU in Event Mode, so the initial event
         # iteration has to converge before Continuous-Time Mode may be entered
+        if states !== nothing && !isempty(states)
+            @statuscheck FMI.fmi3SetFloat64(wrapper.instance, wrapper.state_value_references, states)
+        end
         @statuscheck FMI.fmi3ExitInitializationMode(wrapper.instance)
         event_result = do_fmu_event_iteration!(wrapper)
         handle_initial_event_iteration!(wrapper, event_result)
         leave_fmu_event_mode!(wrapper, event_result.values_changed)
+        wrapper.initial_event_pending = event_result.values_changed
     end
 
     return wrapper.instance
@@ -1561,6 +1598,7 @@ end
     $(TYPEDSIGNATURES)
 """
 function reset_instance!(wrapper::FMI3InstanceWrapper)
+    wrapper.initial_event_pending = false
     wrapper.instance === nothing && return
     FMI.fmi3Terminate(wrapper.instance)
     FMI.fmi3FreeInstance!(wrapper.instance)
@@ -1594,7 +1632,7 @@ callable struct to enable symbolic registration with an inferred return size.
 function (wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper})(
         states, inputs, params, t
     )
-    instance = get_instance_ME!(wrapper, inputs, params, t)
+    instance = get_instance_ME!(wrapper, inputs, params, t, states)
 
     states_buffer = wrapper.states_buffer
     outputs_buffer = wrapper.outputs_buffer
@@ -1604,7 +1642,7 @@ function (wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper})(
     # Doesn't seem to be documented, but somehow this is the only way to
     # propagate inputs to the FMU consistently. I have no idea why.
     instance(;
-        x = states, u = inputs, u_refs = wrapper.input_value_references,
+        x = wrapper.initial_event_pending ? wrapper.event_states_buffer : states, u = inputs, u_refs = wrapper.input_value_references,
         p = params, p_refs = wrapper.param_value_references, t = t
     )
     # the outputs have to be read before the derivatives. An OpenModelica FMU evaluates its
@@ -1831,15 +1869,15 @@ function do_cs_step!(wrapper::FMI3InstanceWrapper, from, h)
         terminate_simulation, early_return, last_successful_time
     )
     if early_return[] == FMI.fmi3True
+        reset_instance!(wrapper)
         # `early_returnAllowed` is derived by FMIImport from the model description, so early
         # return cannot be prevented from here, only rejected
         error(
             "FMU $(FMI.getModelName(wrapper.fmu)) returned early from `fmi3DoStep` at \
-            t = $(last_successful_time[]). Early return is not supported by the FMU import."
+            t = $(last_successful_time[]). early_return is not supported by the FMU import."
         )
     end
     if terminate_simulation[] == FMI.fmi3True
-        SciMLBase.terminate!(integrator)
         return true
     end
     if event_encountered[] == FMI.fmi3True
@@ -1847,10 +1885,9 @@ function do_cs_step!(wrapper::FMI3InstanceWrapper, from, h)
         event_result = do_fmu_event_iteration!(wrapper)
         if event_result.terminate
             # the instance stays in Event Mode: nothing is stepped after `terminate!`
-            SciMLBase.terminate!(integrator)
             return true
         end
-        @statuscheck FMI.fmi3EnterStepMode(instance)
+        @statuscheck FMI.fmi3EnterStepMode(wrapper.instance)
         wrapper.next_event_time = event_result.next_event_time
         handle_fmu_time_event!(wrapper, event_result.next_event_time)
     end
