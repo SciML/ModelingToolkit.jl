@@ -1534,8 +1534,10 @@ end
 # so that `eval_or_rgf` may compile them separately. `skipped` are the increasing output
 # positions that no helper writes (zeros skipped by `skipzeros`), which the copy back of the
 # in-place version does not store.
-function _call_chunks(helpers::Vector{Expr}, iip::Bool,
-        skipped::Vector{Int} = Int[]; protect_output::Bool = true)
+function _call_chunks(
+        helpers::Vector{Expr}, iip::Bool,
+        skipped::Vector{Int} = Int[]; protect_output::Bool = true
+    )
     signature = helpers[1].args[1]
     all(arg -> arg isa Symbol, signature.args) || return nothing
     body = Expr(:block)
@@ -1601,8 +1603,10 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
     end
     # Automatic chunking (chunk_size = -1) without require_chunking writes out directly
     # and requires out to share no memory with the inputs.
-    iip = _call_chunks(iip_helpers, true, skipped;
-        protect_output = opts.chunk_size > 0 || opts.require_chunking)
+    iip = _call_chunks(
+        iip_helpers, true, skipped;
+        protect_output = opts.chunk_size > 0 || opts.require_chunking
+    )
     iip === nothing && return nothing
     if vcat_oop
         oop = _call_chunks(oop_helpers, false)
