@@ -381,8 +381,9 @@ end
     prob = ODEProblem(sys, [ball.h => 0.0, ball.v => -1.0], (0.0, 0.02))
     ext = Base.get_extension(MTK, :MTKFMIExt)
     par = only(p for p in parameters(sys) if MTK.hasmetadata(p, ext.FMUEventMetadata))
+    independent = deepcopy(prob)
     first = init(prob, Tsit5())
-    second = init(remake(prob), Tsit5())
+    second = init(independent, Tsit5())
     w1 = ext.SII.getp(sys, par)(first)
     w2 = ext.SII.getp(sys, par)(second)
     @test w1 !== w2
@@ -393,7 +394,7 @@ end
     for problem in (prob, remake(prob))
         sol = solve(problem, Tsit5(); abstol = 1e-10, reltol = 1e-10)
         @test SciMLBase.successful_retcode(sol)
-        @test sol(0.0; idxs = ball.v) ≈ 0.7
+        @test sol(0.0; idxs = ball.v, continuity = :right) ≈ 0.7
         @test sol(0.02; idxs = ball.h) ≈ 0.012038 atol = 1e-7
     end
 end

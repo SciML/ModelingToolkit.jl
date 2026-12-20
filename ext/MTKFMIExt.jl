@@ -411,13 +411,23 @@ function build_fmu_me_callbacks(
 
         function fmu_step_initialize(cb, u, t, integrator)
             wrapper = get_wrapper(integrator)
-            if wrapper.initial_event_pending
+            if wrapper.instance === nothing
+                if SciMLBase.isinplace(integrator.f)
+                    integrator.f(similar(integrator.u), integrator.u, integrator.p, t)
+                else
+                    integrator.f(integrator.u, integrator.p, t)
+                end
+            end
+            changed = wrapper.initial_event_pending
+            if changed
                 for (i, idx) in enumerate(state_idxs)
                     integrator.u[idx] = wrapper.event_states_buffer[i]
                 end
                 wrapper.initial_event_pending = false
             end
-            return fmu_step_completed!(integrator)
+            fmu_step_completed!(integrator)
+            changed && SciMLBase.derivative_discontinuity!(integrator, true)
+            return nothing
         end
 
         # we name an algorithm on both callbacks because a standing discontinuity reinitializes the
