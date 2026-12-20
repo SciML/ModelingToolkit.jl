@@ -469,6 +469,10 @@ values in the FMU specification. All other variables will not have a default. Hi
 names in the FMU of the form `namespace.variable` are transformed into symbolic variables
 with the name `namespace__variable`.
 
+Problems built from the same compiled FMU system share the mutable FMU instance wrapper
+and its scratch buffers, including problems returned by `remake`. Use `deepcopy(prob)`
+before starting each concurrent solve to give it an independent instance and buffers.
+
 For FMI 3 Co-Simulation, a successful step without early return completes the requested
 communication point even if the FMU reports a different internal time. Early return is
 unsupported.
