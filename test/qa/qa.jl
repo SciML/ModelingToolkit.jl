@@ -70,6 +70,7 @@ end
 # public name fails this test instead of silently widening ModelingToolkit's API, and every
 # addition becomes a deliberate decision. Removing an entry is a breaking change.
 const REEXPORTED_API = (
+    :CallbackConstructionHook,
     # ModelingToolkitBase: the lower half of this library. ModelingToolkit is a facade
     # over it (`@reexport using ModelingToolkitBase` plus `@import_mtkbase`), so its entire
     # public API is deliberately part of ModelingToolkit's.
