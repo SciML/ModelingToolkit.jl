@@ -939,8 +939,8 @@ end
                 (5.0, [2.0, 1.0], Dict(:out => 4.0, :out2 => 10.0)),
                 (9.0, [4.0, 1.0], Dict(:out => 6.0, :out2 => 18.0)))
             result = wrapper([state], inputs, [1.0], 0.0)
-            @test result[1] ≈ expected[:out]
-            @test result[2:end] ≈ [expected[name] for name in output_names]
+            @test isapprox(result[1], expected[:out])
+            @test isapprox(result[2:end], [expected[name] for name in output_names])
         end
         ext.reset_instance!(wrapper)
     end

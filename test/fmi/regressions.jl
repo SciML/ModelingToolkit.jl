@@ -394,8 +394,8 @@ end
     for problem in (prob, remake(prob))
         sol = solve(problem, Tsit5(); abstol = 1e-10, reltol = 1e-10)
         @test SciMLBase.successful_retcode(sol)
-        @test sol(0.0; idxs = ball.v, continuity = :right) ≈ 0.7
-        @test sol(0.02; idxs = ball.h) ≈ 0.012038 atol = 1e-7
+        @test isapprox(sol(0.0; idxs = ball.v, continuity = :right), 0.7)
+        @test isapprox(sol(0.02; idxs = ball.h), 0.012038; atol = 1e-7)
     end
 end
 
