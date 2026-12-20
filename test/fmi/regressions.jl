@@ -417,9 +417,10 @@ end
     else
         @cfunction(discrete_error3, Cuint, (Ptr{Cvoid}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{Cdouble}))
     end
+    fmu.executionConfig.assertOnError = false
     try
         setproperty!(fmu, field, hook)
-        @test_throws Exception wrapper([1.0, 0.0], Float64[], Float64[], 0.0)
+        @test_throws "FMU Error" wrapper([1.0, 0.0], Float64[], Float64[], 0.0)
         @test wrapper.instance === nothing
     finally
         setproperty!(fmu, field, original)
