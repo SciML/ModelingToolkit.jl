@@ -14,6 +14,16 @@ import ModelingToolkitBase as MTKBase
     @test SciMLBase.successful_retcode(sol)
     @test isapprox(sol(0.1; idxs = x), exp(-0.1); atol = 1.0e-7)
 
+    # A parameter call with constant arguments is affine in every unknown. The
+    # whole-system initialization selector must still leave its evaluation to runtime.
+    @mtkcompile constant_argument = System([D(x) ~ a, a ~ f(1.0)], t)
+    calls[] = 0
+    constant_prob = ODEProblem(constant_argument, [x => 1.0, f => rhs], (0.0, 0.1))
+    @test calls[] == 0
+    constant_sol = solve(constant_prob, Rodas5P(); abstol = 1.0e-9, reltol = 1.0e-9)
+    @test SciMLBase.successful_retcode(constant_sol)
+    @test isapprox(constant_sol(0.1; idxs = x), 0.9; atol = 1.0e-7)
+
     @variables u v
     @parameters p
     @named plain = System([0 ~ u - p, 0 ~ v - 2u])
