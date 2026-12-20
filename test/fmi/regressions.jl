@@ -392,10 +392,10 @@ end
     ext.reset_instance!(w1)
     ext.reset_instance!(w2)
     for problem in (prob, remake(prob))
-        sol = solve(problem, Tsit5(); abstol = 1e-10, reltol = 1e-10)
+        sol = solve(problem, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
         @test SciMLBase.successful_retcode(sol)
         @test isapprox(sol(0.0; idxs = ball.v, continuity = :right), 0.7)
-        @test isapprox(sol(0.02; idxs = ball.h), 0.012038; atol = 1e-7)
+        @test isapprox(sol(0.02; idxs = ball.h), 0.012038; atol = 1.0e-7)
     end
 end
 
@@ -439,8 +439,10 @@ end
     GC.@preserve hook begin
         try
             fmu.cDoStep = Base.unsafe_convert(Ptr{Cvoid}, hook)
-            ext.get_instance_CS!(wrapper, Float64[], zeros(length(wrapper.input_value_references)),
-                zeros(length(wrapper.param_value_references)), 0.0, nothing)
+            ext.get_instance_CS!(
+                wrapper, Float64[], zeros(length(wrapper.input_value_references)),
+                zeros(length(wrapper.param_value_references)), 0.0, nothing
+            )
             @test_throws "returned early" ext.do_cs_step!(wrapper, 0.0, 0.01)
             @test wrapper.instance === nothing
         finally
@@ -455,8 +457,10 @@ end
     fmu = loadFMU("SpringPendulum1D", "Dymola", "2023x", "3.0"; type = :ME)
     @named pendulum = MTK.FMIComponent(Val(3); fmu, type = :ME)
     wrapper = MTK.getdefault(only(p for p in parameters(pendulum) if MTK.getname(p) == :wrapper))
-    calculated = Set(ref for ref in wrapper.state_value_references if
-        all(v -> v.initial == FMI.fmi3InitialCalculated, FMI.modelVariablesForValueReference(fmu, ref)))
+    calculated = Set(
+        ref for ref in wrapper.state_value_references if
+            all(v -> v.initial == FMI.fmi3InitialCalculated, FMI.modelVariablesForValueReference(fmu, ref))
+    )
     @test !isempty(calculated)
     original = fmu.cSetFloat64
     forbidden = Ref(0)
@@ -465,12 +469,16 @@ end
             forbidden[] += 1
             return Cuint(FMI.fmi3StatusError)
         end
-        return ccall(original, Cuint,
+        return ccall(
+            original, Cuint,
             (Ptr{Cvoid}, Ptr{UInt32}, Csize_t, Ptr{Cdouble}, Csize_t),
-            instance, refs, nrefs, values, nvalues)
+            instance, refs, nrefs, values, nvalues
+        )
     end
-    hook = @cfunction($strict_set, Cuint,
-        (Ptr{Cvoid}, Ptr{UInt32}, Csize_t, Ptr{Cdouble}, Csize_t))
+    hook = @cfunction(
+        $strict_set, Cuint,
+        (Ptr{Cvoid}, Ptr{UInt32}, Csize_t, Ptr{Cdouble}, Csize_t)
+    )
     GC.@preserve hook begin
         try
             fmu.cSetFloat64 = Base.unsafe_convert(Ptr{Cvoid}, hook)

@@ -10,9 +10,9 @@ import ModelingToolkitBase as MTKBase
     @mtkcompile sys = System([D(x) ~ a, a ~ f(x)], t)
     prob = ODEProblem(sys, [x => 1.0, f => rhs], (0.0, 0.1))
     @test calls[] == 0
-    sol = solve(prob, Rodas5P(); abstol = 1e-9, reltol = 1e-9)
+    sol = solve(prob, Rodas5P(); abstol = 1.0e-9, reltol = 1.0e-9)
     @test SciMLBase.successful_retcode(sol)
-    @test isapprox(sol(0.1; idxs = x), exp(-0.1); atol = 1e-7)
+    @test isapprox(sol(0.1; idxs = x), exp(-0.1); atol = 1.0e-7)
 
     @variables u v
     @parameters p

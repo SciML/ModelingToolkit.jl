@@ -939,9 +939,11 @@ end
         # first returns the `out2` of the previous evaluation.
         output_map = FMI.getOutputValueReferencesAndNames(fmu)
         output_names = [Symbol(first(output_map[ref])) for ref in wrapper.output_value_references]
-        for (state, inputs, expected) in ((1.0, [2.0, 1.0], Dict(:out => 4.0, :out2 => 2.0)),
+        for (state, inputs, expected) in (
+                (1.0, [2.0, 1.0], Dict(:out => 4.0, :out2 => 2.0)),
                 (5.0, [2.0, 1.0], Dict(:out => 4.0, :out2 => 10.0)),
-                (9.0, [4.0, 1.0], Dict(:out => 6.0, :out2 => 18.0)))
+                (9.0, [4.0, 1.0], Dict(:out => 6.0, :out2 => 18.0)),
+            )
             result = wrapper([state], inputs, [1.0], 0.0)
             @test isapprox(result[1], expected[:out])
             @test isapprox(result[2:end], [expected[name] for name in output_names])
