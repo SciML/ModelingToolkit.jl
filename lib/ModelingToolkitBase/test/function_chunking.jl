@@ -1,4 +1,4 @@
-using ModelingToolkitBase, Test, SparseArrays, DataInterpolations
+using ModelingToolkitBase, Test, SparseArrays, DataInterpolations, ComponentArrays
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 import ModelingToolkitBase as MTKB
 
@@ -103,8 +103,9 @@ end
     big_rhss = [eq.rhs for eq in equations(bigsys)]
     # generic build_function_wrapper callers are not chunked by default
     @test count_helpers(build_rhs(bigsys, big_rhss)[2]) == 0
-    expr_oop, expr_iip = MTKB.generate_rhs(bigsys, MTKB.GeneratedFunctionOptions(; expression = Val{true}))
-    @test expect_chunked(expr_iip)
+    expr_oop, expr_iip = MTKB.generate_rhs(bigsys; expression = Val{true})
+    @test count_helpers(expr_iip) > 1
+    @test !occursin("_chunk_output_target", string(expr_iip))
     expected = zeros(nbig)
     run_expr(build_rhs(bigsys, big_rhss)[2], expected, ubig, pbig, 0.0)
     du = zeros(nbig)
@@ -114,6 +115,16 @@ end
     du_prob = zeros(nbig)
     prob.f(du_prob, ubig, prob.p, 0.0)
     @test du_prob == expected
+
+    # Disjoint ComponentVector blocks must retain the default direct-write path.
+    u_components = ComponentVector(a = ubig[1:1000], b = ubig[1001:2000], c = ubig[2001:3000])
+    du_components = similar(u_components)
+    f = MTKB.generate_rhs(bigsys; expression = Val{false})[2]
+    allocations(f, du, u, p) = @allocated f(du, u, p, 0.0)
+    f(du_components, u_components, pbig, 0.0)
+    allocations(f, du_components, u_components, pbig)
+    @test allocations(f, du_components, u_components, pbig) == 0
+    @test du_components ≈ expected
 end
 
 @testset "aliased output gives the same result with and without chunking" begin

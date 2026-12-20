@@ -930,6 +930,8 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   any function with more reachable statements than `chunk_size` into helpers of about
   `chunk_size` statements. The
   statements of each slice are counted by a traversal of the IR from its elements.
+  Automatic chunking (`chunk_size = -1`) without `require_chunking` writes `out` directly
+  and requires `out` to share no memory with the inputs.
   Explicitly requested (`chunk_size > 0`) and sparse chunked in-place functions give the
   same result as the unchunked one, which reads its
   inputs before it stores the results, for any arguments whose memory is reachable through
@@ -947,8 +949,8 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   `out` of another type, such as a `ComponentArray`, always takes this copying path. Not
   covered: global state read by registered functions or held in modules, raw addresses held
   as integers or wrapped by `unsafe_wrap`, and separate `mmap` views of the same file.
-  Automatic RHS splitting retains direct writes and requires disjoint inputs and outputs,
-  as the SciML in-place function interface does.
+  Automatic chunking (`chunk_size = -1`) without `require_chunking` writes `out` directly
+  and requires `out` to share no memory with the inputs.
 - `chunk_sharing`: `:recompute` (default) recomputes shared work in each helper.
   `:scratch` computes shared real scalar values once and passes them through scratch. It does
   not split a function with explicit `outputidxs`, since its helpers reorder the writes.
@@ -1599,8 +1601,8 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
             _iszero(x) && push!(skipped, i)
         end
     end
-    # Automatic RHS splitting retains the direct output writes used by the default
-    # SciML path. Staging is needed for explicitly requested and sparse chunking.
+    # Automatic chunking (chunk_size = -1) without require_chunking writes out directly
+    # and requires out to share no memory with the inputs.
     iip = _call_chunks(iip_helpers, true, skipped;
         protect_output = opts.chunk_size > 0 || opts.require_chunking)
     iip === nothing && return nothing
