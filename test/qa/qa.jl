@@ -158,7 +158,7 @@ const REEXPORTED_API = (
     :maybe_zeros, :MiscSystemData, :MissingGuessValue, :ModelingToolkitBase,
     :modelingtoolkitize, :modified_unknowns!, :mtkcompile, :MTKParameters,
     :MTKVariableTypeCtx, :MTKVerbosity, :MTKVerbosityCtx, :namespace_equations,
-    :noise_to_brownians, :NonlinearSystem,
+    :noise_to_brownians, :NonlinearSystem, :notify_discrete_save!,
     :observables, :observed, :ODESystem, :open_loop, :OptimizationSystem, :outputs,
     :parameters, :parameters_toplevel, :ParentScope, :PDESystem, :poissonians, :Pre,
     :ProblemTypeCtx,

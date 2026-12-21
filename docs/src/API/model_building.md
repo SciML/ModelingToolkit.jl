@@ -223,8 +223,9 @@ can pass `prepare` to `ImperativeAffect`. During callback compilation,
 `prepare(f, observe, setters)` returns a four-argument affect and an optional function
 that wraps supplied and non-prepared callbacks. For discrete events in an `ODEProblem`,
 those problems set `erase_callbacks = false` so the solver can apply the wrapper when it
-merges callbacks, and an optional third return value of `:after_callbacks` runs the event
-after supplied callbacks.
+merges callbacks, an optional third return value of `:after_callbacks` runs the event
+after supplied callbacks, and an optional fourth return value `on_save(integrator, i, finalizing)`
+receives discrete save-slot notifications from `OrdinaryDiffEqCore`.
 
 A component that records optional output samples can check whether the selected states
 and discrete clock partitions suffice before reading `observe(sol, i; live_parameters)`.
