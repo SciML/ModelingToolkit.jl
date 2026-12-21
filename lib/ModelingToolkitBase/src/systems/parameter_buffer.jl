@@ -1016,7 +1016,11 @@ function _remake_setindex!(
         newbuf::MTKParameters, oldbuf::MTKParameters, val, pidx::ParameterIndex,
         replacements, track_replacements
     )
-    @unpack portion, idx = pidx
+    @unpack portion, idx, validate_size, shape = pidx
+    if shape !== nothing
+        validate_declared_shape(shape, val)
+        validate_size = false
+    end
     if portion isa Union{SciMLStructures.Constants, SciMLStructures.Discrete}
         constant = portion isa SciMLStructures.Constants
         i, j, k... = idx
@@ -1055,7 +1059,7 @@ function _remake_setindex!(
                 end
             end
         end
-        _buffer_setindex!(new_entries, val, i, j, k, pidx.validate_size)
+        _buffer_setindex!(new_entries, val, i, j, k, validate_size, shape)
     else
         set_parameter!(newbuf, val, pidx)
     end
