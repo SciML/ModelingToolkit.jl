@@ -232,6 +232,7 @@ and discrete clock partitions suffice before reading `observe(sol, i; live_param
 
 ```@docs
 ModelingToolkitBase.saves_observations
+ModelingToolkitBase.notify_discrete_save!
 ```
 
 ### Internal event helper

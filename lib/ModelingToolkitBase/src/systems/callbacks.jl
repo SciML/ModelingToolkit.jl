@@ -1772,6 +1772,13 @@ function _notify_save_hooks(cbs::AbstractVector, integrator, i, finalizing)
     return nothing
 end
 
+"""
+    notify_discrete_save!(sys::AbstractSystem, integrator, i, finalizing)
+
+Notify compiled prepared-affect discrete save hooks registered via the optional
+`on_save` return value of `ImperativeAffect(...; prepare)` when a discrete save occurs at
+solution index `i`.
+"""
 @inline function notify_discrete_save!(sys::AbstractSystem, integrator, i, finalizing)
     isdefined(integrator, :opts) || return nothing
     isdefined(integrator.opts, :callback) || return nothing
