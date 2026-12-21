@@ -1762,6 +1762,15 @@ is_prepared_affect(f::PreparedAffect) = true
     end
     return _notify_save_hooks(Base.tail(cbs), integrator, i, finalizing)
 end
+function _notify_save_hooks(cbs::AbstractVector, integrator, i, finalizing)
+    for cb in cbs
+        if cb isa SciMLBase.DiscreteCallback
+            hook = affect_save_hook(cb.affect!)
+            hook === nothing || hook(integrator, i, finalizing)
+        end
+    end
+    return nothing
+end
 
 @inline function notify_discrete_save!(sys::AbstractSystem, integrator, i, finalizing)
     isdefined(integrator, :opts) || return nothing
