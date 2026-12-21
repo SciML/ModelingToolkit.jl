@@ -7,8 +7,12 @@ Draft = true
 ModelingToolkit is able to import FMUs following the [FMI Standard](https://fmi-standard.org/) versions 2 and 3.
 This integration is done through [FMI.jl](https://github.com/ThummeTo/FMI.jl) and requires importing it to
 enable the relevant functionality. Currently Model Exchange (ME) and CoSimulation (CS) FMUs are supported.
-Events, non-floating-point variables and array variables are not supported. Additionally, calculating the
-time derivatives of FMU states/outputs is not supported.
+Model Exchange handles time and state events, step events, and changes to discrete inputs
+at accepted steps. Scalar ports can carry floating-point, Boolean, integer and enumeration
+values. Enumerations must be exactly representable as `Float64`. For FMI 3 `Int64` and
+`UInt64` ports and parameters, the supported ranges are `[-2^53, 2^53]` and `[0, 2^53]`.
+Pass integer values so the range check runs before conversion to floating point.
+FMI array variables and direct time derivatives of FMU outputs remain unsupported.
 
 !!! danger "Experimental"
 
@@ -23,6 +27,7 @@ First, the required libraries must be imported and the FMU loaded using FMI.jl.
 ```@example fmi
 using ModelingToolkit, FMI, FMIZoo, OrdinaryDiffEq
 using ModelingToolkit: t_nounits as t, D_nounits as D
+using OrdinaryDiffEqNonlinearSolve: BrownFullBasicInit
 
 # This is a spring-pendulum FMU from FMIZoo.jl. It is a v2 FMU
 # and we are importing it in ModelExchange format.
@@ -73,20 +78,45 @@ same reference, and hence refer to the same quantity. Correspondingly, there is 
 initial_conditions(model)
 ```
 
-All parameters in the FMU are given a default equal to their start value, if present. Unknowns are not
-assigned defaults even if a start value is present, as this would conflict with ModelingToolkit's own
-initialization semantics.
+FMU parameters default to their start values. Supply the initial state values when you
+construct the problem, or determine them with `initialization_eqs` on the system or
+problem. Set `fmu_initial_states = true` on the component to use the FMU's own
+initialization for unspecified states. Values supplied in the problem map take precedence.
+Leave the option off when initialization equations determine the states.
+A Co-Simulation FMU accepts initial writes only for states with a start value. It computes
+states declared with `initial = "calculated"` itself.
 
 We can simulate this model like any other ModelingToolkit system.
 
 ```@repl fmi
 sys = mtkcompile(model)
 prob = ODEProblem(sys, [sys.mass__s => 0.5, sys.mass__v => 0.0], (0.0, 5.0))
-sol = solve(prob, Tsit5())
+sol = solve(prob, Tsit5(); saveat = 0.0:0.1:5.0)
 ```
 
-We can interpolate the solution object to obtain values at arbitrary time points in the solved interval,
-just like a normal solution.
+You can interpolate state variables throughout the solved interval. For continuous outputs,
+the available times depend on the events during the solve. When the FMU stays out of
+Event Mode and no supplied solver callback runs an affect, continuous outputs support
+interpolation. An FMI event or an affect from a callback passed to `ODEProblem`, `solve`
+or `init` enables replay from saved output samples. This includes callbacks that change
+only ordinary parameters. For replay, keep callback merging
+enabled. Leave `erase_callbacks` at the component's setting of `false` so the solver can
+wrap each supplied callback before it runs.
+Use `continuity = :left` or `continuity = :right` to choose between saved sides of an
+event. Queries without a saved sample raise an error because the FMU's internal state
+or inputs may be unavailable. Include additional times in `saveat` when needed.
+
+A Model Exchange FMU accepts changes to discrete inputs in Event Mode, so its discrete
+outputs can change later than the host input.
+
+Restarting with `erase_sol = false` keeps the samples in the retained solution. A
+restart can change the inputs or FMU state. Use saved times for continuous output
+queries across a restart, as for other events.
+
+For time queries such as `sol(t; idxs = output)`, save the full state. A time query
+on a solution with only some states saved can use the wrong state, even at a saved
+time. If you use `save_idxs` to omit unrelated states, read outputs by saved index
+and include every state and discrete clock partition the output reads.
 
 ```@repl fmi
 sol(0.0:0.1:1.0; idxs = sys.mass__a)
@@ -175,6 +205,20 @@ fmu = loadFMU(
 fmu.modelDescription.modelVariables
 ```
 
+With `fmu_initial_states = true`, this FMU computes the initial state `c = 1`.
+
+```@example fmi
+@named initial_adder = ModelingToolkit.FMIComponent(
+    Val(2); fmu, type = :ME, fmu_initial_states = true
+)
+@mtkcompile initialized = System(
+    [initial_adder.a ~ 1.0, initial_adder.b ~ 2.0], t; systems = [initial_adder]
+)
+initialized_sol = solve(ODEProblem(initialized, [], (0.0, 0.1)), Tsit5())
+@assert initialized_sol[initialized.initial_adder.c][1] == 1.0
+initialized_sol
+```
+
 This FMU is equivalent to the following model:
 
 ```julia
@@ -227,15 +271,15 @@ equations(sys)
 
 Note how the output `adder.out` is used in an algebraic equation of the system. We have also given
 `sys.c` a guess, expecting it to be solved for by initialization. ModelingToolkit is able to use
-FMUs in initialization to solve for initial states. As mentioned earlier, we cannot differentiate
-through an FMU. Thus, automatic differentiation has to be disabled for the solver.
+FMUs in initialization to solve for initial states. For a solver that needs a Jacobian
+through a Model Exchange FMU, select finite differences.
 
 ```@example fmi
 prob = ODEProblem(
     sys, [sys.adder.c => 2.0, sys.a => 1.0, sys.b => 1.0, sys.adder.value => 2.0],
     (0.0, 1.0)
 )
-solve(prob, Rodas5P(autodiff = false))
+solve(prob, Rodas5P(autodiff = AutoFiniteDiff()))
 ```
 
 CoSimulation FMUs follow a nearly identical process. Since CoSimulation FMUs operate using callbacks,
