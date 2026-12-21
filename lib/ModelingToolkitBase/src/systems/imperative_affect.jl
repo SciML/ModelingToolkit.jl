@@ -377,16 +377,23 @@ function prepare_imperative_affect(build_observed_at, factory::AffectFactory, se
     return PreparedAffect(result[1], result[2], order === :after_callbacks, on_save)
 end
 
+function _enqueue_obs!(queue, item)
+    if item isa AbstractArray
+        for entry in item
+            push!(queue, entry)
+        end
+    else
+        push!(queue, item)
+    end
+    return queue
+end
+
 function collect_observation_dependencies(sys, obs_exprs)
     states = Int[]
     partitions = Int[]
     queue = Any[]
     for item in obs_exprs
-        if item isa AbstractArray
-            append!(queue, item)
-        else
-            push!(queue, item)
-        end
+        _enqueue_obs!(queue, item)
     end
     obs_map = Dict{SymbolicT, Any}(unwrap(eq.lhs) => eq.rhs for eq in observed(sys))
     seen_obs = Set{SymbolicT}()
@@ -403,7 +410,9 @@ function collect_observation_dependencies(sys, obs_exprs)
                 if idx isa Integer
                     push!(states, Int(idx))
                 elseif idx !== nothing
-                    append!(states, idx)
+                    for k in idx
+                        push!(states, Int(k))
+                    end
                 end
             elseif is_timeseries_parameter(sys, s)
                 push!(partitions, Int(timeseries_parameter_index(sys, s).timeseries_idx))
@@ -414,12 +423,7 @@ function collect_observation_dependencies(sys, obs_exprs)
                 obs_sym = haskey(obs_map, s) ? s : (haskey(obs_map, parent) ? parent : nothing)
                 if obs_sym !== nothing && !(obs_sym in seen_obs)
                     push!(seen_obs, obs_sym)
-                    rhs = obs_map[obs_sym]
-                    if rhs isa AbstractArray
-                        append!(queue, rhs)
-                    else
-                        push!(queue, rhs)
-                    end
+                    _enqueue_obs!(queue, obs_map[obs_sym])
                 end
             end
         end
