@@ -188,6 +188,11 @@ end
     @test_throws "split = false" complete(sys; split = false)
     @test_throws "split = false" complete(sys; split = false, flatten = false)
     @test complete(sys) isa System
+    # an element of a shaped parameter carries no metadata of its own
+    Kd = shaped_parameter(:Kd, Matrix{Float64}, 2, 2)
+    @variables y(t)
+    @named esys = System([D(y) ~ Kd[2, 2]], t, [y], [Kd[2, 2]])
+    @test_throws "split = false" complete(esys; split = false)
     # the internal split = false snapshots of the parent and initialization system are not checked
     @variables x[1:6]
     @named init = System([zeros(6) ~ x], [x], [Kop]; is_initializesystem = true)

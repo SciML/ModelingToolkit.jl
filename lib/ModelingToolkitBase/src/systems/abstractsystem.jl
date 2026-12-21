@@ -729,7 +729,7 @@ function complete(
             val === COMMON_MISSING || check_binding_shape(p, val, get_bindings(sys))
         end
     end
-    if !split && check_shaped && any(is_shaped_parameter, parameters(sys))
+    if !split && check_shaped && any(is_shaped_parameter ∘ first ∘ split_indexed_var, parameters(sys))
         throw(
             ArgumentError(
                 "systems with `shaped_parameter`s cannot be completed with `split = false`: " *
