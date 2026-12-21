@@ -982,6 +982,19 @@ function _late_binding_update_u0_p_impl(
     return newu0, newp
 end
 
+"""
+    $(TYPEDSIGNATURES)
+
+Return the `initializealg` requested for solving `prob`: the solve keyword in `kw` if
+present, otherwise the one stored in the problem's keyword arguments, otherwise `nothing`.
+"""
+function requested_initializealg(prob, kw)
+    alg = get(kw, :initializealg, nothing)
+    alg === nothing || return alg
+    hasproperty(prob, :kwargs) || return nothing
+    return get(prob.kwargs, :initializealg, nothing)
+end
+
 function SciMLBase.get_updated_symbolic_problem(
         sys::AbstractSystem, prob; u0 = state_values(prob),
         p = parameter_values(prob), kw...
@@ -992,6 +1005,9 @@ function SciMLBase.get_updated_symbolic_problem(
     meta = initdata.metadata
     meta isa InitializationMetadata || return prob
     meta.get_updated_u0 === nothing && return prob
+    # The update below only prepares `u0` for initialization. `NoInit` runs none and
+    # must start exactly at the given `u0`.
+    requested_initializealg(prob, kw) isa SciMLBase.NoInit && return prob
 
     u0 === nothing && return remake(prob; p)
 
