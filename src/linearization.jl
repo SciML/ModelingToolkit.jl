@@ -131,6 +131,9 @@ function _build_op_from_solution(op::LinearizationOpPoint{S, <:AbstractVector}) 
     end
 end
 
+# `ParameterIndex` has a different number of type parameters across ModelingToolkitBase releases.
+const InitialIndexT = typeof(ParameterIndex(SciMLStructures.Initials(), 1))
+
 function _linearization_wrap_odeproblem_f(@nospecialize(prob::ODEProblem), ::Type{T}) where {T}
     f = SciMLBase.Void{Any}(prob.f.f)
     u0 = prob.u0 === nothing ? T[] : T.(prob.u0)
@@ -341,7 +344,7 @@ function _linearization_function_compiled(
         # the problem constructor applies and deprecates this keyword
         warn_initialize_determined, codegen_kwargs...
     )
-    initial_idxs_for_unknowns = ParameterIndex{SciMLStructures.Initials, Int, Nothing}[]
+    initial_idxs_for_unknowns = InitialIndexT[]
     for v in unknowns(sys)
         push!(initial_idxs_for_unknowns, parameter_index(sys, Initial(v))::eltype(initial_idxs_for_unknowns))
     end
@@ -637,7 +640,7 @@ mutable struct LinearizationFunction{
     """
     Index of `Initial(x)` for every `x` in unknowns.
     """
-    const initial_idxs_for_unknowns::Vector{ParameterIndex{SciMLStructures.Initials, Int, Nothing}}
+    const initial_idxs_for_unknowns::Vector{InitialIndexT}
     """
     Signals disconnected by loop openings that are held at the value of the signal that
     drove them before the connection was broken, because neither the operating point passed
