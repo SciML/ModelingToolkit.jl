@@ -2815,3 +2815,36 @@ end
     end
     @test transforms[] == length(events)
 end
+
+@testset "Prepared affect optional on_save hook receives discrete save slots" begin
+    @variables x(t) = 0.0
+    @discretes p(t) = 1.0
+    slots = Tuple{Any, Any}[]
+    function prepare(f, observe, setters)
+        on_save(integ, i, finalizing) = push!(slots, (i, finalizing))
+        return f, identity, :after_callbacks, on_save
+    end
+    observer = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (;); prepare, observed = (; x)
+    )
+    tick = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; p = 2.0); modified = (; p)
+    )
+    @mtkcompile sys = System(
+        [D(x) ~ p], t, [x], [p];
+        discrete_events = [
+            SymbolicDiscreteCallback([0.1], observer),
+            SymbolicDiscreteCallback([0.05], tick),
+        ]
+    )
+    set_p! = setu(sys, p)
+    function manual_cb(integ)
+        set_p!(integ, 3.0)
+        SciMLBase.savevalues!(integ, true)
+        return nothing
+    end
+    cb = SciMLBase.DiscreteCallback((u, t, integ) -> t == 0.05, manual_cb)
+    sol = solve(ODEProblem(sys, [], (0.0, 0.2)), Tsit5(); dt = 0.05, adaptive = false, callback = cb)
+    @test SciMLBase.successful_retcode(sol)
+    @test any(entry -> entry[1] isa Int && entry[2] === false, slots)
+end

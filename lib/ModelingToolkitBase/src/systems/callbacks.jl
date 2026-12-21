@@ -1408,7 +1408,7 @@ function compile_affect(
     transformed = transform_affect(compiled, aff, cb, sys, affect_transform, role)
     if role === :affect && transformed !== compiled && compiled isa FunctionalAffect{<:PreparedAffect}
         prepared = compiled.user_affect
-        return PreparedAffect(transformed, prepared.adapt, prepared.after_callbacks)
+        return PreparedAffect(transformed, prepared.adapt, prepared.after_callbacks, prepared.on_save)
     end
     return transformed
 end
@@ -1748,6 +1748,28 @@ end
 is_prepared_affect(f) = false
 is_prepared_affect(f::FunctionalAffect) = f.user_affect isa PreparedAffect
 is_prepared_affect(f::PreparedAffect) = true
+
+@inline affect_save_hook(::Any) = nothing
+@inline affect_save_hook(fa::FunctionalAffect) = affect_save_hook(fa.user_affect)
+@inline affect_save_hook(pa::PreparedAffect) = pa.on_save
+
+@inline _notify_save_hooks(::Tuple{}, integrator, i, finalizing) = nothing
+@inline function _notify_save_hooks(cbs::Tuple, integrator, i, finalizing)
+    cb = first(cbs)
+    if cb isa SciMLBase.DiscreteCallback
+        hook = affect_save_hook(cb.affect!)
+        hook === nothing || hook(integrator, i, finalizing)
+    end
+    return _notify_save_hooks(Base.tail(cbs), integrator, i, finalizing)
+end
+
+@inline function notify_discrete_save!(sys::AbstractSystem, integrator, i, finalizing)
+    isdefined(integrator, :opts) || return nothing
+    isdefined(integrator.opts, :callback) || return nothing
+    cbs = integrator.opts.callback
+    cbs isa SciMLBase.CallbackSet || return nothing
+    return _notify_save_hooks(cbs.discrete_callbacks, integrator, i, finalizing)
+end
 
 apply_callback_adapters(cb, adapters) = foldl((acc, adapt) -> adapt(acc), adapters; init = cb)
 

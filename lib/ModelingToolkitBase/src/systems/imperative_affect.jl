@@ -28,11 +28,12 @@ Where we use Setfield to copy the tuple `m` with a new value for `x`, then retur
 in the returned tuple, in which case the associated field will not be updated.
 
 For a component that needs to observe live or saved states across callbacks, `prepare(f, observe, setters)`
-returns `(affect, adapt)` (or `(affect, adapt, order)`) at compilation. The callable `affect` takes
-the same four arguments as `f`, using `observe(u, p, t)` for current observations or
-`observe(sol, i; live_parameters)` at saved solution index `i`. `setters` is the named tuple of
-modified-variable setters. For discrete events in an `ODEProblem`, `adapt` wraps solver and
-non-prepared callbacks, and `order` may be `:default` or `:after_callbacks`.
+returns `(affect, adapt)`, `(affect, adapt, order)`, or `(affect, adapt, order, on_save)` at compilation.
+The callable `affect` takes the same four arguments as `f`, using `observe(u, p, t)` for current
+observations or `observe(sol, i; live_parameters)` at saved solution index `i`. `setters` is the
+named tuple of modified-variable setters. For discrete events in an `ODEProblem`, `adapt` wraps
+solver and non-prepared callbacks, `order` may be `:default` or `:after_callbacks`, and an optional
+`on_save(integrator, i, finalizing)` callback receives solver discrete save-slot notifications.
 """
 struct ImperativeAffect
     f::Any
@@ -354,10 +355,11 @@ struct AffectFactory{F, P}
     prepare::P
 end
 
-struct PreparedAffect{F, A}
+struct PreparedAffect{F, A, S}
     f::F
     adapt::A
     after_callbacks::Bool
+    on_save::S
 end
 
 (a::PreparedAffect)(m, o, ctx, integrator) = a.f(m, o, ctx, integrator)
@@ -366,12 +368,13 @@ end
 prepare_imperative_affect(build_observed_at, f, setters) = f
 function prepare_imperative_affect(build_observed_at, factory::AffectFactory, setters)
     result = factory.prepare(factory.f, build_observed_at(), setters)
-    length(result) in (2, 3) ||
-        throw(ArgumentError("`prepare` must return (affect, adapt) or (affect, adapt, order)"))
-    order = length(result) == 3 ? result[3] : :default
+    length(result) in (2, 3, 4) ||
+        throw(ArgumentError("`prepare` must return (affect, adapt), (affect, adapt, order), or (affect, adapt, order, on_save)"))
+    order = length(result) >= 3 ? result[3] : :default
     order === :default || order === :after_callbacks ||
         throw(ArgumentError("The prepared affect order must be `:default` or `:after_callbacks`"))
-    return PreparedAffect(result[1], result[2], order === :after_callbacks)
+    on_save = length(result) == 4 ? result[4] : nothing
+    return PreparedAffect(result[1], result[2], order === :after_callbacks, on_save)
 end
 
 function collect_observation_dependencies(sys, obs_exprs)
