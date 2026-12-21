@@ -1498,20 +1498,26 @@ function save_me_points!(observed_at, set_phase!, o, integrator, before = nothin
     return true
 end
 
-struct MEAffect{F, O, S}
+struct MEAffect{F, O, S, D}
     f::F
     observed_at::O
     set_phase!::S
+    set_discrete_outputs!::D
 end
 
 function (a::MEAffect)(m, o, ctx, integrator)
-    return a.f(m, o, ctx, integrator, a.observed_at, a.set_phase!)
+    return if a.f === fmiMEInitialize!
+        a.f(m, o, ctx, integrator, a.observed_at, a.set_phase!, a.set_discrete_outputs!)
+    else
+        a.f(m, o, ctx, integrator, a.observed_at, a.set_phase!)
+    end
 end
 
 function prepare_me_affect(f, observed_at, setters)
     set_phase! = get(setters, :phase, nothing)
+    set_discrete_outputs! = get(setters, :discrete_outputs, nothing)
     adapt = isnothing(set_phase!) ? nothing : cb -> adapt_me_callback(cb, observed_at, set_phase!)
-    return MEAffect(f, observed_at, set_phase!), adapt
+    return MEAffect(f, observed_at, set_phase!, set_discrete_outputs!), adapt
 end
 
 function prepare_me_step(f, observed_at, setters)
@@ -1792,16 +1798,19 @@ An affect function for use inside an `ImperativeAffect`, run when a solve of a M
 Exchange FMU starts, resetting the instance and reading initial discrete outputs.
 `o` must contain the wrapper, inputs, and parameters.
 """
-function fmiMEInitialize!(m, o, ctx, integrator, observed_at, set_phase!)
+function fmiMEInitialize!(
+        m, o, ctx, integrator, observed_at, set_phase!, set_discrete_outputs! = nothing
+    )
     wrapper = o.wrapper
     reset_instance!(wrapper)
     inputs = as_fmi_vector(o.inputs)
     history = if haskey(m, :history)
         sol = SciMLBase.get_sol(integrator)
-        storage = is_parameter_timeseries(sol) == Timeseries() ? parent(get_parameter_timeseries_collection(sol)) : nothing
-        # A retained restart keeps the clock collection. Its old saves belong
-        # to the previous instance and must never be sent to the new FMU.
-        if storage !== nothing && m.history.storage.value === storage
+        storage = is_parameter_timeseries(sol) == Timeseries() ?
+            first(parent(get_parameter_timeseries_collection(sol))) : nothing
+        # A retained restart keeps the clock collection and non-empty time vector. Its old
+        # saves belong to the previous instance and must never be sent to the new FMU.
+        if storage !== nothing && !isempty(sol.t) && m.history.storage.value === storage
             m.history.eventful = true
             m.history.next_saved = length(sol.t) + 1
             m.history.native_boundary = MENativeBoundary(me_key(o, integrator.t), m.history.next_saved, copy(inputs))
@@ -1823,6 +1832,25 @@ function fmiMEInitialize!(m, o, ctx, integrator, observed_at, set_phase!)
     )
     schedule_me_time_event!(wrapper, integrator)
     updates = with_discrete_outputs(m, wrapper)
+    if set_discrete_outputs! !== nothing && haskey(updates, :discrete_outputs)
+        sol = SciMLBase.get_sol(integrator)
+        if is_parameter_timeseries(sol) == Timeseries()
+            disc = get_parameter_timeseries_collection(sol)
+            do_partitions = get(observed_at.mod_partitions, :discrete_outputs, Int[])
+            time = integrator.t
+            if any(
+                    idx -> idx in eachindex(disc) && !isempty(disc[idx].t) && isequal(last(disc[idx].t), time),
+                    do_partitions
+                )
+                set_discrete_outputs!(integrator, updates.discrete_outputs)
+                for idx in do_partitions
+                    if idx in eachindex(disc) && !isempty(disc[idx].t) && isequal(last(disc[idx].t), time)
+                        SciMLBase.save_discretes!(integrator, idx; skip_duplicates = false)
+                    end
+                end
+            end
+        end
+    end
     history === nothing && return updates
     history.active = true
     return (; updates..., history, phase = max(0.0, m.phase))
