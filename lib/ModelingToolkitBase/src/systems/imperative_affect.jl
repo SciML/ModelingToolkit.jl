@@ -292,11 +292,12 @@ end
     return fa.reset_jumps && reset_aggregated_jumps!(integ)
 end
 
-struct AffectObservations{F, Names, Partitions, States} <: Function
+struct AffectObservations{F, Names, Partitions, States, ModPartitions} <: Function
     f::F
     names::Names
     partitions::Partitions
     states::States
+    mod_partitions::ModPartitions
 end
 
 @inline function (observed_at::AffectObservations)(u, p, t)
@@ -339,10 +340,10 @@ function (observed_at::AffectObservations)(
         ps = parameter_values(sol)
         all(idx -> SciMLBase.get_saveable_values(sol, ps, idx) !== nothing, observed_at.partitions) ||
             throw(
-                ArgumentError(
-                    "Observation replay requires every discrete clock partition the observations read to be saved; include them all in `save_idxs`"
-                )
+            ArgumentError(
+                "Observation replay requires every discrete clock partition the observations read to be saved; include them all in `save_idxs`"
             )
+        )
     end
     p = isnothing(live_parameters) ? parameter_values(sol) : SciMLBase.unwrap_parameters(live_parameters)
     return observed_at(state_values(sol, i), p, current_time(sol)[i])
@@ -626,7 +627,10 @@ function compile_functional_affect(
     upd_funs = NamedTuple{mod_names}(Tuple(setu(sys, sym) for sym in mod_exprs))
     user_affect = prepare_imperative_affect(func(affect), upd_funs) do
         states, partitions = collect_observation_dependencies(sys, obs_exprs)
-        return AffectObservations(obs_fun, Val(obs_sym_tuple), partitions, states)
+        mod_partitions = NamedTuple{mod_names}(
+            Tuple(collect_observation_dependencies(sys, (sym,))[2] for sym in mod_exprs)
+        )
+        return AffectObservations(obs_fun, Val(obs_sym_tuple), partitions, states, mod_partitions)
     end
     hook_free_upd_funs = NamedTuple{mod_names}(
         Tuple(compile_hook_free_setter(sys, sym) for sym in mod_exprs)
