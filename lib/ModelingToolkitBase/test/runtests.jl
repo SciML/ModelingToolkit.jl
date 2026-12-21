@@ -71,6 +71,7 @@ end
             @safetestset "Function Registration Test" include("function_registration.jl")
             @safetestset "Precompiled Modules Test" include("precompile_test.jl")
             @safetestset "DAE Jacobians Test" include("dae_jacobian.jl")
+            @safetestset "Sparse DAE prototype includes lhs derivatives" include("dae_sparse_prototype.jl")
             @safetestset "Array equations reach `DAEProblem`" include("array_equation_dae.jl")
             @safetestset "Shaped opaque parameters" include("shaped_parameters.jl")
             @safetestset "Array unknowns resolve from varmaps" include("array_varmap_resolve.jl")

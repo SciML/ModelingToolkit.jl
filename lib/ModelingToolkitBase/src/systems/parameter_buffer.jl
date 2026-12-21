@@ -966,6 +966,102 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
     return newbuf
 end
 
+# Element writes need independent backing even when the entry came from a
+# preceding whole-array replacement.
+@inline _own_entry!(newbufs::Tuple{}, oldbufs::Tuple{}, i::Int, j, supplied) = throw(BoundsError(newbufs, i))
+@inline function _own_entry!(newbufs::Tuple, oldbufs::Tuple, i::Int, j, supplied)
+    if i === 1
+        buf = first(newbufs)
+        entry = buf[j]
+        if supplied || entry === first(oldbufs)[j]
+            copied = if entry isa SubArray && parent(entry) isa Union{Array, BitArray}
+                view(copy(parent(entry)), parentindices(entry)...)
+            elseif entry isa Union{Array, BitArray}
+                copy(entry)
+            else
+                return nothing
+            end
+            copied isa eltype(buf) && (buf[j] = copied)
+        end
+        return nothing
+    end
+    return _own_entry!(Base.tail(newbufs), Base.tail(oldbufs), i - 1, j, supplied)
+end
+
+function _tracks_array_replacements(idxs::Tuple)
+    nested = false
+    whole = false
+    for idx in idxs
+        portion, location = idx.portion, idx.idx
+        if portion isa Union{SciMLStructures.Constants, SciMLStructures.Discrete}
+            location isa Tuple || return true
+            if length(location) == 2
+                whole = true
+            else
+                nested = true
+            end
+        end
+    end
+    return nested && whole
+end
+
+# Only a concrete tuple type fixes the length of every index payload.
+function _tracks_array_replacements(::AbstractArray{I}) where {I <: ParameterIndex}
+    isconcretetype(I) || return true
+    location = fieldtype(I, :idx)
+    return !(location <: Tuple && isconcretetype(location))
+end
+
+function _remake_setindex!(
+        newbuf::MTKParameters, oldbuf::MTKParameters, val, pidx::ParameterIndex,
+        replacements, track_replacements
+    )
+    @unpack portion, idx = pidx
+    if portion isa Union{SciMLStructures.Constants, SciMLStructures.Discrete}
+        constant = portion isa SciMLStructures.Constants
+        i, j, k... = idx
+        new_entries = constant ? newbuf.constant : newbuf.discrete
+        key = (constant, i, j isa CartesianIndex{1} ? j[1] : j)
+        if isempty(k)
+            if track_replacements && val isa AbstractArray
+                if replacements === nothing
+                    # A single integer slot needs no set allocation.
+                    if key isa Tuple{Bool, Int, Int}
+                        replacements = key
+                    else
+                        replacements = Set{Tuple{Bool, Int, Any}}((key,))
+                    end
+                elseif replacements isa Tuple{Bool, Int, Int}
+                    if !isequal(replacements, key)
+                        replacements = Set{Tuple{Bool, Int, Any}}((replacements, key))
+                    end
+                else
+                    push!(replacements, key)
+                end
+            end
+        else
+            supplied = if replacements isa Tuple{Bool, Int, Int}
+                isequal(key, replacements)
+            else
+                replacements !== nothing && key in replacements
+            end
+            old_entries = constant ? oldbuf.constant : oldbuf.discrete
+            _own_entry!(new_entries, old_entries, i, j, supplied)
+            if supplied
+                if replacements isa Tuple{Bool, Int, Int}
+                    replacements = nothing
+                else
+                    delete!(replacements, key)
+                end
+            end
+        end
+        _buffer_setindex!(new_entries, val, i, j, k, pidx.validate_size)
+    else
+        set_parameter!(newbuf, val, pidx)
+    end
+    return replacements
+end
+
 # For type-inference when using `SII.setp_oop`
 @generated function _remake_buffer(
         indp, oldbuf::MTKParameters{T, I, D, C, N, H},
@@ -1098,19 +1194,29 @@ end
             tunables, initials, discretes, constants, nonnumerics, caches
         )
     end
+    push!(expr.args, :(track_replacements = $_tracks_array_replacements(idxs)))
+    push!(expr.args, :(replacements = nothing))
     if idxs <: AbstractArray
         push!(
             expr.args, :(
                 for (idx, val) in zip(idxs, vals)
                     $validate_shaped_replacement(oldbuf, idx, val)
-                    $setindex!(newbuf, val, idx)
+                    replacements = $_remake_setindex!(
+                        newbuf, oldbuf, val, idx, replacements, track_replacements
+                    )
                 end
             )
         )
     else
         for i in 1:fieldcount(idxs)
             push!(expr.args, :($validate_shaped_replacement(oldbuf, idxs[$i], vals[$i])))
-            push!(expr.args, :($setindex!(newbuf, vals[$i], idxs[$i])))
+            push!(
+                expr.args, :(
+                    replacements = $_remake_setindex!(
+                        newbuf, oldbuf, vals[$i], idxs[$i], replacements, track_replacements
+                    )
+                )
+            )
         end
     end
     if !ArrayInterface.ismutable(oldbuf)
