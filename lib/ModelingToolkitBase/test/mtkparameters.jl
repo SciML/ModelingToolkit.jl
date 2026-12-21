@@ -795,7 +795,7 @@ end
     solve!(integ)
     storage = typeof(integ.sol.discretes)
     @test isconcretetype(storage)
-    @test length(integ.sol[c]) == 5
+    @test integ.sol[c] == [1.0, 2.0, 3.0, 4.0]
     for (p, val) in (c => 1.0, d => false, v => [1.0, 2.0])
         integ.ps[p] = val
     end
