@@ -1,5 +1,5 @@
 """
-    ImperativeAffect(f::Function; modified::NamedTuple, observed::NamedTuple, ctx)
+    ImperativeAffect(f::Function; modified::NamedTuple, observed::NamedTuple, ctx, skip_checks = false, prepare = nothing)
 
 `ImperativeAffect` is a helper for writing affect functions that will compute observed values and
 ensure that modified values are correctly written back into the system. The affect function `f` needs to have
@@ -26,6 +26,13 @@ The NamedTuple returned from `f` includes the values to be written back to the s
 Where we use Setfield to copy the tuple `m` with a new value for `x`, then return the modified value of `m`. All values updated by the tuple must have names originally declared in
 `modified`; a runtime error will be produced if a value is written that does not appear in `modified`. The user can dynamically decide not to write a value back by not including it
 in the returned tuple, in which case the associated field will not be updated.
+
+For a component that needs to observe live or saved states across callbacks, `prepare(f, observe, setters)`
+returns `(affect, adapt)` (or `(affect, adapt, order)`) at compilation. The callable `affect` takes
+the same four arguments as `f`, using `observe(u, p, t)` for current observations or
+`observe(sol, i; live_parameters)` at saved solution index `i`. `setters` is the named tuple of
+modified-variable setters. For discrete events in an `ODEProblem`, `adapt` wraps solver and
+non-prepared callbacks, and `order` may be `:default` or `:after_callbacks`.
 """
 struct ImperativeAffect
     f::Any
@@ -42,10 +49,10 @@ function ImperativeAffect(
         observed::NamedTuple = NamedTuple{()}(()),
         modified::NamedTuple = NamedTuple{()}(()),
         ctx = nothing,
-        skip_checks = false
+        skip_checks = false, prepare = nothing
     )
     return ImperativeAffect(
-        f,
+        isnothing(prepare) ? f : AffectFactory(f, prepare),
         collect(values(observed)), collect(keys(observed)),
         collect(values(modified)), collect(keys(modified)),
         ctx, skip_checks
@@ -285,6 +292,137 @@ end
     return fa.reset_jumps && reset_aggregated_jumps!(integ)
 end
 
+struct AffectObservations{F, Names, Partitions, States} <: Function
+    f::F
+    names::Names
+    partitions::Partitions
+    states::States
+end
+
+@inline function (observed_at::AffectObservations)(u, p, t)
+    return NamedTuple{unval(observed_at.names)}(observed_at.f(u, p, t))
+end
+
+function saves_states(sol, state_idxs)
+    saved_subsystem = SciMLBase.get_saved_subsystem(sol)
+    (saved_subsystem === nothing || isempty(state_idxs)) && return true
+    saved = BitSet(SciMLBase.get_saved_state_idxs(saved_subsystem))
+    return all(in(saved), state_idxs)
+end
+
+"""
+    saves_observations(observe, sol)
+
+Return whether the solution's save settings include the states and discrete clock
+partitions needed by the reader passed to `ImperativeAffect` via `prepare`.
+"""
+function saves_observations(observe::AffectObservations, sol)
+    saves_states(sol, observe.states) || return false
+    isempty(observe.partitions) && return true
+    SymbolicIndexingInterface.is_parameter_timeseries(sol) == SymbolicIndexingInterface.Timeseries() ||
+        return false
+    ps = parameter_values(sol)
+    return all(idx -> SciMLBase.get_saveable_values(sol, ps, idx) !== nothing, observe.partitions)
+end
+
+function (observed_at::AffectObservations)(
+        sol::SciMLBase.AbstractTimeseriesSolution, i::Integer; live_parameters = nothing
+    )
+    saves_states(sol, observed_at.states) || throw(
+        ArgumentError(
+            "Observation replay requires every unknown the observations read to be saved; include them all in `save_idxs`"
+        )
+    )
+    if !isempty(observed_at.partitions)
+        SymbolicIndexingInterface.is_parameter_timeseries(sol) == SymbolicIndexingInterface.Timeseries() ||
+            throw(ArgumentError("Observation replay requires saved discrete clock partitions"))
+        ps = parameter_values(sol)
+        all(idx -> SciMLBase.get_saveable_values(sol, ps, idx) !== nothing, observed_at.partitions) ||
+            throw(
+                ArgumentError(
+                    "Observation replay requires every discrete clock partition the observations read to be saved; include them all in `save_idxs`"
+                )
+            )
+    end
+    p = isnothing(live_parameters) ? parameter_values(sol) : SciMLBase.unwrap_parameters(live_parameters)
+    return observed_at(state_values(sol, i), p, current_time(sol)[i])
+end
+
+struct AffectFactory{F, P}
+    f::F
+    prepare::P
+end
+
+struct PreparedAffect{F, A}
+    f::F
+    adapt::A
+    after_callbacks::Bool
+end
+
+(a::PreparedAffect)(m, o, ctx, integrator) = a.f(m, o, ctx, integrator)
+(a::PreparedAffect)(integrator) = a.f(integrator)
+
+prepare_imperative_affect(build_observed_at, f, setters) = f
+function prepare_imperative_affect(build_observed_at, factory::AffectFactory, setters)
+    result = factory.prepare(factory.f, build_observed_at(), setters)
+    length(result) in (2, 3) ||
+        throw(ArgumentError("`prepare` must return (affect, adapt) or (affect, adapt, order)"))
+    order = length(result) == 3 ? result[3] : :default
+    order === :default || order === :after_callbacks ||
+        throw(ArgumentError("The prepared affect order must be `:default` or `:after_callbacks`"))
+    return PreparedAffect(result[1], result[2], order === :after_callbacks)
+end
+
+function collect_observation_dependencies(sys, obs_exprs)
+    states = Int[]
+    partitions = Int[]
+    queue = Any[]
+    for item in obs_exprs
+        if item isa AbstractArray
+            append!(queue, item)
+        else
+            push!(queue, item)
+        end
+    end
+    obs_map = Dict{SymbolicT, Any}(unwrap(eq.lhs) => eq.rhs for eq in observed(sys))
+    seen_obs = Set{SymbolicT}()
+    allsyms = Set{SymbolicT}()
+    ic = has_index_cache(sys) ? get_index_cache(sys) : nothing
+    while !isempty(queue)
+        expr = unwrap(pop!(queue))
+        expr isa SymbolicT || continue
+        empty!(allsyms)
+        SU.search_variables!(allsyms, expr; is_atomic = OperatorIsAtomic{SU.Operator}())
+        for v in allsyms, s in timeseries_candidates(sys, v)
+            if is_variable(sys, s)
+                idx = variable_index(sys, s)
+                if idx isa Integer
+                    push!(states, Int(idx))
+                elseif idx !== nothing
+                    append!(states, idx)
+                end
+            elseif is_timeseries_parameter(sys, s)
+                push!(partitions, Int(timeseries_parameter_index(sys, s).timeseries_idx))
+            elseif ic !== nothing && (ts = get(ic.dependent_pars_to_timeseries, s, nothing)) !== nothing
+                union!(partitions, ts)
+            else
+                parent, _ = split_indexed_var(s)
+                obs_sym = haskey(obs_map, s) ? s : (haskey(obs_map, parent) ? parent : nothing)
+                if obs_sym !== nothing && !(obs_sym in seen_obs)
+                    push!(seen_obs, obs_sym)
+                    rhs = obs_map[obs_sym]
+                    if rhs isa AbstractArray
+                        append!(queue, rhs)
+                    else
+                        push!(queue, rhs)
+                    end
+                end
+            end
+        end
+    end
+    return sort!(unique!(states)), sort!(unique!(partitions))
+end
+
 """
     $(TYPEDSIGNATURES)
 
@@ -473,8 +611,9 @@ function compile_functional_affect(
         expression = Val{false},
         codegen_function_options = Symbolics.CodegenFunctionOptions(; kwargs...)
     )
+    obs_exprs = Symbolics.scalarize.(obs_exprs)
     obs_fun = build_explicit_observed_function(
-        sys, Symbolics.scalarize.(obs_exprs), opts; output_type = Tuple
+        sys, obs_exprs, opts; output_type = Tuple
     )
     obs_sym_tuple = (obs_syms...,)
 
@@ -485,12 +624,16 @@ function compile_functional_affect(
     )
 
     upd_funs = NamedTuple{mod_names}(Tuple(setu(sys, sym) for sym in mod_exprs))
+    user_affect = prepare_imperative_affect(func(affect), upd_funs) do
+        states, partitions = collect_observation_dependencies(sys, obs_exprs)
+        return AffectObservations(obs_fun, Val(obs_sym_tuple), partitions, states)
+    end
     hook_free_upd_funs = NamedTuple{mod_names}(
         Tuple(compile_hook_free_setter(sys, sym) for sym in mod_exprs)
     )
 
     return FunctionalAffect(
-        func(affect), context(affect), reset_jumps,
+        user_affect, context(affect), reset_jumps,
         mod_og_val_fun, obs_fun, Val(mod_names), Val(obs_sym_tuple), upd_funs, hook_free_upd_funs
     )
 end

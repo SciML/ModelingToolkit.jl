@@ -2670,3 +2670,148 @@ end
     @test solve_sol(1.0; idxs = sys.x) ≈ expected_x atol = 1.0e-8
     @test solve_sol(1.0; idxs = sys.y) ≈ sqrt(expected_x + 1) atol = 1.0e-8
 end
+
+@testset "Prepared affects observe saved indices and live parameters" begin
+    @variables x(t) = 0.0 y(t) = 1.0
+    @parameters a = 1.0
+    @discretes p(t) = 10.0
+    reader = Ref{Any}()
+    seen = Any[]
+    function prepare(f, observe, setters)
+        reader[] = observe
+        function adapt(cb)
+            push!(seen, cb)
+            return cb
+        end
+        return f, adapt
+    end
+    observer = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (;); prepare, observed = (; total = x + a + p)
+    )
+    writer = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; p = 20.0); modified = (; p)
+    )
+    events = [
+        SymbolicDiscreteCallback([0.25], writer),
+        SymbolicDiscreteCallback(y < 0, observer),
+    ]
+    @mtkcompile sys = System([D(x) ~ a + p, D(y) ~ 0.0], t, [x, y], [a, p]; discrete_events = events)
+    callback = SciMLBase.DiscreteCallback((u, t, integ) -> false, identity)
+    prob = ODEProblem(sys, [], (0.0, 0.5); callback)
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test any(cb -> cb === callback, seen)
+    @test ModelingToolkitBase.saves_observations(reader[], sol)
+
+    empty!(seen)
+    extra = SciMLBase.DiscreteCallback((u, t, integ) -> false, identity)
+    @test SciMLBase.successful_retcode(solve(prob, Tsit5(); callback = extra))
+    @test only(seen) === extra
+
+    live = copy(prob.p)
+    setp(sys, a)(live, 3.0)
+    setp(sys, p)(live, 40.0)
+    start_idx = firstindex(sol.t)
+    @test reader[](sol, start_idx; live_parameters = live).total == 43.0
+    @test reader[](sol, start_idx).total == 21.0
+
+    partial = solve(prob, Tsit5(); save_idxs = [x, p])
+    @test SciMLBase.successful_retcode(partial)
+    @test ModelingToolkitBase.saves_observations(reader[], partial)
+    @test reader[](partial, firstindex(partial.t); live_parameters = live).total == 43.0
+
+    for save_idxs in ([x], [y, p])
+        incomplete = solve(prob, Tsit5(); save_idxs)
+        @test SciMLBase.successful_retcode(incomplete)
+        @test !ModelingToolkitBase.saves_observations(reader[], incomplete)
+        @test_throws ArgumentError reader[](incomplete, 1)
+    end
+end
+
+@testset "Prepared affects preserve callback order unless requested ($order)" for order in
+    (nothing, :identity, :default, :after_callbacks, :invalid)
+    @variables x(t) = 0.0
+    @discretes p(t) = 0.0 q(t) = 0.0
+    function prepare(f, observe, setters)
+        return order === :identity ? (f, identity) : (f, identity, order)
+    end
+    writer = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; p = 1.0); modified = (; p)
+    )
+    observer = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; q = o.p); modified = (; q), observed = (; p),
+        prepare = order === nothing ? nothing : prepare
+    )
+    events = [SymbolicDiscreteCallback([0.02], writer), SymbolicDiscreteCallback(t >= 0.02, observer)]
+    @mtkcompile sys = System([D(x) ~ p + q], t, [x], [p, q]; discrete_events = events)
+    if order === :invalid
+        @test_throws ArgumentError ODEProblem(sys, [], (0.0, 0.04))
+        continue
+    end
+    get_p, get_q = getp(sys, p), getp(sys, q)
+    seen = Ref((NaN, NaN))
+    callback = SciMLBase.DiscreteCallback(
+        (u, t, integ) -> t == 0.02, integ -> (seen[] = (get_p(integ), get_q(integ)))
+    )
+    prob = ODEProblem(sys, [], (0.0, 0.04))
+    sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false, callback)
+    @test SciMLBase.successful_retcode(sol)
+    @test seen[] == (1.0, order === :after_callbacks ? 0.0 : 1.0)
+    @test last(sol[q]) == 1.0
+end
+
+@testset "Prepared adapters and event order with transformed affects ($kind)" for kind in
+    (:untimed, :preset)
+    @variables x(t) = 0.0
+    trace = Symbol[]
+    wrapped = Symbol[]
+    marker(tag) = SciMLBase.DiscreteCallback(
+        (u, t, integ) -> t == 0.02, integ -> push!(trace, tag)
+    )
+    function event(tag, adapter = nothing, order = :default)
+        function prepare(f, observe, setters)
+            adapt(cb) = SciMLBase.CallbackSet(cb, marker(adapter))
+            return f, adapt, order
+        end
+        function record(m, o, ctx, integ)
+            push!(trace, tag)
+            return (;)
+        end
+        affect = ModelingToolkitBase.ImperativeAffect(
+            record; prepare = isnothing(adapter) ? nothing : prepare
+        )
+        condition = kind === :preset ? [0.02] : t >= 0.02
+        return SymbolicDiscreteCallback(condition, affect)
+    end
+    events = [event(:deferred, :first, :after_callbacks), event(:ordinary), event(:default, :second)]
+    @mtkcompile sys = System([D(x) ~ 1.0], t; discrete_events = events)
+    transforms = Ref(0)
+    function wrap(affect, cb, sys; role)
+        transforms[] += 1
+        return function (integ)
+            result = affect(integ)
+            push!(wrapped, last(trace))
+            return result
+        end
+    end
+    for transform in (nothing, wrap)
+        prob = ODEProblem(sys, [], (0.0, 0.02); callback = marker(:problem), affect_transform = transform)
+        for use_init in (false, true)
+            empty!(trace)
+            empty!(wrapped)
+            opts = (; callback = marker(:solver), dt = 0.01, adaptive = false)
+            sol = if use_init
+                SciMLBase.solve!(SciMLBase.init(prob, Tsit5(); opts...))
+            else
+                solve(prob, Tsit5(); opts...)
+            end
+            @test SciMLBase.successful_retcode(sol)
+            @test trace == [
+                :problem, :first, :second, :ordinary, :first, :second,
+                :default, :solver, :first, :second, :deferred,
+            ]
+            @test wrapped == (transform === nothing ? Symbol[] : [:ordinary, :default, :deferred])
+        end
+    end
+    @test transforms[] == length(events)
+end

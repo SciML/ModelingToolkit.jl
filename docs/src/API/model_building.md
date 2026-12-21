@@ -218,6 +218,21 @@ section of the documentation. User-defined functions can be used via `Imperative
 ModelingToolkit.ImperativeAffect
 ```
 
+Components that need to adapt solver callbacks or inspect saved solution observations
+can pass `prepare` to `ImperativeAffect`. During callback compilation,
+`prepare(f, observe, setters)` returns a four-argument affect and an optional function
+that wraps supplied and non-prepared callbacks. For discrete events in an `ODEProblem`,
+those problems set `erase_callbacks = false` so the solver can apply the wrapper when it
+merges callbacks, and an optional third return value of `:after_callbacks` runs the event
+after supplied callbacks.
+
+A component that records optional output samples can check whether the selected states
+and discrete clock partitions suffice before reading `observe(sol, i; live_parameters)`.
+
+```@docs
+ModelingToolkitBase.saves_observations
+```
+
 ### Internal event helper
 
 ```@docs

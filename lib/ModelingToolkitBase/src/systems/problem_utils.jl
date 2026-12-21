@@ -3102,13 +3102,16 @@ function process_kwargs(
             cbs = if _has_symbolic_events(sys)
                 @invokelatest process_events(
                     sys; callback, eval_expression, eval_module, tspan, mtk_verbosity,
-                    affect_transform,
+                    affect_transform, adapt_solve_callbacks = problem_type === ODEProblem,
                     kwargs..., codegen_kwargs...
                 )
             else
                 callback
             end
-            if cbs !== nothing
+            if cbs isa PreparedCallbacks
+                # Preserve the adapter until solve-time callbacks are merged.
+                kwargs1 = merge(kwargs1, (; callback = cbs, erase_callbacks = false))
+            elseif cbs !== nothing
                 kwargs1 = merge(kwargs1, (callback = cbs,))
             end
         end
