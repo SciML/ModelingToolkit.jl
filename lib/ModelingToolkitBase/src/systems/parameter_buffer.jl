@@ -1225,6 +1225,11 @@ function SymbolicIndexingInterface.with_updated_parameter_timeseries_values(
     return ps
 end
 
+# Type parameters, because Julia 1.10 doesn't infer a closure that captures a type.
+function _empty_partitions(::Type{U}, ::Type{T}, n) where {U, T}
+    return [DiffEqArray(U[], T[], (1, 1)) for _ in 1:n]
+end
+
 function SciMLBase.create_parameter_timeseries_collection(
         sys::AbstractSystem, ps::MTKParameters, tspan
     )
@@ -1234,11 +1239,7 @@ function SciMLBase.create_parameter_timeseries_collection(
     partition_type = typeof(SciMLBase.get_saveable_values(sys, ps, 1))
     # The number of partitions is a value, not a type. All of them store the same type, so
     # a vector of them (unlike a tuple) lets `init` and `reinit!` infer the collection.
-    buffers = map(1:num_discretes) do _
-        ts = eltype(tspan)[]
-        us = partition_type[]
-        return DiffEqArray(us, ts, (1, 1))
-    end
+    buffers = _empty_partitions(partition_type, eltype(tspan), num_discretes)
 
     return ParameterTimeseriesCollection(buffers, copy(ps))
 end
