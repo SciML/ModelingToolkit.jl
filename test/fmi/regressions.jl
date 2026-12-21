@@ -1,17 +1,14 @@
 using Test, ModelingToolkit, FMI, FMIZoo, OrdinaryDiffEq
 using ModelingToolkit: SciMLBase, t_nounits as t, D_nounits as D
 import ModelingToolkit as MTK
+import ModelingToolkitBase as MTKBase
+import FiniteDiff
+using DiffEqCallbacks: PresetTimeCallback
 
 const FIXTURE_FMUS = joinpath(@__DIR__, "fmus")
 
 function load_feedthrough()
-    fmu = loadFMU("Feedthrough", "ModelicaReferenceFMUs", "0.0.39", "3.0"; type = :CS)
-    md = fmu.modelDescription
-    # Use the Float64 ports to exercise communication independently of typed ports.
-    for refs in (md.inputValueReferences, md.outputValueReferences, md.parameterValueReferences)
-        filter!(ref -> FMI.dataTypeForValueReference(fmu, ref) === Float64, refs)
-    end
-    return fmu
+    return loadFMU("Feedthrough", "ModelicaReferenceFMUs", "0.0.39", "3.0"; type = :CS)
 end
 
 function feedthrough_step_hook(step; stop_time = nothing, status = FMI.fmi3StatusOK, early_return = false)
@@ -45,18 +42,23 @@ function feedthrough_init_hook(fmu, limit)
     return @cfunction($enter_init, Cuint, (Ptr{Cvoid}, UInt8, Cdouble, Cdouble, UInt8, Cdouble))
 end
 
-function adder_system(fmu; stop_time = nothing, communication_step_size = 0.01)
-    @named adder = MTK.FMIComponent(Val(2); fmu, type = :CS, communication_step_size, stop_time)
+function adder_system(
+        fmu, type = :CS; initialization_eq = false, stop_time = nothing, communication_step_size = 0.01
+    )
+    @named adder = MTK.FMIComponent(Val(2); fmu, type, communication_step_size, stop_time)
     @variables z(t) = 0.0
-    @mtkcompile sys = System([adder.a ~ 1.0, adder.b ~ 2.0, D(z) ~ 1.0], t; systems = [adder])
+    @mtkcompile sys = System(
+        [adder.a ~ 1.0, adder.b ~ 2.0, D(z) ~ 1.0], t; systems = [adder],
+        initialization_eqs = initialization_eq ? [adder.c ~ 3.0] : []
+    )
     return sys
 end
 
 function feedthrough_problem(fmu, tspan; communication_step_size = 0.01, stop_time = nothing)
     @named ports = MTK.FMIComponent(Val(3); fmu, type = :CS, communication_step_size, stop_time)
     inputs = [
-        getproperty(ports, MTK.getname(v)) ~ 0.0
-            for v in unknowns(ports) if MTK.isinput(v)
+        getproperty(ports, name) ~ (name == :Enumeration_input ? 1.0 : 0.0)
+            for name in (MTK.getname(v) for v in unknowns(ports) if MTK.isinput(v))
     ]
     @variables z(t) = 0.0
     @mtkcompile sys = System([inputs; D(z) ~ 1.0], t; systems = [ports])
@@ -370,5 +372,912 @@ end
                 end
             end
         end
+    end
+end
+
+@testset "Explicit FMU initialization equations" begin
+    @testset "$type, $source" for type in (:ME, :CS), source in (:system, :problem)
+        fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type)
+        sys = adder_system(fmu, type; initialization_eq = source == :system)
+        eqs = source == :problem ? [sys.adder.c ~ 3.0] : []
+        sol = solve(
+            ODEProblem(sys, Dict(), (0.0, 0.1); fully_determined = true, initialization_eqs = eqs), Tsit5()
+        )
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[sys.adder.c][1] == 3.0
+    end
+end
+
+@testset "FMI 2 references in different base types" begin
+    fmu = loadFMU("Feedthrough", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    md = fmu.modelDescription
+    ri, bi = map(("Float64_continuous_input", "Boolean_input")) do name
+        only(filter(mv -> mv.name == name, md.modelVariables))
+    end
+    real_ref, bool_ref = ri.valueReference, bi.valueReference
+    bi.valueReference = real_ref
+    md.stringValueReferences[bi.name] = real_ref
+    replace!(md.inputValueReferences, bool_ref => real_ref)
+    original = fmu.cSetBoolean
+    function set_boolean(instance, refs, n, values)
+        refs = [ref == real_ref ? bool_ref : ref for ref in unsafe_wrap(Vector{UInt32}, refs, Int(n))]
+        return ccall(original, Cuint, (Ptr{Cvoid}, Ptr{UInt32}, Csize_t, Ptr{Cint}), instance, refs, n, values)
+    end
+    hook = @cfunction($set_boolean, Cuint, (Ptr{Cvoid}, Ptr{UInt32}, Csize_t, Ptr{Cint}))
+    fmu.cSetBoolean = Base.unsafe_convert(Ptr{Cvoid}, hook)
+    GC.@preserve hook begin
+        @named ports = MTK.FMIComponent(Val(2); fmu, type = :ME)
+        @test MTK.isinput(ports.Float64_continuous_input)
+        @test MTK.isinput(ports.Boolean_input)
+        values = Dict(:Float64_continuous_input => 1.5, :Boolean_input => Float64(false), :Enumeration_input => 1.0)
+        eqs = [
+            getproperty(ports, name) ~ get(values, name, 0.0)
+                for name in (MTK.getname(v) for v in unknowns(ports) if MTK.isinput(v))
+        ]
+        @mtkcompile sys = System(eqs, t; systems = [ports])
+        sol = solve(ODEProblem(sys, [], (0.0, 0.02)), Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[sys.ports.Float64_continuous_output][end] == 1.5
+        @test sol[sys.ports.Boolean_output][end] == 0.0
+    end
+end
+
+@testset "FMI 3 wide integer ports and range diagnostics" begin
+    @testset "$type" for type in (:ME, :CS)
+        fmu = loadFMU("Feedthrough", "ModelicaReferenceFMUs", "0.0.39", "3.0"; type)
+        step = type == :CS ? (; communication_step_size = 0.1) : (;)
+        @named ports = MTK.FMIComponent(Val(3); fmu, type, step...)
+        @test MTK.isinput(ports.Int64_input)
+        @test MTK.isinput(ports.UInt64_input)
+        @variables z(t) = 0.0
+        function port_problem(i64, u64)
+            values = Dict{Symbol, Integer}(
+                :Int64_input => i64, :UInt64_input => u64, :Int32_input => typemax(Int32),
+                :UInt32_input => typemax(UInt32), :Enumeration_input => 1
+            )
+            eqs = [
+                getproperty(ports, name) ~ get(values, name, 0)
+                    for name in (MTK.getname(v) for v in unknowns(ports) if MTK.isinput(v))
+            ]
+            @mtkcompile sys = System([eqs; D(z) ~ 1.0], t; systems = [ports])
+            return sys, ODEProblem(sys, [], (0.0, 0.2))
+        end
+        sys, prob = port_problem(-137, UInt64(251))
+        sol = solve(prob, Tsit5())
+        @test sol.retcode == SciMLBase.ReturnCode.Success
+        @test sol[sys.ports.Int64_output][end] == -137
+        @test sol[sys.ports.UInt64_output][end] == 251
+        @test sol[sys.ports.Int32_output][end] == typemax(Int32)
+        @test sol[sys.ports.UInt32_output][end] == typemax(UInt32)
+        @test_throws r"Int64.*Int64_input.*9007199254740993" solve(last(port_problem(9007199254740993, 0)), Tsit5())
+        @test_throws r"UInt64.*UInt64_input.*9007199254740993" solve(last(port_problem(0, UInt64(9007199254740993))), Tsit5())
+    end
+end
+
+@testset "Model Exchange snapshots event-dependent continuous outputs" begin
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    completed = Ref(0)
+    original_get = fmu.cGetReal
+    original_enter = fmu.cEnterEventMode
+    output_ref = fmu.modelDescription.stringValueReferences["out2"]
+    offsets = Dict{Ptr{Cvoid}, Float64}()
+    function complete(instance, no_reset, event, terminate)
+        completed[] += 1
+        first_step = completed[] == 1
+        unsafe_store!(event, Cint(first_step))
+        unsafe_store!(terminate, Cint(0))
+        return zero(Cuint)
+    end
+    function enter(instance)
+        offsets[instance] = 100.0
+        return ccall(original_enter, Cuint, (Ptr{Cvoid},), instance)
+    end
+    function get_real(instance, refs, n, values)
+        status = ccall(original_get, Cuint, (Ptr{Cvoid}, Ptr{UInt32}, Csize_t, Ptr{Cdouble}), instance, refs, n, values)
+        for i in 1:Int(n)
+            if unsafe_load(refs, i) == output_ref
+                unsafe_store!(values, unsafe_load(values, i) + get(offsets, instance, 0.0), i)
+            end
+        end
+        return status
+    end
+    complete_hook = @cfunction($complete, Cuint, (Ptr{Cvoid}, Cint, Ptr{Cint}, Ptr{Cint}))
+    enter_hook = @cfunction($enter, Cuint, (Ptr{Cvoid},))
+    get_hook = @cfunction($get_real, Cuint, (Ptr{Cvoid}, Ptr{UInt32}, Csize_t, Ptr{Cdouble}))
+    fmu.cCompletedIntegratorStep = Base.unsafe_convert(Ptr{Cvoid}, complete_hook)
+    fmu.cEnterEventMode = Base.unsafe_convert(Ptr{Cvoid}, enter_hook)
+    fmu.cGetReal = Base.unsafe_convert(Ptr{Cvoid}, get_hook)
+    GC.@preserve complete_hook enter_hook get_hook begin
+        sys = adder_system(fmu, :ME)
+        prob = ODEProblem(sys, [sys.adder.c => 0.0], (0.0, 0.05))
+        sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false, saveat = [0.0, 0.005, 0.025, 0.05])
+        @test sol.retcode == SciMLBase.ReturnCode.Success
+        @test sol(0.005; idxs = sys.adder.out2) ≈ 0.04
+        @test sol(0.01; idxs = sys.adder.out2, continuity = :left) ≈ 0.08
+        @test sol(0.01; idxs = sys.adder.out2, continuity = :right) ≈ 100.08
+        @test sol(0.025; idxs = sys.adder.out2) ≈ 100.2
+        @test sol(0.05; idxs = sys.adder.out2) ≈ 100.4
+        @test_throws r"FMI.*snapshot.*0\.035" sol(0.035; idxs = sys.adder.out2)
+        empty!(offsets)
+        again = solve(remake(prob; u0 = [sys.adder.c => 2.0]), Tsit5(); dt = 0.01, adaptive = false)
+        @test again.retcode == SciMLBase.ReturnCode.Success
+        @test again(0.05; idxs = sys.adder.out2) ≈ 4.4
+        @test sol(0.05; idxs = sys.adder.out2) ≈ 100.4
+    end
+end
+
+@testset "Model Exchange respects announced time events" begin
+    fmu = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    original_set_time = fmu.cSetTime
+    original_enter = fmu.cEnterEventMode
+    event_count = Ref(0)
+    overshoots = Float64[]
+    function set_time(instance, time)
+        time > event_count[] + 1 && push!(overshoots, time)
+        return ccall(original_set_time, Cuint, (Ptr{Cvoid}, Cdouble), instance, time)
+    end
+    function enter(instance)
+        event_count[] += 1
+        return ccall(original_enter, Cuint, (Ptr{Cvoid},), instance)
+    end
+    set_hook = @cfunction($set_time, Cuint, (Ptr{Cvoid}, Cdouble))
+    enter_hook = @cfunction($enter, Cuint, (Ptr{Cvoid},))
+    fmu.cSetTime = Base.unsafe_convert(Ptr{Cvoid}, set_hook)
+    fmu.cEnterEventMode = Base.unsafe_convert(Ptr{Cvoid}, enter_hook)
+    GC.@preserve set_hook enter_hook begin
+        @mtkcompile sys = MTK.FMIComponent(Val(2); fmu, type = :ME)
+        prob = ODEProblem(sys, [], (0.0, 2.5))
+        sol = solve(prob, Tsit5(); dt = 0.6, adaptive = false)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[sys.counter][end] == 3
+        @test event_count[] == 2
+        @test isempty(overshoots)
+    end
+end
+
+@testset "Scheduled events respect a shortened integration interval" begin
+    fmu = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    @mtkcompile sys = MTK.FMIComponent(Val(2); fmu, type = :ME)
+    prob = ODEProblem(sys, [], (0.0, 3.5))
+    integ = init(prob, Tsit5(); dt = 0.4, adaptive = false)
+    SciMLBase.reinit!(integ; tf = 0.5)
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.t[end] == 0.5
+    @test sol[sys.counter][end] == 1
+end
+
+@testset "Simultaneous Model Exchange time events" begin
+    fmu2 = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    fmu3 = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "3.0"; type = :ME)
+    @named a = MTK.FMIComponent(Val(2); fmu = fmu2, type = :ME, reinitializealg = SciMLBase.NoInit())
+    @named b = MTK.FMIComponent(Val(3); fmu = fmu3, type = :ME, reinitializealg = SciMLBase.CheckInit())
+    @variables z(t) = 0.0
+    @mtkcompile sys = System([D(z) ~ 1.0], t; systems = [a, b])
+    sol = solve(ODEProblem(sys, [], (0.0, 2.5)), Tsit5(); dt = 0.6, adaptive = false)
+    @test SciMLBase.successful_retcode(sol)
+    @test [sol[sys.a.counter][end], sol[sys.b.counter][end]] == [3, 3]
+end
+
+@testset "Model Exchange cleanup on FMI 3 $cause" for cause in (:error, :initialize)
+    fmu = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "3.0"; type = :ME)
+    @mtkcompile sys = MTK.FMIComponent(Val(3); fmu, type = :ME)
+    prob = ODEProblem(sys, [], (0.0, 1.5))
+    failed = Ref{Ptr{Cvoid}}(C_NULL)
+    original_free = fmu.cFreeInstance
+    original_terminate = fmu.cTerminate
+    original_update = fmu.cUpdateDiscreteStates
+    freed = Ref(0)
+    terminated = Ref(0)
+    function enter(instance)
+        failed[] = instance
+        return Cuint(FMI.fmi3StatusError)
+    end
+    function update(instance, needed, stop, nominals, values, defined, next_time)
+        status = ccall(
+            original_update, Cuint, (Ptr{Cvoid}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{Cdouble}),
+            instance, needed, stop, nominals, values, defined, next_time
+        )
+        failed[] = instance
+        unsafe_store!(stop, UInt8(1))
+        return status
+    end
+    function terminate(instance)
+        instance == failed[] && (terminated[] += 1)
+        return ccall(original_terminate, Cuint, (Ptr{Cvoid},), instance)
+    end
+    function free_instance(instance)
+        instance == failed[] && (freed[] += 1)
+        return ccall(original_free, Cvoid, (Ptr{Cvoid},), instance)
+    end
+    enter_hook = @cfunction($enter, Cuint, (Ptr{Cvoid},))
+    update_hook = @cfunction($update, Cuint, (Ptr{Cvoid}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{Cdouble}))
+    terminate_hook = @cfunction($terminate, Cuint, (Ptr{Cvoid},))
+    free_hook = @cfunction($free_instance, Cvoid, (Ptr{Cvoid},))
+    if cause === :error
+        fmu.cEnterEventMode = Base.unsafe_convert(Ptr{Cvoid}, enter_hook)
+    else
+        fmu.cUpdateDiscreteStates = Base.unsafe_convert(Ptr{Cvoid}, update_hook)
+    end
+    fmu.cTerminate = Base.unsafe_convert(Ptr{Cvoid}, terminate_hook)
+    fmu.cFreeInstance = Base.unsafe_convert(Ptr{Cvoid}, free_hook)
+    GC.@preserve enter_hook update_hook terminate_hook free_hook begin
+        msg = cause === :error ? r"FMU Error in fmi3EnterEventMode" : r"terminate during initialization"
+        @test_throws msg solve(prob, Tsit5(); dt = 0.4, adaptive = false)
+        @test failed[] != C_NULL
+        @test freed[] == 1
+        cause === :error && @test terminated[] == 0
+    end
+end
+
+@testset "Model Exchange frees a failed instance" begin
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    failed = Ref{Ptr{Cvoid}}(C_NULL)
+    original_free = fmu.cFreeInstance
+    original_terminate = fmu.cTerminate
+    freed = Ref(0)
+    terminated = Ref(0)
+    function completed(instance, no_reset, event, terminate)
+        failed[] = instance
+        return Cuint(FMI.fmi2StatusFatal)
+    end
+    function terminate(instance)
+        instance == failed[] && (terminated[] += 1)
+        return ccall(original_terminate, Cuint, (Ptr{Cvoid},), instance)
+    end
+    function free_instance(instance)
+        instance == failed[] && (freed[] += 1)
+        return ccall(original_free, Cvoid, (Ptr{Cvoid},), instance)
+    end
+    completed_hook = @cfunction($completed, Cuint, (Ptr{Cvoid}, Cint, Ptr{Cint}, Ptr{Cint}))
+    terminate_hook = @cfunction($terminate, Cuint, (Ptr{Cvoid},))
+    free_hook = @cfunction($free_instance, Cvoid, (Ptr{Cvoid},))
+    fmu.cCompletedIntegratorStep = Base.unsafe_convert(Ptr{Cvoid}, completed_hook)
+    fmu.cTerminate = Base.unsafe_convert(Ptr{Cvoid}, terminate_hook)
+    fmu.cFreeInstance = Base.unsafe_convert(Ptr{Cvoid}, free_hook)
+    GC.@preserve completed_hook terminate_hook free_hook begin
+        sys = adder_system(fmu, :ME)
+        prob = ODEProblem(sys, [sys.adder.c => 0.0], (0.0, 0.02))
+        @test_throws r"fmi2StatusFatal" solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+        @test failed[] != C_NULL
+        @test freed[] == 1
+        @test terminated[] == 0
+    end
+end
+
+@testset "Model Exchange accepted-step event iteration" begin
+    @testset "$cause" for cause in (:step, :input, :terminate)
+        fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+        notified = Ref(0)
+        events = Ref(0)
+        reset_pending = Ref(false)
+        original_enter = fmu.cEnterEventMode
+        original_update = fmu.cNewDiscreteStates
+        original_get = fmu.cGetContinuousStates
+        function completed_step(instance, no_reset, event, terminate)
+            notified[] += 1
+            unsafe_store!(event, Cint(cause == :step && notified[] == 1))
+            unsafe_store!(terminate, Cint(cause == :terminate && notified[] == 1))
+            return zero(Cuint)
+        end
+        function enter_event(instance)
+            events[] += 1
+            reset_pending[] = true
+            return ccall(original_enter, Cuint, (Ptr{Cvoid},), instance)
+        end
+        function discrete_states(instance, info)
+            status = ccall(original_update, Cuint, (Ptr{Cvoid}, Ptr{Cvoid}), instance, info)
+            if reset_pending[]
+                # valuesOfContinuousStatesChanged is the fourth fmi2Boolean in fmi2EventInfo.
+                unsafe_store!(Ptr{Cint}(info), 1, 4)
+            end
+            return status
+        end
+        function get_states(instance, values, n)
+            status = ccall(original_get, Cuint, (Ptr{Cvoid}, Ptr{Cdouble}, Csize_t), instance, values, n)
+            if reset_pending[]
+                unsafe_store!(values, 10.0)
+                reset_pending[] = false
+            end
+            return status
+        end
+        complete_hook = @cfunction($completed_step, Cuint, (Ptr{Cvoid}, Cint, Ptr{Cint}, Ptr{Cint}))
+        enter_hook = @cfunction($enter_event, Cuint, (Ptr{Cvoid},))
+        discrete_hook = @cfunction($discrete_states, Cuint, (Ptr{Cvoid}, Ptr{Cvoid}))
+        get_hook = @cfunction($get_states, Cuint, (Ptr{Cvoid}, Ptr{Cdouble}, Csize_t))
+        fmu.cCompletedIntegratorStep = Base.unsafe_convert(Ptr{Cvoid}, complete_hook)
+        fmu.cEnterEventMode = Base.unsafe_convert(Ptr{Cvoid}, enter_hook)
+        fmu.cNewDiscreteStates = Base.unsafe_convert(Ptr{Cvoid}, discrete_hook)
+        fmu.cGetContinuousStates = Base.unsafe_convert(Ptr{Cvoid}, get_hook)
+        if cause == :input
+            only(filter(v -> v.name == "a", fmu.modelDescription.modelVariables)).variability = FMI.fmi2VariabilityDiscrete
+        end
+        GC.@preserve complete_hook enter_hook discrete_hook get_hook begin
+            @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+            input = cause == :input ? ifelse(t >= 0.015, 1.0, 0.0) : 1.0
+            @mtkcompile sys = System([adder.a ~ input, adder.b ~ 2.0], t; systems = [adder])
+            prob = ODEProblem(sys, [sys.adder.c => 0.0], (0.0, 0.04))
+            sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            @test notified[] == sol.stats.naccept
+            if cause == :terminate
+                @test sol.retcode == SciMLBase.ReturnCode.Terminated
+                @test sol.t[end] == 0.01
+                @test events[] == 0
+            else
+                event_time = cause == :step ? 0.01 : 0.02
+                @test SciMLBase.successful_retcode(sol)
+                @test events[] == 1
+                @test minimum(sol.t[findall(==(10.0), sol[sys.adder.c])]; init = Inf) == event_time
+                @test sol[sys.adder.c][end] ≈ 10.0 + 4.0 * (0.04 - event_time)
+            end
+        end
+    end
+end
+
+@testset "Model Exchange snapshots use the saved parameter values (discrete input = $discrete_input)" for discrete_input in (true, false)
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    if discrete_input
+        only(filter(v -> v.name == "a", fmu.modelDescription.modelVariables)).variability = FMI.fmi2VariabilityDiscrete
+    end
+    completed = Ref(0)
+    event_step = discrete_input ? 2 : 1
+    original_complete = fmu.cCompletedIntegratorStep
+    function complete_step(instance, no_reset, event, terminate)
+        completed[] += 1
+        status = ccall(
+            original_complete, Cuint,
+            (Ptr{Cvoid}, Cint, Ptr{Cint}, Ptr{Cint}), instance, no_reset, event, terminate
+        )
+        unsafe_store!(event, Cint(completed[] == event_step))
+        return status
+    end
+    complete_hook = @cfunction($complete_step, Cuint, (Ptr{Cvoid}, Cint, Ptr{Cint}, Ptr{Cint}))
+    fmu.cCompletedIntegratorStep = Base.unsafe_convert(Ptr{Cvoid}, complete_hook)
+    GC.@preserve complete_hook begin
+        @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+        @discretes host_a(t) = 1.0
+        set_host_a(modified, observed, ctx, integrator) = (; host_a = 5.0)
+        host_event = MTKBase.SymbolicDiscreteCallback(
+            [0.02], MTKBase.ImperativeAffect(set_host_a; modified = (; host_a));
+            reinitializealg = SciMLBase.NoInit()
+        )
+        @mtkcompile sys = System(
+            [adder.a ~ host_a, adder.b ~ 0.0], t; systems = [adder], discrete_events = [host_event]
+        )
+        prob = ODEProblem(
+            sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04)
+        )
+        sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false, saveat = [0.015, 0.025])
+        @test SciMLBase.successful_retcode(sol)
+        event_indices = findall(==(0.02), sol.t)
+        @test sol[sys.adder.out][first(event_indices)] == 1.0
+        @test sol[sys.adder.out][last(event_indices)] == 5.0
+        @test sol(0.02; idxs = sys.adder.out, continuity = :left) == 1.0
+        @test sol(0.02; idxs = sys.adder.out, continuity = :right) == 5.0
+        @test sol(0.015; idxs = sys.host_a) == 1.0
+        @test sol(0.015; idxs = sys.adder.out) == 1.0
+        @test sol(0.025; idxs = sys.host_a) == 5.0
+        @test sol(0.025; idxs = sys.adder.out) == 5.0
+        @test_throws r"FMI.*snapshot.*0\.035" sol(0.035; idxs = sys.adder.out)
+    end
+end
+
+function adder_with_completed_step_event()
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    completed = Ref(0)
+    original_complete = fmu.cCompletedIntegratorStep
+    function complete_step(instance, no_reset, event, terminate)
+        completed[] += 1
+        status = ccall(
+            original_complete, Cuint,
+            (Ptr{Cvoid}, Cint, Ptr{Cint}, Ptr{Cint}), instance, no_reset, event, terminate
+        )
+        unsafe_store!(event, Cint(completed[] == 1))
+        return status
+    end
+    complete_hook = @cfunction($complete_step, Cuint, (Ptr{Cvoid}, Cint, Ptr{Cint}, Ptr{Cint}))
+    fmu.cCompletedIntegratorStep = Base.unsafe_convert(Ptr{Cvoid}, complete_hook)
+    return fmu, complete_hook
+end
+
+@testset "Restart Model Exchange (erase_sol = $erase_sol, terminate = $terminate)" for (erase_sol, terminate) in
+    ((true, true), (false, true), (false, false))
+    fmu, complete_hook = if terminate
+        adder_with_completed_step_event()
+    else
+        loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME), nothing
+    end
+    requests = Float64[]
+    original = fmu.cSetTime
+    function record_time(instance, time)
+        push!(requests, time)
+        return ccall(original, Cuint, (Ptr{Cvoid}, Cdouble), instance, time)
+    end
+    time_hook = @cfunction($record_time, Cuint, (Ptr{Cvoid}, Cdouble))
+    fmu.cSetTime = Base.unsafe_convert(Ptr{Cvoid}, time_hook)
+    GC.@preserve complete_hook time_hook begin
+        @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+        @parameters p = 1.0
+        @variables x(t) = 1.0 [irreducible = true]
+        @mtkcompile sys = System([adder.a ~ p * x, adder.b ~ 0.0, D(x) ~ 0.0], t; systems = [adder])
+        set_p! = MTKBase.setp(sys, p)
+        function change!(integ)
+            if integ.t == 0.03
+                set_p!(integ, 5.0)
+                SciMLBase.terminate!(integ)
+            else
+                set_p!(integ, 11.0)
+            end
+            return nothing
+        end
+        callback = DiscreteCallback(
+            (u, t, integ) -> (terminate && t == 0.03) || t == 0.05, change!; save_positions = (true, true), initializealg = SciMLBase.NoInit()
+        )
+        tf = terminate ? 0.06 : 0.03
+        prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, tf); callback)
+        integ = init(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.03])
+        sol = solve!(integ)
+        @test sol.retcode == (terminate ? SciMLBase.ReturnCode.Terminated : SciMLBase.ReturnCode.Success)
+        @test isempty(fmu.components)
+        old = copy(sol[sys.adder.out])
+        @test unique(old) == (terminate ? [1.0, 5.0] : [1.0])
+
+        set_p!(integ, 9.0)
+        empty!(requests)
+        SciMLBase.reinit!(integ; t0 = 0.03, tf = 0.06, erase_sol, tstops = [0.05])
+        @test length(fmu.components) == 1
+        restarted = solve!(integ)
+        @test SciMLBase.successful_retcode(restarted)
+        @test isempty(fmu.components)
+        @test all(>=(0.03), requests)
+        offset = erase_sol ? 0 : length(old)
+        @test length(restarted.t) > offset
+        values = restarted[sys.adder.out]
+        @test values[1:offset] == old[1:offset]
+        @test unique(values[(offset + 1):end]) == [9.0, 11.0]
+        @test restarted(0.05; idxs = sys.adder.out, continuity = :left) == 9.0
+        @test restarted(0.05; idxs = sys.adder.out, continuity = :right) == 11.0
+        @test restarted(0.03; idxs = sys.adder.out, continuity = :left) == (erase_sol ? 9.0 : 1.0)
+        @test restarted(0.03; idxs = sys.adder.out, continuity = :right) == values[findlast(==(0.03), restarted.t)]
+        @test isempty(fmu.components)
+    end
+end
+
+@testset "Retain Model Exchange outputs when an unrelated host state is omitted" begin
+    raw = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder = MTK.FMIComponent(Val(2); fmu = raw, type = :ME)
+    @parameters p = 1.0
+    @variables z(t) = 2.0 [irreducible = true]
+    @mtkcompile sys = System([adder.a ~ p, adder.b ~ 0.0, D(z) ~ 0.0], t; systems = [adder])
+    prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04))
+    states = filter(!isequal(sys.z), unknowns(sys))
+    clocks = filter(v -> !isnothing(MTKBase.timeseries_parameter_index(sys, v)), parameters(sys))
+    for (saved, value) in ((states, 1.0), (reverse(states), 9.0))
+        integ = init(prob, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [saved; clocks])
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
+        n = length(sol.t)
+        @test all(==(1.0), sol[sys.adder.out])
+        @test isempty(raw.components)
+        MTKBase.setp(sys, p)(integ, value)
+        SciMLBase.reinit!(integ, copy(integ.u); t0 = 0.04, tf = 0.07, erase_sol = false)
+        @test first(SciMLBase.savevalues!(integ, true))
+        again = solve!(integ)
+        @test SciMLBase.successful_retcode(again)
+        @test length(again.t) > n
+        @test all(==(1.0), again[sys.adder.out][1:n])
+        @test all(==(value), again[sys.adder.out][(n + 1):end])
+        @test last(again[sys.adder.c]) ≈ 0.04 + 0.03 * value
+        @test isempty(raw.components)
+    end
+end
+
+@testset "Model Exchange coincident host affects inside one FMI epoch ($source)" for source in (:symbolic, :native)
+    fmu, complete_hook = adder_with_completed_step_event()
+    GC.@preserve complete_hook begin
+        @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+        @discretes host_a(t) = 1.0
+        @variables host_state(t) = 1.0 [irreducible = true]
+        native = source === :native
+        first_host = MTKBase.SymbolicDiscreteCallback(
+            [0.02],
+            MTKBase.ImperativeAffect(
+                (m, o, ctx, integ) -> (; host_a = 3.0, host_state = 3.0);
+                modified = (; host_a, host_state)
+            );
+            reinitializealg = SciMLBase.NoInit()
+        )
+        second_host = MTKBase.SymbolicDiscreteCallback(
+            [0.02],
+            MTKBase.ImperativeAffect(
+                (m, o, ctx, integ) -> (; host_a = 5.0, host_state = 5.0);
+                modified = (; host_a, host_state)
+            );
+            reinitializealg = SciMLBase.NoInit()
+        )
+        host_events = native ? MTKBase.SymbolicDiscreteCallback[] : [first_host, second_host]
+        @mtkcompile sys = System(
+            [adder.a ~ (native ? host_state : host_a), adder.b ~ 0.0, D(host_state) ~ 0.0], t;
+            systems = [adder], discrete_events = host_events
+        )
+        callback = if native
+            set_host! = MTKBase.setu(sys, sys.host_state)
+            CallbackSet(
+                DiscreteCallback((u, t, integ) -> t == 0.02, integ -> set_host!(integ, 3.0); save_positions = (true, true)),
+                DiscreteCallback((u, t, integ) -> t == 0.02, integ -> set_host!(integ, 5.0); save_positions = (true, true))
+            )
+        end
+        prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04); callback)
+        sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], saveat = [0.015, 0.025])
+        @test SciMLBase.successful_retcode(sol)
+        event_indices = findall(==(0.02), sol.t)
+        @test length(event_indices) >= 4
+        if native
+            @test sol[sys.host_state][event_indices] == [1.0, 3.0, 3.0, 5.0, 5.0, 5.0]
+        end
+        @test sol[sys.adder.out] == sol[sys.host_state]
+        @test sol[sys.adder.out][event_indices] == sol[sys.host_state][event_indices]
+        @test unique(sol[sys.adder.out][event_indices]) == [1.0, 3.0, 5.0]
+        @test sol(0.02; idxs = sys.adder.out, continuity = :left) == 1.0
+        @test sol(0.02; idxs = sys.adder.out, continuity = :right) == 5.0
+        @test sol(0.015; idxs = sys.adder.out) == 1.0
+        @test sol(0.025; idxs = sys.adder.out) == 5.0
+        @test_throws r"FMI.*snapshot.*0\.035" sol(0.035; idxs = sys.adder.out)
+    end
+end
+
+@testset "Model Exchange supplied parameter-only affects ($source, registered clock: $registered, FMI event: $eventful)" for source in (:problem, :solve), registered in (false, true), eventful in (false, true)
+    fmu, complete_hook = if eventful
+        adder_with_completed_step_event()
+    else
+        loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME), nothing
+    end
+    GC.@preserve complete_hook begin
+        @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+        p = registered ? only(@discretes p(t) = 1.0) : only(@parameters p = 1.0)
+        @variables x(t) = 1.0 [irreducible = true]
+        events = registered ? [
+                MTKBase.SymbolicDiscreteCallback(
+                    [0.05], MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; p = m.p); modified = (; p))
+                ),
+            ] : []
+        @mtkcompile sys = System(
+            [adder.a ~ p * x, adder.b ~ 0.0, D(x) ~ 0.0], t; systems = [adder], discrete_events = events
+        )
+        set_p! = MTKBase.setp(sys, p)
+        get_live = MTKBase.getu(sys, (p, sys.adder.a, sys.adder.out))
+        live = NTuple{3, Float64}[]
+        condition(u, t, integ) = t == 0.02
+        partitions = registered ? (MTKBase.timeseries_parameter_index(sys, p).timeseries_idx,) : ()
+        callbacks = map((3.0, 5.0)) do value
+            function affect!(integ)
+                set_p!(integ, value)
+                push!(live, Tuple(get_live(integ)))
+                return nothing
+            end
+            return DiscreteCallback(
+                condition, affect!; save_positions = (true, true), saved_clock_partitions = partitions
+            )
+        end
+        callback = CallbackSet(callbacks...)
+        prob = ODEProblem(
+            sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04);
+            callback = source === :problem ? callback : nothing
+        )
+        options = source === :solve ? (; callback) : (;)
+        sol = solve(
+            prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], saveat = [0.015, 0.025], options...
+        )
+        @test SciMLBase.successful_retcode(sol)
+        @test live == [(3, 3, 3), (5, 5, 5)]
+        @test all(==(1.0), sol[sys.x])
+        indices = findall(==(0.02), sol.t)
+        @test sol[sys.adder.out][indices] == [1.0, 3.0, 3.0, 5.0, 5.0, 5.0]
+        @test sol(0.02; idxs = sys.adder.out, continuity = :left) == 1.0
+        @test sol(0.02; idxs = sys.adder.out, continuity = :right) == 5.0
+        @test sol(0.015; idxs = sys.adder.out) == 1.0
+        @test sol(0.025; idxs = sys.adder.out) == 5.0
+        @test_throws r"FMI.*snapshot.*0\.035" sol(0.035; idxs = sys.adder.out)
+    end
+end
+
+@testset "Model Exchange native input changes alongside a registered clock at $clock_time" for clock_time in (0.03, 0.02)
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+    @parameters p = 1.0
+    @discretes q(t) = 10.0
+    @variables x(t) = 1.0 [irreducible = true]
+    clock = MTKBase.SymbolicDiscreteCallback(
+        [clock_time], MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; q = 20.0); modified = (; q));
+        reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System(
+        [adder.a ~ p * x, adder.b ~ q, D(x) ~ 0.0], t; systems = [adder], discrete_events = [clock]
+    )
+    set_p! = MTKBase.setp(sys, p)
+    read_live = MTKBase.getu(sys, (p, q, sys.adder.out))
+    live = NTuple{3, Float64}[]
+    change = DiscreteCallback(
+        (u, t, integ) -> t == 0.02, integ -> set_p!(integ, 3.0); save_positions = (true, true)
+    )
+    readback = DiscreteCallback(
+        (u, t, integ) -> t == 0.04, integ -> push!(live, Tuple(read_live(integ)));
+        save_positions = (false, false)
+    )
+    prob = ODEProblem(
+        sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.05);
+        callback = CallbackSet(change, readback)
+    )
+    sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02, 0.04], saveat = [0.015, 0.025, 0.035])
+    @test SciMLBase.successful_retcode(sol)
+    indices = findall(==(0.02), sol.t)
+    @test sol[sys.adder.out][first(indices)] == 11.0
+    @test sol(0.02; idxs = sys.adder.out, continuity = :left) == 11.0
+    @test sol(0.015; idxs = sys.adder.out) == 11.0
+    if clock_time == 0.02
+        @test unique(sol[sys.adder.out][indices]) == [11.0, 13.0, 23.0]
+        @test sol(0.02; idxs = sys.adder.out, continuity = :right) == 23.0
+        @test sol(0.025; idxs = sys.adder.out) == 23.0
+    else
+        @test sol[sys.adder.out][last(indices)] == 13.0
+        @test sol(0.02; idxs = sys.adder.out, continuity = :right) == 13.0
+        @test sol(0.025; idxs = sys.adder.out) == 13.0
+    end
+    @test sol(0.035; idxs = sys.adder.out) == 23.0
+    @test live == [(3.0, 20.0, 23.0)]
+end
+
+@testset "Model Exchange state-only output without an event" begin
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    sys = adder_system(fmu, :ME)
+    prob = ODEProblem(sys, [sys.adder.c => 0.0], (0.0, 0.04))
+    sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys.adder.c])
+    @test SciMLBase.successful_retcode(sol)
+    @test only(sol.u[end]) ≈ 0.16
+end
+
+@testset "An initial discrete output sees the supplied state" begin
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    output = only(filter(v -> v.name == "out", fmu.modelDescription.modelVariables))
+    output.variability = FMI.fmi2VariabilityDiscrete
+    output_ref = output.valueReference
+    original_update = fmu.cNewDiscreteStates
+    original_states = fmu.cGetContinuousStates
+    original_get = fmu.cGetReal
+    latched = Ref(NaN)
+    function update(instance, info)
+        status = ccall(original_update, Cuint, (Ptr{Cvoid}, Ptr{Cvoid}), instance, info)
+        state = Ref(0.0)
+        ccall(original_states, Cuint, (Ptr{Cvoid}, Ref{Cdouble}, Csize_t), instance, state, 1)
+        latched[] = Float64(state[] > 0)
+        return status
+    end
+    function get_real(instance, refs, n, values)
+        status = ccall(original_get, Cuint, (Ptr{Cvoid}, Ptr{UInt32}, Csize_t, Ptr{Cdouble}), instance, refs, n, values)
+        for i in 1:Int(n)
+            unsafe_load(refs, i) == output_ref && unsafe_store!(values, latched[], i)
+        end
+        return status
+    end
+    update_hook = @cfunction($update, Cuint, (Ptr{Cvoid}, Ptr{Cvoid}))
+    get_hook = @cfunction($get_real, Cuint, (Ptr{Cvoid}, Ptr{UInt32}, Csize_t, Ptr{Cdouble}))
+    fmu.cNewDiscreteStates = Base.unsafe_convert(Ptr{Cvoid}, update_hook)
+    fmu.cGetReal = Base.unsafe_convert(Ptr{Cvoid}, get_hook)
+    GC.@preserve update_hook get_hook begin
+        @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+        @mtkcompile sys = System([adder.a ~ 1.0, adder.b ~ 2.0], t; systems = [adder])
+        for start in (-2.0, 3.0)
+            prob = ODEProblem(sys, [sys.adder.c => start], (0.0, 0.02))
+            sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[sys.adder.c][1] == start
+            @test sol[sys.adder.out][1] == Float64(start > 0)
+        end
+    end
+end
+
+@testset "Dense output at an input change (terminate = $terminate)" for terminate in (true, false)
+    mktempdir() do unpackPath
+        fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME, unpackPath)
+        path = joinpath(fmu.path, "modelDescription.xml")
+        write(path, replace(read(path, String), "completedIntegratorStepNotNeeded=\"false\"" => "completedIntegratorStepNotNeeded=\"true\""))
+        @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+        @parameters p = 1.0
+        @variables x(t) = 1.0 [irreducible = true]
+        @mtkcompile sys = System([adder.a ~ p * x, adder.b ~ 0.0, D(x) ~ 0.0], t; systems = [adder])
+        set_p! = MTKBase.setp(sys, p)
+        function change(integ)
+            set_p!(integ, 5.0)
+            terminate && SciMLBase.terminate!(integ)
+            return nothing
+        end
+        callback = DiscreteCallback((u, t, integ) -> t == 0.02, change; save_positions = (true, true))
+        prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04); callback)
+        sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02])
+        if terminate
+            @test sol.retcode == SciMLBase.ReturnCode.Terminated
+            @test sol.t[end] == 0.02
+        else
+            @test SciMLBase.successful_retcode(sol)
+            @test sol(0.03; idxs = sys.adder.out, continuity = :left) == 5.0
+            @test sol(0.03; idxs = sys.adder.out, continuity = :right) == 5.0
+        end
+        @test sol[sys.adder.out][end] == 5.0
+        @test sol(0.02; idxs = sys.adder.out, continuity = :left) == 1.0
+        @test sol(0.02; idxs = sys.adder.out, continuity = :right) == 5.0
+    end
+end
+
+@testset "Symbolic event at an initial or final time ($case)" for case in (:initial, :terminate)
+    mktempdir() do unpackPath
+        fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME, unpackPath)
+        if case === :terminate
+            path = joinpath(fmu.path, "modelDescription.xml")
+            write(path, replace(read(path, String), "completedIntegratorStepNotNeeded=\"false\"" => "completedIntegratorStepNotNeeded=\"true\""))
+        end
+        only(filter(v -> v.name == "a", fmu.modelDescription.modelVariables)).variability = FMI.fmi2VariabilityDiscrete
+        @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+        @discretes host_a(t) = 1.0
+        change(m, o, ctx, integ) = (; host_a = integ.t < 0.02 ? 5.0 : 7.0)
+        function stop(m, o, ctx, integ)
+            SciMLBase.terminate!(integ)
+            return (;)
+        end
+        events = MTKBase.SymbolicDiscreteCallback[
+            MTKBase.SymbolicDiscreteCallback(
+                case === :initial ? [0.0, 0.02] : [0.01], MTKBase.ImperativeAffect(change; modified = (; host_a));
+                reinitializealg = SciMLBase.NoInit()
+            ),
+        ]
+        if case === :terminate
+            push!(
+                events, MTKBase.SymbolicDiscreteCallback(
+                    [0.03], MTKBase.ImperativeAffect(stop);
+                    reinitializealg = SciMLBase.NoInit()
+                )
+            )
+        end
+        @mtkcompile sys = System(
+            [adder.a ~ host_a, adder.b ~ 0.0], t; systems = [adder], discrete_events = events
+        )
+        prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04))
+        sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+        if case === :initial
+            @test SciMLBase.successful_retcode(sol)
+            indices = findall(iszero, sol.t)
+            @test length(indices) >= 2
+            @test sol[sys.adder.out][[first(indices), last(indices)]] == [1, 5]
+            @test sol[sys.adder.out][end] == 7
+        else
+            @test sol.retcode == SciMLBase.ReturnCode.Terminated
+            @test sol.t[end] == 0.03
+            @test sol[sys.adder.out][end] == 5
+            @test sol(0.03; idxs = sys.adder.out, continuity = :right) == 5
+        end
+    end
+end
+
+@testset "PresetTimeCallback at startup ($source)" for source in (:problem, :solve)
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+    @parameters p = 1.0
+    @variables x(t) = 1.0 [irreducible = true]
+    @mtkcompile sys = System([adder.a ~ p * x, adder.b ~ 0.0, D(x) ~ 0.0], t; systems = [adder])
+    set_p! = MTKBase.setp(sys, p)
+    callback = PresetTimeCallback([0.0], integ -> set_p!(integ, 5.0))
+    prob = ODEProblem(
+        sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04);
+        callback = source === :problem ? callback : nothing
+    )
+    options = source === :solve ? (; callback) : (;)
+    sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false, options...)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[sys.adder.c][end] ≈ 0.2
+    indices = findall(iszero, sol.t)
+    @test length(indices) >= 2
+    @test sol[sys.adder.out][[first(indices), last(indices)]] == [1, 5]
+    @test sol(0.0; idxs = sys.adder.out, continuity = :left) == 1
+    @test sol(0.0; idxs = sys.adder.out, continuity = :right) == 5
+    @test sol[sys.adder.out][end] == 5
+end
+
+@testset "A failed reinit unwinds both Model Exchange instances ($failure)" for failure in (:event, :instantiate)
+    first_fmu = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    second_fmu = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "3.0"; type = :ME)
+    @named a = MTK.FMIComponent(Val(2); fmu = first_fmu, type = :ME)
+    @named b = MTK.FMIComponent(Val(3); fmu = second_fmu, type = :ME)
+    @variables z(t) = 0.0
+    @mtkcompile sys = System([D(z) ~ 1.0], t; systems = [a, b])
+    integ = init(ODEProblem(sys, [], (0.0, 1.5)), Tsit5(); dt = 0.4, adaptive = false)
+    @test (length(first_fmu.components), length(second_fmu.instances)) == (1, 1)
+    function track_frees(fmu)
+        original_free = fmu.cFreeInstance
+        freed = Ref(0)
+        function free_instance(instance)
+            freed[] += 1
+            return ccall(original_free, Cvoid, (Ptr{Cvoid},), instance)
+        end
+        hook = @cfunction($free_instance, Cvoid, (Ptr{Cvoid},))
+        fmu.cFreeInstance = Base.unsafe_convert(Ptr{Cvoid}, hook)
+        return hook, freed
+    end
+    first_hook, first_freed = track_frees(first_fmu)
+    second_hook, second_freed = track_frees(second_fmu)
+    original_update = second_fmu.cUpdateDiscreteStates
+    function update(instance, needed, stop, nominals, values, defined, next_time)
+        status = ccall(
+            original_update, Cuint, (Ptr{Cvoid}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{Cdouble}),
+            instance, needed, stop, nominals, values, defined, next_time
+        )
+        unsafe_store!(stop, UInt8(1))
+        return status
+    end
+    attempts = Ref(0)
+    function no_instance(name, token, resources, visible, logging, environment, logger)
+        attempts[] += 1
+        return Ptr{Cvoid}(C_NULL)
+    end
+    hook = if failure === :event
+        update_hook = @cfunction($update, Cuint, (Ptr{Cvoid}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{UInt8}, Ptr{Cdouble}))
+        second_fmu.cUpdateDiscreteStates = Base.unsafe_convert(Ptr{Cvoid}, update_hook)
+        update_hook
+    else
+        creation_hook = @cfunction($no_instance, Ptr{Cvoid}, (Cstring, Cstring, Cstring, UInt8, UInt8, Ptr{Cvoid}, Ptr{Cvoid}))
+        second_fmu.cInstantiateModelExchange = Base.unsafe_convert(Ptr{Cvoid}, creation_hook)
+        creation_hook
+    end
+    GC.@preserve hook first_hook second_hook begin
+        if failure === :event
+            @test_throws r"terminate during initialization" SciMLBase.reinit!(integ)
+            @test second_freed[] == 2
+        else
+            @test_throws TypeError SciMLBase.reinit!(integ)
+            @test attempts[] == 1
+            @test second_freed[] == 1
+        end
+        @test first_freed[] == 2
+        @test isempty(first_fmu.components)
+        @test isempty(second_fmu.instances)
+    end
+end
+
+@testset "Model Exchange callback termination and remake" begin
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    sys = adder_system(fmu, :ME)
+    stop = Ref(true)
+    callback = DiscreteCallback(
+        (u, t, integ) -> t == 0.02 && stop[], integ -> SciMLBase.terminate!(integ);
+        save_positions = (true, true)
+    )
+    prob = ODEProblem(sys, [sys.adder.c => 0.0], (0.0, 0.04); callback)
+    early = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02])
+    @test early.retcode == SciMLBase.ReturnCode.Terminated
+    @test early.t[end] == 0.02
+    stop[] = false
+    later = solve(remake(prob; p = [sys.adder.value => 5.0]), Tsit5(); dt = 0.01, adaptive = false)
+    @test SciMLBase.successful_retcode(later)
+    @test later[sys.adder.out2][end] ≈ 0.64
+    @test early[sys.adder.out2][end] ≈ 0.16
+end
+
+@testset "Model Exchange dense output with unchanged inputs" begin
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    sys = adder_system(fmu, :ME)
+    prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04))
+    sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+    @test SciMLBase.successful_retcode(sol)
+    @test 0.025 ∉ sol.t
+    @test sol(0.025; idxs = sys.adder.out) == 3.0
+end
+
+@testset "VanDerPol finite-difference Jacobian" begin
+    fmu = loadFMU("VanDerPol", "ModelicaReferenceFMUs", "0.0.39", "3.0"; type = :ME)
+    @mtkcompile sys = MTK.FMIComponent(Val(3); fmu, type = :ME)
+    order = Int[findfirst(isequal(var), unknowns(sys)) for var in (sys.x0, sys.x1)]
+    for start in (0.0, 1.0e8)
+        prob = ODEProblem(sys, [sys.x0 => 1.0, sys.x1 => 2.0], (start, start + 1))
+        rhs(u) = (du = similar(u); prob.f(du, u, prob.p, start); du)
+        jac = FiniteDiff.finite_difference_jacobian(rhs, prob.u0)
+        @test jac[order, order] ≈ [0.0 1.0; -5.0 0.0] atol = 1.0e-6
     end
 end
