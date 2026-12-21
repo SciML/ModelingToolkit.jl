@@ -2672,7 +2672,7 @@ end
 end
 
 @testset "Prepared affects observe saved indices and live parameters" begin
-    @variables x(t) = 0.0 y(t) = 1.0
+    @variables x(t) = 0.0 y(t) = 1.0 [irreducible = true]
     @parameters a = 1.0
     @discretes p(t) = 10.0
     reader = Ref{Any}()
@@ -2726,6 +2726,22 @@ end
         @test !ModelingToolkitBase.saves_observations(reader[], incomplete)
         @test_throws ArgumentError reader[](incomplete, 1)
     end
+
+    @discretes (d(t))[1:2] = [1.0, 2.0]
+    arr_reader = Ref{Any}()
+    arr_affect = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (;);
+        prepare = (f, observe, setters) -> (arr_reader[] = observe; (f, identity)),
+        observed = (; d)
+    )
+    @mtkcompile arr_sys = System(
+        [D(x) ~ d[1] + d[2]], t, [x], [d];
+        discrete_events = [SymbolicDiscreteCallback([0.25], arr_affect)]
+    )
+    arr_sol = solve(ODEProblem(arr_sys, [], (0.0, 0.5)), Tsit5())
+    @test SciMLBase.successful_retcode(arr_sol)
+    @test ModelingToolkitBase.saves_observations(arr_reader[], arr_sol)
+    @test arr_reader[](arr_sol, 1).d == [1.0, 2.0]
 end
 
 @testset "Prepared affects preserve callback order unless requested ($order)" for order in
@@ -2846,5 +2862,15 @@ end
     cb = SciMLBase.DiscreteCallback((u, t, integ) -> t == 0.05, manual_cb)
     sol = solve(ODEProblem(sys, [], (0.0, 0.2)), Tsit5(); dt = 0.05, adaptive = false, callback = cb)
     @test SciMLBase.successful_retcode(sol)
+    @test any(entry -> entry[1] isa Int && entry[2] === false, slots)
+
+    empty!(slots)
+    noop = SciMLBase.DiscreteCallback((u, t, integ) -> false, identity)
+    sol_vec = solve(
+        ODEProblem(sys, [], (0.0, 0.2)), Tsit5();
+        dt = 0.05, adaptive = false, callback = SciMLBase.CallbackSet((), (cb, noop)),
+        erase_callbacks = true
+    )
+    @test SciMLBase.successful_retcode(sol_vec)
     @test any(entry -> entry[1] isa Int && entry[2] === false, slots)
 end

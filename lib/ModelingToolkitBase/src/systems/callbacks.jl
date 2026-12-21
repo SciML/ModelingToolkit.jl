@@ -1753,21 +1753,20 @@ is_prepared_affect(f::PreparedAffect) = true
 @inline affect_save_hook(fa::FunctionalAffect) = affect_save_hook(fa.user_affect)
 @inline affect_save_hook(pa::PreparedAffect) = pa.on_save
 
+@inline function _notify_save_hook(cb, integrator, i, finalizing)
+    cb isa SciMLBase.DiscreteCallback || return nothing
+    hook = affect_save_hook(cb.affect!)
+    return hook === nothing ? nothing : hook(integrator, i, finalizing)
+end
+
 @inline _notify_save_hooks(::Tuple{}, integrator, i, finalizing) = nothing
 @inline function _notify_save_hooks(cbs::Tuple, integrator, i, finalizing)
-    cb = first(cbs)
-    if cb isa SciMLBase.DiscreteCallback
-        hook = affect_save_hook(cb.affect!)
-        hook === nothing || hook(integrator, i, finalizing)
-    end
+    _notify_save_hook(first(cbs), integrator, i, finalizing)
     return _notify_save_hooks(Base.tail(cbs), integrator, i, finalizing)
 end
 function _notify_save_hooks(cbs::AbstractVector, integrator, i, finalizing)
     for cb in cbs
-        if cb isa SciMLBase.DiscreteCallback
-            hook = affect_save_hook(cb.affect!)
-            hook === nothing || hook(integrator, i, finalizing)
-        end
+        _notify_save_hook(cb, integrator, i, finalizing)
     end
     return nothing
 end
