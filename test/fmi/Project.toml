@@ -1,4 +1,6 @@
 [deps]
+DiffEqCallbacks = "459566f4-90b8-5000-8ac3-15dfb0a30def"
+FiniteDiff = "6a86dc24-6348-571c-b903-95158fe2bd41"
 FMI = "14a09403-18e3-468f-ad8a-74f8dda2d9ac"
 FMIImport = "9fcbc62e-52a0-44e9-a616-1359a0008194"
 FMIZoo = "724179cf-c260-40a9-bd27-cccc6fe2f195"
@@ -8,7 +10,9 @@ SafeTestsets = "1bc83da4-3b8d-516f-aca4-4fe02f6d838f"
 SciMLTesting = "09d9d899-5365-40a9-917a-5f67fddea283"
 
 [compat]
+DiffEqCallbacks = "4"
+FiniteDiff = "2"
 FMI = "0.14"
-FMIImport = "1"
+FMIImport = "1.4.2"
 SafeTestsets = "0.1, 1"
 SciMLTesting = "2.8"

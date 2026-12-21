@@ -56,6 +56,13 @@ end
 
     g = build_explicit_observed_function(io_sys, [x + u * t]; inputs = [u])
     @test g([1.0], [2.0], p, 3.0) ≈ [7.0]
+
+    affect = (m, o, ctx, integ) -> (;)
+    prepare = (f, observe, setters) -> (f, nothing)
+    @test ModelingToolkit.ImperativeAffect(affect; prepare) isa ModelingToolkit.ImperativeAffect
+    @test hasmethod(
+        ModelingToolkit.saves_observations, Tuple{ModelingToolkitBase.AffectObservations, Any}
+    )
 end
 
 # The exact set of externally-owned bindings ModelingToolkit deliberately exposes as part
@@ -156,7 +163,8 @@ const REEXPORTED_API = (
     :parameters, :parameters_toplevel, :ParentScope, :PDESystem, :poissonians, :Pre,
     :ProblemTypeCtx,
     :PyomoCollocation, :PyomoDynamicOptProblem, :renamespace, :reorder_dimension_by_tunables,
-    :reorder_dimension_by_tunables!, :respecialize, :Sample, :SampleTime, :SDESystem,
+    :reorder_dimension_by_tunables!, :respecialize, :Sample, :SampleTime,
+    :saves_observations, :SDESystem,
     :set_defaults, :setdefault, :setguess, :setnominal, :Shift, :ShiftIndex,
     :should_invalidate_mutable_cache_entry, :state_priorities, :state_priority,
     :stochastic_integral_transform, :store_to_mutable_cache!, :Stream, :strip_homotopy,
