@@ -104,6 +104,50 @@ end
     end
 end
 
+@testset "Manual saves before a terminating input event in FMI $version" for version in (2, 3)
+    @named fmu = reference_component("Feedthrough", version, :ME)
+    @discretes p(t) = 1.0
+    @variables x(t) = 1.0 [irreducible = true]
+    values = Dict(:Int32_input => 3.0, :Boolean_input => 1.0, :Enumeration_input => 2.0)
+    inputs = [MTK.getname(v) for v in unknowns(fmu) if MTK.isinput(v)]
+    eqs = [
+        getproperty(fmu, n) ~ (
+            n in (:Float64_continuous_input, :Float64_discrete_input) ?
+                p * x : get(values, n, 0.0)
+        ) for n in inputs
+    ]
+    clock = MTKBase.SymbolicDiscreteCallback(
+        [0.01], MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; p = m.p); modified = (; p));
+        reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([eqs; D(x) ~ 0.0], t; systems = [fmu], discrete_events = [clock])
+    partition = MTKBase.timeseries_parameter_index(sys, p).timeseries_idx
+    set_p! = MTKBase.setp(sys, p)
+    saved = Ref(0)
+    function stop!(integ)
+        set_p!(integ, 3.0)
+        @test first(SciMLBase.savevalues!(integ, true))
+        saved[] = length(SciMLBase.get_sol(integ).t)
+        set_p!(integ, 5.0)
+        SciMLBase.terminate!(integ)
+        return nothing
+    end
+    callback = DiscreteCallback(
+        (u, t, integ) -> t == 0.03, stop!; save_positions = (true, true),
+        saved_clock_partitions = (partition,), initializealg = SciMLBase.NoInit()
+    )
+    prob = ODEProblem(sys, [], (0.0, 0.06))
+    sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.03], callback)
+    @test sol.retcode == SciMLBase.ReturnCode.Terminated
+    output = sys.fmu.Float64_continuous_output
+    slots = findall(==(0.03), sol.t)
+    @test first(slots) < saved[] < last(slots)
+    @test sol[output][saved[]] == 3.0
+    @test unique(sol[output][slots]) == [1.0, 3.0, 5.0]
+    @test sol(0.03; idxs = output, continuity = :left) == 1.0
+    @test sol(0.03; idxs = output, continuity = :right) == 5.0
+end
+
 @testset "Retain the discrete output across an FMI $version restart" for version in (2, 3)
     @named fmu = reference_component("Feedthrough", version, :ME)
     @parameters p = 1.0

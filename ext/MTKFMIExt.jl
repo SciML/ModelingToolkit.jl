@@ -1382,11 +1382,14 @@ mutable struct MEOutputHistory
     eventful::Bool
     native_affect_ran::Bool
     native_boundary::Union{Nothing, MENativeBoundary}
+    native_affect_depth::Int
+    manual_boundaries::Dict{Int, MENativeBoundary}
 end
 
 function MEOutputHistory(storage = nothing)
     return MEOutputHistory(
-        Dict{NTuple{3, Float64}, Vector{Float64}}(), WeakRef(storage), 1, false, false, false, nothing
+        Dict{NTuple{3, Float64}, Vector{Float64}}(), WeakRef(storage), 1, false, false, false,
+        nothing, 0, Dict{Int, MENativeBoundary}()
     )
 end
 MEOutputHistory(history::MEOutputHistory) = history
@@ -1463,9 +1466,12 @@ function save_me_points!(observed_at, set_phase!, o, integrator, before = nothin
     live_parameters = integrator.p
     for i in history.next_saved:length(sol.t)
         time = Float64(sol.t[i])
+        manual = isempty(history.manual_boundaries) ? nothing : pop!(history.manual_boundaries, i, nothing)
         boundary = nothing
         if before !== nothing && i == before.slot && time == before.key[2]
             boundary = before
+        elseif manual !== nothing && time == manual.key[2]
+            boundary = manual
         elseif after !== nothing && i == after.slot && time == after.key[2]
             boundary = after
         end
@@ -1520,9 +1526,32 @@ function prepare_me_affect(f, observed_at, setters)
     return MEAffect(f, observed_at, set_phase!, set_discrete_outputs!), adapt
 end
 
+function record_me_native_save!(observed_at, integrator, i, finalizing)
+    o = observed_at(integrator.u, integrator.p, integrator.t)
+    history = o.history
+    if i === nothing
+        empty!(history.manual_boundaries)
+        history.native_affect_depth = 0
+        return nothing
+    end
+    !finalizing && history.active && history.native_affect_depth > 0 || return nothing
+    sol = SciMLBase.get_sol(integrator)
+    saves_me_observations(observed_at, sol) || return nothing
+    saved_time = Float64(sol.t[i])
+    saved_time == Float64(integrator.t) || return nothing
+    point = observed_at(sol, i; live_parameters = integrator.p)
+    point.event_epoch == o.event_epoch || return nothing
+    history.manual_boundaries[i] = MENativeBoundary(
+        me_key(point, saved_time), i, copy(as_fmi_vector(point.inputs))
+    )
+    return nothing
+end
+
 function prepare_me_step(f, observed_at, setters)
     affect, adapt = prepare_me_affect(f, observed_at, setters)
-    return affect, adapt, :after_callbacks
+    on_save = adapt === nothing ? nothing :
+        (integrator, i, finalizing) -> record_me_native_save!(observed_at, integrator, i, finalizing)
+    return affect, adapt, :after_callbacks, on_save
 end
 
 struct MENativeAffect{F, O, S}
@@ -1541,7 +1570,12 @@ function (f::MENativeAffect)(integrator, args...)
         # Saving older points can leave the FMU at a different time.
         sync_me_point!(o.wrapper, as_fmi_vector(o.state_values), before.inputs, integrator.t)
     end
-    result = f.affect!(integrator, args...)
+    o.history.native_affect_depth += 1
+    result = try
+        f.affect!(integrator, args...)
+    finally
+        o.history.native_affect_depth -= 1
+    end
     post = observed_at(integrator.u, integrator.p, integrator.t)
     post.history.native_affect_ran = true
     post.history.native_boundary =
@@ -1814,6 +1848,8 @@ function fmiMEInitialize!(
             m.history.eventful = true
             m.history.next_saved = length(sol.t) + 1
             m.history.native_boundary = MENativeBoundary(me_key(o, integrator.t), m.history.next_saved, copy(inputs))
+            m.history.native_affect_depth = 0
+            empty!(m.history.manual_boundaries)
             m.history
         else
             fresh = MEOutputHistory(storage)
@@ -1887,6 +1923,8 @@ function fmiMEFinalize!(m, o, ctx, integrator, observed_at, set_phase!)
     finally
         if haskey(o, :history)
             o.history.native_boundary = nothing
+            o.history.native_affect_depth = 0
+            empty!(o.history.manual_boundaries)
             o.history.active = false
         end
         reset_instance!(wrapper)

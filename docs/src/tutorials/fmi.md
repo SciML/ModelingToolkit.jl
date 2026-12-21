@@ -106,6 +106,11 @@ Use `continuity = :left` or `continuity = :right` to choose between saved sides 
 event. Queries without a saved sample raise an error because the FMU's internal state
 or inputs may be unavailable. Include additional times in `saveat` when needed.
 
+When a callback makes several saves at the same time, use the saved index to read an
+intermediate continuous output. For example, `sol[output][i]` returns the value at save
+`i` when the callback changes a clocked input again before returning. Register the input
+clock on the callback. If one callback writes several values to an ordinary parameter,
+the solver does not record its intermediate values. Use a clocked input for that case.
 A Model Exchange FMU accepts changes to discrete inputs in Event Mode, so its discrete
 outputs can change later than the host input.
 
