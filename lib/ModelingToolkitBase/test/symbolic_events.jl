@@ -320,6 +320,23 @@ end
     sol = solve(prob, Tsit5())
     @test minimum(t -> abs(t - 1), sol.t) < 1.0e-9 # test that the solver stepped at the first root
     @test minimum(t -> abs(t - 2), sol.t) < 1.0e-9 # test that the solver stepped at the second root
+
+    # Scalar vs vector ContinuousCallback under out-of-place ODEProblem{false}
+    @named oop_scalar_sys = System([D(x) ~ 1.0], t, continuous_events = [x ~ 1])
+    oop_scalar_sys = complete(oop_scalar_sys)
+    oop_prob = ODEProblem{false}(oop_scalar_sys, [x => 0.0], (0.0, 2.0))
+    @test get_callback(oop_prob) isa ModelingToolkitBase.DiffEqCallbacks.ContinuousCallback
+    oop_sol = solve(oop_prob, Tsit5())
+    @test SciMLBase.successful_retcode(oop_sol)
+    @test minimum(ti -> abs(ti - 1.0), oop_sol.t) < 1.0e-9
+    @named oop_vec_sys = System([D(x) ~ 1.0], t, continuous_events = [x ~ 1, x ~ 2])
+    oop_vec_sys = complete(oop_vec_sys)
+    oop_vec_prob = ODEProblem{false}(oop_vec_sys, [x => 0.0], (0.0, 3.0))
+    @test get_callback(oop_vec_prob) isa ModelingToolkitBase.DiffEqCallbacks.VectorContinuousCallback
+    oop_vec_sol = solve(oop_vec_prob, Tsit5())
+    @test SciMLBase.successful_retcode(oop_vec_sol)
+    @test minimum(ti -> abs(ti - 1.0), oop_vec_sol.t) < 1.0e-9
+    @test minimum(ti -> abs(ti - 2.0), oop_vec_sol.t) < 1.0e-9
 end
 
 @testset "Bouncing Ball" begin

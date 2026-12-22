@@ -832,7 +832,8 @@ function (cc::CompiledCondition{false})(u, t, integ)
         cc.f(tmp, u, parameter_values(integ), t)
         tmp[1]
     else
-        cc.f(u, parameter_values(integ), t)
+        res = cc.f(u, parameter_values(integ), t)
+        res isa AbstractArray ? only(res) : res
     end
 end
 

@@ -312,6 +312,18 @@ function saves_states(sol, state_idxs)
     return all(in(saved), state_idxs)
 end
 
+function _saves_clock_partitions(observe::AffectObservations, sol)
+    isempty(observe.partitions) && return true
+    SymbolicIndexingInterface.is_parameter_timeseries(sol) == SymbolicIndexingInterface.Timeseries() ||
+        return false
+    ss = SciMLBase.get_saved_subsystem(sol)
+    # Numeric `save_idxs` constructs a SavedSubsystem with `identity_partitions === nothing`
+    # (`SciMLBase.get_saveable_values` assumes an iterable collection), meaning no clock partition was saved.
+    ss !== nothing && isnothing(ss.identity_partitions) && return false
+    ps = parameter_values(sol)
+    return all(idx -> SciMLBase.get_saveable_values(sol, ps, idx) !== nothing, observe.partitions)
+end
+
 """
     saves_observations(observe, sol)
 
@@ -320,11 +332,7 @@ partitions needed by the reader passed to `ImperativeAffect` via `prepare`.
 """
 function saves_observations(observe::AffectObservations, sol)
     saves_states(sol, observe.states) || return false
-    isempty(observe.partitions) && return true
-    SymbolicIndexingInterface.is_parameter_timeseries(sol) == SymbolicIndexingInterface.Timeseries() ||
-        return false
-    ps = parameter_values(sol)
-    return all(idx -> SciMLBase.get_saveable_values(sol, ps, idx) !== nothing, observe.partitions)
+    return _saves_clock_partitions(observe, sol)
 end
 
 function (observed_at::AffectObservations)(
@@ -338,8 +346,7 @@ function (observed_at::AffectObservations)(
     if !isempty(observed_at.partitions)
         SymbolicIndexingInterface.is_parameter_timeseries(sol) == SymbolicIndexingInterface.Timeseries() ||
             throw(ArgumentError("Observation replay requires saved discrete clock partitions"))
-        ps = parameter_values(sol)
-        all(idx -> SciMLBase.get_saveable_values(sol, ps, idx) !== nothing, observed_at.partitions) ||
+        _saves_clock_partitions(observed_at, sol) ||
             throw(
             ArgumentError(
                 "Observation replay requires every discrete clock partition the observations read to be saved; include them all in `save_idxs`"
