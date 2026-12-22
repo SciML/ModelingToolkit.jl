@@ -113,7 +113,8 @@ initialization system and compiled into its `postcondition` hook:
     recompiling the initialization system.
   - Otherwise (for example, a floating diode `limited(v1 - v2, ...)` or a nonlinear
     expression `limited(v^2, ...)`), the uncompiled initialization system is augmented in
-    PCNR form with an irreducible auxiliary unknown and recompiled.
+    PCNR form with an irreducible auxiliary unknown and recompiled for square systems.
+    Non-affine limiters are omitted for least-squares initialization to preserve its objective.
   - Multi-block initialization problems (`SCCNonlinearProblem`) attach the `postcondition`
     only to the SCC blocks that contain limited unknowns, and underdetermined or
     overdetermined initialization problems (`NonlinearLeastSquaresProblem`) receive the

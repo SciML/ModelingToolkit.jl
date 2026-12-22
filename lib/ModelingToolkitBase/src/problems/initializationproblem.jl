@@ -125,9 +125,13 @@ function InitializationProblem{iip, specialize}(
     if simplify_system
         isys = compile_isys(isys)
     end
-    isys = attach_initialization_limiters(
-        sys, isys, isys_uncompiled; compile_fn = compile_isys
-    )
+    if !haskey(kwargs, :postcondition)
+        square = length(equations(isys)) + length(pareqs) == length(unknowns(isys))
+        isys = attach_initialization_limiters(
+            sys, isys, isys_uncompiled; compile_fn = compile_isys,
+            allow_augmentation = square
+        )
+    end
     for i in eachindex(pareqs)
         eq = pareqs[i]
         pareqs[i] = Symbolics.COMMON_ZERO ~ (eq.rhs - eq.lhs)

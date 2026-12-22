@@ -581,6 +581,9 @@ function _limiter_origin(actual, origin::Symbol)
     return "the `limited` quantity `$(actual)`"
 end
 
+_limiter_iszero(x) = iszero(x)
+@register_symbolic _limiter_iszero(x)::Bool
+
 _is_const_one(x) = isconst(x) && (v = unwrap_const(x); v isa Number && isone(v))
 
 # `L` limits the physical quantity `a * z + b`; the solver only ever sees `z`, so the
@@ -597,7 +600,7 @@ function _conjugate_limiter(ir::IRStructure{VartypeT}, limiter, a, b)
         LIMIT_OLD => unwrap(a * limitold + b)
     )
     conjugated = SU.IRSubstituter{false}(ir, rules)(unwrap(limiter))
-    return unwrap((wrap(conjugated) - b) / a)
+    return unwrap(SU.ifelse_branching(_limiter_iszero(a), limitnew, (wrap(conjugated) - b) / a))
 end
 
 function _bound_parameter_subber(sys::AbstractSystem)
@@ -713,7 +716,7 @@ quantity depends on any unknown of `isys`.
 function attach_initialization_limiters(
         sys::AbstractSystem, isys::AbstractSystem,
         isys_uncompiled::Union{Nothing, AbstractSystem} = nothing;
-        compile_fn = nothing
+        compile_fn = nothing, allow_augmentation = true
     )
     specs = getmetadata(sys, StageLimitedCtx, nothing)
     (specs === nothing || isempty(specs)) && return isys
@@ -763,6 +766,7 @@ function attach_initialization_limiters(
         merged = existing === nothing ? init_specs : [existing; init_specs]
         return setmetadata(isys, LimitedCtx, merged)
     end
+    allow_augmentation || return isys
     if isys_uncompiled !== nothing && compile_fn !== nothing
         augmented = _augment_init_limiters(_sys, isys_uncompiled, active_specs)
         return compile_fn(augmented)

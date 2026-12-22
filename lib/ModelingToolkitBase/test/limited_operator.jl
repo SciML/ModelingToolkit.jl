@@ -208,6 +208,11 @@ end
     fixed = [0.9]
     post(fixed, [0.9], prob.p, nothing)
     @test fixed[1] ≈ 0.9
+
+    zero_gain = NonlinearProblem(stage, [v => 0.0, g2 => 0.0, tmp => 0.1])
+    unchanged = [3.0]
+    zero_gain.kwargs[:postcondition](unchanged, [0.0], zero_gain.p, nothing)
+    @test unchanged == [3.0]
 end
 
 # The single-state stage system for a bounded transient model, built the way
@@ -791,6 +796,71 @@ end
             sol = solve(ip; maxiters = 1000)
             @test SciMLBase.successful_retcode(sol)
             @test sol[b]^2 ≈ sol[a] + 1 rtol = 1.0e-8
+        end
+    end
+end
+
+@testset "initialization limiter regressions" begin
+    L = max(limitold - 0.25, min(limitold + 0.25, limitnew))
+    @variables v(t)
+    @testset "least-squares objective" begin
+        for target in (1.0, 1.01)
+            values = Float64[]
+            for use_limiter in (false, true)
+                q = use_limiter ? limited(v^2, L) : v^2
+                @mtkcompile sys = System(
+                    [D(v) ~ sin(q)], t;
+                    initialization_eqs = [exp(v^2) ~ exp(1.0), v^3 ~ target],
+                    guesses = [v => 1.0]
+                )
+                prob = ModelingToolkitBase.InitializationProblem(sys, 0.0, []; fully_determined = false)
+                sol = solve(prob, GaussNewton(); abstol = 1.0e-12, reltol = 1.0e-12)
+                @test SciMLBase.successful_retcode(sol)
+                x = sol[v]
+                gradient = 4x * exp(x^2) * (exp(x^2) - exp(1.0)) + 6x^2 * (x^3 - target)
+                @test abs(gradient) < 1.0e-8
+                push!(values, (exp(x^2) - exp(1.0))^2 + (x^3 - target)^2)
+            end
+            @test values[1] ≈ values[2] atol = 1.0e-12
+        end
+    end
+    @testset "explicit corrector retains state layout" begin
+        @mtkcompile sys = System(
+            [D(v) ~ sin(limited(v^2, L)) + v^3 - 2], t;
+            initialization_eqs = [D(v) ~ 0], guesses = [v => 1.0]
+        )
+        calls = Ref(0)
+        function correct!(up, old, p, cache)
+            calls[] += 1
+            up[1] = max(only(old) - 0.25, min(only(old) + 0.25, only(up)))
+            return nothing
+        end
+        prob = ModelingToolkitBase.InitializationProblem(sys, 0.0, []; use_scc = false, postcondition = correct!)
+        sol = solve(prob, NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol)
+        @test calls[] > 0
+        @test sol[v] ≈ 1.0382046846370843
+        generated = ModelingToolkitBase.InitializationProblem(sys, 0.0, []; use_scc = false)
+        @test haskey(generated.kwargs, :postcondition)
+    end
+    @testset "zero runtime affine gain" begin
+        @variables x(t)
+        @parameters k
+        @mtkcompile sys = System(
+            [D(x) ~ 4 - x^2 - sin(limited(v - k * x, L)), D(v) ~ -v], t;
+            initialization_eqs = [D(x) ~ 0, v ~ x], guesses = [x => 1.0, v => 1.0]
+        )
+        control = ODEProblem(sys, [k => 0.5], (0.0, 0.1))
+        for prob in (control, ODEProblem(sys, [k => 1.0], (0.0, 0.1)), remake(control; p = [k => 1.0]))
+            ip = prob.f.initialization_data.initializeprob
+            sol = solve(ip, NewtonRaphson())
+            @test SciMLBase.successful_retcode(sol)
+            proposal = copy(sol.u)
+            ip.kwargs[:postcondition](proposal, sol.u, ip.p, nothing)
+            @test proposal ≈ sol.u
+            osol = solve(prob, ImplicitEuler(); dt = 0.01, adaptive = false)
+            @test SciMLBase.successful_retcode(osol)
+            @test osol[v, 1] ≈ sol[v] rtol = 1.0e-6
         end
     end
 end
