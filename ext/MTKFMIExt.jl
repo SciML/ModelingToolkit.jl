@@ -2,7 +2,8 @@ module MTKFMIExt
 
 using ModelingToolkit
 using SymbolicIndexingInterface: NotSymbolic, symbolic_type, parameter_index, parameter_values,
-    is_parameter_timeseries, Timeseries, get_parameter_timeseries_collection, state_values
+    is_parameter_timeseries, Timeseries, get_parameter_timeseries_collection, state_values,
+    getu, is_parameter, is_variable
 using ModelingToolkitBase: t_nounits, D_nounits
 using DocStringExtensions: TYPEDEF, TYPEDFIELDS, TYPEDSIGNATURES
 import ModelingToolkit as MTK
@@ -1676,7 +1677,7 @@ function _build_me_dep_getter(wrapper, integrator)
         item = SymbolicUtils.unwrap(pop!(queue))
         item isa SymbolicUtils.BasicSymbolic || continue
         empty!(syms)
-        SymbolicUtils.search_variables!(syms, item; is_atomic = MTKBase.OperatorIsAtomic{SymbolicUtils.Operator}())
+        SymbolicUtils.search_variables!(syms, item)
         for v in syms
             iv !== nothing && isequal(v, iv) && continue
             if haskey(obs_map, v)
@@ -1684,10 +1685,10 @@ function _build_me_dep_getter(wrapper, integrator)
                     push!(seen_obs, v)
                     push!(queue, obs_map[v])
                 end
-            elseif MTKBase.is_variable(sys, v) || MTKBase.is_parameter(sys, v)
+            elseif is_variable(sys, v) || is_parameter(sys, v)
                 if !(v in seen_deps)
                     push!(seen_deps, v)
-                    if MTKBase.is_variable(sys, v)
+                    if is_variable(sys, v)
                         push!(deps, v)
                     else
                         pidx = parameter_index(sys, v)
@@ -1700,7 +1701,7 @@ function _build_me_dep_getter(wrapper, integrator)
         end
     end
     isempty(deps) && return nothing
-    return MTKBase.getu(sys, Tuple(deps))
+    return getu(sys, Tuple(deps))
 end
 
 function _read_me_deps(history, wrapper, integrator)
@@ -1828,8 +1829,10 @@ wrap_me_affect(affect!, observed_at, set_phase!) =
     isnothing(affect!) || affect! === MTKBase.EMPTY_AFFECT ? affect! :
     MENativeAffect(affect!, observed_at, set_phase!)
 
+const DEFAULT_CB_INITIALIZE = SciMLBase.DiscreteCallback((u, t, integrator) -> false, identity).initialize
+
 wrap_me_initialize(init, observed_at) =
-    (isnothing(init) || init === SciMLBase.INITIALIZE_DEFAULT) ? init :
+    (isnothing(init) || init === DEFAULT_CB_INITIALIZE) ? init :
     MEInitHook(init, observed_at)
 
 adapt_me_callback(cb, observed_at, set_phase!) = cb
