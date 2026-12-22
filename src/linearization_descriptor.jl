@@ -42,8 +42,8 @@ _num_rows(sj::SymbolicJacobian) = size(sj.pattern, 1)
 """
     $(TYPEDEF)
 
-The rows `rows` of the in-place function `fn` with `nrows` rows, as a function of the
-elements `cols` of its first argument. The full first argument is passed after them.
+The in-place function `fn` as a function of the elements `cols` of its first argument. The
+full first argument is passed after them.
 
 # Fields
 
@@ -51,28 +51,25 @@ $(TYPEDFIELDS)
 """
 struct RestrictedFunction{F}
     fn::F
-    rows::Vector{Int}
     cols::Vector{Int}
-    nrows::Int
 end
 
 function (rf::RestrictedFunction)(du, v, x, args...)
     xv = copyto!(similar(v, length(x)), x)
     xv[rf.cols] = v
-    duv = similar(du, rf.nrows)
-    rf.fn(duv, xv, args...)
-    return copyto!(du, view(duv, rf.rows))
+    rf.fn(du, xv, args...)
+    return du
 end
 
 # `entries` are the `(row, column, coefficient)`s of the affine rows, and `reads` the
-# `(row, column)`s of the variables in the other rows. `fn` is called as `fn(du, x, args...)`.
-function SymbolicJacobian{T}(sys, entries, reads, dims, fn, autodiff, x, args...) where {T}
-    rows = sort!(unique(first.(reads)))
+# `(row, column)`s of the variables in the other rows `rows`, which `fn(du, x, args...)`
+# evaluates.
+function SymbolicJacobian{T}(sys, entries, reads, dims, fn, rows, autodiff, x, args...) where {T}
     cols = sort!(unique(last.(reads)))
     jac = if isempty(reads)
         nothing
     else
-        rf = RestrictedFunction(fn, rows, cols, dims[1])
+        rf = RestrictedFunction(fn, cols)
         PreparedJacobian{true}(rf, Vector{T}(undef, length(rows)), autodiff, x[cols], DI.Constant(x), args...)
     end
     inds = LinearIndices((length(rows), length(cols)))
@@ -88,13 +85,15 @@ end
 # `(p, t) -> values of exprs`. The out-of-place function of `build_function_wrapper` is not
 # chunked, and its compile time grows faster than its length, so long lists are generated in
 # chunks. Each chunk unpacks only the parameters it reads, directly or through a binding:
-# unpacking all of them in every chunk is quadratic in the size of the system.
+# unpacking all of them in every chunk is quadratic in the size of the system. The parameters
+# of a system completed with `split = false` are positional, so there all of them are passed.
 const PARAMETER_FUNCTION_CHUNK = 500
 
 function _parameter_function(sys, exprs)
     isempty(exprs) && return Returns(Float64[])
     binds = bindings(sys)
-    ps = Set{SymbolicT}(parameters(sys; initial_parameters = true))
+    ps = parameters(sys; initial_parameters = true)
+    issplit = get_index_cache(sys) !== nothing
     fs = map(Iterators.partition(exprs, PARAMETER_FUNCTION_CHUNK)) do chunk
         used = Set{SymbolicT}()
         todo = reduce(vcat, map(collect ∘ _symbols_of, chunk))
@@ -104,7 +103,8 @@ function _parameter_function(sys, exprs)
             push!(used, v)
             haskey(binds, v) && append!(todo, _symbols_of(binds[v]))
         end
-        generate_custom_function(sys, collect(chunk), SymbolicT[], collect(intersect(used, ps)); expression = Val{false})[1]
+        chunkps = issplit ? filter(in(used), ps) : ps
+        generate_custom_function(sys, collect(chunk), SymbolicT[], chunkps; expression = Val{false})[1]
     end
     return (p, t) -> reduce(vcat, [f(Float64[], p, t) for f in fs])
 end
@@ -146,10 +146,10 @@ end
 
 Return the [`SymbolicJacobian`](@ref)s of the rows `exprs` with respect to the unknowns of
 `sys` and to `inputs`, and the pair of the indices of the affine rows and the function
-`(p, t) -> values` of their remainders. `uf(du, u, p, t)` and `pf(du, input, u, p, t)`
-evaluate the same rows numerically.
+`(p, t) -> values` of their remainders. `wrap` is whether to call the function of the rows
+that are not affine through function wrappers.
 """
-function _symbolic_jacobians(sys, exprs, inputs, uf, pf, autodiff, u::Vector{T}, inputvals, p, t) where {T}
+function _symbolic_jacobians(sys, exprs, inputs, wrap, autodiff, u::Vector{T}, inputvals, p, t) where {T}
     nx = length(u)
     vars = SymbolicT[unknowns(sys); inputs]
     cols = Dict{SymbolicT, Int}(v => j for (j, v) in enumerate(vars))
@@ -202,10 +202,22 @@ function _symbolic_jacobians(sys, exprs, inputs, uf, pf, autodiff, u::Vector{T},
             push!(remainders, remainder)
         end
     end
+    # Only the rows that are not affine are evaluated with dual numbers.
+    rows = setdiff(eachindex(exprs), affine_rows)
+    fn = if isempty(rows)
+        nothing
+    else
+        opts = GeneratedFunctionOptions(; expression = Val{false})
+        observed_fn = build_explicit_observed_function(sys, exprs[rows], opts)
+        wrap ? SciMLBase.wrapfun_iip(SciMLBase.Void{Any}(observed_fn), (u, u, p, t)) : SciMLBase.Void(observed_fn)
+    end
     m = length(exprs)
     cu, cp, ct = DI.Constant(u), DI.Constant(p), DI.Constant(t)
-    u_jac = SymbolicJacobian{T}(sys, entries[1], reads[1], (m, nx), uf, autodiff, u, cp, ct)
-    p_jac = SymbolicJacobian{T}(sys, entries[2], reads[2], (m, length(inputs)), pf, autodiff, inputvals, cu, cp, ct)
+    u_jac = SymbolicJacobian{T}(sys, entries[1], reads[1], (m, nx), fn, rows, autodiff, u, cp, ct)
+    p_jac = SymbolicJacobian{T}(
+        sys, entries[2], reads[2], (m, length(inputs)), HPFun(fn, setp_oop(sys, inputs)), rows,
+        autodiff, inputvals, cu, cp, ct
+    )
     return u_jac, p_jac, (affine_rows, _parameter_function(sys, remainders))
 end
 

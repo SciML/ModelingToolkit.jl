@@ -283,3 +283,31 @@ end
     @test T * s.g ≈ m.g && s.h == m.h
     @test all(f -> response(s, f) ≈ response(m, f), FREQS)
 end
+
+@testset "System with split = false" begin
+    @parameters b = 4.0
+    @named sys = System([y ~ a * u + b], t)
+    m, = linearize(
+        sys, [u], [y]; op = Dict(u => 1.0), descriptor = true, split = false,
+        initialize = false, specialize = ModelingToolkit.SciMLBase.FullSpecialize
+    )
+    @test m.D == [2.0;;] && m.h == [4.0]
+end
+
+# without a method for dual numbers
+gain(v::Float64) = v + 1
+@register_symbolic gain(v)
+
+@testset "Affine rows are not evaluated with dual numbers" begin
+    @variables y2(t)
+    @named static = System([y ~ gain(a) * u, y2 ~ u^2], t)
+    @named dynamic = System([D(x) ~ u - gain(a) * x, D(w) ~ u^2 - w^3, y ~ gain(a) * x, y2 ~ w * u], t)
+    for specialize in (nothing, ModelingToolkit.SciMLBase.FullSpecialize)
+        m, = linearize(static, [u], [y, y2]; op = Dict(u => 1.0), descriptor = true, specialize)
+        @test m.D ≈ [3.0; 2.0;;]
+        m, ssys = linearize(dynamic, [u], [y, y2]; op = Dict(x => 1.0, w => 2.0, u => 1.0), descriptor = true, specialize)
+        m = ModelingToolkit.reorder_unknowns(m, unknowns(ssys), [x, w])
+        @test m.A ≈ [-3.0 0.0; 0.0 -12.0] && m.B ≈ [1.0; 2.0;;]
+        @test m.C ≈ [3.0 0.0; 0.0 1.0] && m.D ≈ [0.0; 2.0;;]
+    end
+end

@@ -405,7 +405,7 @@ function _linearization_function_compiled(
         Tp = promote_type(parameter_eltype, typeof(t0))
         if descriptor
             _, hp_jac, affine_outputs = _symbolic_jacobians(
-                sys, output_rows, inputs, h, hp_fun, autodiff, Tp[], inputvals, p, t0
+                sys, output_rows, inputs, wrap, autodiff, Tp[], inputvals, p, t0
             )
             affine_constants = ((Int[], Returns(Tp[])), affine_outputs)
         else
@@ -417,11 +417,10 @@ function _linearization_function_compiled(
     elseif descriptor
         rows = SymbolicT[isdiffeq(eq) ? eq.rhs : unwrap(eq.rhs - eq.lhs) for eq in full_equations(sys)]
         uf_jac, pf_jac, affine_equations = _symbolic_jacobians(
-            sys, rows, inputs, UFFun(prob.f), PFFun(prob.f, setp_oop(sys, inputs)),
-            autodiff, u0T, inputvals, p, T(t0)
+            sys, rows, inputs, wrap, autodiff, u0T, inputvals, p, T(t0)
         )
         h_jac, hp_jac, affine_outputs = _symbolic_jacobians(
-            sys, output_rows, inputs, h, hp_fun, autodiff, u0T, inputvals, p, T(t0)
+            sys, output_rows, inputs, wrap, autodiff, u0T, inputvals, p, T(t0)
         )
         affine_constants = (affine_equations, affine_outputs)
     else
