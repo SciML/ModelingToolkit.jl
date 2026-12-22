@@ -634,16 +634,18 @@ end
 
 const HardwareFloat = Union{Float16, Float32, Float64}
 
+_is_concrete_hardware_float(::Type{T}) where {T} = isconcretetype(T) && T <: HardwareFloat
+
 # Whether promoting `T1` and `T2` is exact and keeps the structure: two hardware floats or two
 # dense arrays of hardware floats with the same dimension.
 function _is_exact_float_promotion(::Type{T1}, ::Type{T2}) where {T1, T2}
     # `T1` is a promotion of the replacement types, which may leave the rank open.
     isconcretetype(T1) || return false
     if T1 <: AbstractArray || T2 <: AbstractArray
-        return T1 <: Array{<:HardwareFloat} && T2 <: Array{<:HardwareFloat} &&
-            ndims(T1) == ndims(T2)
+        return T1 <: Array && T2 <: Array && ndims(T1) == ndims(T2) &&
+            _is_concrete_hardware_float(eltype(T1)) && _is_concrete_hardware_float(eltype(T2))
     end
-    return T1 <: HardwareFloat && T2 <: HardwareFloat
+    return _is_concrete_hardware_float(T1) && _is_concrete_hardware_float(T2)
 end
 
 # `val` converted to `type` (see `_is_exact_float_promotion`), or `nothing` if an entry would
@@ -665,7 +667,7 @@ function _convert_exactly(::Type{<:AbstractArray{T}}, val::Array) where {T}
     return exact ? converted : nothing
 end
 
-# `T`, widened as needed to not round any untouched value, and the untouched values already
+# `T`, widened as needed to not round any untouched value, and the untouched arrays already
 # converted to it while checking this (or `nothing`). A function barrier: the narrowed type
 # is not inferrable in the caller.
 function _widen_for_untouched(
@@ -686,6 +688,8 @@ function _widen_for_untouched(
             isconcretetype(promoted) || continue
             return _widen_for_untouched(promoted, oldbuf, newbuf)
         end
+        # Scalars are cheap to convert again, so only arrays are worth keeping.
+        val isa Array || continue
         converted === nothing && (converted = similar(newbuf, Any))
         converted[i] = val
     end

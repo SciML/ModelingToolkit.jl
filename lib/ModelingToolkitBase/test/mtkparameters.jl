@@ -684,7 +684,7 @@ end
     @test getp(dsys, D1)(newps) === SMatrix{2, 2, Float32}(inexact)
 end
 
-@testset "`remake_buffer` with replacements of different ranks" begin
+@testset "`remake_buffer` with replacements of different ranks and `Union` eltypes" begin
     @parameters a[1:2]::Float64 [tunable = false] b[1:2]::Float64 [tunable = false]
     @parameters c[1:2]::Float64 [tunable = false]
     @variables x(t)
@@ -696,6 +696,18 @@ end
     newps = remake_buffer(sys, ps, idxs, Any[ones(Float32, 2), ones(Float32, 2, 1)])
     @test getp(sys, b)(newps) isa Matrix{Float32}
     @test getp(sys, c)(newps) == [0.5, 2.0]
+    # untouched `Union` element types are converted as before, without checking each entry
+    U = Union{Float32, Float64}
+    ps = remake_buffer(
+        sys, ps, [idxs; parameter_index(sys, c)],
+        Any[U[1 + eps(), 1.0], U[2.0, 2.0], U[3.0, 3.0]]
+    )
+    newps = remake_buffer(
+        sys, ps, [idxs[2], parameter_index(sys, c)], Any[Float32[3, 3], [4, 4]]
+    )
+    @test getp(sys, a)(newps) == [1, 1]
+    @test getp(sys, b)(newps) == [3, 3]
+    @test getp(sys, c)(newps) == [4, 4]
 end
 
 @testset "`remake_buffer` keeps the replacement width when untouched constants fit" begin
