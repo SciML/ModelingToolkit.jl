@@ -247,7 +247,10 @@ function MTKParameters(
         initials_buffer = SVector{0, Float64}()
     end
     disc_buffer = narrow_buffer_type.(disc_buffer; p_constructor)
-    const_buffer = narrow_buffer_type.(const_buffer; p_constructor)
+    const_buffer = map(const_buffer, Tuple(ic.constant_buffer_sizes)) do buffer, template
+        # `p_constructor` applied to the entries would change the declared type
+        isempty(template.shapes) ? narrow_buffer_type(buffer; p_constructor) : p_constructor(buffer)
+    end
 
     if !iszero(diffcaches_buffer_idx)
         cache_elT = eltype(initials_buffer)
@@ -593,6 +596,37 @@ end
 function validate_shaped_replacement(indp, idx::ParameterIndex, val)
     idx.shape === nothing && return nothing
     return validate_indexed_shape(get_index_cache(indp_to_system(indp)), idx, val)
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Return `oldbuf` with the constant buffers holding the whole shaped parameters in `idxs` converted
+to an element type that represents `vals` exactly. Buffers supplied through
+`SciMLStructures.replace` may be narrower than the declared type.
+"""
+function widen_shaped_buffers(oldbuf::MTKParameters, idxs, vals)
+    constant = oldbuf.constant
+    for (idx, val) in zip(idxs, vals)
+        idx.portion isa SciMLStructures.Constants && idx.shape !== nothing || continue
+        i = first(idx.idx)
+        bufT = eltype(constant[i])
+        T = promote_type(bufT, typeof(val))
+        (val isa bufT || T === bufT) && continue
+        constant = Base.setindex(constant, convert(AbstractVector{T}, constant[i]), i)
+    end
+    return constant === oldbuf.constant ? oldbuf : @set(oldbuf.constant = constant)
+end
+
+# Whether `widen_shaped_buffers` can have an effect, decided from types alone so that the result
+# of `_remake_buffer` stays inferred otherwise.
+function may_widen_shaped_buffers(idxT, valT, bufTs)
+    idxT <: ParameterIndex{<:Any, <:Any, Nothing} && return false
+    valT <: AbstractArray || return false
+    return any(bufTs) do bufT
+        typeintersect(bufT, AbstractArray{<:Any, ndims(valT)}) !== Union{} &&
+            !(valT <: bufT) && promote_type(bufT, valT) !== bufT
+    end
 end
 
 function _ducktyped_parameter_values(p, pind::ParameterIndex)
@@ -1128,7 +1162,19 @@ end
         bufT
     end
 
+    widen = any(enumerate(idxtypes)) do (i, idxT)
+        valT = vals <: AbstractArray ? eltype(vals) : fieldtype(vals, i)
+        may_widen_shaped_buffers(idxT, valT, map(eltype, fieldtypes(C)))
+    end
+    widen_expr = if widen
+        quote
+            widened = $widen_shaped_buffers(oldbuf, idxs, vals)
+            widened === oldbuf || return $_remake_buffer(indp, widened, idxs, vals; validate)
+        end
+    end
+
     expr = quote
+        $widen_expr
         tunables = $similar(oldbuf.tunable, $tunablesT)
         copyto!(tunables, oldbuf.tunable)
         initials = $similar(oldbuf.initials, $initialsT)

@@ -676,6 +676,7 @@ function complete(
         allow_parameter_eqs = false, check_shaped = true
     ) where {T <: AbstractSystem}
     sys = discover_globalscoped(sys)
+    declared_ps = get_ps(sys)
 
     if flatten
         newsys = expand_connections(sys)
@@ -685,6 +686,7 @@ function complete(
             @set! newsys.ps = gather_array_param_elements(get_ps(newsys))
         end
         @set! newsys.parameter_bindings_graph = ParameterBindingsGraph(newsys)
+        declared_ps = get_ps(newsys)
         newsys = remove_bound_parameters_from_ps(newsys)
         check_no_bound_initial_conditions(newsys)
         if has_parent(newsys) && get_parent(sys) === nothing
@@ -722,11 +724,16 @@ function complete(
         @set! sys.parameter_bindings_graph = nothing
     end
     if check_shaped
-        # `set_defaults` adds bindings after the `System` constructor has validated them.
-        for (p, val) in get_bindings(sys)
+        # `set_defaults` adds bindings after the `System` constructor has validated them. Its keys
+        # may be symbols equal to a declared one but without the metadata, so look up the declared.
+        binds = get_bindings(sys)
+        for p in Iterators.flatten((declared_ps, keys(binds)))
+            p = first(split_indexed_var(p))
             is_shaped_parameter(p) || continue
+            val = get(binds, p, COMMON_NOTHING)
+            val === COMMON_NOTHING && continue
             check_shaped_binding(p, val)
-            val === COMMON_MISSING || check_binding_shape(p, val, get_bindings(sys))
+            val === COMMON_MISSING || check_binding_shape(p, val, binds)
         end
     end
     if !split && check_shaped && any(is_shaped_parameter ∘ first ∘ split_indexed_var, parameters(sys))

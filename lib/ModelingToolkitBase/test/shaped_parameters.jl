@@ -6,6 +6,8 @@ using SciMLBase
 import SciMLStructures
 using SparseArrays, LinearAlgebra
 import OffsetArrays
+import ForwardDiff
+using StaticArrays
 using SymbolicIndexingInterface: getp, setp, setp_oop, parameter_index, remake_buffer
 using OrdinaryDiffEqBDF: DFBDF
 using DiffEqBase: BrownFullBasicInit
@@ -606,4 +608,92 @@ end
     vals, repack, _ = SciMLStructures.canonicalize(SciMLStructures.Constants(), prob.p)
     replaced = repack(big.(vals))
     @test rhs(setp_oop(csys, A)(replaced, replacement)) == 5.0
+    # and a valid replacement is stored exactly even if the supplied buffers are narrower
+    narrower = repack(Float32.(vals))
+    mixed = ModelingToolkitBase.ParameterIndex[idx]
+    for remade in (
+            setp_oop(csys, A)(narrower, inexact),
+            remake_buffer(csys, narrower, [idx], [inexact]),
+            remake_buffer(csys, narrower, mixed, [inexact]),
+            remake_buffer(csys, narrower, [idx], Any[inexact]),
+        )
+        @test getp(csys, A)(remade) == inexact
+        @test getp(csys, B)(remade) == fill(2.0, 2, 2)
+    end
+    @test eltype(getp(csys, A)(narrower)) == Float32
+    @test @inferred(remake_buffer(csys, prob.p, (idx,), (inexact,))) isa MTKParameters
+    # derivative values in the buffer are kept
+    dual = repack(ForwardDiff.Dual.(vals, 1.0))
+    @test getp(csys, A)(setp_oop(csys, A)(dual, inexact)) == inexact
+    @test eltype(getp(csys, B)(setp_oop(csys, A)(dual, inexact))) <: ForwardDiff.Dual
+end
+
+@testset "bindings through equivalent symbols are validated against the declaration" begin
+    A = shaped_parameter(:A, Matrix{Float64}, 2, 2)
+    B = shaped_parameter(:B, Matrix{Float64}, 1, 1)
+    C = shaped_parameter(:C, Matrix{Float64}, 2, 2)
+    @variables x(t)
+    @named sys = System([D(x) ~ A[2, 2]], t, [x], [A, B, C])
+    for flatten in (true, false)
+        @test_throws "has size (1, 1), but A has size (2, 2)" complete(
+            set_defaults(sys, [equivalent_to_A() => B]); flatten
+        )
+        @test complete(set_defaults(sys, [equivalent_to_A() => C]); flatten) isa System
+    end
+    @named outer = System(Equation[], t; systems = [set_defaults(sys, [equivalent_to_A() => B])])
+    @test_throws "has size (1, 1)" complete(outer)
+    @test_throws "has size (1, 1)" System(
+        [D(x) ~ A[2, 2]], t, [x], [A, B]; bindings = [equivalent_to_A() => B], name = :bad
+    )
+
+    K = shaped_parameter(:K, SparseMatrixCSC{Float64, Int}, 2, 2)
+    L = shaped_parameter(:L, SparseMatrixCSC{Float64, Int}, 2, 2)
+    unmarked = Symbolics.wrap(
+        ModelingToolkitBase.toparam(
+            SymbolicUtils.Sym{SymbolicUtils.SymReal}(
+                :K; type = SparseMatrixCSC{Float64, Int}, shape = SymbolicUtils.ShapeVecT([1:2, 1:2])
+            )
+        )
+    )
+    @named opaque = System([D(x) ~ K[2, 2]], t, [x], [K, L])
+    @test_throws r"bindings of shaped opaque parameters are not supported" complete(
+        set_defaults(opaque, [unmarked => L])
+    )
+end
+
+takes_matrix(M::Matrix{Float64}) = M[1, 1]
+@register_symbolic takes_matrix(M::Matrix{Float64})
+
+@testset "a static operating point keeps the declared type" begin
+    A = shaped_parameter(:A, Matrix{Float64}, 2, 2)
+    @parameters q
+    @variables x(t) y(t)
+    @named sys = System([D(x) ~ takes_matrix(A) + q, D(y) ~ x], t, [x, y], [A, q])
+    csys = complete(sys)
+    op = SVector{4, Pair{Any, Any}}(x => 0.0, y => 0.0, q => 1.0, A => fill(3.0, 2, 2))
+    prob = ODEProblem(csys, op, (0.0, 1.0))
+    @test prob.u0 isa SVector
+    @test prob.p.tunable isa SVector
+    @test getp(csys, A)(prob) isa Matrix{Float64}
+    @test prob.f(prob.u0, prob.p, 0.0)[1] == 4.0
+    for remade in (remake(prob; p = [A => fill(5.0, 2, 2)]), remake(prob; p = [q => 3.0]))
+        @test getp(csys, A)(remade) isa Matrix{Float64}
+        @test remade.f(remade.u0, remade.p, 0.0)[1] == 6.0
+    end
+
+    # the initialization problem and the parameters rebuilt from it as well
+    @parameters r = missing [guess = 1.0]
+    @named isys = System(
+        [D(x) ~ takes_matrix(A) + r], t, [x], [A, r]; initialization_eqs = [r ~ A[1, 1] + 1]
+    )
+    cisys = complete(isys)
+    prob = ODEProblem(
+        cisys, SVector{2, Pair{Any, Any}}(x => 0.0, A => fill(3.0, 2, 2)), (0.0, 1.0)
+    )
+    data = prob.f.initialization_data
+    @test data !== nothing
+    data.update_initializeprob!(data.initializeprob, prob)
+    @test getp(data.initializeprob, A)(data.initializeprob) isa Matrix{Float64}
+    initsol = solve(data.initializeprob)
+    @test getp(cisys, A)(data.initializeprobpmap(prob, initsol)) isa Matrix{Float64}
 end
