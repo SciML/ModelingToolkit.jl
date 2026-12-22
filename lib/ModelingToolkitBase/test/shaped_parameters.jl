@@ -3,8 +3,10 @@ using ModelingToolkitBase: unwrap, complete, shaped_parameter, MTKParameters
 using Symbolics
 using SymbolicUtils
 using SciMLBase
+import SciMLStructures
 using SparseArrays, LinearAlgebra
-using SymbolicIndexingInterface: getp, setp, parameter_index, remake_buffer
+import OffsetArrays
+using SymbolicIndexingInterface: getp, setp, setp_oop, parameter_index, remake_buffer
 using OrdinaryDiffEqBDF: DFBDF
 using DiffEqBase: BrownFullBasicInit
 
@@ -199,6 +201,12 @@ end
     @named isys = System([zeros(6) ~ D(u) + u], t, [u], [Kop]; initializesystem = init)
     @test complete(isys; split = true) isa System
     @test_throws "split = false" complete(isys; split = false)
+    # a fully substituted dense binding needs no parameter slot, so there is nothing to check
+    @named bound = System([D(y) ~ Kd[1, 2]], t, [y], [Kd]; bindings = [Kd => [1.0 2.0; 3.0 4.0]])
+    for split in (true, false)
+        prob = ODEProblem(complete(bound; split), [y => 0.0], (0.0, 1.0))
+        @test prob.f([0.0], prob.p, 0.0) == [2.0]
+    end
 end
 
 struct VecFn end
@@ -251,8 +259,6 @@ end
     @test getp(csys, any_p)(ps) == ones(2)
 end
 
-# OffsetArrays is a dependency of ModelingToolkitBase but not of the test environment.
-const OffsetArrays = Base.loaded_modules[Base.PkgId(Base.UUID("6fe1bfb0-de20-5000-8ca7-80f57d26f881"), "OffsetArrays")]
 const OffsetMat = OffsetArrays.OffsetMatrix{Float64, Matrix{Float64}}
 
 # An operator whose size is that of a field that can be mutated after it is stored.
@@ -486,4 +492,118 @@ end
     @test parameter_index(csys, K).shape == (1:2, 1:3)
     @test parameter_index(csys, M[1, 1]).shape === nothing
     @test parameter_index(csys, q).shape === nothing
+end
+
+# `@parameters` assigns `A`, so this is a function to keep it apart from the shaped declaration.
+equivalent_to_A() = only(@parameters A[1:2, 1:2]::Float64 [tunable = false])
+
+@testset "equivalent symbols resolve to the index of the shaped declaration" begin
+    @variables x(t)
+    rhs(prob) = prob.f([0.0], prob.p, 0.0)[1]
+    A = shaped_parameter(:A, Matrix{Float64}, 2, 2)
+    equivalent = equivalent_to_A()
+    @named sys = System([D(x) ~ A[1, 1]], t, [x], [A])
+    csys = complete(sys)
+    prob = ODEProblem(csys, [x => 0.0, A => ones(2, 2)], (0.0, 1.0))
+    replacement = fill(3.0, 2, 2)
+    for ic in (ModelingToolkitBase.get_index_cache(csys), copy(ModelingToolkitBase.get_index_cache(csys)))
+        @test parameter_index(ic, equivalent) == parameter_index(ic, A) == parameter_index(ic, :A)
+        @test parameter_index(ic, equivalent).shape == (1:2, 1:2)
+        @test parameter_index(ic, equivalent[1, 1]) == parameter_index(ic, A[1, 1])
+        @test parameter_index(ic, equivalent[1, 1]).shape === nothing
+    end
+    for p in (A, equivalent, :A)
+        @test rhs(remake(prob; p = [p => replacement])) == 3.0
+    end
+    @test rhs(prob) == 1.0
+
+    # a parameter added later must not join a buffer of shaped parameters
+    @parameters extra[1:2, 1:2]::Float64 [tunable = false]
+    added = ModelingToolkitBase.with_additional_constant_parameter(csys, extra)
+    @test parameter_index(added, extra).shape === nothing
+    @test parameter_index(added, A) == parameter_index(csys, A)
+
+    # an equivalent symbol that reaches the cache through a callback
+    affect = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; A = 2 .* m.A); modified = (; A = equivalent)
+    )
+    @named evsys = System(
+        [D(x) ~ A[1, 1]], t, [x], [A]; discrete_events = [[0.5] => affect]
+    )
+    @test parameter_index(complete(evsys), A).shape == (1:2, 1:2)
+
+    # namespaced: each component keeps its own parameter and its declared shape
+    component(name) = System([D(x) ~ A[1, 1]], t, [x], [A]; name)
+    @named outer = System(Equation[], t; systems = [component(:a), component(:b)])
+    couter = complete(outer)
+    @test parameter_index(couter, couter.a.A).shape == (1:2, 1:2)
+    @test parameter_index(couter, couter.b.A).shape == (1:2, 1:2)
+    ps = MTKParameters(couter, Dict(couter.a.A => ones(2, 2), couter.b.A => replacement))
+    @test getp(couter, couter.a.A)(ps) == ones(2, 2)
+    @test getp(couter, couter.b.A)(ps) == replacement
+
+    Aoff = shaped_parameter(:Aoff, OffsetMat, 2, 2)
+    unmarked = Symbolics.wrap(
+        ModelingToolkitBase.toparam(
+            SymbolicUtils.Sym{SymbolicUtils.SymReal}(
+                :Aoff; type = OffsetMat, shape = SymbolicUtils.ShapeVecT([1:2, 1:2])
+            )
+        )
+    )
+    @named offsys = System([D(x) ~ Aoff[1, 1]], t, [x], [Aoff])
+    coff = complete(offsys)
+    raw = [1.0 2.0; 3.0 4.0]
+    offset = OffsetArrays.OffsetArray(raw, 0:1, 0:1)
+    prob = ODEProblem(coff, [x => 0.0, Aoff => OffsetArrays.OffsetArray(raw, 1:2, 1:2)], (0.0, 1.0))
+    ps = prob.p
+    idx = parameter_index(coff, unmarked)
+    @test idx == parameter_index(coff, Aoff)
+    @test_throws DimensionMismatch ODEProblem(coff, [x => 0.0, unmarked => offset], (0.0, 1.0))
+    @test_throws DimensionMismatch setp(coff, unmarked)(ps, offset)
+    @test_throws DimensionMismatch setp_oop(coff, unmarked)(ps, offset)
+    @test_throws DimensionMismatch remake(prob; p = [unmarked => offset])
+    @test_throws DimensionMismatch remake_buffer(coff, ps, [unmarked], [offset])
+    @test_throws DimensionMismatch remake_buffer(coff, ps, [idx], [offset])
+    @test_throws DimensionMismatch remake_buffer(coff, ps, [idx], Any[offset])
+    @test rhs(prob) == 1.0
+end
+
+@testset "shaped replacements are accepted after a neighbor is remade with another type" begin
+    A = shaped_parameter(:A, Matrix{Float64}, 2, 2)
+    @parameters B[1:2, 1:2]::Float64 [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ A[1, 1] + B[1, 1]], t, [x], [A, B])
+    csys = complete(sys)
+    prob = ODEProblem(csys, [x => 0.0, A => ones(2, 2), B => fill(2.0, 2, 2)], (0.0, 1.0))
+    rhs(p) = prob.f([0.0], p, 0.0)[1]
+    idx = parameter_index(csys, A)
+    replacement = fill(3.0, 2, 2)
+    inexact = fill(0.1, 2, 2)   # not representable as Float32
+    for neighbor in (fill(2.0f0, 2, 2), fill(2, 2, 2))
+        narrowed = remake_buffer(csys, prob.p, [B], Any[neighbor])
+        @test getp(csys, B)(narrowed) == neighbor
+        @test rhs(narrowed) == 3.0
+        for value in (replacement, inexact), remade in (
+                    setp_oop(csys, A)(narrowed, value),
+                    remake_buffer(csys, narrowed, [idx], [value]),
+                    remake_buffer(csys, narrowed, [idx], Any[value]),
+                    remake_buffer(csys, narrowed, [A], [value]),
+                )
+            @test getp(csys, A)(remade) isa Matrix{Float64}
+            @test getp(csys, A)(remade) == value
+            @test getp(csys, B)(remade) == neighbor
+            @test rhs(remade) == value[1, 1] + 2
+        end
+        setp(csys, A)(narrowed, inexact)
+        @test getp(csys, A)(narrowed) == inexact
+        # the declared type is still enforced
+        @test_throws ArgumentError setp_oop(csys, A)(narrowed, fill(3.0f0, 2, 2))
+        @test_throws ArgumentError remake_buffer(csys, narrowed, [idx], Any[fill(3.0f0, 2, 2)])
+    end
+    @test rhs(prob.p) == 3.0
+
+    # the declaration is the reference even if the whole constants portion was replaced
+    vals, repack, _ = SciMLStructures.canonicalize(SciMLStructures.Constants(), prob.p)
+    replaced = repack(big.(vals))
+    @test rhs(setp_oop(csys, A)(replaced, replacement)) == 5.0
 end

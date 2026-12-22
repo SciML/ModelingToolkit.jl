@@ -144,8 +144,10 @@ end
 `T` must be a concrete type, every dimension must be positive, a range must start at 1, and
 the number of dimensions must match the rank of an array `T`. The parameter is a constant, not
 tunable (`tunable = true` throws). Values are supplied through the problem `op` map. `bindings`
-are rejected unless `T <: Array`, and systems containing a `shaped_parameter` cannot be
-completed with `split = false`, because unsplit parameter vectors cannot check the declared shape.
+are rejected unless `T <: Array`. Unbound shaped parameters require split parameter storage, so
+systems containing them cannot be completed with `split = false`: unsplit parameter vectors cannot
+check the declared shape. A fully substituted dense binding requires no runtime slot and works with
+either `split` setting.
 """
 function shaped_parameter(
         name::Symbol, T::Type, dims::Union{Int, AbstractUnitRange{Int}}...;
@@ -171,6 +173,8 @@ function shaped_parameter(
     )
     shape = SymbolicUtils.ShapeVecT(map(d -> d isa Int ? (1:d) : UnitRange{Int}(d), dims))
     sym = SymbolicUtils.Sym{SymReal}(name; type = T, shape)
+    # required by `isvariable`, without which subsystem parameters are not namespaced
+    sym = setmetadata(sym, VariableSource, (:parameters, name))
     sym = setmetadata(sym, VariableTunable, false)
     sym = setmetadata(sym, ShapedParameter, true)
     return wrap(toparam(sym))

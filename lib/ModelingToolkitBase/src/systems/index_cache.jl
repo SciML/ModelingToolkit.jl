@@ -1,9 +1,16 @@
 const TypeT = Union{DataType, UnionAll, Union}
 
+const DeclaredRangesT = Tuple{Vararg{UnitRange{Int}}}
+
 struct BufferTemplate
     type::TypeT
     length::Int
+    # Declared ranges of each entry in a buffer of parameters created by `shaped_parameter`,
+    # empty for every other buffer.
+    shapes::Vector{DeclaredRangesT}
 end
+
+BufferTemplate(type, length) = BufferTemplate(type, length, DeclaredRangesT[])
 
 struct Nonnumeric <: SciMLStructures.AbstractPortion end
 const NONNUMERIC_PORTION = Nonnumeric()
@@ -622,7 +629,17 @@ end
 function get_buffer_sizes_and_idxs(::Type{BufT}, sys::AbstractSystem, buffers::Dict) where {BufT}
     idxs = BufT()
     buffer_sizes = BufferTemplate[]
-    for (i, (T, buf)) in enumerate(buffers)
+    # Read from the declarations, since a callback may contribute an equal symbol without metadata.
+    shapes = Dict{SymbolicT, DeclaredRangesT}(
+        p => Tuple(UnitRange{Int}(r) for r in SU.shape(p))
+            for p in parameters(sys) if is_shaped_parameter(p)
+    )
+    # Shaped parameters do not share a buffer with other parameters of the same type: replacing
+    # one of those may change the element type of its buffer, and with it the declared type.
+    for (T, allps) in buffers, shaped in (false, true)
+        buf = filter(p -> haskey(shapes, p) == shaped, collect(allps))
+        isempty(buf) && continue
+        i = length(buffer_sizes) + 1
         for (j, p) in enumerate(buf)
             ttp = default_toterm(p)
             rp = renamespace(sys, p)
@@ -635,7 +652,8 @@ function get_buffer_sizes_and_idxs(::Type{BufT}, sys::AbstractSystem, buffers::D
         if T <: SU.FnType
             T = Any
         end
-        push!(buffer_sizes, BufferTemplate(T, length(buf)))
+        bufshapes = shaped ? DeclaredRangesT[shapes[p] for p in buf] : DeclaredRangesT[]
+        push!(buffer_sizes, BufferTemplate(T, length(buf), bufshapes))
     end
     return idxs, buffer_sizes
 end
@@ -675,9 +693,15 @@ function SymbolicIndexingInterface.parameter_index(ic::IndexCache, sym::Symbol)
     sym === nothing && return nothing
     return parameter_index(ic, sym)
 end
+
+# Read from the storage slot, so that every symbol equal to the declared one gets the same index.
+function declared_ranges(templates::Vector{BufferTemplate}, (i, j)::Tuple{Int, Int})
+    shapes = templates[i].shapes
+    return isempty(shapes) ? nothing : shapes[j]
+end
+
 function SymbolicIndexingInterface.parameter_index(ic::IndexCache, sym::SymbolicT)
     validate_size = Symbolics.isarraysymbolic(sym) && symbolic_has_known_size(sym)
-    shape = is_shaped_parameter(sym) ? Tuple(UnitRange{Int}(r) for r in SU.shape(sym)) : nothing
     return if (idx = check_index_map(ic.tunable_idx, sym)) !== nothing
         ParameterIndex(SciMLStructures.Tunable(), idx, validate_size)
     elseif (idx = check_index_map(ic.initials_idx, sym)) !== nothing
@@ -687,8 +711,10 @@ function SymbolicIndexingInterface.parameter_index(ic::IndexCache, sym::Symbolic
             SciMLStructures.Discrete(), (idx.buffer_idx, idx.idx_in_buffer), validate_size
         )
     elseif (idx = check_index_map(ic.constant_idx, sym)) !== nothing
+        shape = declared_ranges(ic.constant_buffer_sizes, idx)
         ParameterIndex(SciMLStructures.Constants(), idx, validate_size, shape)
     elseif (idx = check_index_map(ic.nonnumeric_idx, sym)) !== nothing
+        shape = declared_ranges(ic.nonnumeric_buffer_sizes, idx)
         ParameterIndex(NONNUMERIC_PORTION, idx, validate_size, shape)
     elseif (idx = check_index_map(ic.caches_idx, sym)) !== nothing
         ParameterIndex(SciMLStructures.Caches(), idx, validate_size)
@@ -1029,7 +1055,7 @@ function with_additional_constant_parameter(sys::AbstractSystem, par)
 
     ic = copy(get_index_cache(sys))
     T = symtype(par)
-    bufidx = findfirst(buft -> buft.type == T, ic.constant_buffer_sizes)
+    bufidx = findfirst(buft -> buft.type == T && isempty(buft.shapes), ic.constant_buffer_sizes)
     if bufidx === nothing
         push!(ic.constant_buffer_sizes, BufferTemplate(T, 1))
         bufidx = length(ic.constant_buffer_sizes)
@@ -1055,7 +1081,7 @@ function with_additional_nonnumeric_parameter(sys::AbstractSystem, par)
 
     ic = copy(get_index_cache(sys))
     T = symtype(par)
-    bufidx = findfirst(buft -> buft.type == T, ic.nonnumeric_buffer_sizes)
+    bufidx = findfirst(buft -> buft.type == T && isempty(buft.shapes), ic.nonnumeric_buffer_sizes)
     if bufidx === nothing
         push!(ic.nonnumeric_buffer_sizes, BufferTemplate(T, 1))
         bufidx = length(ic.nonnumeric_buffer_sizes)

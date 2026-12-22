@@ -589,23 +589,10 @@ end
     return _buffer_setindex!(Base.tail(bufs), val, i - 1, j, k, validate_size, shape)
 end
 
-@inline _buffer_eltype(bufs::Tuple{}, i::Int) = throw(BoundsError(bufs, i))
-@inline function _buffer_eltype(bufs::Tuple, i::Int)
-    return i === 1 ? eltype(first(bufs)) : _buffer_eltype(Base.tail(bufs), i - 1)
-end
-
-# The buffer a `remake_buffer` result is built from is widened to hold the new values, so the
-# declared type of a whole shaped parameter is read from the old buffer.
-function validate_shaped_replacement(oldbuf::MTKParameters, idx::ParameterIndex, val)
+# The declared type comes from the system, since the buffers of `oldbuf` may have been replaced.
+function validate_shaped_replacement(indp, idx::ParameterIndex, val)
     idx.shape === nothing && return nothing
-    bufs = idx.portion === NONNUMERIC_PORTION ? oldbuf.nonnumeric : oldbuf.constant
-    stype = _buffer_eltype(bufs, first(idx.idx))
-    val isa stype || throw(
-        ArgumentError(
-            "value of type $(typeof(val)) cannot replace a parameter declared with the type $stype."
-        )
-    )
-    return nothing
+    return validate_indexed_shape(get_index_cache(indp_to_system(indp)), idx, val)
 end
 
 function _ducktyped_parameter_values(p, pind::ParameterIndex)
@@ -709,9 +696,7 @@ function validate_parameter_type(ic::IndexCache, p, idx::ParameterIndex, val)
     else
         SU.Unknown(-1)
     end
-    validate_parameter_type(ic, stype, sz, p, idx, val)
-    validate_opaque_shape(p, stype, val)
-    return nothing
+    return validate_parameter_type(ic, stype, sz, p, idx, val)
 end
 
 # Parameters declared with `shaped_parameter` carry a shape that the type does not check.
@@ -858,10 +843,10 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
         if validate
             if sym === nothing
                 validate_parameter_type(ic, idx, val)
-                validate_indexed_shape(ic, idx, val)
             else
                 validate_parameter_type(ic, sym, idx, val)
             end
+            validate_indexed_shape(ic, idx, val)
         end
         # `ParameterIndex(idx)` turns off size validation since it relies on there
         # being an existing value
@@ -1204,7 +1189,7 @@ end
         push!(
             expr.args, :(
                 for (idx, val) in zip(idxs, vals)
-                    $validate_shaped_replacement(oldbuf, idx, val)
+                    $validate_shaped_replacement(indp, idx, val)
                     replacements = $_remake_setindex!(
                         newbuf, oldbuf, val, idx, replacements, track_replacements
                     )
@@ -1213,7 +1198,7 @@ end
         )
     else
         for i in 1:fieldcount(idxs)
-            push!(expr.args, :($validate_shaped_replacement(oldbuf, idxs[$i], vals[$i])))
+            push!(expr.args, :($validate_shaped_replacement(indp, idxs[$i], vals[$i])))
             push!(
                 expr.args, :(
                     replacements = $_remake_setindex!(
