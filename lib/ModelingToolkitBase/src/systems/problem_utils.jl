@@ -913,6 +913,17 @@ function (pca::PConstructorApplicator)(x::AbstractArray{<:AbstractArray})
 end
 
 """
+    $(TYPEDSIGNATURES)
+
+Concretize a buffer of shaped parameters of the declared type `T`. Entries of another type, such
+as arrays of dual numbers, are kept.
+"""
+function shaped_buffer(::Type{T}, buffer::AbstractArray) where {T}
+    eltype(buffer) <: T && return convert(Vector{T}, buffer)
+    return PConstructorApplicator(identity)(buffer)
+end
+
+"""
     $TYPEDEF
 
 Callable struct designed for use by `MTKParametersReconstructor`. Uses a fixed set of templates to
@@ -1407,7 +1418,7 @@ function MTKParametersReconstructor(
             # parameter, so it is only applied to the buffer.
             constructors = Tuple(
                 isempty(template.shapes) ? p_constructor :
-                    _p_constructor ∘ Base.Fix1(convert, Vector{template.type})
+                    _p_constructor ∘ Base.Fix1(shaped_buffer, template.type)
                     for template in templates
             )
             buffers -> map(call, constructors, buffers)

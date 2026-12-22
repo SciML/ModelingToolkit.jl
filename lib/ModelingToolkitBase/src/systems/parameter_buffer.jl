@@ -602,8 +602,8 @@ end
     $(TYPEDSIGNATURES)
 
 Return `oldbuf` with the constant buffers holding the whole shaped parameters in `idxs` converted
-to an element type that represents `vals` exactly. Buffers supplied through
-`SciMLStructures.replace` may be narrower than the declared type.
+to an element type that represents `vals` exactly, without changing the entries that are kept.
+Buffers supplied through `SciMLStructures.replace` may be narrower than the declared type.
 """
 function widen_shaped_buffers(oldbuf::MTKParameters, idxs, vals)
     constant = oldbuf.constant
@@ -611,8 +611,13 @@ function widen_shaped_buffers(oldbuf::MTKParameters, idxs, vals)
         idx.portion isa SciMLStructures.Constants && idx.shape !== nothing || continue
         i = first(idx.idx)
         bufT = eltype(constant[i])
+        val isa bufT && continue
         T = promote_type(bufT, typeof(val))
-        (val isa bufT || T === bufT) && continue
+        # Promotion is not exact for every pair of types, e.g. `Int` and `Float32`.
+        if !isconcretetype(T) || !all(x -> isequal(convert(T, x), x), (val, constant[i]...))
+            T = Union{bufT, typeof(val)}
+        end
+        T === bufT && continue
         constant = Base.setindex(constant, convert(AbstractVector{T}, constant[i]), i)
     end
     return constant === oldbuf.constant ? oldbuf : @set(oldbuf.constant = constant)
@@ -625,7 +630,7 @@ function may_widen_shaped_buffers(idxT, valT, bufTs)
     valT <: AbstractArray || return false
     return any(bufTs) do bufT
         typeintersect(bufT, AbstractArray{<:Any, ndims(valT)}) !== Union{} &&
-            !(valT <: bufT) && promote_type(bufT, valT) !== bufT
+            !(valT <: bufT)
     end
 end
 

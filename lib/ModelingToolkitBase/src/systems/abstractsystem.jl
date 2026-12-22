@@ -676,7 +676,6 @@ function complete(
         allow_parameter_eqs = false, check_shaped = true
     ) where {T <: AbstractSystem}
     sys = discover_globalscoped(sys)
-    declared_ps = get_ps(sys)
 
     if flatten
         newsys = expand_connections(sys)
@@ -722,11 +721,12 @@ function complete(
     else
         # reduce the potential for outdated information
         @set! sys.parameter_bindings_graph = nothing
+        declared_ps = check_shaped ? parameters(sys) : SymbolicT[]
     end
     if check_shaped
         # `set_defaults` adds bindings after the `System` constructor has validated them. Its keys
         # may be symbols equal to a declared one but without the metadata, so look up the declared.
-        binds = get_bindings(sys)
+        binds = bindings(sys)
         for p in Iterators.flatten((declared_ps, keys(binds)))
             p = first(split_indexed_var(p))
             is_shaped_parameter(p) || continue

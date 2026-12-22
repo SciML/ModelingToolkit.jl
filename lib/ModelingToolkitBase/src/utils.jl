@@ -390,9 +390,16 @@ function check_shaped_binding(p::SymbolicT, val::SymbolicT)
     )
 end
 
+# Bindings are substituted without conversion. Abstract element types are not known until runtime.
+function binding_changes_eltype(p::SymbolicT, val::SymbolicT)
+    symtype(p) <: AbstractArray && symtype(val) <: AbstractArray || return false
+    declared, bound = eltype(symtype(p)), eltype(symtype(val))
+    return isconcretetype(declared) && isconcretetype(bound) && declared !== bound
+end
+
 # A parameter in `val` that is itself bound, directly or through further bindings, to a value of
-# unknown shape or to one whose axes differ from the declared 1-based ranges of that parameter,
-# or `nothing`. Bound parameters are not in the runtime buffer, so nothing else checks them.
+# unknown shape, of another element type, or to one whose axes differ from the declared 1-based
+# ranges of that parameter, or `nothing`. Bound parameters are not in the runtime buffer, so nothing else checks them.
 function unverifiable_binding(val::SymbolicT, bindings, seen = Set{SymbolicT}())
     vars = Set{SymbolicT}()
     SU.search_variables!(vars, val; is_atomic = check_bindings_is_atomic)
@@ -403,6 +410,7 @@ function unverifiable_binding(val::SymbolicT, bindings, seen = Set{SymbolicT}())
         (bound === COMMON_NOTHING || bound === COMMON_MISSING) && continue
         bsh = SU.shape(bound)
         bsh isa SU.ShapeVecT || return v
+        binding_changes_eltype(v, bound) && return v
         vsh = SU.shape(v)
         if vsh isa SU.ShapeVecT && !isempty(vsh) && all(isone ∘ first, vsh) && vsh != bsh
             return v
@@ -438,9 +446,9 @@ function check_binding_shape(p::SymbolicT, val::SymbolicT, bindings)
     if unverifiable !== nothing
         throw(
             ArgumentError(
-                "binding for $p depends on the binding of $unverifiable, whose value has unknown shape " *
-                    "or axes that differ from those declared for $unverifiable, so the declared shape " *
-                    "of $p cannot be checked."
+                "binding for $p depends on the binding of $unverifiable, whose value has unknown shape, " *
+                    "or an element type or axes that differ from those declared for $unverifiable, so " *
+                    "the declaration of $p cannot be checked."
             )
         )
     end
@@ -450,6 +458,14 @@ function check_binding_shape(p::SymbolicT, val::SymbolicT, bindings)
         psz = Tuple(map(length, psh))
         vsz = Tuple(map(length, vsh))
         throw(ArgumentError("binding for $p has size $vsz, but $p has size $psz"))
+    end
+    if is_shaped_parameter(p) && binding_changes_eltype(p, val)
+        throw(
+            ArgumentError(
+                "binding for $p has the element type $(eltype(symtype(val))), but $p is declared " *
+                    "with the type $(symtype(p))."
+            )
+        )
     end
     if is_shaped_parameter(p) && psh != vsh
         throw(

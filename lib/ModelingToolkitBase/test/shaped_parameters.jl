@@ -8,7 +8,7 @@ using SparseArrays, LinearAlgebra
 import OffsetArrays
 import ForwardDiff
 using StaticArrays
-using SymbolicIndexingInterface: getp, setp, setp_oop, parameter_index, remake_buffer
+using SymbolicIndexingInterface: getp, setp, setp_oop, parameter_index, remake_buffer, ProblemState
 using OrdinaryDiffEqBDF: DFBDF
 using DiffEqBase: BrownFullBasicInit
 
@@ -405,11 +405,11 @@ end
     @test_throws "unknown shape" complete(set_defaults(sys, [A => B]))
     @test_throws "unknown shape" complete(set_defaults(sys, [A => 2 * B]))
     offset = OffsetArrays.OffsetArray([1.0 2.0; 3.0 4.0], 0:1, 0:1)
-    @test_throws "axes that differ" System(
+    @test_throws "axes that differ from those declared" System(
         [D(x) ~ A[1, 1]], t, [x], [A, B]; bindings = [A => B, B => offset], name = :offsetchain
     )
     @named offsetbound = System([D(x) ~ A[1, 1]], t, [x], [A, B]; bindings = [B => offset])
-    @test_throws "axes that differ" complete(set_defaults(offsetbound, [A => B]))
+    @test_throws "axes that differ from those declared" complete(set_defaults(offsetbound, [A => B]))
     @named known = System([D(x) ~ A[2, 2]], t, [x], [A, B, C])
     @test complete(set_defaults(known, [A => B])) isa System
     # a cycle of bindings terminates
@@ -622,6 +622,33 @@ end
     end
     @test eltype(getp(csys, A)(narrower)) == Float32
     @test @inferred(remake_buffer(csys, prob.p, (idx,), (inexact,))) isa MTKParameters
+    # promotion to a wider float type is not exact for integers
+    N = shaped_parameter(:N, Matrix{Int}, 2, 2)
+    M = shaped_parameter(:M, Matrix{Int}, 2, 2)
+    @named intsys = System([D(x) ~ N[1, 1] + M[1, 1]], t, [x], [N, M])
+    cint = complete(intsys)
+    ints = MTKParameters(cint, Dict(N => ones(Int, 2, 2), M => fill(2, 2, 2)))
+    intvals, intrepack, _ = SciMLStructures.canonicalize(SciMLStructures.Constants(), ints)
+    intidx = parameter_index(cint, N)
+    big_int = fill(2^24 + 1, 2, 2)   # not representable as Float32
+    for remade in (
+            setp_oop(cint, N)(intrepack(Float32.(intvals)), big_int),
+            remake_buffer(cint, intrepack(Float32.(intvals)), [intidx], [big_int]),
+            remake_buffer(cint, intrepack(Float32.(intvals)), [intidx], Any[big_int]),
+        )
+        @test getp(cint, N)(remade) == big_int
+        @test getp(cint, M)(remade) == fill(2, 2, 2)
+    end
+    # nor may widening change the entries that are not replaced
+    P = shaped_parameter(:P, Matrix{Float64}, 2, 2)
+    Q = shaped_parameter(:Q, Matrix{Float64}, 2, 2)
+    @named pair = System([D(x) ~ P[1, 1] + Q[1, 1]], t, [x], [P, Q])
+    cpair = complete(pair)
+    floats = MTKParameters(cpair, Dict(P => ones(2, 2), Q => ones(2, 2)))
+    _, floatrepack, _ = SciMLStructures.canonicalize(SciMLStructures.Constants(), floats)
+    kept = setp_oop(cpair, P)(floatrepack(fill(2^53 + 1, 8)), inexact)
+    @test getp(cpair, P)(kept) == inexact
+    @test getp(cpair, Q)(kept) == fill(2^53 + 1, 2, 2)
     # derivative values in the buffer are kept
     dual = repack(ForwardDiff.Dual.(vals, 1.0))
     @test getp(csys, A)(setp_oop(csys, A)(dual, inexact)) == inexact
@@ -639,12 +666,33 @@ end
             set_defaults(sys, [equivalent_to_A() => B]); flatten
         )
         @test complete(set_defaults(sys, [equivalent_to_A() => C]); flatten) isa System
+        nested = System(
+            Equation[], t; systems = [set_defaults(sys, [A => B])], name = :nested
+        )
+        @test_throws "has size (1, 1)" complete(nested; flatten)
+        valid = System(Equation[], t; systems = [set_defaults(sys, [A => C])], name = :valid)
+        @test complete(valid; flatten) isa System
     end
     @named outer = System(Equation[], t; systems = [set_defaults(sys, [equivalent_to_A() => B])])
     @test_throws "has size (1, 1)" complete(outer)
     @test_throws "has size (1, 1)" System(
         [D(x) ~ A[2, 2]], t, [x], [A, B]; bindings = [equivalent_to_A() => B], name = :bad
     )
+
+    # a binding is substituted as is, so it must have the declared element type if that is known
+    F = shaped_parameter(:F, Matrix{Float32}, 2, 2)
+    @parameters G[1:2, 1:2]::Float64 R[1:2, 1:2]
+    @named typed = System([D(x) ~ A[2, 2]], t, [x], [A, F, G, R])
+    for val in (F, ones(Float32, 2, 2), ones(Int, 2, 2))
+        @test_throws "element type" System(
+            [D(x) ~ A[2, 2]], t, [x], [A, F]; bindings = [A => val], name = :bad
+        )
+    end
+    @test_throws "element type" complete(set_defaults(typed, [A => F]))
+    @test_throws "element type" complete(set_defaults(typed, [A => G, G => F]))
+    for val in (G, R)
+        @test complete(set_defaults(typed, [A => val])) isa System
+    end
 
     K = shaped_parameter(:K, SparseMatrixCSC{Float64, Int}, 2, 2)
     L = shaped_parameter(:L, SparseMatrixCSC{Float64, Int}, 2, 2)
@@ -696,4 +744,22 @@ takes_matrix(M::Matrix{Float64}) = M[1, 1]
     @test getp(data.initializeprob, A)(data.initializeprob) isa Matrix{Float64}
     initsol = solve(data.initializeprob)
     @test getp(cisys, A)(data.initializeprobpmap(prob, initsol)) isa Matrix{Float64}
+end
+
+@testset "reconstruction keeps the values of replaced shaped buffers" begin
+    A = shaped_parameter(:A, Matrix{Float64}, 2, 2)
+    F = shaped_parameter(:F, Matrix{Int}, 2, 2)
+    @variables x(t)
+    @named sys = System([D(x) ~ A[1, 1] + F[1, 1]], t, [x], [A, F])
+    csys = complete(sys)
+    ps = MTKParameters(csys, Dict(A => fill(0.1, 2, 2), F => ones(Int, 2, 2)))
+    reconstruct = ModelingToolkitBase.MTKParametersReconstructor(csys, csys)
+    state(p) = ProblemState(; u = [0.0], p, t = 0.0)
+    same = reconstruct(state(ps), ps)
+    @test getp(csys, A)(same) isa Matrix{Float64}
+    @test getp(csys, F)(same) isa Matrix{Int}
+    vals, repack, _ = SciMLStructures.canonicalize(SciMLStructures.Constants(), ps)
+    dual = reconstruct(state(repack(ForwardDiff.Dual.(vals, 1.0))), ps)
+    @test eltype(getp(csys, A)(dual)) <: ForwardDiff.Dual
+    @test all(==(1.0), ForwardDiff.partials.(getp(csys, A)(dual), 1))
 end
