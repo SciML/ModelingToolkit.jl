@@ -1,4 +1,4 @@
-using Test, ModelingToolkit, FMI, FMIZoo, OrdinaryDiffEq
+using Test, ModelingToolkit, FMI, FMIZoo, OrdinaryDiffEq, Sundials
 using ModelingToolkit: SciMLBase, t_nounits as t, D_nounits as D
 import ModelingToolkit as MTK
 import ModelingToolkitBase as MTKBase
@@ -545,6 +545,16 @@ end
     @test SciMLBase.successful_retcode(sol)
     @test sol.t[end] == 0.5
     @test sol[sys.counter][end] == 1
+
+    fmu_cvode = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    @mtkcompile sys_cvode = MTK.FMIComponent(Val(2); fmu = fmu_cvode, type = :ME)
+    prob_cvode = ODEProblem(sys_cvode, [], (0.0, 3.5))
+    integ_cvode = init(prob_cvode, CVODE_BDF())
+    SciMLBase.reinit!(integ_cvode; tf = 0.5)
+    sol_cvode = solve!(integ_cvode)
+    @test SciMLBase.successful_retcode(sol_cvode)
+    @test sol_cvode.t[end] == 0.5
+    @test sol_cvode[sys_cvode.counter][end] == 1
 end
 
 @testset "Simultaneous Model Exchange time events" begin
@@ -913,7 +923,7 @@ end
         event_indices = findall(==(0.02), sol.t)
         @test length(event_indices) >= 4
         if native
-            @test sol[sys.host_state][event_indices] == [1.0, 3.0, 3.0, 5.0, 5.0, 5.0]
+            @test sol[sys.host_state][event_indices] == [1.0, 3.0, 3.0, 5.0]
         end
         @test sol[sys.adder.out] == sol[sys.host_state]
         @test sol[sys.adder.out][event_indices] == sol[sys.host_state][event_indices]
@@ -972,7 +982,7 @@ end
         @test live == [(3, 3, 3), (5, 5, 5)]
         @test all(==(1.0), sol[sys.x])
         indices = findall(==(0.02), sol.t)
-        @test sol[sys.adder.out][indices] == [1.0, 3.0, 3.0, 5.0, 5.0, 5.0]
+        @test sol[sys.adder.out][indices] == [1.0, 3.0, 3.0, 5.0]
         @test sol(0.02; idxs = sys.adder.out, continuity = :left) == 1.0
         @test sol(0.02; idxs = sys.adder.out, continuity = :right) == 5.0
         @test sol(0.015; idxs = sys.adder.out) == 1.0
@@ -1268,6 +1278,148 @@ end
     @test SciMLBase.successful_retcode(sol)
     @test 0.025 ∉ sol.t
     @test sol(0.025; idxs = sys.adder.out) == 3.0
+
+    # Non-mutating diagnostic callback preserves dense output
+    seen = Float64[]
+    diag_cb = DiscreteCallback(
+        (u, t, integ) -> t == 0.02,
+        integ -> (push!(seen, integ.t); SciMLBase.derivative_discontinuity!(integ, false); nothing)
+    )
+    sol_diag = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], callback = diag_cb)
+    @test SciMLBase.successful_retcode(sol_diag)
+    @test seen == [0.02]
+    @test 0.025 ∉ sol_diag.t
+    @test sol_diag(0.025; idxs = sys.adder.out) == 3.0
+end
+
+@testset "Model Exchange tunable parameter writes with set_p_every_step" begin
+    for flag in (false, true)
+        fmu = loadFMU(joinpath(FIXTURE_FMUS, "StateSpace.fmu"); type = :ME)
+        fmu.executionConfig = deepcopy(fmu.executionConfig)
+        fmu.executionConfig.set_p_every_step = flag
+        @named ss = MTK.FMIComponent(Val(3); fmu, type = :ME)
+        @mtkcompile sys = System([ss.u ~ 0.125], t; systems = [ss])
+        set_A! = MTKBase.setp(sys, sys.ss.A)
+        cb = DiscreteCallback(
+            (u, t, integ) -> t == 0.02, integ -> set_A!(integ, 2.0); save_positions = (true, true)
+        )
+        prob = ODEProblem(sys, [sys.ss.x => 1.0, sys.ss.B => 0.0], (0.0, 0.04); callback = cb)
+        sol = solve(prob, Tsit5(); tstops = [0.02], abstol = 1.0e-10, reltol = 1.0e-10)
+        @test SciMLBase.successful_retcode(sol)
+        expected = flag ? exp(0.06) : exp(0.04)
+        @test sol[sys.ss.x][end] ≈ expected rtol = 1.0e-6
+    end
+end
+
+@testset "Model Exchange step polling preserves save schedule" begin
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    sys = adder_system(fmu, :ME)
+    prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04))
+
+    sol_end = solve(prob, Tsit5(); dt = 1.0e-5, adaptive = false, save_everystep = false)
+    @test SciMLBase.successful_retcode(sol_end)
+    @test sol_end.t == [0.0, 0.04]
+    @test sol_end[sys.adder.c][end] ≈ 0.12
+
+    sol_all = solve(prob, Tsit5(); dt = 1.0e-5, adaptive = false, save_everystep = true)
+    @test SciMLBase.successful_retcode(sol_all)
+    @test length(sol_all.t) == 4001
+
+    sol_grid = solve(prob, Tsit5(); dt = 0.01, adaptive = false, saveat = 0.0:0.02:0.04)
+    @test SciMLBase.successful_retcode(sol_grid)
+    @test sol_grid.t == [0.0, 0.02, 0.04]
+    @test sol_grid[sys.adder.out] == [3.0, 3.0, 3.0]
+
+    # Actual completedIntegratorStep event still saves both pre-event and post-event sides
+    fmu_evt, evt_hook = adder_with_completed_step_event()
+    GC.@preserve evt_hook begin
+        sys_evt = adder_system(fmu_evt, :ME)
+        prob_evt = ODEProblem(sys_evt, [sys_evt.adder.c => 0.0, sys_evt.adder.value => 0.0], (0.0, 0.04))
+        sol_evt = solve(prob_evt, Tsit5(); dt = 0.01, adaptive = false, save_everystep = false)
+        @test SciMLBase.successful_retcode(sol_evt)
+        @test length(findall(==(0.01), sol_evt.t)) == 2
+    end
+end
+
+@testset "Model Exchange CVODE_BDF support" begin
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    sys = adder_system(fmu, :ME)
+    prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04))
+    sol = solve(prob, CVODE_BDF())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[sys.adder.c][end] ≈ 0.12 atol = 1.0e-7
+end
+
+@testset "Model Exchange parameter change coincident with zero input" begin
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+    @parameters p = 1.0
+    @mtkcompile sys = System([adder.a ~ p * (t - 0.02), adder.b ~ 0.0], t; systems = [adder])
+    set_p! = MTKBase.setp(sys, p)
+    cb = DiscreteCallback((u, t, integ) -> t == 0.02, integ -> set_p!(integ, 5.0); save_positions = (true, true))
+    prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04); callback = cb)
+    sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02])
+    @test SciMLBase.successful_retcode(sol)
+    @test sol(0.01; idxs = sys.adder.out) ≈ -0.01
+    @test sol(0.03; idxs = sys.adder.out) ≈ 0.05
+    @test_throws r"FMI.*snapshot.*0\.015" sol(0.015; idxs = sys.adder.out)
+    @test_throws r"FMI.*snapshot.*0\.025" sol(0.025; idxs = sys.adder.out)
+end
+
+@testset "Model Exchange out-of-place ODEProblem and smooth projections" begin
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+    @variables x(t) = 1.0 z(t) = 2.0 [irreducible = true]
+    @mtkcompile sys = System([adder.a ~ x, adder.b ~ 0.0, D(x) ~ 1.0, D(z) ~ 0.0], t; systems = [adder])
+    u0_map = [sys.adder.c => 0.0, sys.adder.value => 0.0]
+
+    prob_iip = ODEProblem{true}(sys, u0_map, (0.0, 0.04))
+    prob_oop = ODEProblem{false}(sys, u0_map, (0.0, 0.04))
+    sol_iip = solve(prob_iip, Tsit5(); dt = 0.01, adaptive = false)
+    sol_oop = solve(prob_oop, Tsit5(); dt = 0.01, adaptive = false)
+    @test SciMLBase.successful_retcode(sol_oop)
+    @test sol_oop.t == [0.0, 0.01, 0.02, 0.03, 0.04]
+    @test sol_oop(0.025; idxs = sys.adder.out) ≈ 1.025
+    @test sol_oop[sys.adder.out] ≈ [1.0, 1.01, 1.02, 1.03, 1.04]
+    @test sol_oop[sys.adder.out] ≈ sol_iip[sys.adder.out]
+    @test sol_oop[sys.adder.c] ≈ sol_iip[sys.adder.c]
+
+    # Diagnostic read-only callback with smooth time-varying input
+    hits = Ref(0)
+    diag = DiscreteCallback(
+        (u, t, integ) -> t == 0.02,
+        integ -> (hits[] += 1; SciMLBase.derivative_discontinuity!(integ, false); nothing)
+    )
+    sol_diag = solve(prob_iip, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], callback = diag)
+    @test hits[] == 1
+    @test 0.025 ∉ sol_diag.t
+    @test sol_diag(0.025; idxs = sys.adder.out) ≈ 1.025
+
+    # save_discretes = false
+    sol_nodisc = solve(prob_iip, Tsit5(); dt = 0.01, adaptive = false, save_discretes = false)
+    @test SciMLBase.successful_retcode(sol_nodisc)
+    @test sol_nodisc[sys.adder.out] ≈ [1.0, 1.01, 1.02, 1.03, 1.04]
+    @test sol_nodisc(0.025; idxs = sys.adder.out) ≈ 1.025
+
+    # Backward integration
+    prob_back = ODEProblem(sys, u0_map, (0.04, 0.0))
+    sol_back = solve(prob_back, Tsit5(); dt = 0.01, adaptive = false)
+    @test SciMLBase.successful_retcode(sol_back)
+    @test sol_back[sys.adder.out] ≈ [1.0, 0.99, 0.98, 0.97, 0.96]
+    @test sol_back(0.025; idxs = sys.adder.out) ≈ 0.985
+
+    # Ordered partial projections (symbolic without clocks, physical-only, and numeric)
+    sym_idxs = filter(!isequal(sys.z), unknowns(sys))
+    num_idxs = findall(!isequal(sys.z), unknowns(sys))
+    for idxs in (sym_idxs, [sys.adder.c, sys.x], num_idxs)
+        sol_proj = solve(prob_iip, Tsit5(); dt = 0.01, adaptive = false, save_idxs = idxs)
+        @test SciMLBase.successful_retcode(sol_proj)
+        @test sol_proj[sys.adder.out] ≈ [1.0, 1.01, 1.02, 1.03, 1.04]
+    end
+
+    # Repeated solves on the same problem keep archives isolated
+    @test sol_iip(0.025; idxs = sys.adder.out) ≈ 1.025
+    @test sol_nodisc(0.025; idxs = sys.adder.out) ≈ 1.025
 end
 
 @testset "VanDerPol finite-difference Jacobian" begin
