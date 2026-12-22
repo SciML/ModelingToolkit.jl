@@ -96,12 +96,13 @@ sol = solve(prob, Tsit5(); saveat = 0.0:0.1:5.0)
 
 You can interpolate state variables throughout the solved interval. For continuous outputs,
 the available times depend on the events during the solve. When the FMU stays out of
-Event Mode and no supplied solver callback runs an affect, continuous outputs support
-interpolation. An FMI event or an affect from a callback passed to `ODEProblem`, `solve`
-or `init` enables replay from saved output samples. This includes callbacks that change
-only ordinary parameters. For replay, keep callback merging
-enabled. Leave `erase_callbacks` at the component's setting of `false` so the solver can
-wrap each supplied callback before it runs.
+Event Mode and any supplied solver callbacks leave the FMU's states, inputs and parameters
+unchanged, continuous outputs support interpolation (even when a diagnostic or read-only
+callback runs). An FMI event or a callback passed to `ODEProblem`, `solve` or `init` that
+changes the FMU's states, inputs or parameters (including ordinary parameters referenced
+by input expressions) switches queries to replay from saved output samples. For replay,
+keep callback merging enabled and leave `erase_callbacks` at the component's setting of
+`false` so the solver can wrap each supplied callback before it runs.
 Use `continuity = :left` or `continuity = :right` to choose between saved sides of an
 event. Queries without a saved sample raise an error because the FMU's internal state
 or inputs may be unavailable. Include additional times in `saveat` when needed.
@@ -118,10 +119,13 @@ Restarting with `erase_sol = false` keeps the samples in the retained solution. 
 restart can change the inputs or FMU state. Use saved times for continuous output
 queries across a restart, as for other events.
 
-For time queries such as `sol(t; idxs = output)`, save the full state. A time query
-on a solution with only some states saved can use the wrong state, even at a saved
-time. If you use `save_idxs` to omit unrelated states, read outputs by saved index
-and include every state and discrete clock partition the output reads.
+Smooth event-free output queries and indexed reads work without saving discrete clocks
+(`save_discretes = false`), during reverse-time integration, and under ordered state
+projections that keep the FMU component's physical dependencies. For time queries such as
+`sol(t; idxs = output)`, save the full state: a time query on a solution with only some
+states saved can use the wrong state, even at a saved time. Under replay after an event or
+parameter mutation, read outputs by saved index and keep all FMU component states (only
+omitting unrelated states) along with every discrete clock partition its inputs read.
 
 ```@repl fmi
 sol(0.0:0.1:1.0; idxs = sys.mass__a)
