@@ -6,6 +6,7 @@ using ModelingToolkitStandardLibrary.Electrical, ModelingToolkitStandardLibrary.
 using BlockArrays: BlockedArray, BlockedVector, Block
 using OrdinaryDiffEq
 using DiffEqBase
+import OrdinaryDiffEqCore
 using SciMLBase
 using ForwardDiff
 using Test
@@ -789,7 +790,6 @@ end
     @test allunique(map(partition -> objectid(partition.t), parent(collection)))
     @test parameter_values(collection) !== ps
 
-    # `reinit!` replaces the storage with a new collection of the same type
     prob = ODEProblem(sys, vals, (0.0, 1.0))
     integ = init(prob, Tsit5())
     solve!(integ)
@@ -801,11 +801,14 @@ end
     end
     reinit!(integ; tf = 0.6)
     solve!(integ)
-    fresh = solve(remake(prob; tspan = (0.0, 0.6)), Tsit5())
     @test typeof(integ.sol.discretes) === storage
-    @test map(partition -> partition.t, collect(integ.sol.discretes)) ==
-        map(partition -> partition.t, collect(fresh.discretes))
-    for p in (c, d, v)
-        @test integ.sol[p] == fresh[p]
+    # Older versions keep the values of the earlier run in the storage.
+    if pkgversion(OrdinaryDiffEqCore) >= v"4.22"
+        fresh = solve(remake(prob; tspan = (0.0, 0.6)), Tsit5())
+        @test map(partition -> partition.t, collect(integ.sol.discretes)) ==
+            map(partition -> partition.t, collect(fresh.discretes))
+        for p in (c, d, v)
+            @test integ.sol[p] == fresh[p]
+        end
     end
 end
