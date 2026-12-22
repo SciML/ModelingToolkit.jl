@@ -564,3 +564,233 @@ end
     @named parent = System(Equation[]; systems = [child])
     @test has_any_limited(parent)
 end
+
+@testset "time-dependent initialization applies recorded limiters" begin
+    Is_val, Vt_val, R_val, Vs_val = 1.0e-14, 0.02585, 1.0e3, 5.0
+    Vc_val = Vt_val * log(Vt_val / (sqrt(2) * Is_val))
+    diode_res(v, vd, Vs, R, Is, Vt) = (Vs - v) / R - Is * (exp(vd / Vt) - 1)
+
+    @testset "steady-state initialization of diode ODE" begin
+        @variables v(t)
+        @parameters Is = Is_val Vt = Vt_val R = R_val Vs = Vs_val vcrit = Vc_val
+        @mtkcompile s_plain = System(
+            [D(v) ~ diode_res(v, v, Vs, R, Is, Vt)], t;
+            initialization_eqs = [D(v) ~ 0], guesses = [v => 0.0]
+        )
+        @mtkcompile s_lim = System(
+            [
+                D(v) ~ diode_res(
+                    v, limited(v, pnjlim(limitnew, limitold, Vt, vcrit)), Vs, R, Is, Vt
+                ),
+            ], t;
+            initialization_eqs = [D(v) ~ 0], guesses = [v => 0.0]
+        )
+        oprob_plain = ODEProblem(s_plain, [], (0.0, 1.0))
+        oprob_lim = ODEProblem(s_lim, [], (0.0, 1.0))
+        ip_plain = oprob_plain.f.initialization_data.initializeprob
+        ip_lim = oprob_lim.f.initialization_data.initializeprob
+
+        @test !haskey(ip_plain.kwargs, :postcondition)
+        @test haskey(ip_lim.kwargs, :postcondition)
+
+        sol_plain = solve(ip_plain, NewtonRaphson(); maxiters = 1000)
+        sol_lim = solve(ip_lim, NewtonRaphson(); maxiters = 1000)
+        @test SciMLBase.successful_retcode(sol_plain)
+        @test SciMLBase.successful_retcode(sol_lim)
+        @test sol_lim[v] ≈ sol_plain[v] rtol = 1.0e-8
+        @test sol_lim.stats.nsteps < sol_plain.stats.nsteps ÷ 4
+
+        ode_sol = solve(oprob_lim, ImplicitEuler())
+        @test SciMLBase.successful_retcode(ode_sol)
+        @test ode_sol[v, 1] ≈ sol_lim[v] rtol = 1.0e-6
+    end
+
+    @testset "explicit initial condition leaves initialization untouched" begin
+        _, tsys = rc_diode_system()
+        ctsys = mtkcompile(tsys)
+        oprob = ODEProblem(ctsys, [], (0.0, 1.0e-5))
+        ip = oprob.f.initialization_data.initializeprob
+        @test !haskey(ip.kwargs, :postcondition)
+    end
+
+    @testset "algebraic DAE initialization applies limiter" begin
+        @variables x(t) v(t)
+        @parameters Is = Is_val Vt = Vt_val R = R_val Vs = Vs_val vcrit = Vc_val
+        @mtkcompile sys_plain = System(
+            [D(x) ~ -x, 0 ~ diode_res(v, v, Vs, R, Is, Vt)], t;
+            guesses = [v => 0.0]
+        )
+        @mtkcompile sys_lim = System(
+            [
+                D(x) ~ -x,
+                0 ~ diode_res(
+                    v, limited(v, pnjlim(limitnew, limitold, Vt, vcrit)), Vs, R, Is, Vt
+                ),
+            ], t;
+            guesses = [v => 0.0]
+        )
+        ip_plain = ODEProblem(sys_plain, [x => 1.0], (0.0, 1.0)).f.initialization_data.initializeprob
+        ip_lim = ODEProblem(sys_lim, [x => 1.0], (0.0, 1.0)).f.initialization_data.initializeprob
+        @test !haskey(ip_plain.kwargs, :postcondition)
+        @test haskey(ip_lim.kwargs, :postcondition)
+        sol_plain = solve(ip_plain, NewtonRaphson(); maxiters = 1000)
+        sol_lim = solve(ip_lim, NewtonRaphson(); maxiters = 1000)
+        @test SciMLBase.successful_retcode(sol_lim)
+        @test sol_lim[v] ≈ sol_plain[v] rtol = 1.0e-8
+        @test sol_lim.stats.nsteps < sol_plain.stats.nsteps ÷ 4
+    end
+
+    @testset "hierarchical component with observed voltage and bound parameter" begin
+        function TransDiode(; name, Is = Is_val, Vt = Vt_val)
+            @variables v(t) i(t)
+            ps = @parameters begin
+                (Is::Float64 = Is)
+                (Vt::Float64 = Vt)
+                (vcrit::Float64 = Vt * log(Vt / (sqrt(2) * Is)))
+            end
+            eqs = [
+                i ~ Is * (exp(limited(v, pnjlim(limitnew, limitold, Vt, vcrit)) / Vt) - 1),
+            ]
+            return System(eqs, t, [v, i], ps; name)
+        end
+        function TransResistor(; name, R = R_val)
+            @variables v(t) i(t)
+            @parameters R = R
+            return System([v ~ i * R], t, [v, i], [R]; name)
+        end
+        @named diode = TransDiode()
+        @named res = TransResistor()
+        @variables x(t)
+        @parameters Vs = Vs_val
+        # `diode.v` is eliminated into `observed` as the affine expression `Vs - res.v`
+        # when `res.v` survives as the unknown, exercising observed resolution + conjugation.
+        @named circuit = System(
+            [D(x) ~ -x, res.i ~ diode.i, Vs ~ res.v + diode.v], t, [x], [Vs];
+            systems = [diode, res],
+            guesses = [diode.v => 0.0, res.v => Vs_val, res.i => 0.0, diode.i => 0.0]
+        )
+        csys = mtkcompile(circuit)
+        ip = ODEProblem(csys, [x => 1.0], (0.0, 1.0)).f.initialization_data.initializeprob
+        @test haskey(ip.kwargs, :postcondition)
+        sol = solve(ip, NewtonRaphson(); maxiters = 1000)
+        @test SciMLBase.successful_retcode(sol)
+        vd = sol[diode.v]
+        @test diode_res(vd, vd, Vs_val, R_val, Is_val, Vt_val) ≈ 0.0 atol = 1.0e-9
+        @test sol.stats.nsteps < 40
+    end
+
+    @testset "multi-unknown actual triggers PCNR augmentation in initialization" begin
+        @variables x(t) v1(t) v2(t)
+        @parameters Is = Is_val Vt = Vt_val R = R_val Vs = Vs_val vcrit = Vc_val
+        for use_guesses in (true, false)
+            gs = use_guesses ? [v1 => 0.0, v2 => 0.0] : []
+            @mtkcompile sys_lim = System(
+                [
+                    D(x) ~ -x,
+                    0 ~ (Vs - v1) / R -
+                        Is * (
+                        exp(limited(v1 - v2, pnjlim(limitnew, limitold, Vt, vcrit)) / Vt) - 1
+                    ),
+                    0 ~ v2 + 0.1 * v2^3 - 0.1 * v1,
+                ], t;
+                guesses = gs
+            )
+            oprob = ODEProblem(sys_lim, [x => 1.0], (0.0, 1.0))
+            ip = oprob.f.initialization_data.initializeprob
+            @test haskey(ip.kwargs, :postcondition)
+            @test any(u -> occursin("limited_1", string(u)), string.(unknowns(ip.f.sys)))
+            sol = solve(ip, NewtonRaphson(); maxiters = 1000)
+            @test SciMLBase.successful_retcode(sol)
+            sv2 = sol[v2]
+            sv1 = 10 * (sv2 + 0.1 * sv2^3)
+            @test (Vs_val - sv1) / R_val - Is_val * (exp((sv1 - sv2) / Vt_val) - 1) ≈ 0.0 atol = 1.0e-8
+            @test sv2 + 0.1 * sv2^3 - 0.1 * sv1 ≈ 0.0 atol = 1.0e-8
+            use_guesses && @test sol.stats.nsteps < 40
+
+            oprob2 = remake(oprob; p = [Vs => 6.0])
+            ip2 = oprob2.f.initialization_data.initializeprob
+            @test haskey(ip2.kwargs, :postcondition)
+            sol2 = solve(ip2, NewtonRaphson(); maxiters = 1000)
+            @test SciMLBase.successful_retcode(sol2)
+            sv2_2 = sol2[v2]
+            sv1_2 = 10 * (sv2_2 + 0.1 * sv2_2^3)
+            @test (6.0 - sv1_2) / R_val - Is_val * (exp((sv1_2 - sv2_2) / Vt_val) - 1) ≈ 0.0 atol = 1.0e-8
+            @test sv2_2 + 0.1 * sv2_2^3 - 0.1 * sv1_2 ≈ 0.0 atol = 1.0e-8
+            use_guesses && @test sol2.stats.nsteps < 40
+        end
+    end
+
+    @testset "out-of-place InitializationProblem and remake" begin
+        @variables v(t)
+        @parameters Is = Is_val Vt = Vt_val R = R_val Vs = Vs_val vcrit = Vc_val
+        @mtkcompile s_lim = System(
+            [
+                D(v) ~ diode_res(
+                    v, limited(v, pnjlim(limitnew, limitold, Vt, vcrit)), Vs, R, Is, Vt
+                ),
+            ], t;
+            initialization_eqs = [D(v) ~ 0], guesses = [v => 0.0]
+        )
+        ip = ModelingToolkitBase.InitializationProblem{false}(s_lim, 0.0, [])
+        @test !SciMLBase.isinplace(ip)
+        @test haskey(ip.kwargs, :postcondition)
+        sol = solve(ip, NewtonRaphson(); maxiters = 1000)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.stats.nsteps < 40
+
+        oprob = ODEProblem(s_lim, [], (0.0, 1.0))
+        oprob2 = remake(oprob; p = [Vs => 6.0])
+        ip2 = oprob2.f.initialization_data.initializeprob
+        @test haskey(ip2.kwargs, :postcondition)
+        sol2 = solve(ip2, NewtonRaphson(); maxiters = 1000)
+        @test SciMLBase.successful_retcode(sol2)
+        @test sol2[v] > sol[v]
+        @test sol2.stats.nsteps < 40
+    end
+
+    @testset "underdetermined initialization NLLS carries postcondition" begin
+        @variables v(t) w(t)
+        @parameters Is = Is_val Vt = Vt_val R = R_val Vs = Vs_val vcrit = Vc_val
+        @mtkcompile s_lim = System(
+            [
+                D(v) ~ diode_res(
+                    v, limited(v, pnjlim(limitnew, limitold, Vt, vcrit)), Vs, R, Is, Vt
+                ),
+                D(w) ~ -w,
+            ], t;
+            initialization_eqs = [D(v) ~ 0], guesses = [v => 0.0, w => 1.0]
+        )
+        oprob = ODEProblem(s_lim, [], (0.0, 1.0); fully_determined = false)
+        ip = oprob.f.initialization_data.initializeprob
+        @test ip isa SciMLBase.NonlinearLeastSquaresProblem
+        @test haskey(ip.kwargs, :postcondition)
+        sol = solve(ip, GaussNewton(); maxiters = 1000)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.stats.nsteps < 40
+    end
+
+    if @isdefined(ModelingToolkit)
+        @testset "multi-SCC initialization attaches postcondition only to limited blocks" begin
+            @variables x(t) a(t) b(t)
+            @parameters Is = Is_val Vt = Vt_val R = R_val Vs = Vs_val vcrit = Vc_val
+            @mtkcompile sys_scc = System(
+                [
+                    D(x) ~ -x,
+                    0 ~ diode_res(
+                        a, limited(a, pnjlim(limitnew, limitold, Vt, vcrit)), Vs, R, Is, Vt
+                    ),
+                    0 ~ b^2 - a - 1,
+                ], t;
+                guesses = [a => 0.0, b => 1.0]
+            )
+            ip = ModelingToolkit.InitializationProblem(sys_scc, 0.0, [x => 1.0])
+            @test ip isa SciMLBase.SCCNonlinearProblem
+            @test length(ip.probs) == 2
+            npost = count(p -> haskey(p.kwargs, :postcondition), ip.probs)
+            @test npost == 1
+            sol = solve(ip; maxiters = 1000)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[b]^2 ≈ sol[a] + 1 rtol = 1.0e-8
+        end
+    end
+end

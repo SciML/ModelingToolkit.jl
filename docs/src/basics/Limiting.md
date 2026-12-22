@@ -98,7 +98,28 @@ silently ignoring the limiter.
 
 For **time-dependent** systems the operator is stripped to `actual` during `mtkcompile`,
 so the same component library compiles unchanged for transient simulation. The stripped
-limiters are recorded, and come back in the stage solves of an implicit step — see below.
+limiters are recorded, and come back both during **initialization** and in the stage
+solves of an implicit step — see below.
+
+## Limiting during initialization
+
+When a time-dependent system has an initialization problem that requires nonlinear solving
+(for example, steady-state initialization `initialization_eqs = [D(v) ~ 0]` or algebraic
+DAE equations), the limiters recorded by `mtkcompile` are re-attached automatically to the
+initialization system and compiled into its `postcondition` hook:
+
+  - When every active limited quantity resolves to an affine function of a single
+    initialization unknown, the limiter is conjugated directly onto that unknown without
+    recompiling the initialization system.
+  - Otherwise (for example, a floating diode `limited(v1 - v2, ...)` or a nonlinear
+    expression `limited(v^2, ...)`), the uncompiled initialization system is augmented in
+    PCNR form with an irreducible auxiliary unknown and recompiled.
+  - Multi-block initialization problems (`SCCNonlinearProblem`) attach the `postcondition`
+    only to the SCC blocks that contain limited unknowns, and underdetermined or
+    overdetermined initialization problems (`NonlinearLeastSquaresProblem`) receive the
+    hook as well.
+  - When explicit initial conditions eliminate a limited quantity from the initialization
+    unknowns, or when the initialization system is linear, no `postcondition` is attached.
 
 ## Limiting inside a transient solve
 

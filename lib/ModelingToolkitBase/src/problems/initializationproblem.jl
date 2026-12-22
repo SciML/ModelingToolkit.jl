@@ -116,13 +116,18 @@ function InitializationProblem{iip, specialize}(
     end
     pareqs, resteqs = find_all_parameter_equations(isys)
     @set! isys.eqs = resteqs
+    isys_uncompiled = simplify_system ? isys : nothing
+    # The compiled system stores `verbose`, so `remake` of the initialization problem
+    # also uses it. An explicit `verbose` in `initsys_mtkcompile_kwargs` wins.
+    compile_isys = s -> mtkcompile_initialization_system(
+        s, sys; fully_determined, verbose = verbosity, initsys_mtkcompile_kwargs...
+    )
     if simplify_system
-        # The compiled system stores `verbose`, so `remake` of the initialization problem
-        # also uses it. An explicit `verbose` in `initsys_mtkcompile_kwargs` wins.
-        isys = mtkcompile_initialization_system(
-            isys, sys; fully_determined, verbose = verbosity, initsys_mtkcompile_kwargs...
-        )
+        isys = compile_isys(isys)
     end
+    isys = attach_initialization_limiters(
+        sys, isys, isys_uncompiled; compile_fn = compile_isys
+    )
     for i in eachindex(pareqs)
         eq = pareqs[i]
         pareqs[i] = Symbolics.COMMON_ZERO ~ (eq.rhs - eq.lhs)

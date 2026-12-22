@@ -244,6 +244,10 @@ end
     lb, ub = resolve_nonlinear_bounds(sys, op, lb, ub)
 
     kwargs = process_kwargs(sys; kwargs...)
+    kwargs = merge_limited_postcondition(
+        sys, _iip, kwargs; expression, eval_expression = get(kwargs, :eval_expression, false),
+        eval_module = get(kwargs, :eval_module, @__MODULE__)
+    )
     args = (; f, u0, p)
 
     return maybe_codegen_scimlproblem(

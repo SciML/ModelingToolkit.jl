@@ -1469,9 +1469,15 @@ function ReconstructInitializeprob(
         eval_expression = false, eval_module = @__MODULE__, is_steadystateprob = false, kwargs...
     )
     @assert is_initializesystem(dstsys)
+    aux_map = getmetadata(dstsys, LimitedAuxCtx, nothing)
+    dst_dvs = if aux_map === nothing
+        unknowns(dstsys)
+    else
+        SymbolicT[get(aux_map, unwrap(u), unwrap(u)) for u in unknowns(dstsys)]
+    end
     ugetter = u0_constructor ∘
         concrete_getu(
-        srcsys, unknowns(dstsys);
+        srcsys, dst_dvs;
         eval_expression, eval_module, force_time_independent = is_steadystateprob,
         iip_config = (true, false),
         kwargs...

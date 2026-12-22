@@ -142,6 +142,33 @@ function subset_system(
             subsys, MTKBase.ParameterArrayAssignments, cached_param_arr_assigns
         )
     end
+    specs = getmetadata(sys, MTKBase.LimitedCtx, nothing)
+    if specs !== nothing
+        dvset = Set{SymbolicT}(_dvs)
+        all_dvset = Set{SymbolicT}(dvs)
+        ir = get_irstructure(sys)
+        varbuffer = Set{SymbolicT}()
+        subspecs = Pair{SymbolicT, SymbolicT}[]
+        for (var, lexpr) in specs
+            var in dvset || continue
+            empty!(varbuffer)
+            SU.search_variables!(SU.IRStructureSearchBuffer(ir, varbuffer), unwrap(lexpr))
+            bad = filter(in(all_dvset), varbuffer)
+            if !isempty(bad)
+                throw(
+                    ArgumentError(
+                        "the limiter expression `$(lexpr)` for `$(var)` may only reference " *
+                            "`limitnew`, `limitold`, and parameters; it references the " *
+                            "unknowns $(collect(bad))."
+                    )
+                )
+            end
+            push!(subspecs, var => lexpr)
+        end
+        subsys = setmetadata(
+            subsys, MTKBase.LimitedCtx, isempty(subspecs) ? nothing : subspecs
+        )
+    end
 
     return subsys
 end
@@ -812,7 +839,11 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
                 # next begins.
                 SciMLBase.HomotopyProblem(f, _u0, p; λspan = (0.0, 1.0), subprob_kwargs...)
             else
-                NonlinearProblem(f, _u0, p; subprob_kwargs...)
+                block_kwargs = MTKBase.merge_limited_postcondition(
+                    decomposition.subsystems[i], iip, subprob_kwargs;
+                    eval_expression, eval_module
+                )
+                NonlinearProblem(f, _u0, p; block_kwargs...)
             end
         end
         push!(subprobs, prob)
