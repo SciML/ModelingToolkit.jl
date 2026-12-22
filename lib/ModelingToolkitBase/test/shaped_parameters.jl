@@ -537,12 +537,12 @@ equivalent_to_A() = only(@parameters A[1:2, 1:2]::Float64 [tunable = false])
     # namespaced: each component keeps its own parameter and its declared shape
     component(name) = System([D(x) ~ A[1, 1]], t, [x], [A]; name)
     @named outer = System(Equation[], t; systems = [component(:a), component(:b)])
-    couter = complete(outer)
-    @test parameter_index(couter, couter.a.A).shape == (1:2, 1:2)
-    @test parameter_index(couter, couter.b.A).shape == (1:2, 1:2)
-    ps = MTKParameters(couter, Dict(couter.a.A => ones(2, 2), couter.b.A => replacement))
-    @test getp(couter, couter.a.A)(ps) == ones(2, 2)
-    @test getp(couter, couter.b.A)(ps) == replacement
+    counter = complete(outer)
+    @test parameter_index(counter, counter.a.A).shape == (1:2, 1:2)
+    @test parameter_index(counter, counter.b.A).shape == (1:2, 1:2)
+    ps = MTKParameters(counter, Dict(counter.a.A => ones(2, 2), counter.b.A => replacement))
+    @test getp(counter, counter.a.A)(ps) == ones(2, 2)
+    @test getp(counter, counter.b.A)(ps) == replacement
 
     Aoff = shaped_parameter(:Aoff, OffsetMat, 2, 2)
     unmarked = Symbolics.wrap(
