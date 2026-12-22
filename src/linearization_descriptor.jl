@@ -27,14 +27,17 @@ struct SymbolicJacobian{T, F, J}
 end
 
 function (sj::SymbolicJacobian{T})(x, args...) where {T}
-    vals = sj.coefficients(args[end - 1].data, args[end].data)
-    if sj.jac !== nothing
-        jac = sj.jac(x[sj.jac.f.cols], DI.Constant(x), args...)
-        vals = [vals; vec(Matrix(jac))]
-    end
+    coeffs = sj.coefficients(args[end - 1].data, args[end].data)
+    jac = sj.jac === nothing ? T[] : sj.jac(x[sj.jac.f.cols], DI.Constant(x), args...)
+    nc = length(coeffs)
     (; m, n, colptr, rowval, nzval) = sj.pattern
-    return SparseMatrixCSC(m, n, copy(colptr), copy(rowval), T[vals[k] for k in nzval])
+    # `jac` may be sparse and is only indexed at the nonzeros
+    vals = T[k <= nc ? coeffs[k] : jac[k - nc] for k in nzval]
+    return SparseMatrixCSC(m, n, copy(colptr), copy(rowval), vals)
 end
+
+_num_rows(pj::PreparedJacobian) = length(pj.buf)
+_num_rows(sj::SymbolicJacobian) = size(sj.pattern, 1)
 
 """
     $(TYPEDEF)
@@ -193,27 +196,36 @@ function _symbolic_jacobians(sys, exprs, inputs, uf, pf, autodiff, u::Vector{T},
     return u_jac, p_jac, (affine_rows, _parameter_function(sys, remainders))
 end
 
-# The unreduced system of the blocks `lin` returned by `linfun`. The forcing is the Taylor
-# constant at the operating point, and the exact remainder in the rows known to be affine.
+# The unreduced system of the blocks `lin` returned by `linfun`. `g` and `h` are the Taylor
+# constants of the equations and outputs at the operating point, taken from the exact
+# remainders in the rows known to be affine.
 function _descriptor_system(linfun, lin)
-    (; f_x, f_z, g_x, g_z, f_u, g_u, h_x, h_z, h_u, x, p, t) = lin
+    (; f_x, f_z, g_x, g_z, f_u, g_u, h_x, h_z, x, p, t) = lin
     A = [f_x f_z; g_x g_z]
     B = [f_u; g_u]
     C = [h_x h_z]
+    D = lin.h_u
     isdifferential = LinearAlgebra.Diagonal(eltype(A)[ones(size(f_x, 1)); zeros(size(g_z, 1))])
     E = convert(typeof(A), isdifferential)
-    x === nothing && return (; E, A, B, C, D = h_u, g = zeros(eltype(A), 0))
 
+    g = zeros(eltype(A), size(A, 1))
+    x === nothing || linfun.prob.f(g, x, p, t)
+    h = zeros(eltype(D), size(D, 1))
+    linfun.h(h, x, p, t)
     order = [linfun.diff_idxs; linfun.alge_idxs]
-    dx = similar(x)
-    linfun.prob.f(dx, x, p, t)
-    forcing = dx[order] - A * x[order]
-    linfun.num_inputs == 0 || (forcing -= B * _linearization_input_vals(linfun, p))
-    g = similar(forcing)
-    g[order] = forcing
-    if linfun.affine_forcing !== nothing
-        rows, remainders = linfun.affine_forcing
-        g[rows] = remainders(p, t)
+    if x !== nothing
+        g[order] -= A * x[order]
+        h -= C * x[order]
     end
-    return (; E, A, B, C, D = h_u, g = g[order])
+    if linfun.num_inputs > 0
+        input_vals = _linearization_input_vals(linfun, p)
+        g[order] -= B * input_vals
+        h -= D * input_vals
+    end
+    if linfun.affine_constants !== nothing
+        for (constants, (rows, remainders)) in zip((g, h), linfun.affine_constants)
+            constants[rows] = remainders(p, t)
+        end
+    end
+    return (; E, A, B, C, D, g = g[order], h)
 end

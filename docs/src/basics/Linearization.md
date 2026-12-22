@@ -390,14 +390,16 @@ model. With `descriptor = true` it instead returns the unreduced system
 ```math
 \begin{aligned}
 E ẋ &= Ax + Bu + g\\
-y &= Cx + Du
+y &= Cx + Du + h
 \end{aligned}
 ```
 
-with sparse matrices, where `E` has zero rows for the algebraic equations:
+with sparse matrices, where `E` has zero rows for the algebraic equations and the vectors `g`
+and `h` are the constant terms in absolute coordinates; for deviations from an equilibrium,
+omit both:
 
 ```julia
-(; E, A, B, C, D, g), ssys, extras = linearize(sys, [u], [y]; op, descriptor = true)
+(; E, A, B, C, D, g, h), ssys, extras = linearize(sys, [u], [y]; op, descriptor = true)
 H(s) = C * ((s * E - A) \ Matrix(B)) + D
 ```
 

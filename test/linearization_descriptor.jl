@@ -6,6 +6,7 @@ using SparseMatrixColorings: GreedyColoringAlgorithm
 using ModelingToolkit: t_nounits as t, D_nounits as D
 using ModelingToolkitStandardLibrary.Electrical
 import ModelingToolkitStandardLibrary.Blocks
+import ModelingToolkit.DI
 
 const SPARSE_AD = AutoSparse(
     AutoForwardDiff(); sparsity_detector = TracerSparsityDetector(),
@@ -54,7 +55,7 @@ end
         ad, = linearize(ssys, lin_fun; op, descriptor = true)
         @test issparse(ad.E) == issparse(ad.A) == (autodiff === SPARSE_AD)
         @test agree(ad, symbolic)
-        @test ad.g ≈ symbolic.g
+        @test ad.g ≈ symbolic.g && ad.h ≈ symbolic.h
         # and the option of `solve` is independent of how the function was built
         prob = LinearizationProblem(lin_fun, 0.0)
         @test keys(solve(prob; descriptor = true)[1]) == keys(ad)
@@ -108,7 +109,7 @@ end
     end
 end
 
-@testset "Forcing" begin
+@testset "Constant terms" begin
     # affine: exact and independent of the operating point, with a coefficient in t
     @named sys = System([D(x) ~ -a * t * x + u + sin(t) + a, y ~ x], t)
     lin_fun, ssys = linearization_function(sys, [u], [y]; op = Dict(x => 0.1, u => 0.3), descriptor = true)
@@ -122,6 +123,18 @@ end
     m, = linearize(sys, [u], [x]; op = Dict(x => 3.0, u => 0.5), descriptor = true)
     @test m.A ≈ [7.0;;] && m.B ≈ [6.0;;]
     @test m.g ≈ [9.0 + 3.0 - 7.0 * 3.0 - 6.0 * 0.5]
+    # of the outputs: `y = C x + D u + h` holds at the operating point on every path
+    @named sys = System([D(x) ~ -x + u, y ~ x + 3, z ~ x^2 + a * u + t], t)
+    opy = Dict(x => 1.0, u => 0.5)
+    from_symbolic, = linearize(sys, [u], [y, z]; op = opy, t = 2.0, descriptor = true)
+    @test from_symbolic.h[1] == 3.0
+    lin_fun, ssys = linearization_function(sys, [u], [y, z]; op = opy)
+    from_blocks, = linearize(ssys, lin_fun; op = opy, t = 2.0, descriptor = true)
+    for m in (from_symbolic, from_blocks)
+        @test m.C * [1.0] + m.D * [0.5] + m.h ≈ [4.0, 1.0 + 1.0 + 2.0]
+        @test m.h ≈ [3.0, 1.0]
+        @test m.g ≈ [0.0] atol = 1.0e-14
+    end
 end
 
 # registered functions without derivative rules
@@ -152,7 +165,7 @@ sumcubes(v) = sum(cube, v)
         ad, = linearize(ssys, lin_fun; op = opv, descriptor = true)
         m, = linearize(full, ins, outs; op = opv, descriptor = true)
         @test agree(m, ad)
-        @test m.g ≈ ad.g
+        @test m.g ≈ ad.g && m.h ≈ ad.h
     end
     # no inputs
     @named autonomous = System([D(x) ~ z - a * x, 0 ~ z^3 + z - x, y ~ z], t)
@@ -205,4 +218,28 @@ end
             @test response(m, s) ≈ response(reduced, s)
         end
     end
+end
+
+@testset "System without unknowns" begin
+    @variables y2(t)
+    @named sys = System([y ~ a * u + 1, y2 ~ u^2], t)
+    opu = Dict(u => 3.0)
+    m, = linearize(sys, [u], [y, y2]; op = opu, descriptor = true)
+    @test all(issparse, m[(:E, :A, :B, :C, :D)])
+    @test m.D ≈ [2.0; 6.0;;] && m.h ≈ [1.0, -9.0] && isempty(m.g)
+    lin_fun, ssys = linearization_function(sys, [u], [y, y2]; op = opu)
+    ad, = linearize(ssys, lin_fun; op = opu, descriptor = true)
+    @test agree(m, ad) && ad.h ≈ m.h
+end
+
+@testset "A sparse AD fallback is not made dense" begin
+    n = 200
+    @variables q(t)[1:n] = ones(n)
+    @named sys = System([D(q[i]) ~ -q[i]^2 for i in 1:n], t)
+    lin_fun, _ = linearization_function(
+        sys, [], [q[1]]; op = Dict(q => ones(n)), autodiff = SPARSE_AD, descriptor = true
+    )
+    args = (ones(n), map(DI.Constant, (lin_fun.prob.p, 0.0))...)
+    @test lin_fun.uf_jac(args...) == Diagonal(fill(-2.0, n))
+    @test (@allocated lin_fun.uf_jac(args...)) < 8 * n^2 / 2
 end

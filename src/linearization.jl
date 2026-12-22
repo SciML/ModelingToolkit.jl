@@ -390,7 +390,10 @@ function _linearization_function_compiled(
     cu0T = DI.Constant(u0T)
     cp = DI.Constant(p)
 
-    affine_forcing = nothing
+    affine_constants = nothing
+    if descriptor
+        output_rows = SymbolicT[unwrap(substitute_observed(sys, y)) for y in outputs]
+    end
     if u0 === nothing
         uf_jac = h_jac = pf_jac = nothing
         parameter_eltype = if p isa Union{MTKParameters, SciMLBase.DespecializedParameters}
@@ -400,20 +403,27 @@ function _linearization_function_compiled(
             eltype(p)
         end
         Tp = promote_type(parameter_eltype, typeof(t0))
-        hp_jac = PreparedJacobian{true}(
-            hp_fun, zeros(Tp, size(outputs)), autodiff, inputvals,
-            cu0T, cp, DI.Constant(t0)
-        )
+        if descriptor
+            _, hp_jac, affine_outputs = _symbolic_jacobians(
+                sys, output_rows, inputs, h, hp_fun, autodiff, Tp[], inputvals, p, t0
+            )
+            affine_constants = ((Int[], Returns(Tp[])), affine_outputs)
+        else
+            hp_jac = PreparedJacobian{true}(
+                hp_fun, zeros(Tp, size(outputs)), autodiff, inputvals,
+                cu0T, cp, DI.Constant(t0)
+            )
+        end
     elseif descriptor
         rows = SymbolicT[isdiffeq(eq) ? eq.rhs : unwrap(eq.rhs - eq.lhs) for eq in full_equations(sys)]
-        uf_jac, pf_jac, affine_forcing = _symbolic_jacobians(
+        uf_jac, pf_jac, affine_equations = _symbolic_jacobians(
             sys, rows, inputs, UFFun(prob.f), PFFun(prob.f, setp_oop(sys, inputs)),
             autodiff, u0T, inputvals, p, T(t0)
         )
-        rows = SymbolicT[unwrap(substitute_observed(sys, y)) for y in outputs]
-        h_jac, hp_jac, _ = _symbolic_jacobians(
-            sys, rows, inputs, h, hp_fun, autodiff, u0T, inputvals, p, T(t0)
+        h_jac, hp_jac, affine_outputs = _symbolic_jacobians(
+            sys, output_rows, inputs, h, hp_fun, autodiff, u0T, inputvals, p, T(t0)
         )
+        affine_constants = (affine_equations, affine_outputs)
     else
         uf_fun = UFFun(prob.f)
 
@@ -444,7 +454,7 @@ function _linearization_function_compiled(
         length(unknowns(sys)),
         prob, h, u0 === nothing ? nothing : similar(u0, T), uf_jac, h_jac, pf_jac,
         hp_jac, initializealg, initialization_kwargs, initial_idxs_for_unknowns,
-        held_params, descriptor, affine_forcing
+        held_params, descriptor, affine_constants
     )
     return lin_fun, sys
 end
@@ -668,10 +678,11 @@ mutable struct LinearizationFunction{
     """
     const descriptor::Bool
     """
-    The indices of the equations known to be affine and the function `(p, t) -> values` of
-    their forcing terms, if the function was built with `descriptor = true`.
+    For the equations and for the outputs, the indices of those known to be affine and the
+    function `(p, t) -> values` of their constant terms, if the function was built with
+    `descriptor = true`.
     """
-    const affine_forcing::AF
+    const affine_constants::AF
 end
 
 SymbolicIndexingInterface.symbolic_container(f::LinearizationFunction) = f.prob
@@ -760,9 +771,10 @@ function (linfun::LinearizationFunction)(u, p, t)
     else
         linfun.num_states == 0 ||
             error("Number of unknown variables (0) does not match the expected number of unknowns ($(linfun.num_states))")
-        fg_xz = zeros(0, 0)
-        fg_u = zeros(0, linfun.num_inputs)
-        h_xz = zeros(size(linfun.hp_jac.buf, 1), 0)
+        empty_block = linfun.hp_jac isa SymbolicJacobian ? spzeros : zeros
+        fg_xz = empty_block(0, 0)
+        fg_u = empty_block(0, linfun.num_inputs)
+        h_xz = empty_block(_num_rows(linfun.hp_jac), 0)
         input_vals = _linearization_input_vals(linfun, p)
     end
     h_u = if linfun.num_inputs == 0
@@ -963,6 +975,10 @@ function Base.showerror(io::IO, err::InputDerivativeError)
     return print(io, " inputs.")
 end
 
+# a sparse factorization has no method for a sparse right-hand side
+_dense_rhs(M) = M
+_dense_rhs(M::SparseMatrixCSC) = Matrix(M)
+
 """
     $(TYPEDSIGNATURES)
 
@@ -979,7 +995,7 @@ Numerically linearize `prob` at its current operating point.
   equations. When `true`, the returned `B` and `D` matrices include additional columns
   for those differentiated inputs.
 - `descriptor`: Whether to return the unreduced system with the matrices `E`, `A`, `B`, `C`,
-  `D` and the forcing `g`, see [`linearize`](@ref). Defaults to the value given to
+  `D` and the constant terms `g` and `h`, see [`linearize`](@ref). Defaults to the value given to
   [`linearization_function`](@ref). `allow_input_derivatives` then has no effect.
 
 # Returns
@@ -1038,8 +1054,7 @@ function CommonSolve.solve(
         gz = lu(g_z; check = false)
         issuccess(gz) ||
             error("g_z not invertible, this indicates that the DAE is of index > 1.")
-        # a sparse factorization has no method for a sparse right-hand side
-        gzgx = -(gz \ Matrix(g_x))
+        gzgx = -(gz \ _dense_rhs(g_x))
         A = [
             f_x f_z
             gzgx * f_x gzgx * f_z
@@ -1050,7 +1065,7 @@ function CommonSolve.solve(
         ] # The cited paper has zeros in the bottom block, see derivation in https://github.com/SciML/ModelingToolkit.jl/pull/1691 for the correct formula
 
         C = [h_x h_z]
-        Bs = -(gz \ Matrix(g_u)) # This equation differ from the cited paper, the paper is likely wrong since their equaiton leads to a dimension mismatch.
+        Bs = -(gz \ _dense_rhs(g_u)) # This equation differ from the cited paper, the paper is likely wrong since their equaiton leads to a dimension mismatch.
         if !iszero(Bs)
             if !allow_input_derivatives
                 der_inds = findall(vec(any(!=(0), Bs, dims = 1)))
@@ -1286,19 +1301,19 @@ the default values of `sys` are used.
 If `allow_input_derivatives = false`, an error will be thrown if input derivatives (``u̇``) appear as inputs in the linearized equations. If input derivatives are allowed, the returned `B` matrix will be of double width, corresponding to the input `[u; u̇]`.
 
 If `descriptor = true`, the algebraic unknowns are not eliminated, and the first return value is instead
-the NamedTuple `(; E, A, B, C, D, g)` of the descriptor system
+the NamedTuple `(; E, A, B, C, D, g, h)` of the descriptor system
 
 ```math
 \\begin{aligned}
 E ẋ &= Ax + Bu + g\\\\
-y &= Cx + Du
+y &= Cx + Du + h
 \\end{aligned}
 ```
 
 where `x` holds the differential unknowns followed by the algebraic unknowns, as without this option, and `E` is
 diagonal with ones for the former and zeros for the latter.
-Here `x` and `u` are the absolute values, not the deviations from the operating point, and `g` is the forcing term
-at `t` and the operating point; for deviations from an equilibrium, omit it. The first signature then computes sparse
+Here `x`, `u` and `y` are the absolute values, and the vectors `g` and `h` are the constant terms at `t` and the
+operating point; for deviations from an equilibrium, omit both. The first signature then computes sparse
 matrices from the symbolic equations, see [`linearization_function`](@ref); with the second signature the matrices are
 sparse if the Jacobians of `lin_fun` are. Input derivatives do not occur in this form.
 
