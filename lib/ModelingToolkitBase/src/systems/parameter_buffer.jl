@@ -644,10 +644,23 @@ function _is_exact_float_promotion(::Type{T1}, ::Type{T2}) where {T1, T2}
     return T1 <: HardwareFloat && T2 <: HardwareFloat
 end
 
-# Whether converting `val` to `type` (see `_is_exact_float_promotion`) keeps every entry.
-_converts_exactly(::Type{T}, val::Number) where {T <: Number} = isequal(convert(T, val), val)
-function _converts_exactly(::Type{<:AbstractArray{T}}, val::AbstractArray) where {T}
-    return all(x -> isequal(convert(T, x), x), val)
+# `val` converted to `type` (see `_is_exact_float_promotion`), or `nothing` if an entry would
+# change.
+function _convert_exactly(::Type{T}, val::Number) where {T <: Number}
+    converted = convert(T, val)
+    return isequal(converted, val) ? converted : nothing
+end
+function _convert_exactly(::Type{<:AbstractArray{T}}, val::Array) where {T}
+    survives(x) = (T(x) == x) | isnan(x)
+    # Most inexact arrays differ early; reject those before allocating.
+    all(survives, Iterators.take(val, 1024)) || return nothing
+    converted = similar(val, T)
+    exact = true
+    @inbounds @simd for i in eachindex(val, converted)
+        converted[i] = val[i]
+        exact &= (converted[i] == val[i]) | isnan(val[i])
+    end
+    return exact ? converted : nothing
 end
 
 # If `keep_untouched`, the narrowed type is promoted with the type of an untouched old value that
@@ -663,6 +676,8 @@ function narrow_buffer_type_and_fallback_undefs(
         isassigned(newbuf, i) || continue
         type = promote_type(type, typeof(newbuf[i]))
     end
+    # Untouched values already converted to `type` while checking that they fit it.
+    converted = nothing
     if type == Union{}
         type = eltype(oldbuf)
     elseif keep_untouched
@@ -671,7 +686,12 @@ function narrow_buffer_type_and_fallback_undefs(
             typeof(oldbuf[i]) <: type && continue
             # Only widening between hardware floats is exact (not integers, nor BigFloat at a low precision); integer replacements keep the narrowed type.
             _is_exact_float_promotion(type, typeof(oldbuf[i])) || continue
-            _converts_exactly(type, oldbuf[i]) && continue
+            val = _convert_exactly(type, oldbuf[i])
+            if val !== nothing
+                converted === nothing && (converted = similar(newbuf, Any))
+                converted[i] = val
+                continue
+            end
             promoted = promote_type(type, typeof(oldbuf[i]))
             isconcretetype(promoted) && (type = promoted)
         end
@@ -680,6 +700,8 @@ function narrow_buffer_type_and_fallback_undefs(
     for i in eachindex(newbuf)
         if isassigned(newbuf, i)
             newerbuf[i] = newbuf[i]
+        elseif converted !== nothing && isassigned(converted, i) && converted[i] isa type
+            newerbuf[i] = converted[i]
         else
             newerbuf[i] = oldbuf[i]
         end

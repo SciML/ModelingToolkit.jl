@@ -625,6 +625,11 @@ end
         @test getp(sys, B)(newps) == fill(1.0f0, 2, 2)
         setp(sys, B)(newps, fill(2, 2, 2))
         @test getp(sys, B)(newps) == fill(2.0, 2, 2)
+        # `A` may be shared with `ps`; a copy owns its storage
+        copied = copy(newps)
+        getp(sys, A)(copied)[1] = 42.0
+        @test getp(sys, A)(newps) == fill(val, 2, 2)
+        @test getp(sys, A)(ps) == fill(val, 2, 2)
 
         newps = remake_buffer(sys, ps, [s2], Any[1.0f0])
         @test getp(sys, s1)(newps) isa Float64
@@ -660,6 +665,13 @@ end
     @test getp(dsys, D1)(newps) == [1 0; 0 2]
     @test getp(dsys, D2)(newps) isa Matrix{Float32}
     @test getp(dsys, D2)(newps) == Float32[5 6; 7 8]
+    # not even when the two wrappers would promote to a concrete type
+    inexact = SMatrix{2, 2}(1 + eps(Float64), 0.0, 0.0, 1.0)
+    ps = remake_buffer(dsys, ps, [D1, D2], Any[inexact, SMatrix{2, 2}(ones(2, 2))])
+    replacement = SMatrix{2, 2, Float32}(5, 6, 7, 8)
+    newps = remake_buffer(dsys, ps, [D2], Any[replacement])
+    @test getp(dsys, D2)(newps) === replacement
+    @test getp(dsys, D1)(newps) === SMatrix{2, 2, Float32}(inexact)
 end
 
 @testset "`remake_buffer` keeps the replacement width when untouched constants fit" begin
