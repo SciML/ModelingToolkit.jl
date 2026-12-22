@@ -243,3 +243,43 @@ end
     @test lin_fun.uf_jac(args...) == Diagonal(fill(-2.0, n))
     @test (@allocated lin_fun.uf_jac(args...)) < 8 * n^2 / 2
 end
+
+@testset "Rows with whole arrays depend on their elements only" begin
+    @variables v1(t)[1:2] = [1.0, 2.0] v2(t)[1:2] = [3.0, 4.0]
+    @named sys = System([D(v[i]) ~ i == 1 ? sumcubes(v) : -v[2] for v in (v1, v2) for i in 1:2], t)
+    opv = Dict(v1 => [1.0, 2.0], v2 => [3.0, 4.0])
+    lin_fun, _ = linearization_function(sys, [], [v1[1]]; op = opv, descriptor = true)
+    @test nnz(lin_fun.uf_jac.pattern) == 6
+    # an element that is not an unknown brings in the variables it is computed from
+    @variables q(t)[1:2]
+    @named sys = System([D(x) ~ sumcubes(q) - x, D(q[1]) ~ -q[1], q[2] ~ 2x + u], t)
+    opq = Dict(x => 1.5, q[1] => 0.5, u => 0.25)
+    lin_fun, ssys = linearization_function(sys, [u], [x]; op = opq)
+    ad, = linearize(ssys, lin_fun; op = opq, descriptor = true)
+    m, = linearize(sys, [u], [x]; op = opq, descriptor = true)
+    @test agree(m, ad) && m.g ≈ ad.g
+end
+
+@testset "Shared bindings are analyzed once" begin
+    @parameters p1 = 1.0 p2 = 1.0
+    ps = Any[p1, p2]
+    for k in 3:40
+        push!(ps, only(@parameters $(Symbol(:p, k)) = ps[k - 1] + ps[k - 2]))
+    end
+    @named sys = System([D(x) ~ ps[end] * x], t, [x], ps)
+    m, = linearize(sys, [], [x]; op = Dict(x => 1.0), descriptor = true)
+    @test m.A == [102334155.0;;] # the 40th Fibonacci number
+end
+
+@testset "State transformations keep the descriptor system" begin
+    m, = linearize(semi_explicit(), [u], [y]; op, descriptor = true)
+    perm = [3, 1, 2]
+    r = ModelingToolkit.reorder_unknowns(m, 1:3, perm)
+    @test keys(r) == keys(m) && issparse(r.A) && issparse(r.E)
+    @test r.E == m.E[perm, perm] && r.A == m.A[perm, perm] && r.B == m.B[perm, :]
+    @test r.C == m.C[:, perm] && r.D == m.D && r.g == m.g[perm] && r.h == m.h
+    T = [1.0 2.0 0.0; 0.0 1.0 0.5; 1.0 0.0 1.0]
+    s = ModelingToolkit.similarity_transform(m, T)
+    @test T * s.g ≈ m.g && s.h == m.h
+    @test all(f -> response(s, f) ≈ response(m, f), FREQS)
+end

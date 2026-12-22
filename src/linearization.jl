@@ -392,7 +392,7 @@ function _linearization_function_compiled(
 
     affine_constants = nothing
     if descriptor
-        output_rows = SymbolicT[unwrap(substitute_observed(sys, y)) for y in outputs]
+        output_rows = SymbolicT[unwrap(y) for y in substitute_observed(sys, outputs)]
     end
     if u0 === nothing
         uf_jac = h_jac = pf_jac = nothing
@@ -1560,7 +1560,8 @@ Transform the state coordinates of a linear state-space model.
 # Arguments
 
 - `sys`: a `NamedTuple` with matrices `A`, `B`, `C`, and `D`, as returned by
-  [`linearize`](@ref) or [`linearize_symbolic`](@ref).
+  [`linearize`](@ref) or [`linearize_symbolic`](@ref), or a descriptor system returned by
+  `linearize` with `descriptor = true`.
 - `T`: the coordinate transformation matrix where `T * x̃ = x`.
 
 # Keyword Arguments
@@ -1578,6 +1579,8 @@ C̃ = CT
 D̃ = D
 ```
 
+and for a descriptor system also `Ẽ = T⁻¹ET`, `g̃ = T⁻¹g` and `h̃ = h`.
+
 # Examples
 
 ```julia
@@ -1591,17 +1594,18 @@ transformed = ModelingToolkit.similarity_transform(sys, T; unitary = true)
 ```
 """
 function similarity_transform(sys::NamedTuple, T; unitary = false)
-    if unitary
-        A = T'sys.A * T
-        B = T'sys.B
+    solve_T = if unitary
+        M -> T'M
     else
         Tf = lu(T)
-        A = Tf \ sys.A * T
-        B = Tf \ sys.B
+        M -> Tf \ _dense_rhs(M)
     end
+    A = solve_T(sys.A) * T
+    B = solve_T(sys.B)
     C = sys.C * T
     D = sys.D
-    return (; A, B, C, D)
+    haskey(sys, :E) || return (; A, B, C, D)
+    return (; E = solve_T(sys.E) * T, A, B, C, D, g = solve_T(sys.g), sys.h)
 end
 
 """
@@ -1618,7 +1622,8 @@ Permute the state ordering of a linearized system.
 
 # Returns
 
-A `NamedTuple` `(; A, B, C, D)` whose state-space matrices use the order `new`.
+A `NamedTuple` like `sys` whose matrices use the order `new`. The equations of a descriptor
+system are permuted in the same way.
 
 # Examples
 
@@ -1635,7 +1640,7 @@ function reorder_unknowns(sys::NamedTuple, old, new)
     length(new) == nx || error("old and new must have the same length")
     perm = [findfirst(isequal(n), old) for n in new]
     issorted(perm) && return sys # shortcut return, no reordering
-    P = zeros(Int, nx, nx)
+    P = sys.A isa SparseMatrixCSC ? spzeros(Int, nx, nx) : zeros(Int, nx, nx)
     for i in 1:nx # Build permutation matrix
         P[perm[i], i] = 1
     end

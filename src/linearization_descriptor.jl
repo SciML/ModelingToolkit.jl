@@ -153,19 +153,32 @@ function _symbolic_jacobians(sys, exprs, inputs, uf, pf, autodiff, u::Vector{T},
     nx = length(u)
     vars = SymbolicT[unknowns(sys); inputs]
     cols = Dict{SymbolicT, Int}(v => j for (j, v) in enumerate(vars))
-    arrays = Set{SymbolicT}(split_indexed_var(v)[1] for v in vars)
+    elements = Dict{SymbolicT, Vector{Int}}()
+    for (v, j) in cols
+        push!(get!(() -> Int[], elements, split_indexed_var(v)[1]), j)
+    end
     binds = bindings(sys)
     known = Set{SymbolicT}(parameters(sys; initial_parameters = true))
     push!(known, get_iv(sys))
-    # Whether `v` may depend on `vars` in a way that its name does not show, such as an array
-    # with elements in `vars`. A row containing such a term is taken to depend on all of them.
-    function isopaque(v)
-        haskey(cols, v) && return false
+    everything = collect(eachindex(vars))
+    # The columns that the array, parameter or other symbol `v`, which is not in `vars`, may
+    # depend on. An array depends on its elements if all of them are in `vars`; a symbol that
+    # is not resolved may depend on everything.
+    dependencies = Dict{SymbolicT, Vector{Int}}()
+    function hidden_columns(v)
         v = split_indexed_var(v)[1]
-        v in arrays && return true
-        haskey(binds, v) && return any(b -> haskey(cols, b) || isopaque(b), _symbols_of(binds[v]))
-        return !(v in known)
+        haskey(dependencies, v) && return dependencies[v]
+        return dependencies[v] = if haskey(elements, v)
+            sh = SU.shape(v)
+            complete = !(sh isa SU.Unknown) && prod(length, sh; init = 1) == length(elements[v])
+            complete ? elements[v] : everything
+        elseif haskey(binds, v)
+            unique(Iterators.flatten(columns(b) for b in _symbols_of(binds[v])))
+        else
+            v in known ? Int[] : everything
+        end
     end
+    columns(v) = haskey(cols, v) ? [cols[v]] : hidden_columns(v)
 
     entries = (Tuple{Int, Int, SymbolicT}[], Tuple{Int, Int, SymbolicT}[])
     reads = (Tuple{Int, Int}[], Tuple{Int, Int}[])
@@ -173,10 +186,10 @@ function _symbolic_jacobians(sys, exprs, inputs, uf, pf, autodiff, u::Vector{T},
     remainders = SymbolicT[]
     for (i, ex) in enumerate(exprs)
         syms = _symbols_of(ex)
-        opaque = any(isopaque, syms)
-        affine = opaque ? nothing : _affine_coefficients(sys, ex, cols)
+        hidden = any(v -> !haskey(cols, v) && !isempty(hidden_columns(v)), syms)
+        affine = hidden ? nothing : _affine_coefficients(sys, ex, cols)
         if affine === nothing
-            for j in (opaque ? eachindex(vars) : [cols[v] for v in syms if haskey(cols, v)])
+            for j in unique(Iterators.flatten(columns(v) for v in syms))
                 j <= nx ? push!(reads[1], (i, j)) : push!(reads[2], (i, j - nx))
             end
         else
