@@ -382,25 +382,30 @@ The analysis-point functions [`get_sensitivity`](@ref), [`get_comp_sensitivity`]
 `HybridLinearization` instead of the continuous linearization, and `linearize_hybrid` accepts
 analysis points as inputs and outputs in the same way as `linearize`.
 
-## Sparse descriptor form
+## Descriptor systems
 
-`linearize` returns dense matrices of the simplified system, whose algebraic part has been
-eliminated. For a model with a large linear block, [`DescriptorForm`](@ref) instead builds
-the sparse descriptor form `E x' = A x + B u + g(t, p)`, `y = C x + D u` of the model as
-written: `E`, `A` and `B` are the sparse Jacobians of the residuals with respect to `x'`,
-`x` and `u`, and `E` is singular when there are algebraic equations. It works on a
-compiled system or on one that is only completed with `complete(sys)`:
+`linearize` eliminates the algebraic unknowns, which fills in the matrices of a large sparse
+model. With `descriptor = true` it instead returns the unreduced system
+
+```math
+\begin{aligned}
+E ẋ &= Ax + Bu + g\\
+y &= Cx + Du
+\end{aligned}
+```
+
+with sparse matrices, where `E` has zero rows for the algebraic equations:
 
 ```julia
-ds = DescriptorForm(mtkcompile(sys; inputs = [u], outputs = [y]), [u], [y])
-E, A, B, C, D = ds()            # sparse matrices; `ds(p)` for other parameter values
+(; E, A, B, C, D, g), ssys, extras = linearize(sys, [u], [y]; op, descriptor = true)
 H(s) = C * ((s * E - A) \ Matrix(B)) + D
 ```
 
-With an operating point `op`, equations that are not affine are linearised at it and
-returned in the same sparse form. Systems with jumps, noise or events, operators other than
-first derivatives of unknowns, coefficients depending on time and outputs that are not
-affine are refused; see the docstring for the full list.
+The keyword is also accepted by [`linearization_function`](@ref), for linearizing at many
+operating points or parameter values, and by the functions that build on it, such as
+[`get_sensitivity`](@ref). The coefficients of equations that are affine in the unknowns and
+inputs are extracted symbolically, and only the other equations are differentiated with
+automatic differentiation. `linearize_hybrid` does not support it.
 
 ## Docstrings
 
@@ -418,5 +423,4 @@ linearize_hybrid
 HybridLinearization
 ClockPartitionLinearization
 clock_boundary
-DescriptorForm
 ```

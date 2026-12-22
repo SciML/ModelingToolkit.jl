@@ -184,6 +184,10 @@ The `simplified_sys` has undergone [`ModelingToolkitBase.mtkcompile`](@ref) and 
     instead of through function wrappers, so the evaluation is fully specialized; `eval_expression` and
     `eval_module` also apply to the system function; and with `initialize = false`, a call whose `u` and `p` have
     the types of the problem's uses them as given, without remaking the problem.
+  - `descriptor`: If true, calls of [`linearize`](@ref) and `solve` with the returned function default to
+    `descriptor = true`, and the Jacobians are sparse and computed from the symbolic equations: the coefficients of
+    equations and outputs that are affine in the unknowns and inputs are extracted exactly, as functions of the
+    parameters and `t`, and only the remaining rows are differentiated with `autodiff`.
   - `kwargs`: Are passed on to `find_solvables!`
 
 See also [`linearize`](@ref) which provides a higher-level interface.
@@ -213,6 +217,7 @@ function linearization_function(
         loop_openings = [],
         system_modifier = identity,
         specialize = nothing,
+        descriptor = false,
         kwargs...
     )
     verbosity = verbose === nothing ? MTKVerbosity() : MTKVerbosity(verbose)
@@ -252,7 +257,7 @@ function linearization_function(
         initialization_reltol, op, p, initialization_solver_alg, autodiff, eval_expression,
         eval_module, verbosity, warn_initialize_determined, guesses, missing_guess_value, t,
         ignore_system_initial_conditions, loop_opening_params, loop_opening_drivers,
-        zero_dummy_der_vars, specialize
+        zero_dummy_der_vars, specialize, descriptor
     )
 end
 
@@ -286,7 +291,8 @@ function _linearization_function_compiled(
         zero_dummy_der_vars = SymbolicT[],
         initialization_eqs = Equation[],
         algebraic_only = isempty(initialization_eqs),
-        specialize = nothing
+        specialize = nothing,
+        descriptor = false
     )
     op = Dict(op)
     inputs isa AbstractVector || (inputs = [inputs])
@@ -384,6 +390,7 @@ function _linearization_function_compiled(
     cu0T = DI.Constant(u0T)
     cp = DI.Constant(p)
 
+    affine_forcing = nothing
     if u0 === nothing
         uf_jac = h_jac = pf_jac = nothing
         parameter_eltype = if p isa Union{MTKParameters, SciMLBase.DespecializedParameters}
@@ -396,6 +403,16 @@ function _linearization_function_compiled(
         hp_jac = PreparedJacobian{true}(
             hp_fun, zeros(Tp, size(outputs)), autodiff, inputvals,
             cu0T, cp, DI.Constant(t0)
+        )
+    elseif descriptor
+        rows = SymbolicT[isdiffeq(eq) ? eq.rhs : unwrap(eq.rhs - eq.lhs) for eq in full_equations(sys)]
+        uf_jac, pf_jac, affine_forcing = _symbolic_jacobians(
+            sys, rows, inputs, UFFun(prob.f), PFFun(prob.f, setp_oop(sys, inputs)),
+            autodiff, u0T, inputvals, p, T(t0)
+        )
+        rows = SymbolicT[unwrap(substitute_observed(sys, y)) for y in outputs]
+        h_jac, hp_jac, _ = _symbolic_jacobians(
+            sys, rows, inputs, h, hp_fun, autodiff, u0T, inputvals, p, T(t0)
         )
     else
         uf_fun = UFFun(prob.f)
@@ -427,7 +444,7 @@ function _linearization_function_compiled(
         length(unknowns(sys)),
         prob, h, u0 === nothing ? nothing : similar(u0, T), uf_jac, h_jac, pf_jac,
         hp_jac, initializealg, initialization_kwargs, initial_idxs_for_unknowns,
-        held_params
+        held_params, descriptor, affine_forcing
     )
     return lin_fun, sys
 end
@@ -570,7 +587,7 @@ $(TYPEDFIELDS)
 """
 mutable struct LinearizationFunction{
         I, P <: ODEProblem,
-        H, C, J1, J2, J3, J4, IA <: SciMLBase.DAEInitializationAlgorithm, IK,
+        H, C, J1, J2, J3, J4, IA <: SciMLBase.DAEInitializationAlgorithm, IK, AF,
     }
     """
     The indexes of differential equations in the linearized system.
@@ -646,6 +663,15 @@ mutable struct LinearizationFunction{
     [`linearize`](@ref) rejects operating-point values for them.
     """
     const loop_opening_params::Vector{SymbolicT}
+    """
+    Whether [`linearize`](@ref) returns the unreduced descriptor system by default.
+    """
+    const descriptor::Bool
+    """
+    The indices of the equations known to be affine and the function `(p, t) -> values` of
+    their forcing terms, if the function was built with `descriptor = true`.
+    """
+    const affine_forcing::AF
 end
 
 SymbolicIndexingInterface.symbolic_container(f::LinearizationFunction) = f.prob
@@ -727,7 +753,7 @@ function (linfun::LinearizationFunction)(u, p, t)
         h_xz = linfun.h_jac(u, DI.Constant(p), DI.Constant(t))
         # The jacobian with respect to an empty input vector is not defined.
         fg_u = if linfun.num_inputs == 0
-            zeros(eltype(fg_xz), size(fg_xz, 1), 0)
+            similar(fg_xz, size(fg_xz, 1), 0)
         else
             linfun.pf_jac(input_vals, DI.Constant(u), DI.Constant(p), DI.Constant(t))
         end
@@ -740,7 +766,7 @@ function (linfun::LinearizationFunction)(u, p, t)
         input_vals = _linearization_input_vals(linfun, p)
     end
     h_u = if linfun.num_inputs == 0
-        zeros(eltype(h_xz), size(h_xz, 1), 0)
+        similar(h_xz, size(h_xz, 1), 0)
     else
         linfun.hp_jac(input_vals, DI.Constant(u), DI.Constant(p), DI.Constant(t))
     end
@@ -952,6 +978,9 @@ Numerically linearize `prob` at its current operating point.
 - `allow_input_derivatives`: Whether to allow differentiated inputs in algebraic
   equations. When `true`, the returned `B` and `D` matrices include additional columns
   for those differentiated inputs.
+- `descriptor`: Whether to return the unreduced system with the matrices `E`, `A`, `B`, `C`,
+  `D` and the forcing `g`, see [`linearize`](@ref). Defaults to the value given to
+  [`linearization_function`](@ref). `allow_input_derivatives` then has no effect.
 
 # Returns
 
@@ -981,12 +1010,16 @@ matrices, operating_point = solve(prob)
 matrices.A == [-1.0;;]
 ```
 """
-function CommonSolve.solve(prob::LinearizationProblem; allow_input_derivatives = false)
+function CommonSolve.solve(
+        prob::LinearizationProblem; allow_input_derivatives = false,
+        descriptor = prob.f.descriptor
+    )
     u0 = state_values(prob)
     p = parameter_values(prob)
     t = current_time(prob)
     linres = prob.f(u0, p, t)
     f_x, f_z, g_x, g_z, f_u, g_u, h_x, h_z, h_u, x, p, t = linres
+    descriptor && return _descriptor_system(prob.f, linres), (; x, p, t)
 
     nx, nu = size(f_u)
     nz = size(f_z, 2)
@@ -1005,7 +1038,8 @@ function CommonSolve.solve(prob::LinearizationProblem; allow_input_derivatives =
         gz = lu(g_z; check = false)
         issuccess(gz) ||
             error("g_z not invertible, this indicates that the DAE is of index > 1.")
-        gzgx = -(gz \ g_x)
+        # a sparse factorization has no method for a sparse right-hand side
+        gzgx = -(gz \ Matrix(g_x))
         A = [
             f_x f_z
             gzgx * f_x gzgx * f_z
@@ -1016,7 +1050,7 @@ function CommonSolve.solve(prob::LinearizationProblem; allow_input_derivatives =
         ] # The cited paper has zeros in the bottom block, see derivation in https://github.com/SciML/ModelingToolkit.jl/pull/1691 for the correct formula
 
         C = [h_x h_z]
-        Bs = -(gz \ g_u) # This equation differ from the cited paper, the paper is likely wrong since their equaiton leads to a dimension mismatch.
+        Bs = -(gz \ Matrix(g_u)) # This equation differ from the cited paper, the paper is likely wrong since their equaiton leads to a dimension mismatch.
         if !iszero(Bs)
             if !allow_input_derivatives
                 der_inds = findall(vec(any(!=(0), Bs, dims = 1)))
@@ -1251,6 +1285,23 @@ the default values of `sys` are used.
 
 If `allow_input_derivatives = false`, an error will be thrown if input derivatives (``u̇``) appear as inputs in the linearized equations. If input derivatives are allowed, the returned `B` matrix will be of double width, corresponding to the input `[u; u̇]`.
 
+If `descriptor = true`, the algebraic unknowns are not eliminated, and the first return value is instead
+the NamedTuple `(; E, A, B, C, D, g)` of the descriptor system
+
+```math
+\\begin{aligned}
+E ẋ &= Ax + Bu + g\\\\
+y &= Cx + Du
+\\end{aligned}
+```
+
+where `x` holds the differential unknowns followed by the algebraic unknowns, as without this option, and `E` is
+diagonal with ones for the former and zeros for the latter.
+Here `x` and `u` are the absolute values, not the deviations from the operating point, and `g` is the forcing term
+at `t` and the operating point; for deviations from an equilibrium, omit it. The first signature then computes sparse
+matrices from the symbolic equations, see [`linearization_function`](@ref); with the second signature the matrices are
+sparse if the Jacobians of `lin_fun` are. Input derivatives do not occur in this form.
+
 `zero_dummy_der` can be set to automatically set the operating point to zero for all dummy derivatives.
 
 The return value `extras` is a NamedTuple `(; x, p, t)` containing the result of the initialization problem that was solved to determine the operating point.
@@ -1339,12 +1390,12 @@ lsys_sym, _ = ModelingToolkit.linearize_symbolic(cl, [f.u], [p.x])
 function linearize(
         sys, lin_fun::LinearizationFunction; t = 0.0,
         op = Dict(), allow_input_derivatives = false,
-        p = SciMLBase.NullParameters()
+        p = SciMLBase.NullParameters(), descriptor = lin_fun.descriptor
     )
     if op isa LinearizationOpPoint && op.t isa AbstractVector
         ops = _build_op_from_solution(op)
         results = map(zip(ops, op.t)) do (op_i, ti)
-            linearize(sys, lin_fun; t = ti, op = op_i, allow_input_derivatives, p)
+            linearize(sys, lin_fun; t = ti, op = op_i, allow_input_derivatives, p, descriptor)
         end
         return first.(results), last.(results)
     end
@@ -1366,7 +1417,7 @@ function linearize(
     for (k, v) in p
         setu(prob, k)(prob, v)
     end
-    return solve(prob; allow_input_derivatives)
+    return solve(prob; allow_input_derivatives, descriptor)
 end
 
 # Resolve an operating-point value to something that can be passed to a setter.
@@ -1417,11 +1468,6 @@ function _check_held_signals(held_params, op)
 end
 
 function __linearize_multiple_op_barrier(ssys, lin_fun; ops, ts, allow_input_derivatives)
-    T = eltype(lin_fun.prob.u0)
-    results = @NamedTuple{A::Matrix{T}, B::Matrix{T}, C::Matrix{T}, D::Matrix{T}}[]
-    xpts = @NamedTuple{x::typeof(lin_fun.prob.u0), p::typeof(lin_fun.prob.p), t::typeof(lin_fun.prob.tspan[1])}[]
-    isempty(ops) && return results, xpts
-
     # Build the linearization problem once and reuse it across all time points, mutating
     # only the operating point and `.t`. This avoids reconstructing the problem and
     # rebuilding the symbolic setters on every iteration. The set of operating-point keys
@@ -1436,7 +1482,7 @@ function __linearize_multiple_op_barrier(ssys, lin_fun; ops, ts, allow_input_der
     targets = map(k -> is_parameter(prob, Initial(k)) ? Initial(k) : k, op_keys)
     setters = map(target -> setu(prob, target), targets)
 
-    for (op, t) in zip(ops, ts)
+    results = map(zip(ops, ts)) do (op, t)
         op = as_atomic_dict_with_defaults(Dict{SymbolicT, SymbolicT}(op), COMMON_NOTHING)
         evaluate_varmap!(op, keys(op))
         for (setter, target, k) in zip(setters, targets, op_keys)
@@ -1446,11 +1492,9 @@ function __linearize_multiple_op_barrier(ssys, lin_fun; ops, ts, allow_input_der
             setter(prob, _complete_array_value(prob, target, _resolve_op_value(prob, v)))
         end
         prob.t = t
-        res, xpt = solve(prob; allow_input_derivatives)::Tuple{eltype(results), eltype(xpts)}
-        push!(results, res)
-        push!(xpts, xpt)
+        solve(prob; allow_input_derivatives)
     end
-    return results, xpts
+    return first.(results), last.(results)
 end
 
 function linearize(

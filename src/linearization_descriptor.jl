@@ -1,0 +1,219 @@
+"""
+    $(TYPEDEF)
+
+The counterpart of [`PreparedJacobian`](@ref) that `linearization_function` uses for
+`descriptor = true`. It is called with the same arguments and returns the jacobian as a
+`SparseMatrixCSC`. The coefficients of the rows that are affine in the unknowns and inputs
+are generated from their symbolic form; the other rows are differentiated with AD, only with
+respect to the variables they contain.
+
+# Fields
+
+$(TYPEDFIELDS)
+"""
+struct SymbolicJacobian{T, F, J}
+    """
+    The sparsity pattern, holding the index of each nonzero in `[coefficients; vec(jacobian)]`.
+    """
+    pattern::SparseMatrixCSC{Int, Int}
+    """
+    Function `(p, t) -> coefficients` of the affine rows.
+    """
+    coefficients::F
+    """
+    `PreparedJacobian` of the [`RestrictedFunction`](@ref) of the other rows, or `nothing`.
+    """
+    jac::J
+end
+
+function (sj::SymbolicJacobian{T})(x, args...) where {T}
+    vals = sj.coefficients(args[end - 1].data, args[end].data)
+    if sj.jac !== nothing
+        jac = sj.jac(x[sj.jac.f.cols], DI.Constant(x), args...)
+        vals = [vals; vec(Matrix(jac))]
+    end
+    (; m, n, colptr, rowval, nzval) = sj.pattern
+    return SparseMatrixCSC(m, n, copy(colptr), copy(rowval), T[vals[k] for k in nzval])
+end
+
+"""
+    $(TYPEDEF)
+
+The rows `rows` of the in-place function `fn` with `nrows` rows, as a function of the
+elements `cols` of its first argument. The full first argument is passed after them.
+
+# Fields
+
+$(TYPEDFIELDS)
+"""
+struct RestrictedFunction{F}
+    fn::F
+    rows::Vector{Int}
+    cols::Vector{Int}
+    nrows::Int
+end
+
+function (rf::RestrictedFunction)(du, v, x, args...)
+    xv = copyto!(similar(v, length(x)), x)
+    xv[rf.cols] = v
+    duv = similar(du, rf.nrows)
+    rf.fn(duv, xv, args...)
+    return copyto!(du, view(duv, rf.rows))
+end
+
+# `entries` are the `(row, column, coefficient)`s of the affine rows, and `reads` the
+# `(row, column)`s of the variables in the other rows. `fn` is called as `fn(du, x, args...)`.
+function SymbolicJacobian{T}(sys, entries, reads, dims, fn, autodiff, x, args...) where {T}
+    rows = sort!(unique(first.(reads)))
+    cols = sort!(unique(last.(reads)))
+    jac = if isempty(reads)
+        nothing
+    else
+        rf = RestrictedFunction(fn, rows, cols, dims[1])
+        PreparedJacobian{true}(rf, Vector{T}(undef, length(rows)), autodiff, x[cols], DI.Constant(x), args...)
+    end
+    inds = LinearIndices((length(rows), length(cols)))
+    readinds = [length(entries) + inds[searchsortedfirst(rows, i), searchsortedfirst(cols, j)] for (i, j) in reads]
+    pattern = sparse(
+        Int[getindex.(entries, 1); first.(reads)], Int[getindex.(entries, 2); last.(reads)],
+        Int[eachindex(entries); readinds], dims...
+    )
+    coefficients = _parameter_function(sys, SymbolicT[e[3] for e in entries])
+    return SymbolicJacobian{T, typeof(coefficients), typeof(jac)}(pattern, coefficients, jac)
+end
+
+# `(p, t) -> values of exprs`. The out-of-place function of `build_function_wrapper` is not
+# chunked, and its compile time grows faster than its length, so long lists are generated in
+# chunks. Each chunk unpacks only the parameters it reads, directly or through a binding:
+# unpacking all of them in every chunk is quadratic in the size of the system.
+const PARAMETER_FUNCTION_CHUNK = 500
+
+function _parameter_function(sys, exprs)
+    isempty(exprs) && return Returns(Float64[])
+    binds = bindings(sys)
+    ps = Set{SymbolicT}(parameters(sys; initial_parameters = true))
+    fs = map(Iterators.partition(exprs, PARAMETER_FUNCTION_CHUNK)) do chunk
+        used = Set{SymbolicT}()
+        todo = reduce(vcat, map(collect ∘ _symbols_of, chunk))
+        while !isempty(todo)
+            v = split_indexed_var(pop!(todo))[1]
+            v in used && continue
+            push!(used, v)
+            haskey(binds, v) && append!(todo, _symbols_of(binds[v]))
+        end
+        generate_custom_function(sys, collect(chunk), SymbolicT[], collect(intersect(used, ps)); expression = Val{false})[1]
+    end
+    return (p, t) -> reduce(vcat, [f(Float64[], p, t) for f in fs])
+end
+
+# The variables of `ex`, with operator terms such as `Pre(x)` kept whole, and those of
+# symbolic array indices, such as `i` in `a[i]`.
+function _symbols_of(ex)
+    vs = Set{SymbolicT}()
+    SU.search_variables!(vs, ex; is_atomic = OperatorIsAtomic{SU.Operator}())
+    for v in collect(vs)
+        SU.iscall(v) && SU.operation(v) === getindex &&
+            foreach(i -> union!(vs, _symbols_of(i)), SU.arguments(v)[2:end])
+    end
+    return vs
+end
+
+# The coefficients of `ex` in the variables `keys(cols)` and the remainder if `ex` is affine
+# in them, else `nothing`. The expression is taken term by term: expanding a long sum whole,
+# such as the current balance of a node with many branches, costs its length per variable.
+# A derivative free of the variables does not show affinity (that of `sign(x)` is zero).
+function _affine_coefficients(sys, ex, cols)
+    coeffs = Dict{SymbolicT, SymbolicT}()
+    remainder = Symbolics.COMMON_ZERO
+    for term in (SU.isadd(ex) ? SymbolicT[a for a in SU.arguments(ex)] : SymbolicT[ex])
+        for v in _symbols_of(term)
+            haskey(cols, v) || continue
+            a, term, islinear = get_linear_expander_for!(sys, v, true)(term)
+            islinear && !any(in(keys(cols)), _symbols_of(a)) || return nothing
+            coeffs[v] = haskey(coeffs, v) ? unwrap(coeffs[v] + a) : a
+        end
+        any(in(keys(cols)), _symbols_of(term)) && return nothing
+        remainder = unwrap(remainder + term)
+    end
+    return filter!(!SU._iszero ∘ last, coeffs), remainder
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Return the [`SymbolicJacobian`](@ref)s of the rows `exprs` with respect to the unknowns of
+`sys` and to `inputs`, and the pair of the indices of the affine rows and the function
+`(p, t) -> values` of their remainders. `uf(du, u, p, t)` and `pf(du, input, u, p, t)`
+evaluate the same rows numerically.
+"""
+function _symbolic_jacobians(sys, exprs, inputs, uf, pf, autodiff, u::Vector{T}, inputvals, p, t) where {T}
+    nx = length(u)
+    vars = SymbolicT[unknowns(sys); inputs]
+    cols = Dict{SymbolicT, Int}(v => j for (j, v) in enumerate(vars))
+    arrays = Set{SymbolicT}(split_indexed_var(v)[1] for v in vars)
+    binds = bindings(sys)
+    known = Set{SymbolicT}(parameters(sys; initial_parameters = true))
+    push!(known, get_iv(sys))
+    # Whether `v` may depend on `vars` in a way that its name does not show, such as an array
+    # with elements in `vars`. A row containing such a term is taken to depend on all of them.
+    function isopaque(v)
+        haskey(cols, v) && return false
+        v = split_indexed_var(v)[1]
+        v in arrays && return true
+        haskey(binds, v) && return any(b -> haskey(cols, b) || isopaque(b), _symbols_of(binds[v]))
+        return !(v in known)
+    end
+
+    entries = (Tuple{Int, Int, SymbolicT}[], Tuple{Int, Int, SymbolicT}[])
+    reads = (Tuple{Int, Int}[], Tuple{Int, Int}[])
+    affine_rows = Int[]
+    remainders = SymbolicT[]
+    for (i, ex) in enumerate(exprs)
+        syms = _symbols_of(ex)
+        opaque = any(isopaque, syms)
+        affine = opaque ? nothing : _affine_coefficients(sys, ex, cols)
+        if affine === nothing
+            for j in (opaque ? eachindex(vars) : [cols[v] for v in syms if haskey(cols, v)])
+                j <= nx ? push!(reads[1], (i, j)) : push!(reads[2], (i, j - nx))
+            end
+        else
+            coeffs, remainder = affine
+            for (v, c) in coeffs
+                j = cols[v]
+                j <= nx ? push!(entries[1], (i, j, c)) : push!(entries[2], (i, j - nx, c))
+            end
+            push!(affine_rows, i)
+            push!(remainders, remainder)
+        end
+    end
+    m = length(exprs)
+    cu, cp, ct = DI.Constant(u), DI.Constant(p), DI.Constant(t)
+    u_jac = SymbolicJacobian{T}(sys, entries[1], reads[1], (m, nx), uf, autodiff, u, cp, ct)
+    p_jac = SymbolicJacobian{T}(sys, entries[2], reads[2], (m, length(inputs)), pf, autodiff, inputvals, cu, cp, ct)
+    return u_jac, p_jac, (affine_rows, _parameter_function(sys, remainders))
+end
+
+# The unreduced system of the blocks `lin` returned by `linfun`. The forcing is the Taylor
+# constant at the operating point, and the exact remainder in the rows known to be affine.
+function _descriptor_system(linfun, lin)
+    (; f_x, f_z, g_x, g_z, f_u, g_u, h_x, h_z, h_u, x, p, t) = lin
+    A = [f_x f_z; g_x g_z]
+    B = [f_u; g_u]
+    C = [h_x h_z]
+    isdifferential = LinearAlgebra.Diagonal(eltype(A)[ones(size(f_x, 1)); zeros(size(g_z, 1))])
+    E = convert(typeof(A), isdifferential)
+    x === nothing && return (; E, A, B, C, D = h_u, g = zeros(eltype(A), 0))
+
+    order = [linfun.diff_idxs; linfun.alge_idxs]
+    dx = similar(x)
+    linfun.prob.f(dx, x, p, t)
+    forcing = dx[order] - A * x[order]
+    linfun.num_inputs == 0 || (forcing -= B * _linearization_input_vals(linfun, p))
+    g = similar(forcing)
+    g[order] = forcing
+    if linfun.affine_forcing !== nothing
+        rows, remainders = linfun.affine_forcing
+        g[rows] = remainders(p, t)
+    end
+    return (; E, A, B, C, D = h_u, g = g[order])
+end
