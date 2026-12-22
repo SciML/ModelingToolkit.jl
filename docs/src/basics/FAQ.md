@@ -40,7 +40,7 @@ and `SciMLBase.DespecializedParameters`:
   - `copy` duplicates the parameter object, including the memory used by the underlying
     buffers.
 
-Untouched array-valued parameters can share storage after `remake_buffer`. For independent
+Untouched numeric array constants can share storage after `remake_buffer`. For independent
 in-place edits, `copy` the remade object and retrieve the array from that copy.
 
 Any other behavior of these types is an undocumented internal and should not be relied upon.

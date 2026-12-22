@@ -638,6 +638,16 @@ end
         setp(sys, s2)(newps, 2)
         @test getp(sys, s2)(newps) == 2.0
     end
+    # an inexact entry far from the start of a large array
+    @parameters L[1:40, 1:40]::Float64 [tunable = false]
+    @named lsys = System([D(x) ~ sum(L) + sum(B)], t)
+    lsys = complete(lsys)
+    table = ones(40, 40)
+    table[end] = 1 + eps(Float64)
+    ps = MTKParameters(lsys, [L => table, B => ones(2, 2), x => 1.0])
+    newps = remake_buffer(lsys, ps, [B], Any[fill(2.0f0, 2, 2)])
+    @test getp(lsys, L)(newps) isa Matrix{Float64}
+    @test getp(lsys, L)(newps) == table
     # integer replacements are not promoted into the float type of untouched constants
     ps = MTKParameters(sys, [A => ones(2, 2), B => ones(2, 2), s1 => 1.0, s2 => 1.0, x => 1.0])
     newps = remake_buffer(sys, ps, [s2], Any[2^53 + 1])

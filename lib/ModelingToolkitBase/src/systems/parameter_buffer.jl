@@ -663,6 +663,33 @@ function _convert_exactly(::Type{<:AbstractArray{T}}, val::Array) where {T}
     return exact ? converted : nothing
 end
 
+# `T`, widened as needed to not round any untouched value, and the untouched values already
+# converted to it while checking this (or `nothing`). A function barrier: the narrowed type
+# is not inferrable in the caller.
+function _widen_for_untouched(
+        ::Type{T}, oldbuf::AbstractVector, newbuf::AbstractVector
+    ) where {T}
+    converted = nothing
+    for i in eachindex(newbuf)
+        isassigned(newbuf, i) && continue
+        old = oldbuf[i]
+        typeof(old) <: T && continue
+        # Only widening between hardware floats is exact (not integers, nor BigFloat at a low precision); integer replacements keep the narrowed type.
+        _is_exact_float_promotion(T, typeof(old)) || continue
+        promoted = promote_type(T, typeof(old))
+        # `T` is already wide enough for every value of the old type.
+        promoted === T && continue
+        val = _convert_exactly(T, old)
+        if val === nothing
+            isconcretetype(promoted) || continue
+            return _widen_for_untouched(promoted, oldbuf, newbuf)
+        end
+        converted === nothing && (converted = similar(newbuf, Any))
+        converted[i] = val
+    end
+    return T, converted
+end
+
 # If `keep_untouched`, the narrowed type is promoted with the type of an untouched old value that
 # would round when converted to it, when both are hardware floats or dense arrays of the same
 # dimension, so that no untouched value is rounded. Otherwise the narrowed type is kept. This is for the
@@ -676,31 +703,17 @@ function narrow_buffer_type_and_fallback_undefs(
         isassigned(newbuf, i) || continue
         type = promote_type(type, typeof(newbuf[i]))
     end
-    # Untouched values already converted to `type` while checking that they fit it.
     converted = nothing
     if type == Union{}
         type = eltype(oldbuf)
     elseif keep_untouched
-        for i in eachindex(newbuf)
-            isassigned(newbuf, i) && continue
-            typeof(oldbuf[i]) <: type && continue
-            # Only widening between hardware floats is exact (not integers, nor BigFloat at a low precision); integer replacements keep the narrowed type.
-            _is_exact_float_promotion(type, typeof(oldbuf[i])) || continue
-            val = _convert_exactly(type, oldbuf[i])
-            if val !== nothing
-                converted === nothing && (converted = similar(newbuf, Any))
-                converted[i] = val
-                continue
-            end
-            promoted = promote_type(type, typeof(oldbuf[i]))
-            isconcretetype(promoted) && (type = promoted)
-        end
+        type, converted = _widen_for_untouched(type, oldbuf, newbuf)
     end
     newerbuf = similar(newbuf, type)
     for i in eachindex(newbuf)
         if isassigned(newbuf, i)
             newerbuf[i] = newbuf[i]
-        elseif converted !== nothing && isassigned(converted, i) && converted[i] isa type
+        elseif converted !== nothing && isassigned(converted, i)
             newerbuf[i] = converted[i]
         else
             newerbuf[i] = oldbuf[i]
