@@ -637,6 +637,8 @@ const HardwareFloat = Union{Float16, Float32, Float64}
 # Whether promoting `T1` and `T2` is exact and keeps the structure: two hardware floats or two
 # dense arrays of hardware floats with the same dimension.
 function _is_exact_float_promotion(::Type{T1}, ::Type{T2}) where {T1, T2}
+    # `T1` is a promotion of the replacement types, which may leave the rank open.
+    isconcretetype(T1) || return false
     if T1 <: AbstractArray || T2 <: AbstractArray
         return T1 <: Array{<:HardwareFloat} && T2 <: Array{<:HardwareFloat} &&
             ndims(T1) == ndims(T2)

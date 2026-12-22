@@ -684,6 +684,20 @@ end
     @test getp(dsys, D1)(newps) === SMatrix{2, 2, Float32}(inexact)
 end
 
+@testset "`remake_buffer` with replacements of different ranks" begin
+    @parameters a[1:2]::Float64 [tunable = false] b[1:2]::Float64 [tunable = false]
+    @parameters c[1:2]::Float64 [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ sum(a) + sum(b) + sum(c)], t)
+    sys = complete(sys)
+    ps = MTKParameters(sys, [a => ones(2), b => ones(2), c => [0.5, 2.0], x => 1.0])
+    idxs = [parameter_index(sys, a), parameter_index(sys, b)]
+    # `ParameterIndex` writes do not check the rank, so these promote to `Array{Float32}`
+    newps = remake_buffer(sys, ps, idxs, Any[ones(Float32, 2), ones(Float32, 2, 1)])
+    @test getp(sys, b)(newps) isa Matrix{Float32}
+    @test getp(sys, c)(newps) == [0.5, 2.0]
+end
+
 @testset "`remake_buffer` keeps the replacement width when untouched constants fit" begin
     @parameters A[1:2]::Float64 [tunable = false] B[1:2]::Float64 [tunable = false]
     @parameters M[1:2, 1:2]::Float64 [tunable = false] N[1:2, 1:2]::Float64 [tunable = false]
