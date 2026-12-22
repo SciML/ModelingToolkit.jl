@@ -1436,6 +1436,42 @@ end
     end
 end
 
+@testset "`remake` reuses the initialization system when only constants change" begin
+    @variables x(t) y(t)
+    @parameters p q r[1:2]
+    @mtkcompile sys = System(
+        [D(x) ~ -p * x + y + sum(r), y^2 + 4y * p^2 ~ x^3 + q], t;
+        guesses = [x => 1.0, y => 2p, p => 1.0]
+    )
+    op = Dict([x => 1.0, p => 1.0, q => 2.0, r => [1.0, 2.0]])
+    prob = ODEProblem(sys, op, (0.0, 1.0))
+    initsys(prob) = prob.f.initialization_data.initializeprob.f.sys
+
+    @testset "Reused: $u0 $ps" for (u0, ps) in [
+            (missing, [p => 3.0]), (missing, [p => 3]), (missing, [r => [3.0, 4.0]]),
+            ([x => 2.0], missing), ([x => 2.0], [p => 3.0, q => 1.0]),
+        ]
+        new_op = merge(op, Dict(coalesce(u0, [])), Dict(coalesce(ps, [])))
+        twice = remake(prob; u0 = [x => 5.0], p = [p => 7.0])
+        twice = remake(twice; u0 = [x => new_op[x]], p = [k => new_op[k] for k in (p, q, r)])
+        for prob2 in (remake(prob; u0, p = ps), twice)
+            @test initsys(prob2) === initsys(prob)
+            integ = init(prob2, Rodas5P(); abstol = 1.0e-10, reltol = 1.0e-10)
+            ref = init(ODEProblem(sys, new_op, (0.0, 1.0)), Rodas5P(); abstol = 1.0e-10, reltol = 1.0e-10)
+            @test integ[[x, y]] ≈ ref[[x, y]]
+            @test integ.ps[[p, q]] ≈ ref.ps[[p, q]]
+            @test integ.ps[r] ≈ ref.ps[r]
+        end
+    end
+
+    @testset "Rebuilt: $u0 $ps" for (u0, ps) in [
+            (missing, [p => 2q]), (missing, [p => DualT{Float64}(3.0)]),
+            ([x => nothing, y => 1.0], missing), ([y => 1.0], [p => missing]),
+        ]
+        @test initsys(remake(prob; u0, p = ps)) !== initsys(prob)
+    end
+end
+
 struct Multiplier{T}
     a::T
     b::T

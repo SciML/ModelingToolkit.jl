@@ -768,6 +768,14 @@ function _remake_initialization_data_impl(
     end
     pmap = as_atomic_dict_with_defaults(Dict{SymbolicT, SymbolicT}(p), COMMON_NOTHING)
     op = merge!(u0map, pmap)
+
+    new_meta_op = replace_operating_point_constants(meta.op, op)
+    if new_meta_op !== nothing && has_rebuild_u0_constructor(meta, typeof(newu0), new_meta_op)
+        initdata = SciMLBase.remake_initialization_data(sys, odefn, newu0, t0, newp, newu0, newp)
+        initdata === nothing && return nothing
+        return @set initdata.metadata = @set meta.op = new_meta_op
+    end
+
     guesses = SymmapT()
     use_scc = true
     initialization_eqs = Equation[]
@@ -802,6 +810,43 @@ function _remake_initialization_data_impl(
 
     odefn = remake(odefn; kws...)
     return SciMLBase.remake_initialization_data(sys, odefn, newu0, t0, newp, newu0, newp)
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Return a copy of the operating point `op` with `updates` applied, or `nothing` if applying
+them can change the initialization system built from `op`.
+
+The system depends on which values of `op` are constant, on their sizes and on their
+floating point type, but not on the constants: those are the values of its parameters
+(`Initial(k)` for a solvable `k`), which are copied from the outer problem.
+"""
+function replace_operating_point_constants(op::SymmapT, updates::SymmapT)
+    for (k, v) in updates
+        old = get(op, k, COMMON_NOTHING)
+        is_numeric_const_array(old) && is_numeric_const_array(v) || return nothing
+        old, v = unwrap_const(old), unwrap_const(v)
+        size(old) == size(v) || return nothing
+        # A rebuild converts `v` to the declared type of `k`, or throws if it cannot.
+        eltype(old) === eltype(v) ||
+            is_variable_floatingpoint(k) && float(eltype(old)) === float(eltype(v)) ||
+            return nothing
+    end
+    new_op = merge!(copy(op), updates)
+    float_type_from_varmap(new_op) === float_type_from_varmap(op) || return nothing
+    return new_op
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Check that the initialization described by `meta` constructs its `u0` the way one rebuilt
+for a `u0` of type `u0Type` and the operating point `op` would.
+"""
+function has_rebuild_u0_constructor(meta::InitializationMetadata, u0Type::Type, op::SymmapT)
+    u0_constructor = get_u0_constructor(identity, u0Type, float_type_from_varmap(op), false)
+    return meta.oop_reconstruct_u0_p.ugetter.outer === u0_constructor
 end
 
 promote_type_with_nothing(::Type{T}, ::Nothing) where {T} = T
