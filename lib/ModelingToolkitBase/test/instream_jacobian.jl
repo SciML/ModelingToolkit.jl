@@ -43,6 +43,20 @@ end
     end
 end
 
+@testset "instream runtime derivatives with `tol`" begin
+    @variables v[1:7]
+    vars = collect(v)
+    term = SU.term(ModelingToolkitBase.instream_rt, Val(2), Val(1), vars...; type = Real)
+    grad = Symbolics.gradient(Num(term), vars)
+    gradfun = Symbolics.build_function(grad, vars; expression = Val(false))[1]
+    runtime(x) = ModelingToolkitBase.instream_rt(Val(2), Val(1), x...)
+    for scale in (0.1, 1.0, 10.0)
+        x = [-0.01 * scale, -0.02 * scale, 2.0, 8.0, 0.005 * scale, 3.0, 0.06]
+        expected = vec(stream_finite_difference(runtime, BigFloat.(x); step = big"1e-20"))
+        @test gradfun(x) ≈ expected rtol = 1.0e-10
+    end
+end
+
 struct StreamDivisionCounter <: Real
     x::Float64
 end
