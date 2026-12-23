@@ -1493,6 +1493,25 @@ end
         @test prob2.ps[c] === new
         @test initsys(prob2) !== initsys(prob)
     end
+
+    @testset "Declared type is checked after an inexact type: $n" for (n, old, converts, throws) in [
+            (only(@parameters n::Int), 1, 2.0, 2.5), (only(@parameters n::Bool), true, 1.0, 2.0),
+            (only(@parameters n[1:2]::Int), [1, 2], [2.0, 3.0], [2.5, 3.0]),
+        ]
+        @mtkcompile sys2 = System([D(x) ~ y, y^2 + y ~ sum(n) * x], t; guesses = [y => 1.0])
+        prob = ODEProblem(sys2, [x => 1.0, n => old], (0.0, 1.0))
+        prob2 = remake(prob; p = [n => converts])
+        @test prob2.ps[n] == converts
+        @test_throws ArgumentError remake(prob; p = [n => throws])
+        @test_throws ArgumentError remake(prob2; p = [n => throws])
+    end
+
+    @testset "Declared type is checked after a complex `u0`" begin
+        @variables z(t)::Float64
+        @mtkcompile sys2 = System([D(z) ~ y, y^2 + y ~ z], t; guesses = [y => 1.0])
+        prob = remake(ODEProblem(sys2, [z => 1.0], (0.0, 1.0)); u0 = [z => 2.0 + 0im])
+        @test_throws InexactError remake(prob; u0 = [z => 2.0 + 1im])
+    end
 end
 
 struct Multiplier{T}

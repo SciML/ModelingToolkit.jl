@@ -831,10 +831,13 @@ function replace_operating_point_constants(op::SymmapT, updates::SymmapT)
         old isa Union{Number, AbstractArray} && v isa Union{Number, AbstractArray} ||
             return nothing
         size(old) == size(v) || return nothing
-        # A rebuild converts `v` to the declared type of `k`, or throws if it cannot.
-        eltype(old) === eltype(v) ||
-            is_variable_floatingpoint(k) && float(eltype(old)) === float(eltype(v)) ||
-            return nothing
+        # A rebuild converts `v` to the declared type of `k`, or throws if it cannot. `old`
+        # does not have that type if it was converted.
+        T, V = symtype(k), eltype(v)
+        T <: AbstractArray && (T = eltype(T))
+        is_float = is_variable_floatingpoint(k)
+        V <: T || is_float && (V <: Real || !(T <: Real)) || return nothing
+        eltype(old) === V || is_float && float(eltype(old)) === float(V) || return nothing
     end
     new_op = merge!(copy(op), updates)
     float_type_from_varmap(new_op) === float_type_from_varmap(op) || return nothing
