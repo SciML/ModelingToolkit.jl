@@ -1433,3 +1433,57 @@ end
         @test jac[order, order] ≈ [0.0 1.0; -5.0 0.0] atol = 1.0e-6
     end
 end
+
+@testset "Model Exchange run identity does not alias event epoch" begin
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    events = Ref(0)
+    original_complete = fmu.cCompletedIntegratorStep
+    function complete_step(instance, no_reset, event, terminate)
+        events[] += 1
+        status = ccall(
+            original_complete, Cuint,
+            (Ptr{Cvoid}, Cint, Ptr{Cint}, Ptr{Cint}), instance, no_reset, event, terminate
+        )
+        unsafe_store!(event, Cint(events[] <= 4))
+        return status
+    end
+    complete_hook = @cfunction($complete_step, Cuint, (Ptr{Cvoid}, Cint, Ptr{Cint}, Ptr{Cint}))
+    fmu.cCompletedIntegratorStep = Base.unsafe_convert(Ptr{Cvoid}, complete_hook)
+    GC.@preserve complete_hook begin
+        @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+        @variables x(t) = 1.0 [irreducible = true]
+        @mtkcompile sys = System([adder.a ~ x, adder.b ~ 0.0, D(x) ~ 0.0], t; systems = [adder])
+        prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 1.0625))
+
+        set_epoch! = MTKBase.setu(sys, sys.adder.__mtk_internal_epoch)
+        bump_cb = DiscreteCallback(
+            (u, ti, integ) -> ti == 0.125,
+            integ -> set_epoch!(integ, Float64(1 << 21));
+            save_positions = (false, false)
+        )
+        s1 = solve(
+            prob, Tsit5(); dt = 0.0625, adaptive = false, dense = false, save_everystep = false,
+            tstops = [0.125], callback = bump_cb
+        )
+        @test SciMLBase.successful_retcode(s1)
+        @test s1[sys.adder.__mtk_internal_epoch][end] > Float64(1 << 21)
+        @test s1(1.0625; idxs = sys.adder.out, continuity = :right) == 1.0
+
+        # Force the second live solve onto the exact same (epoch, time, phase) with x = 9.0
+        target_epoch = Float64(s1[sys.adder.__mtk_internal_epoch][end])
+        match_cb = DiscreteCallback(
+            (u, ti, integ) -> ti == 0.5,
+            integ -> set_epoch!(integ, target_epoch);
+            save_positions = (false, false)
+        )
+        integ2 = init(prob, Tsit5(); dt = 0.5, adaptive = false, tstops = [0.5], callback = match_cb)
+        MTKBase.setu(sys, sys.x)(integ2, 9.0)
+        SciMLBase.derivative_discontinuity!(integ2, true)
+        s2 = solve!(integ2)
+        @test SciMLBase.successful_retcode(s2)
+        @test s2[sys.adder.__mtk_internal_epoch][end] == target_epoch
+        @test s2(1.0625; idxs = sys.adder.out, continuity = :right) == 9.0
+        @test s1(1.0625; idxs = sys.adder.out, continuity = :right) == 1.0
+        @test s1[sys.x][end] == 1.0
+    end
+end

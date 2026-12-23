@@ -605,30 +605,38 @@ function MTK.FMIComponent(
         initialize_observed = (; me_observed..., state_values = __mtk_internal_u)
         initialize_modified = discrete_modified
         if !isempty(outputs)
-            # Each run and Event Mode transition advances the epoch. A saved phase distinguishes
-            # coincident solver saves within that epoch.
+            # Each run gets its own `__mtk_internal_run`, independent of the Event Mode
+            # epoch counter `__mtk_internal_epoch`, so arbitrarily many events cannot alias
+            # another solve's samples. A saved phase distinguishes coincident saves within one epoch.
+            @variables __mtk_internal_run(t) = 0.0 [irreducible = true]
             @variables __mtk_internal_epoch(t) = 0.0 [irreducible = true]
             @variables __mtk_internal_phase(t) = 0.0 [irreducible = true]
             @parameters (me_outputs::MEOutputs)(..)[1:length(outputs)] = MEOutputs(length(outputs))
-            push!(states, __mtk_internal_epoch, __mtk_internal_phase)
-            push!(diffeqs, D(__mtk_internal_epoch) ~ 0, D(__mtk_internal_phase) ~ 0)
+            push!(states, __mtk_internal_run, __mtk_internal_epoch, __mtk_internal_phase)
+            push!(
+                diffeqs,
+                D(__mtk_internal_run) ~ 0, D(__mtk_internal_epoch) ~ 0, D(__mtk_internal_phase) ~ 0
+            )
             output_expr = me_outputs(
                 wrapper, __mtk_internal_u, __mtk_internal_x, __mtk_internal_p, t,
-                __mtk_internal_epoch, __mtk_internal_phase
+                __mtk_internal_run, __mtk_internal_epoch, __mtk_internal_phase
             )
             for (i, var) in enumerate(outputs)
                 push!(diffeqs, var ~ output_expr[i])
             end
             me_observed = (;
                 me_observed..., state_values = __mtk_internal_u,
-                event_epoch = __mtk_internal_epoch, observation_phase = __mtk_internal_phase,
+                run_id = __mtk_internal_run, event_epoch = __mtk_internal_epoch,
+                observation_phase = __mtk_internal_phase,
             )
             me_modified = (; me_modified..., epoch = __mtk_internal_epoch, phase = __mtk_internal_phase)
             initialize_observed = (;
-                initialize_observed..., event_epoch = __mtk_internal_epoch, observation_phase = __mtk_internal_phase,
+                initialize_observed..., run_id = __mtk_internal_run,
+                event_epoch = __mtk_internal_epoch, observation_phase = __mtk_internal_phase,
             )
             initialize_modified = (;
-                initialize_modified..., epoch = __mtk_internal_epoch, phase = __mtk_internal_phase,
+                initialize_modified..., run = __mtk_internal_run,
+                epoch = __mtk_internal_epoch, phase = __mtk_internal_phase,
             )
             finalize_observed = me_observed
 
@@ -845,8 +853,6 @@ function parseFMIVariableName(name::AbstractString)
     end
     return Symbol(name), der
 end
-
-const ARCHIVE_EPOCH_STRIDE = 1048576.0
 
 struct MENativeBoundary
     key::NTuple{3, Float64}
@@ -1488,12 +1494,12 @@ struct MEOutputs
     count::Int
 end
 
-function (::MEOutputs)(wrapper, states, inputs, params, time, epoch, phase)
-    run_id = Int(fld(Float64(epoch), ARCHIVE_EPOCH_STRIDE))
+function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, phase)
+    run_id = round(Int, Float64(run_tok))
     history = run_id > 0 ? get(wrapper.archive.histories, run_id, nothing) : nothing
     if history !== nothing && !history.active
         key = (Float64(epoch), Float64(time), Float64(phase))
-        # The saved state already identifies the sample through its epoch and phase.
+        # The saved state already identifies the sample through its run id, epoch and phase.
         sample = get(history.samples, key, nothing)
         sample === nothing || return sample
         if has_me_output_history(history)
@@ -1508,7 +1514,7 @@ end
 
 @register_array_symbolic (fn::MEOutputs)(
     wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper}, states::Vector{<:Real},
-    inputs::Vector{<:Real}, params::Vector{<:Real}, t::Real, epoch::Real, phase::Real
+    inputs::Vector{<:Real}, params::Vector{<:Real}, t::Real, run_tok::Real, epoch::Real, phase::Real
 ) begin
     size = (fn.count,)
     eltype = Float64
@@ -1537,6 +1543,15 @@ function _set_state_vec!(setter!, u, val)
     buf = collect(u)
     setter!(buf, val)
     return convert(typeof(u), buf)
+end
+
+function _set_integrator_state!(setter!, integrator, val)
+    setter! === nothing && return nothing
+    integrator.u = _set_state_vec!(setter!, integrator.u, val)
+    if isdefined(integrator, :uprev)
+        integrator.uprev = _set_state_vec!(setter!, integrator.uprev, val)
+    end
+    return nothing
 end
 
 function set_saved_slot!(setter!, sol, i, val)
@@ -1579,7 +1594,7 @@ function save_me_points!(observed_at, set_phase!, history, o, integrator, before
             boundary = after
         end
         point = observed_at(sol, i; live_parameters)
-        if point.event_epoch == o.event_epoch
+        if point.run_id == o.run_id && point.event_epoch == o.event_epoch
             states = as_fmi_vector(point.state_values)
             params = as_fmi_vector(point.params)
             key = me_key(point, time)
@@ -1608,9 +1623,10 @@ function save_me_points!(observed_at, set_phase!, history, o, integrator, before
     return true
 end
 
-struct MEAffect{F, O, SE, SP, SD}
+struct MEAffect{F, O, SR, SE, SP, SD}
     f::F
     observed_at::O
+    set_run!::SR
     set_epoch!::SE
     set_phase!::SP
     set_discrete_outputs!::SD
@@ -1618,18 +1634,19 @@ end
 
 function (a::MEAffect)(m, o, ctx, integrator)
     return if a.f === fmiMEInitialize!
-        a.f(m, o, ctx, integrator, a.observed_at, a.set_epoch!, a.set_phase!, a.set_discrete_outputs!)
+        a.f(m, o, ctx, integrator, a.observed_at, a.set_run!, a.set_epoch!, a.set_phase!, a.set_discrete_outputs!)
     else
         a.f(m, o, ctx, integrator, a.observed_at, a.set_phase!)
     end
 end
 
 function prepare_me_affect(f, observed_at, setters)
+    set_run! = get(setters, :run, nothing)
     set_epoch! = get(setters, :epoch, nothing)
     set_phase! = get(setters, :phase, nothing)
     set_discrete_outputs! = get(setters, :discrete_outputs, nothing)
     adapt = isnothing(set_phase!) ? nothing : cb -> adapt_me_callback(cb, observed_at, set_phase!)
-    return MEAffect(f, observed_at, set_epoch!, set_phase!, set_discrete_outputs!), adapt
+    return MEAffect(f, observed_at, set_run!, set_epoch!, set_phase!, set_discrete_outputs!), adapt
 end
 
 function _find_wrapper_call(expr, w_raw)
@@ -1733,7 +1750,7 @@ function record_me_native_save!(observed_at, integrator, i, finalizing)
     saved_time = Float64(sol.t[i])
     saved_time == Float64(integrator.t) || return nothing
     point = observed_at(sol, i; live_parameters = integrator.p)
-    point.event_epoch == o.event_epoch || return nothing
+    point.run_id == o.run_id && point.event_epoch == o.event_epoch || return nothing
     history.manual_boundaries[i] = MENativeBoundary(
         me_key(point, saved_time), i, copy(as_fmi_vector(point.inputs))
     )
@@ -2109,7 +2126,7 @@ Exchange FMU starts, resetting the instance and reading initial discrete outputs
 `o` must contain the wrapper, inputs, and parameters.
 """
 function fmiMEInitialize!(
-        m, o, ctx, integrator, observed_at, set_epoch!, set_phase!, set_discrete_outputs! = nothing
+        m, o, ctx, integrator, observed_at, set_run!, set_epoch!, set_phase!, set_discrete_outputs! = nothing
     )
     wrapper = o.wrapper
     pre_init_changed = wrapper.pending_preinit !== nothing
@@ -2134,45 +2151,35 @@ function fmiMEInitialize!(
             fresh = allocate_me_history!(wrapper, sol.t)
             fresh.eventful = true
             fresh.next_saved = length(sol.t) + 1
-            run_base_epoch = Float64(fresh.run_id) * ARCHIVE_EPOCH_STRIDE
-            if set_epoch! !== nothing
-                integrator.u = _set_state_vec!(set_epoch!, integrator.u, run_base_epoch)
-                if isdefined(integrator, :uprev)
-                    integrator.uprev = _set_state_vec!(set_epoch!, integrator.uprev, run_base_epoch)
-                end
-            end
+            run_val = Float64(fresh.run_id)
+            _set_integrator_state!(set_run!, integrator, run_val)
+            _set_integrator_state!(set_epoch!, integrator, 0.0)
             fresh.native_boundary = MENativeBoundary(
-                (run_base_epoch, Float64(integrator.t), Float64(o.observation_phase)),
+                (0.0, Float64(integrator.t), Float64(o.observation_phase)),
                 fresh.next_saved, copy(inputs)
             )
             wrapper.pending_preinit = nothing
             fresh
         else
             fresh = allocate_me_history!(wrapper, sol.t)
-            run_base_epoch = Float64(fresh.run_id) * ARCHIVE_EPOCH_STRIDE
-            if set_epoch! !== nothing
-                if !isempty(sol.t) && saves_me_observations(observed_at, sol)
-                    set_saved_slot!(set_epoch!, sol, firstindex(sol.t), run_base_epoch)
-                end
+            run_val = Float64(fresh.run_id)
+            has_initial = !isempty(sol.t) && saves_me_observations(observed_at, sol)
+            for (setter!, val) in ((set_run!, run_val), (set_epoch!, 0.0))
+                setter! === nothing && continue
+                has_initial && set_saved_slot!(setter!, sol, firstindex(sol.t), val)
                 # Update epoch/uprev directly rather than through ImperativeAffect's
                 # writeback, which sets derivative_discontinuity=true and forces a duplicate t0 save.
-                integrator.u = _set_state_vec!(set_epoch!, integrator.u, run_base_epoch)
-                if isdefined(integrator, :uprev)
-                    integrator.uprev = _set_state_vec!(set_epoch!, integrator.uprev, run_base_epoch)
-                end
+                _set_integrator_state!(setter!, integrator, val)
             end
-            save_initial_me_output!(fresh, wrapper, inputs, params, run_base_epoch, integrator, observed_at)
+            save_initial_me_output!(fresh, wrapper, inputs, params, 0.0, integrator, observed_at)
             fresh
         end
     else
         wrapper.pending_preinit = nothing
         nothing
     end
-    if haskey(m, :phase) && m.phase < 0.0 && set_phase! !== nothing
-        integrator.u = _set_state_vec!(set_phase!, integrator.u, 0.0)
-        if isdefined(integrator, :uprev)
-            integrator.uprev = _set_state_vec!(set_phase!, integrator.uprev, 0.0)
-        end
+    if haskey(m, :phase) && m.phase < 0.0
+        _set_integrator_state!(set_phase!, integrator, 0.0)
     end
     wrapper.in_solve = true
     wrapper.owner = WeakRef(integrator)
