@@ -1487,3 +1487,53 @@ end
         @test s1[sys.x][end] == 1.0
     end
 end
+
+_shared_dag_combine(a, b) = (a + b) * 0.5
+MTK.@register_symbolic _shared_dag_combine(a, b)
+
+@testset "Model Exchange dependency search visits shared expressions once" begin
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+    @parameters p = 1.0
+    @variables z(t) = 0.1 [irreducible = true]
+    y = z
+    for _ in 1:22
+        y = _shared_dag_combine(y, y)
+    end
+    @mtkcompile sys = System([D(z) ~ -y, adder.a ~ p, adder.b ~ 0.0], t; systems = [adder])
+
+    FMIExt = Base.get_extension(ModelingToolkit, :MTKFMIExt)
+    wrapper_sym = only(
+        filter(
+            sym -> begin
+                idx = MTKBase.parameter_index(sys, sym)
+                idx !== nothing && MTKBase.getp(sys, sym)(ODEProblem(sys, [sys.adder.c => 0.0], (0.0, 0.04))) isa FMIExt.FMI2InstanceWrapper
+            end,
+            parameters(sys)
+        )
+    )
+    visited = Base.IdSet{MTK.SymbolicUtils.BasicSymbolic}()
+    call = nothing
+    for eq in Iterators.flatten((equations(sys), observed(sys)))
+        call = FMIExt._find_wrapper_call(eq.rhs, MTK.SymbolicUtils.unwrap(wrapper_sym), visited)
+        call === nothing || break
+    end
+    @test call !== nothing
+    @test length(visited) <= 64
+    input_vars = MTK.Symbolics.get_variables(MTK.SymbolicUtils.arguments(call)[2])
+    @test any(v -> isequal(v, MTK.SymbolicUtils.unwrap(sys.p)), input_vars)
+
+    prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04))
+    cb_noop = DiscreteCallback((u, ti, integ) -> ti == 0.02, integ -> nothing)
+    sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], callback = cb_noop)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[sys.z][end] ≈ 0.1 * exp(-0.04) rtol = 1.0e-6
+
+    set_p! = MTKBase.setp(sys, sys.p)
+    cb_mut = DiscreteCallback(
+        (u, ti, integ) -> ti == 0.02, integ -> set_p!(integ, 3.0); save_positions = (true, true)
+    )
+    sol_mut = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], callback = cb_mut)
+    @test SciMLBase.successful_retcode(sol_mut)
+    @test_throws r"FMI.*snapshot.*0\.025" sol_mut(0.025; idxs = sys.adder.out)
+end
