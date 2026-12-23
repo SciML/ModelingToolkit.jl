@@ -2890,4 +2890,15 @@ end
     )
     @test SciMLBase.successful_retcode(sol_vec)
     @test any(entry -> entry[1] isa Int && entry[2] === false, slots)
+
+    # Continuation restart (erase_sol = false) notifies with (nothing, false),
+    # and endpoint/finalization save notifies with (idx, true).
+    empty!(slots)
+    it = init(ODEProblem(sys, [], (0.0, 0.2)), Tsit5(); dt = 0.05, adaptive = false)
+    sol_fin = solve!(it)
+    @test SciMLBase.successful_retcode(sol_fin)
+    @test any(entry -> entry[1] isa Int && entry[2] === true, slots)
+    empty!(slots)
+    SciMLBase.reinit!(it, copy(it.u); t0 = 0.2, tf = 0.3, erase_sol = false)
+    @test (nothing, false) in slots
 end

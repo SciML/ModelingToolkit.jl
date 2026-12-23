@@ -225,7 +225,9 @@ that wraps supplied and non-prepared callbacks. For discrete events in an `ODEPr
 those problems set `erase_callbacks = false` so the solver can apply the wrapper when it
 merges callbacks, an optional third return value of `:after_callbacks` runs the event
 after supplied callbacks, and an optional fourth return value `on_save(integrator, i, finalizing)`
-receives discrete save-slot notifications from `OrdinaryDiffEqCore`.
+receives discrete save-slot notifications from `OrdinaryDiffEqCore`, where `i` is the
+saved index (or `nothing` before callbacks restart with `erase_sol = false`) and
+`finalizing` is `true` during finalization, including an automatic endpoint save.
 
 A component that records optional output samples can check whether the selected states
 and discrete clock partitions suffice before reading `observe(sol, i; live_parameters)`.

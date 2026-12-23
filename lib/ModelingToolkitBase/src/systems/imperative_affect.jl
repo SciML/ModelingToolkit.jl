@@ -34,6 +34,8 @@ observations or `observe(sol, i; live_parameters)` at saved solution index `i`. 
 named tuple of modified-variable setters. For discrete events in an `ODEProblem`, `adapt` wraps
 solver and non-prepared callbacks, `order` may be `:default` or `:after_callbacks`, and an optional
 `on_save(integrator, i, finalizing)` callback receives solver discrete save-slot notifications.
+`i` is the saved index, or `nothing` before callbacks restart with `erase_sol = false`.
+`finalizing` is `true` during finalization, including an automatic endpoint save.
 """
 struct ImperativeAffect
     f::Any
@@ -293,12 +295,17 @@ end
     return fa.reset_jumps && reset_aggregated_jumps!(integ)
 end
 
-struct AffectObservations{F, Names, Partitions, States, ModPartitions} <: Function
+struct AffectObservations{F, Names, Partitions, States, ModPartitions, DepsReader} <: Function
     f::F
     names::Names
     partitions::Partitions
     states::States
     mod_partitions::ModPartitions
+    deps_reader::DepsReader
+end
+
+function AffectObservations(f, names, partitions, states, mod_partitions)
+    return AffectObservations(f, names, partitions, states, mod_partitions, Returns(()))
 end
 
 @inline function (observed_at::AffectObservations)(u, p, t)
@@ -395,9 +402,11 @@ function _enqueue_obs!(queue, item)
     return queue
 end
 
-function collect_observation_dependencies(sys, obs_exprs)
+function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
     states = Int[]
     partitions = Int[]
+    sym_deps = SymbolicT[]
+    seen_sym_deps = collect_symbols ? Set{SymbolicT}() : nothing
     queue = Any[]
     for item in obs_exprs
         _enqueue_obs!(queue, item)
@@ -406,12 +415,14 @@ function collect_observation_dependencies(sys, obs_exprs)
     seen_obs = Set{SymbolicT}()
     allsyms = Set{SymbolicT}()
     ic = has_index_cache(sys) ? get_index_cache(sys) : nothing
+    iv = is_time_dependent(sys) ? unwrap(get_iv(sys)) : nothing
     while !isempty(queue)
         expr = unwrap(pop!(queue))
         expr isa SymbolicT || continue
         empty!(allsyms)
         SU.search_variables!(allsyms, expr; is_atomic = OperatorIsAtomic{SU.Operator}())
         for v in allsyms, s in timeseries_candidates(sys, v)
+            iv !== nothing && isequal(s, iv) && continue
             if is_variable(sys, s)
                 idx = variable_index(sys, s)
                 if idx isa Integer
@@ -421,11 +432,46 @@ function collect_observation_dependencies(sys, obs_exprs)
                         push!(states, Int(k))
                     end
                 end
+                if seen_sym_deps !== nothing && !(s in seen_sym_deps)
+                    push!(seen_sym_deps, s)
+                    push!(sym_deps, s)
+                end
             elseif is_timeseries_parameter(sys, s)
                 push!(partitions, Int(timeseries_parameter_index(sys, s).timeseries_idx))
+                if seen_sym_deps !== nothing && !(s in seen_sym_deps)
+                    pidx = parameter_index(sys, s)
+                    if pidx !== nothing && pidx.portion !== NONNUMERIC_PORTION
+                        push!(seen_sym_deps, s)
+                        push!(sym_deps, s)
+                    end
+                end
             elseif ic !== nothing && (ts = get(ic.dependent_pars_to_timeseries, s, nothing)) !== nothing
                 union!(partitions, ts)
+                if seen_sym_deps !== nothing
+                    pidx = parameter_index(sys, s)
+                    if pidx !== nothing && pidx.portion !== NONNUMERIC_PORTION
+                        if !(s in seen_sym_deps)
+                            push!(seen_sym_deps, s)
+                            push!(sym_deps, s)
+                        end
+                    else
+                        parent, _ = split_indexed_var(s)
+                        obs_sym = haskey(obs_map, s) ? s : (haskey(obs_map, parent) ? parent : nothing)
+                        if obs_sym !== nothing && !(obs_sym in seen_obs)
+                            push!(seen_obs, obs_sym)
+                            _enqueue_obs!(queue, obs_map[obs_sym])
+                        end
+                    end
+                end
             else
+                if seen_sym_deps !== nothing && is_parameter(sys, s) && !(s in seen_sym_deps)
+                    pidx = parameter_index(sys, s)
+                    if pidx !== nothing && pidx.portion !== NONNUMERIC_PORTION
+                        push!(seen_sym_deps, s)
+                        push!(sym_deps, s)
+                        continue
+                    end
+                end
                 parent, _ = split_indexed_var(s)
                 obs_sym = haskey(obs_map, s) ? s : (haskey(obs_map, parent) ? parent : nothing)
                 if obs_sym !== nothing && !(obs_sym in seen_obs)
@@ -435,7 +481,17 @@ function collect_observation_dependencies(sys, obs_exprs)
             end
         end
     end
-    return sort!(unique!(states)), sort!(unique!(partitions))
+    return sort!(unique!(states)), sort!(unique!(partitions)), sym_deps
+end
+
+function collect_observation_dependencies(sys, obs_exprs)
+    states, partitions, _ = _walk_observation_dependencies(sys, obs_exprs)
+    return states, partitions
+end
+
+function _observation_deps_reader(sys, obs_exprs)
+    _, _, sym_deps = _walk_observation_dependencies(sys, obs_exprs; collect_symbols = true)
+    return isempty(sym_deps) ? Returns(()) : getu(sys, Tuple(sym_deps))
 end
 
 """
@@ -640,11 +696,21 @@ function compile_functional_affect(
 
     upd_funs = NamedTuple{mod_names}(Tuple(setu(sys, sym) for sym in mod_exprs))
     user_affect = prepare_imperative_affect(func(affect), upd_funs) do
-        states, partitions = collect_observation_dependencies(sys, obs_exprs)
+        states, partitions, sym_deps = _walk_observation_dependencies(
+            sys, obs_exprs; collect_symbols = true
+        )
         mod_partitions = NamedTuple{mod_names}(
             Tuple(collect_observation_dependencies(sys, (sym,))[2] for sym in mod_exprs)
         )
-        return AffectObservations(obs_fun, Val(obs_sym_tuple), partitions, states, mod_partitions)
+        dep_exprs = Any[
+            expr for (sym, expr) in zip(obs_syms, obs_exprs) if sym in (:inputs, :params)
+        ]
+        deps_reader = isempty(dep_exprs) ?
+            (isempty(sym_deps) ? Returns(()) : getu(sys, Tuple(sym_deps))) :
+            _observation_deps_reader(sys, dep_exprs)
+        return AffectObservations(
+            obs_fun, Val(obs_sym_tuple), partitions, states, mod_partitions, deps_reader
+        )
     end
     hook_free_upd_funs = NamedTuple{mod_names}(
         Tuple(compile_hook_free_setter(sys, sym) for sym in mod_exprs)

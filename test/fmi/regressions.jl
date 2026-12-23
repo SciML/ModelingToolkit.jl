@@ -1617,3 +1617,28 @@ end
     @test_throws r"FMI.*snapshot.*0\.015" again_step(0.015; idxs = sys.adder.out)
     @test again_step(0.05; idxs = sys.adder.out) == 9.0
 end
+
+@testset "Model Exchange prepared callback shares one typed dependency reader" begin
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+    @parameters p = 1.0
+    @mtkcompile sys = System([adder.a ~ p * (t - 0.02), adder.b ~ 0.0], t; systems = [adder])
+    FMIExt = Base.get_extension(ModelingToolkit, :MTKFMIExt)
+    cb = DiscreteCallback(
+        (u, ti, integ) -> ti == 0.02, integ -> nothing;
+        initialize = (c, u, ti, integ) -> nothing
+    )
+    prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04); callback = cb)
+    integ = init(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02])
+    cbs = integ.opts.callback.discrete_callbacks
+    hook = only(filter(c -> c.affect! isa FMIExt.MENativeAffect, cbs))
+    @test hook.initialize isa FMIExt.MEInitHook
+    @test hook.affect!.deps_reader === hook.initialize.deps_reader
+    @test isconcretetype(typeof(hook.affect!))
+    @test isconcretetype(typeof(hook.initialize))
+    @test isconcretetype(typeof(hook.affect!.deps_reader))
+    @test @inferred(hook.affect!.deps_reader(integ)) == (1.0,)
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol(0.025; idxs = sys.adder.out) ≈ 0.005
+end

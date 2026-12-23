@@ -1777,7 +1777,9 @@ end
 
 Notify compiled prepared-affect discrete save hooks registered via the optional
 `on_save` return value of `ImperativeAffect(...; prepare)` when a discrete save occurs at
-solution index `i`.
+solution index `i`. `i` is the saved index, or `nothing` before callbacks restart with
+`erase_sol = false`. `finalizing` is `true` during finalization, including an automatic
+endpoint save.
 """
 @inline function notify_discrete_save!(sys::AbstractSystem, integrator, i, finalizing)
     isdefined(integrator, :opts) || return nothing
