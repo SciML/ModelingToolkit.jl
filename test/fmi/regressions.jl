@@ -1567,7 +1567,7 @@ MTK.@register_symbolic _shared_dag_combine(a, b)
     cb_mut_x = DiscreteCallback(
         (u, ti, integ) -> ti == 0.02, integ -> set_x!(integ, 5.0); save_positions = (true, true)
     )
-    sol_mut_x = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], save_positions = (true, true), callback = cb_mut_x)
+    sol_mut_x = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], callback = cb_mut_x)
     @test SciMLBase.successful_retcode(sol_mut_x)
     @test sol_mut_x[sys.adder.out][end] == 5.0
     @test sol_mut_x(0.015; idxs = sys.adder.out) == 1.0
@@ -1626,17 +1626,21 @@ end
     end
     _run_single_slot_erased(prob, w)
 
-    it_one = init(
-        prob, Tsit5(); dt = 0.01, adaptive = false,
-        save_discretes = false, save_everystep = false, save_end = false
-    )
-    solve!(it_one)
-    MTKBase.setp(sys, p)(it_one, 9.0)
-    SciMLBase.reinit!(it_one, copy(it_one.u); t0 = 0.04, tf = 0.08, erase_sol = false)
-    @test first(SciMLBase.savevalues!(it_one, true))
-    sol_one = solve!(it_one)
-    @test SciMLBase.successful_retcode(sol_one)
-    @test sol_one[sys.adder.out] == [1.0, 9.0]
+    function _run_one_point_continuation(p_ref, sys_ref, param)
+        it_one = init(
+            p_ref, Tsit5(); dt = 0.01, adaptive = false,
+            save_discretes = false, save_everystep = false, save_end = false
+        )
+        solve!(it_one)
+        MTKBase.setp(sys_ref, param)(it_one, 9.0)
+        SciMLBase.reinit!(it_one, copy(it_one.u); t0 = 0.04, tf = 0.08, erase_sol = false)
+        @test first(SciMLBase.savevalues!(it_one, true))
+        sol_one = solve!(it_one)
+        @test SciMLBase.successful_retcode(sol_one)
+        @test sol_one[sys_ref.adder.out] == [1.0, 9.0]
+        return nothing
+    end
+    _run_one_point_continuation(prob, sys, p)
 
     # CVODE_BDF repeated erase_sol=true with saveat
     fmu_c = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
@@ -1910,14 +1914,18 @@ end
         prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04))
         integ = init(prob, Tsit5(); dt = 1.0e-4, adaptive = false, saveat = 1.0e-4)
         @test isempty(integ.opts.callback.continuous_callbacks)
-        get_real_calls[] = 0
-        sol = solve!(integ)
-        @test SciMLBase.successful_retcode(sol)
         w = MTK.getp(sys, sys.adder.wrapper)(prob)
         h = only(values(w.archive.histories))
         @test h.samples !== nothing && length(h.samples) <= 1
-        # Only RHS stages run during smooth integration: zero continuous-callback polls and zero sample flushes.
-        @test get_real_calls[] <= 2600
+        get_real_calls[] = 0
+        for _ in 1:399
+            SciMLBase.step!(integ)
+        end
+        # Only 6 RK stages per step during smooth stepping: zero continuous-callback polls and zero per-step flushes.
+        @test length(h.samples) <= 1
+        @test get_real_calls[] == 6 * 399
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
         @test sol[sys.adder.c][end] ≈ 0.0008 atol = 1.0e-10
     end
 end
