@@ -1607,9 +1607,14 @@ end
     # Single-slot erasure (save_discretes=false, save_everystep=false, save_end=false) retires
     # prior histories even when OrdinaryDiffEqCore reuses sol.u[1] in place, while keeping
     # genuine one-point erase_sol=false continuations.
-    function _run_single_slot_erased(p_ref, wrapper)
+    function _run_single_slot_erased()
+        fmu_s = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+        @named adder_s = MTK.FMIComponent(Val(2); fmu = fmu_s, type = :ME)
+        @mtkcompile sys_s = System([adder_s.a ~ p * x, adder_s.b ~ 0.0, D(x) ~ 0.0], t; systems = [adder_s])
+        prob_s = ODEProblem(sys_s, [sys_s.adder_s.c => 0.0, sys_s.adder_s.value => 0.0], (0.0, 0.04))
+        ws = MTK.getp(sys_s, sys_s.adder_s.wrapper)(prob_s)
         integ = init(
-            p_ref, Tsit5(); dt = 0.01, adaptive = false,
+            prob_s, Tsit5(); dt = 0.01, adaptive = false,
             save_discretes = false, save_everystep = false, save_end = false
         )
         for k in 1:10
@@ -1617,14 +1622,15 @@ end
             sol = solve!(integ)
             @test SciMLBase.successful_retcode(sol)
             @test length(sol.t) == 1
-            @test sol[sys.adder.out] == [1.0]
+            @test sol[sys_s.adder_s.out] == [1.0]
         end
-        @test length(wrapper.archive.histories) == 1
-        @test length(wrapper.archive.owners) == 1
-        @test length(only(wrapper.archive.owners).histories) == 1
+        @test length(ws.archive.histories) == 1
+        @test length(ws.archive.owners) == 1
+        @test length(only(ws.archive.owners).histories) == 1
+        @test sum(h -> h.samples === nothing ? 0 : length(h.samples), values(ws.archive.histories); init = 0) <= 1
         return nothing
     end
-    _run_single_slot_erased(prob, w)
+    _run_single_slot_erased()
 
     function _run_one_point_continuation(p_ref, sys_ref, param)
         it_one = init(
