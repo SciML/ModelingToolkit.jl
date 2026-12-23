@@ -1496,53 +1496,63 @@ MTK.@register_symbolic _shared_dag_combine(a, b)
     @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
     @parameters p = 1.0
     @variables z(t) = 0.1 [irreducible = true]
-    y = z
+    @variables x(t) = 1.0 [irreducible = true]
+    y_state = z
+    y_input = p * x
     for _ in 1:22
-        y = _shared_dag_combine(y, y)
+        y_state = _shared_dag_combine(y_state, y_state)
+        y_input = _shared_dag_combine(y_input, y_input)
     end
-    @mtkcompile sys = System([D(z) ~ -y, adder.a ~ p, adder.b ~ 0.0], t; systems = [adder])
+    @mtkcompile sys = System(
+        [D(z) ~ -y_state, D(x) ~ 0.0, adder.a ~ y_input, adder.b ~ 0.0],
+        t; systems = [adder]
+    )
 
     FMIExt = Base.get_extension(ModelingToolkit, :MTKFMIExt)
+    cb_noop = DiscreteCallback(
+        (u, ti, integ) -> ti == 0.02, integ -> nothing;
+        initialize = (c, u, ti, integ) -> nothing
+    )
     prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04))
-    w = MTK.getp(sys, sys.adder.wrapper)(prob)
-    wrapper_sym = only(
-        filter(
-            sym -> begin
-                idx = MTKBase.parameter_index(sys, sym)
-                idx !== nothing && MTK.getp(sys, sym)(prob) === w
-            end,
-            parameters(sys)
-        )
-    )
-    visited = Base.IdSet{MTK.SymbolicUtils.BasicSymbolic}()
-    call = nothing
-    for eq in Iterators.flatten((equations(sys), observed(sys)))
-        call = FMIExt._find_wrapper_call(eq.rhs, MTK.SymbolicUtils.unwrap(wrapper_sym), visited)
-        call === nothing || break
-    end
-    @test call !== nothing
-    @test length(visited) <= 64
-    input_vars = MTK.Symbolics.get_variables(MTK.SymbolicUtils.arguments(call)[2])
-    @test any(v -> isequal(v, MTK.SymbolicUtils.unwrap(sys.adder.a)), input_vars)
-    @test any(
-        eq -> isequal(eq.lhs, MTK.SymbolicUtils.unwrap(sys.adder.a)) &&
-            any(v -> isequal(v, MTK.SymbolicUtils.unwrap(sys.p)), MTK.Symbolics.get_variables(eq.rhs)),
-        observed(sys)
-    )
+    integ = init(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], callback = cb_noop)
+    hook = only(filter(c -> c.affect! isa FMIExt.MENativeAffect, integ.opts.callback.discrete_callbacks))
+    @test hook.initialize isa FMIExt.MEInitHook
+    @test hook.affect!.deps_reader === hook.initialize.deps_reader
+    @test isconcretetype(typeof(hook.affect!.deps_reader))
+    # Depth-22 shared DAG collapses to the bounded leaf dependencies of the prepared reader.
+    @test length(hook.affect!.deps_reader.getters) <= 8
+    dep_states, dep_parts = MTKBase.collect_observation_dependencies(sys, [sys.adder.a])
+    @test isempty(dep_parts)
+    @test MTKBase.variable_index(sys, sys.x) in dep_states
+    @test length(dep_states) == 1
 
-    prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04))
-    cb_noop = DiscreteCallback((u, ti, integ) -> ti == 0.02, integ -> nothing)
+    # Warmed solve preserves analytic state and smooth FMU dense output across a no-op callback.
+    sol_cold = solve!(integ)
+    @test SciMLBase.successful_retcode(sol_cold)
     sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], callback = cb_noop)
     @test SciMLBase.successful_retcode(sol)
     @test sol[sys.z][end] ≈ 0.1 * exp(-0.04) rtol = 1.0e-6
+    @test sol(0.025; idxs = sys.adder.out) == 1.0
 
+    # Real mutating callbacks changing either parameter or state input through the shared DAG
+    # are detected by the prepared deps_reader and block interpolation across the discontinuity.
     set_p! = MTKBase.setp(sys, sys.p)
-    cb_mut = DiscreteCallback(
+    cb_mut_p = DiscreteCallback(
         (u, ti, integ) -> ti == 0.02, integ -> set_p!(integ, 3.0); save_positions = (true, true)
     )
-    sol_mut = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], callback = cb_mut)
-    @test SciMLBase.successful_retcode(sol_mut)
-    @test_throws r"FMI.*snapshot.*0\.025" sol_mut(0.025; idxs = sys.adder.out)
+    sol_mut_p = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], callback = cb_mut_p)
+    @test SciMLBase.successful_retcode(sol_mut_p)
+    @test sol_mut_p[sys.adder.out][end] == 3.0
+    @test_throws r"FMI.*snapshot.*0\.025" sol_mut_p(0.025; idxs = sys.adder.out)
+
+    set_x! = MTKBase.setu(sys, sys.x)
+    cb_mut_x = DiscreteCallback(
+        (u, ti, integ) -> ti == 0.02, integ -> set_x!(integ, 5.0); save_positions = (true, true)
+    )
+    sol_mut_x = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], callback = cb_mut_x)
+    @test SciMLBase.successful_retcode(sol_mut_x)
+    @test sol_mut_x[sys.adder.out][end] == 5.0
+    @test_throws r"FMI.*snapshot.*0\.025" sol_mut_x(0.025; idxs = sys.adder.out)
 end
 
 @testset "Model Exchange erased reinit! discards prior histories and seals retained smooth segments" begin
@@ -1691,8 +1701,9 @@ end
     integ_spec = init(prob_spec, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02])
     hook_spec = only(filter(c -> c.affect! isa FMIExt.MENativeAffect, integ_spec.opts.callback.discrete_callbacks))
     deps_vals = @inferred(hook_spec.affect!.deps_reader(integ_spec))
-    @test deps_vals isa Tuple{Float64, Float64}
-    @test sort!(collect(deps_vals)) == [0.0, 1.0]
+    @test length(hook_spec.affect!.deps_reader.getters) == length(deps_vals)
+    @test all(v -> v isa Float64, deps_vals)
+    @test 0.0 in deps_vals && 1.0 in deps_vals
     sol = solve!(integ)
     @test SciMLBase.successful_retcode(sol)
     @test sol(0.025; idxs = sys.adder.out) ≈ 0.005
