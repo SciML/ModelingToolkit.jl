@@ -238,7 +238,7 @@ How many event functions a Model Exchange wrapper returns after the derivatives 
 outputs: one per event indicator of the FMU, then one whose zero is the FMU's next time
 event.
 """
-number_of_events(fmu) = Int(something(FMI.getNumberOfEventIndicators(fmu), 0)) + 1
+number_of_events(fmu) = Int(something(FMI.getNumberOfEventIndicators(fmu), 0))
 
 """
     $(TYPEDSIGNATURES)
@@ -589,8 +589,7 @@ function MTK.FMIComponent(
         discrete_modified = isempty(discrete_outputs) ? (;) :
             (; discrete_outputs = __mtk_internal_do)
 
-        # event functions: the FMU's event indicators, then one that crosses zero at its
-        # next time event. A zero crossing of any runs the FMU's event iteration.
+        # event functions: the FMU's event indicators. A zero crossing runs the FMU's event iteration.
         offset += length(discrete_outputs)
         event_vars = [
             only(@variables $(Symbol(:__mtk_internal_event_, k))(t))
@@ -646,10 +645,9 @@ function MTK.FMIComponent(
             affect = MTKBase.ImperativeAffect(
                 fmiMEEvent!; prepare = prepare_me_affect, observed = me_observed, modified = me_modified, ctx = true
             )
-            affect_neg = k == length(event_vars) ? nothing : affect
             push!(
                 continuous_events, MTKBase.SymbolicContinuousCallback(
-                    [var ~ 0], affect; affect_neg, rootfind = SciMLBase.RightRootFind, reinitializealg
+                    [var ~ 0], affect; affect_neg = affect, rootfind = SciMLBase.RightRootFind, reinitializealg
                 )
             )
         end
@@ -1071,7 +1069,7 @@ function FMI2InstanceWrapper(
         zeros(FMI.fmi2Real, n),
         TypedValueReferences(outputs), TypedValueReferences(params), ParameterSplit(params, tunable_params),
         TypedValueReferences(inputs), InputSplit(inputs, discrete_inputs),
-        zeros(FMI.fmi2Real, number_of_events(fmu) - 1),
+        zeros(FMI.fmi2Real, number_of_events(fmu)),
         TypedValueReferences(discrete_outputs), zeros(length(discrete_outputs)), NaN,
         zeros(length(params)), false, nothing, Inf, needs_completed_step(fmu), NaN,
         NaN, (false, false), nothing, MEOutputArchive()
@@ -1276,7 +1274,7 @@ function FMI3InstanceWrapper(
         zeros(FMI.fmi3Float64, n),
         TypedValueReferences(outputs), TypedValueReferences(params), ParameterSplit(params, tunable_params),
         TypedValueReferences(inputs), InputSplit(inputs, discrete_inputs),
-        zeros(FMI.fmi3Float64, number_of_events(fmu) - 1),
+        zeros(FMI.fmi3Float64, number_of_events(fmu)),
         TypedValueReferences(discrete_outputs), zeros(length(discrete_outputs)), NaN,
         zeros(length(params)), false, nothing, Inf, needs_completed_step(fmu), NaN,
         NaN, (false, false), nothing, MEOutputArchive()
@@ -1518,20 +1516,26 @@ struct MEStepDue end
 function (::MEStepDue)(wrapper, states, inputs, params, time)
     wrapper.in_solve || return 0.0
     t = Float64(time)
-    inputs_v = as_fmi_vector(inputs)
-    history = active_me_history(wrapper)
-    flushed = false
-    if history !== nothing && history.active
+    archive = wrapper.archive
+    history = archive.active_run_id > 0 ? get(archive.histories, archive.active_run_id, nothing) : nothing
+    if history !== nothing && history.pending_params !== nothing && history.flush_pending! !== nothing
         sol_t = history.sol_t.value
-        if sol_t !== nothing && length(sol_t) >= history.next_saved && history.flush_pending! !== nothing
-            flushed = history.flush_pending!(wrapper, history)
+        if sol_t !== nothing && length(sol_t) >= history.next_saved &&
+                history.flush_pending!(wrapper, history) &&
+                !wrapper.needs_completed_step && wrapper.instance !== nothing
+            sync_me_point!(wrapper, as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params), t)
         end
     end
-    if flushed && !wrapper.needs_completed_step && wrapper.instance !== nothing
-        sync_me_point!(wrapper, as_fmi_vector(states), inputs_v, as_fmi_vector(params), t)
+    t == wrapper.next_event_time && return 1.0
+    has_disc = !isempty(wrapper.input_split.discrete_positions)
+    needs_step = wrapper.needs_completed_step && t != wrapper.last_completed_step
+    if !has_disc && !needs_step
+        return wrapper.pending_step_time == t &&
+            (wrapper.pending_step_result[1] || wrapper.pending_step_result[2]) ? 1.0 : 0.0
     end
-    (t == wrapper.next_event_time || discrete_inputs_changed(wrapper, inputs_v)) && return 1.0
-    if wrapper.needs_completed_step && t != wrapper.last_completed_step
+    inputs_v = as_fmi_vector(inputs)
+    has_disc && discrete_inputs_changed(wrapper, inputs_v) && return 1.0
+    if needs_step
         states_v = as_fmi_vector(states)
         params_v = as_fmi_vector(params)
         get_instance_ME!(wrapper, inputs_v, params_v, t)
@@ -1555,7 +1559,7 @@ end
 function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, phase)
     run_id = round(Int, Float64(run_tok))
     history = run_id > 0 ? get(wrapper.archive.histories, run_id, nothing) : nothing
-    if history !== nothing && !history.active
+    if history !== nothing && !history.active && has_me_output_history(history)
         samples = history.samples
         if samples !== nothing
             key = (Float64(epoch), Float64(time), Float64(phase))
@@ -1563,9 +1567,7 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
             sample = get(samples, key, nothing)
             sample === nothing || return sample
         end
-        if has_me_output_history(history)
-            throw(ArgumentError(lazy"FMI Model Exchange has no continuous-output snapshot at time $time. Query a saved point or include this time in saveat."))
-        end
+        throw(ArgumentError(lazy"FMI Model Exchange has no continuous-output snapshot at time $time. Query a saved point or include this time in saveat."))
     end
     states, inputs, params = as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params)
     get_instance_ME!(wrapper, inputs, params, time)
@@ -1676,6 +1678,7 @@ function _sync_pending_params!(observed_at, set_phase!, history, integ, u, uw_p,
         finally
             MTKBase.set_observation_parameters!(observed_at, integ, cur_params)
         end
+        flushed && (history.eventful = true)
     end
     history.pending_params = _copy_param_values(cur_params)
     return flushed
@@ -1790,16 +1793,26 @@ function prepare_me_step(f, observed_at, setters)
     return affect, adapt, :after_callbacks, on_save
 end
 
-struct MENativeAffect{F, O, S, D}
+function _discrete_inputs_mutated(wrapper, pre_inputs, post_inputs)
+    positions = wrapper.input_split.discrete_positions
+    isempty(positions) && return false
+    return any(i -> !isequal(pre_inputs[i], post_inputs[i]), positions)
+end
+
+struct MENativeAffect{F, O, S}
     affect!::F
     observed_at::O
     set_phase!::S
-    deps_reader::D
 end
 
 function (f::MENativeAffect)(integrator, args...)
+    uw_p = SciMLBase.unwrap_parameters(integrator.p)
+    return _run_me_native_affect!(f, integrator, uw_p, args...)
+end
+
+function _run_me_native_affect!(f::MENativeAffect, integrator, uw_p, args...)
     observed_at = f.observed_at
-    o = observed_at(integrator.u, integrator.p, integrator.t)
+    o = observed_at(integrator.u, uw_p, integrator.t)
     history = active_me_history(o.wrapper)
     (history === nothing || !history.active) && return f.affect!(integrator, args...)
     times = SciMLBase.get_sol(integrator).t
@@ -1807,7 +1820,12 @@ function (f::MENativeAffect)(integrator, args...)
     pre_params = copy(as_fmi_vector(o.params))
     pre_states = copy(as_fmi_vector(o.state_values))
     pre_epoch = Float64(o.event_epoch)
-    pre_deps = f.deps_reader(integrator)
+    pre_ord_params = _copy_param_values(
+        MTKBase.observation_parameters(observed_at, integrator.u, uw_p, integrator.t)
+    )
+    has_clocks = !isempty(observed_at.partitions)
+    pre_u = has_clocks ? copy(integrator.u) : nothing
+    pre_deps = has_clocks ? MTKBase.observation_dependencies(observed_at, integrator.u, uw_p, integrator.t) : ()
     before = MENativeBoundary(me_key(o, integrator.t), lastindex(times), pre_inputs)
     if save_me_points!(observed_at, f.set_phase!, history, o, integrator, before)
         # Saving older points can leave the FMU at a different time.
@@ -1819,52 +1837,75 @@ function (f::MENativeAffect)(integrator, args...)
     finally
         history.native_affect_depth -= 1
     end
-    post = observed_at(integrator.u, integrator.p, integrator.t)
-    post_deps = f.deps_reader(integrator)
-    mutated = !(
-        isequal(pre_inputs, as_fmi_vector(post.inputs)) &&
-            isequal(pre_params, as_fmi_vector(post.params)) &&
-            isequal(pre_states, as_fmi_vector(post.state_values)) &&
+    post_uw_p = SciMLBase.unwrap_parameters(integrator.p)
+    post = observed_at(integrator.u, post_uw_p, integrator.t)
+    post_inputs = as_fmi_vector(post.inputs)
+    post_params = as_fmi_vector(post.params)
+    post_ord_params = MTKBase.observation_parameters(observed_at, integrator.u, post_uw_p, integrator.t)
+    clocks_mutated = has_clocks &&
+        !isequal(pre_deps, MTKBase.observation_dependencies(observed_at, pre_u, post_uw_p, integrator.t))
+    unrecoverable = !(
+        isequal(pre_params, post_params) &&
             pre_epoch == Float64(post.event_epoch) &&
-            isequal(pre_deps, post_deps)
+            isequal(pre_ord_params, post_ord_params) &&
+            !_discrete_inputs_mutated(o.wrapper, pre_inputs, post_inputs) &&
+            !clocks_mutated
     )
-    if mutated
+    if unrecoverable
         history.native_affect_ran = true
         history.native_boundary =
-            MENativeBoundary(me_key(post, integrator.t), lastindex(times) + 1, copy(as_fmi_vector(post.inputs)))
+            MENativeBoundary(me_key(post, integrator.t), lastindex(times) + 1, copy(post_inputs))
+        history.pending_params = isempty(post_ord_params) ? nothing : _copy_param_values(post_ord_params)
+    elseif !isequal(pre_inputs, post_inputs) && has_me_output_history(history)
+        history.native_boundary =
+            MENativeBoundary(me_key(post, integrator.t), lastindex(times) + 1, copy(post_inputs))
     end
     return result
 end
 
-struct MEInitHook{F, C, O, D}
+struct MEInitHook{F, C, O}
     init::F
     original_cb::C
     observed_at::O
-    deps_reader::D
 end
 
 function (h::MEInitHook)(cb, u, t, integrator)
-    o = h.observed_at(u, integrator.p, t)
+    uw_p = SciMLBase.unwrap_parameters(integrator.p)
+    return _run_me_init_hook!(h, cb, u, t, integrator, uw_p)
+end
+
+function _run_me_init_hook!(h::MEInitHook, cb, u, t, integrator, uw_p)
+    observed_at = h.observed_at
+    o = observed_at(u, uw_p, t)
     wrapper = o.wrapper
+    has_clocks = !isempty(observed_at.partitions)
     if !wrapper.in_solve && wrapper.pending_preinit === nothing && haskey(o, :state_values)
-        pre_deps = h.deps_reader(integrator)
+        pre_ord_params = _copy_param_values(
+            MTKBase.observation_parameters(observed_at, u, uw_p, t)
+        )
         wrapper.pending_preinit = (
             inputs = copy(as_fmi_vector(o.inputs)),
             params = copy(as_fmi_vector(o.params)),
             states = copy(as_fmi_vector(o.state_values)),
-            deps = pre_deps,
+            ord_params = pre_ord_params,
+            u_pre = has_clocks ? copy(u) : nothing,
+            deps = has_clocks ? MTKBase.observation_dependencies(observed_at, u, uw_p, t) : (),
             t = Float64(t),
         )
     end
     res = h.init(h.original_cb, u, t, integrator)
     if wrapper.pending_preinit !== nothing && Float64(t) == wrapper.pending_preinit.t
-        post = h.observed_at(integrator.u, integrator.p, t)
-        post_deps = h.deps_reader(integrator)
+        post_uw_p = SciMLBase.unwrap_parameters(integrator.p)
+        post = observed_at(integrator.u, post_uw_p, t)
+        post_inputs = as_fmi_vector(post.inputs)
+        post_ord_params = MTKBase.observation_parameters(observed_at, integrator.u, post_uw_p, t)
         pre = wrapper.pending_preinit
-        if isequal(pre.inputs, as_fmi_vector(post.inputs)) &&
-                isequal(pre.params, as_fmi_vector(post.params)) &&
-                isequal(pre.states, as_fmi_vector(post.state_values)) &&
-                isequal(pre.deps, post_deps)
+        clocks_mutated = has_clocks && pre.u_pre !== nothing &&
+            !isequal(pre.deps, MTKBase.observation_dependencies(observed_at, pre.u_pre, post_uw_p, t))
+        if isequal(pre.params, as_fmi_vector(post.params)) &&
+                isequal(pre.ord_params, post_ord_params) &&
+                !_discrete_inputs_mutated(wrapper, pre.inputs, post_inputs) &&
+                !clocks_mutated
             wrapper.pending_preinit = nothing
         end
     end
@@ -1880,17 +1921,14 @@ end
 
 wrap_me_affect(affect!, observed_at, set_phase!) =
     isnothing(affect!) || affect! === MTKBase.EMPTY_AFFECT ? affect! :
-    MENativeAffect(affect!, observed_at, set_phase!, observed_at.deps_reader)
-
-const DEFAULT_CB_INITIALIZE = SciMLBase.DiscreteCallback((u, t, integrator) -> false, identity).initialize
-const DEFAULT_CB_FINALIZE = SciMLBase.DiscreteCallback((u, t, integrator) -> false, identity).finalize
+    MENativeAffect(affect!, observed_at, set_phase!)
 
 wrap_me_initialize(init, original_cb, observed_at) =
-    (isnothing(init) || init === DEFAULT_CB_INITIALIZE) ? init :
-    MEInitHook(init, original_cb, observed_at, observed_at.deps_reader)
+    (isnothing(init) || init === SciMLBase.INITIALIZE_DEFAULT) ? init :
+    MEInitHook(init, original_cb, observed_at)
 
 wrap_me_finalize(fin, original_cb) =
-    (isnothing(fin) || fin === DEFAULT_CB_FINALIZE) ? fin :
+    (isnothing(fin) || fin === SciMLBase.FINALIZE_DEFAULT) ? fin :
     MEFinalizeHook(fin, original_cb)
 
 adapt_me_callback(cb, observed_at, set_phase!) = cb
@@ -2137,12 +2175,14 @@ function save_initial_me_output!(history, wrapper, inputs, params, epoch, integr
     elseif is_parameter_timeseries(sol) == Timeseries()
         # The clock collection holds a copy of the initial parameters even before its first save.
         initial_parameters = parameter_values(get_parameter_timeseries_collection(sol))
-        point = observed_at(state_values(sol, firstindex(sol.t)), initial_parameters, first(sol.t))
+        point = observed_at(integrator.u, initial_parameters, first(sol.t))
         candidate = as_fmi_vector(point.inputs)
-        if !isequal(candidate, inputs)
-            before = candidate
-            before_params = as_fmi_vector(point.params)
-            before_states = as_fmi_vector(point.state_values)
+        cand_params = as_fmi_vector(point.params)
+        if !isequal(candidate, inputs) || !isequal(cand_params, params)
+            init_point = observed_at(state_values(sol, firstindex(sol.t)), initial_parameters, first(sol.t))
+            before = as_fmi_vector(init_point.inputs)
+            before_params = as_fmi_vector(init_point.params)
+            before_states = as_fmi_vector(init_point.state_values)
         end
     end
     before === nothing && return false
@@ -2344,9 +2384,11 @@ function fmiMEFinalize!(m, o, ctx, integrator, observed_at, set_phase!)
     try
         if history !== nothing && wrapper.instance !== nothing && wrapper.in_solve
             sol = SciMLBase.get_sol(integrator)
-            # Even an event-free first segment can be retained across a restart
-            # with different inputs. Only the current instance can sample it.
-            if saves_me_observations(observed_at, sol)
+            if !has_me_output_history(history) && history.pending_params !== nothing
+                uw_p = SciMLBase.unwrap_parameters(integrator.p)
+                _sync_pending_params!(observed_at, set_phase!, history, integrator, integrator.u, uw_p, integrator.t)
+            end
+            if has_me_output_history(history) && saves_me_observations(observed_at, sol)
                 save_me_points!(observed_at, set_phase!, history, o, integrator)
                 point = if !isempty(sol.t) && sol.t[end] == integrator.t
                     observed_at(sol, lastindex(sol.t); live_parameters = integrator.p)
@@ -2447,8 +2489,6 @@ function (wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper})(
     wrapper.res_buffer[(ns + 1):(ns + no)] .= outputs_buffer
     wrapper.res_buffer[(ns + no + 1):(ns + no + nd)] .= wrapper.discrete_outputs_buffer
     wrapper.res_buffer[(ns + no + nd + 1):(ns + no + nd + ne)] .= wrapper.event_indicators
-    # crosses zero at the next time event; stays negative while none is scheduled
-    wrapper.res_buffer[end] = isnan(wrapper.next_event_time) ? -1.0 : t - wrapper.next_event_time
     return wrapper.res_buffer
 end
 

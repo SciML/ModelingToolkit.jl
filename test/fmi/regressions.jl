@@ -580,6 +580,7 @@ end
     @mtkcompile sys = MTK.FMIComponent(Val(3); fmu, type = :ME)
     prob = ODEProblem(sys, [], (0.0, 1.5))
     failed = Ref{Ptr{Cvoid}}(C_NULL)
+    original_enter = fmu.cEnterEventMode
     original_free = fmu.cFreeInstance
     original_terminate = fmu.cTerminate
     original_update = fmu.cUpdateDiscreteStates
@@ -624,11 +625,20 @@ end
         @test freed[] == 1
         cause === :error && @test terminated[] == 0
     end
+    if cause === :error
+        fmu.cEnterEventMode = original_enter
+        fmu.cTerminate = original_terminate
+        fmu.cFreeInstance = original_free
+        recovery = solve(prob, Tsit5(); dt = 0.4, adaptive = false)
+        @test SciMLBase.successful_retcode(recovery)
+        @test recovery[sys.counter][end] == 2
+    end
 end
 
 @testset "Model Exchange frees a failed instance" begin
     fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     failed = Ref{Ptr{Cvoid}}(C_NULL)
+    original_enter = fmu.cEnterEventMode
     original_free = fmu.cFreeInstance
     original_terminate = fmu.cTerminate
     freed = Ref(0)
@@ -1207,6 +1217,7 @@ end
     integ = init(ODEProblem(sys, [], (0.0, 1.5)), Tsit5(); dt = 0.4, adaptive = false)
     @test (length(first_fmu.components), length(second_fmu.instances)) == (1, 1)
     function track_frees(fmu)
+        original_enter = fmu.cEnterEventMode
         original_free = fmu.cFreeInstance
         freed = Ref(0)
         function free_instance(instance)
@@ -1523,10 +1534,11 @@ MTK.@register_symbolic _shared_dag_combine(a, b)
     integ = init(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], callback = cb_noop)
     hook = only(filter(c -> c.affect! isa FMIExt.MENativeAffect, integ.opts.callback.discrete_callbacks))
     @test hook.initialize isa FMIExt.MEInitHook
-    @test hook.affect!.deps_reader === hook.initialize.deps_reader
-    @test isconcretetype(typeof(hook.affect!.deps_reader))
+    @test hook.affect!.observed_at === hook.initialize.observed_at
+    @test hook.affect!.observed_at.deps_reader === hook.initialize.observed_at.deps_reader
+    @test isconcretetype(typeof(hook.affect!.observed_at.deps_reader))
     # Depth-22 shared DAG collapses to the bounded leaf dependencies of the prepared reader.
-    @test length(hook.affect!.deps_reader.getters) <= 8
+    @test length(hook.affect!.observed_at.deps_reader.getters) <= 8
     dep_states, dep_parts = MTKBase.collect_observation_dependencies(sys, [sys.adder.a])
     @test isempty(dep_parts)
     @test MTKBase.variable_index(sys, sys.x) in dep_states
@@ -1555,10 +1567,13 @@ MTK.@register_symbolic _shared_dag_combine(a, b)
     cb_mut_x = DiscreteCallback(
         (u, ti, integ) -> ti == 0.02, integ -> set_x!(integ, 5.0); save_positions = (true, true)
     )
-    sol_mut_x = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], callback = cb_mut_x)
+    sol_mut_x = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], save_positions = (true, true), callback = cb_mut_x)
     @test SciMLBase.successful_retcode(sol_mut_x)
     @test sol_mut_x[sys.adder.out][end] == 5.0
-    @test_throws r"FMI.*snapshot.*0\.025" sol_mut_x(0.025; idxs = sys.adder.out)
+    @test sol_mut_x(0.015; idxs = sys.adder.out) == 1.0
+    @test sol_mut_x(0.02; idxs = sys.adder.out, continuity = :left) == 1.0
+    @test sol_mut_x(0.02; idxs = sys.adder.out, continuity = :right) == 5.0
+    @test sol_mut_x(0.025; idxs = sys.adder.out) == 5.0
 end
 
 @testset "Model Exchange erased reinit! discards prior histories and seals retained smooth segments" begin
@@ -1817,22 +1832,94 @@ end
     cbs = integ.opts.callback.discrete_callbacks
     hook = only(filter(c -> c.affect! isa FMIExt.MENativeAffect, cbs))
     @test hook.initialize isa FMIExt.MEInitHook
-    @test hook.affect!.deps_reader === hook.initialize.deps_reader
+    @test hook.affect!.observed_at === hook.initialize.observed_at
+    @test hook.affect!.observed_at.deps_reader === hook.initialize.observed_at.deps_reader
     @test isconcretetype(typeof(hook.affect!))
     @test isconcretetype(typeof(hook.initialize))
-    @test isconcretetype(typeof(hook.affect!.deps_reader))
+    @test isconcretetype(typeof(hook.affect!.observed_at.deps_reader))
+    uw_p_default = SciMLBase.unwrap_parameters(integ.p)
+    read_obs_deps(o, u, p, ti) = MTKBase.observation_dependencies(o, u, p, ti)
+    deps_default = @inferred(read_obs_deps(hook.affect!.observed_at, integ.u, uw_p_default, integ.t))
+    @test all(v -> v isa Float64, deps_default)
+    @test 0.0 in deps_default && 1.0 in deps_default
+    @test (read_obs_deps(hook.affect!.observed_at, integ.u, uw_p_default, integ.t); @allocated read_obs_deps(hook.affect!.observed_at, integ.u, uw_p_default, integ.t)) == 0
     prob_spec = ODEProblem{true, SciMLBase.FullSpecialize}(
         sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04); callback = cb
     )
     integ_spec = init(prob_spec, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02])
     hook_spec = only(filter(c -> c.affect! isa FMIExt.MENativeAffect, integ_spec.opts.callback.discrete_callbacks))
-    deps_vals = @inferred(hook_spec.affect!.deps_reader(integ_spec))
-    @test length(hook_spec.affect!.deps_reader.getters) == length(deps_vals)
+    uw_p_spec = SciMLBase.unwrap_parameters(integ_spec.p)
+    deps_vals = @inferred(read_obs_deps(hook_spec.affect!.observed_at, integ_spec.u, uw_p_spec, integ_spec.t))
+    @test length(hook_spec.affect!.observed_at.deps_reader.getters) == length(deps_vals)
     @test all(v -> v isa Float64, deps_vals)
     @test 0.0 in deps_vals && 1.0 in deps_vals
     sol = solve!(integ)
     @test SciMLBase.successful_retcode(sol)
     @test sol(0.025; idxs = sys.adder.out) ≈ 0.005
+end
+
+@testset "Model Exchange preserves dense continuous outputs across state-reset callbacks" begin
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+    @variables x(t) = 1.0 [irreducible = true]
+    @parameters p = 1.0
+    @mtkcompile sys = System([adder.a ~ p * x, adder.b ~ 0.0, D(x) ~ 1.0], t; systems = [adder])
+    set_x! = MTKBase.setu(sys, sys.x)
+    cb = PresetTimeCallback([0.015], integ -> set_x!(integ, 4.0))
+    prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04); callback = cb)
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol(0.0125; idxs = sys.adder.out) ≈ 1.0125
+    @test sol(0.0325; idxs = sys.adder.out) ≈ 4.0175
+    @test sol(0.015; idxs = sys.adder.out, continuity = :left) ≈ 1.015
+    @test sol(0.015; idxs = sys.adder.out, continuity = :right) ≈ 4.0
+    @test sol[sys.adder.out] ≈ sol[sys.x]
+
+    # Repeated solves keep consistent dense output and saved indices
+    sol2 = solve(prob, Tsit5())
+    @test sol2(0.0125; idxs = sys.adder.out) ≈ 1.0125
+    @test sol2(0.0325; idxs = sys.adder.out) ≈ 4.0175
+
+    # Unrecoverable parameter callback still switches to saved-sample replay and throws off-grid
+    set_p! = MTKBase.setp(sys, sys.p)
+    cb_p = PresetTimeCallback([0.015], integ -> set_p!(integ, 4.0))
+    prob_p = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04); callback = cb_p)
+    sol_p = solve(prob_p, Tsit5(); saveat = [0.015, 0.04])
+    @test SciMLBase.successful_retcode(sol_p)
+    @test_throws r"FMI.*snapshot.*0\.0125" sol_p(0.0125; idxs = sys.adder.out)
+    @test sol_p(0.015; idxs = sys.adder.out, continuity = :left) ≈ 1.015
+    @test sol_p(0.015; idxs = sys.adder.out, continuity = :right) ≈ 4.06
+end
+
+@testset "Event-free Model Exchange avoids extra continuous roots and sample flushing" begin
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    original_get_real = fmu.cGetReal
+    get_real_calls = Ref(0)
+    function counted_get_real(instance, vrs, nvr, values)
+        get_real_calls[] += 1
+        return ccall(
+            original_get_real, Cuint, (Ptr{Cvoid}, Ptr{Cuint}, Csize_t, Ptr{Cdouble}),
+            instance, vrs, nvr, values
+        )
+    end
+    hook = @cfunction($counted_get_real, Cuint, (Ptr{Cvoid}, Ptr{Cuint}, Csize_t, Ptr{Cdouble}))
+    fmu.cGetReal = Base.unsafe_convert(Ptr{Cvoid}, hook)
+    GC.@preserve hook begin
+        @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+        @mtkcompile sys = System([adder.a ~ t, adder.b ~ 0.0], t; systems = [adder])
+        prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04))
+        integ = init(prob, Tsit5(); dt = 1.0e-4, adaptive = false, saveat = 1.0e-4)
+        @test isempty(integ.opts.callback.continuous_callbacks)
+        get_real_calls[] = 0
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
+        w = MTK.getp(sys, sys.adder.wrapper)(prob)
+        h = only(values(w.archive.histories))
+        @test h.samples !== nothing && length(h.samples) <= 1
+        # Only RHS stages run during smooth integration: zero continuous-callback polls and zero sample flushes.
+        @test get_real_calls[] <= 2600
+        @test sol[sys.adder.c][end] ≈ 0.0008 atol = 1.0e-10
+    end
 end
 
 @testset "Model Exchange CVODE_BDF preserves initial snapshot after callback (FMI $version)" for version in (2, 3)

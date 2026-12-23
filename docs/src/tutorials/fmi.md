@@ -96,13 +96,15 @@ sol = solve(prob, Tsit5(); saveat = 0.0:0.1:5.0)
 
 You can interpolate state variables throughout the solved interval. For continuous outputs,
 the available times depend on the events during the solve. When the FMU stays out of
-Event Mode and any supplied solver callbacks leave the FMU's states, inputs and parameters
-unchanged, continuous outputs support interpolation (even when a diagnostic or read-only
-callback runs). An FMI event or a callback passed to `ODEProblem`, `solve` or `init` that
-changes the FMU's states, inputs or parameters (including ordinary parameters referenced
-by input expressions) switches queries to replay from saved output samples. For replay,
-keep callback merging enabled and leave `erase_callbacks` at the component's setting of
-`false` so the solver can wrap each supplied callback before it runs.
+Event Mode and any supplied solver callbacks only leave continuous states changed (or leave
+the FMU's states, inputs and parameters unchanged), continuous outputs support
+interpolation (including across continuous-state resets with `continuity = :left` and
+`continuity = :right`, as well as diagnostic or read-only callbacks). An FMI event or a
+callback passed to `ODEProblem`, `solve` or `init` that changes parameters (including
+ordinary parameters referenced by input expressions), discrete clocks or discrete FMU
+inputs switches queries to replay from saved output samples. For replay, keep callback
+merging enabled and leave `erase_callbacks` at the component's setting of `false` so the
+solver can wrap each supplied callback before it runs.
 Use `continuity = :left` or `continuity = :right` to choose between saved sides of an
 event. Queries without a saved sample raise an error because the FMU's internal state
 or inputs may be unavailable. Include additional times in `saveat` when needed.
