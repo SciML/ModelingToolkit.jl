@@ -449,8 +449,14 @@ end
         @test sol[sys.ports.UInt64_output][end] == 251
         @test sol[sys.ports.Int32_output][end] == typemax(Int32)
         @test sol[sys.ports.UInt32_output][end] == typemax(UInt32)
-        @test_throws r"Int64.*Int64_input.*9007199254740993" solve(last(port_problem(9007199254740993, 0)), Tsit5())
-        @test_throws r"UInt64.*UInt64_input.*9007199254740993" solve(last(port_problem(0, UInt64(9007199254740993))), Tsit5())
+        exact_bound = Int64(maxintfloat(Float64))
+        exact_sys, exact_prob = port_problem(-exact_bound, UInt64(exact_bound))
+        exact_sol = solve(exact_prob, Tsit5())
+        @test SciMLBase.successful_retcode(exact_sol)
+        @test exact_sol[exact_sys.ports.Int64_output][end] == -Float64(exact_bound)
+        @test exact_sol[exact_sys.ports.UInt64_output][end] == Float64(exact_bound)
+        @test_throws r"Int64.*Int64_input.*9007199254740993" solve(last(port_problem(exact_bound + 1, 0)), Tsit5())
+        @test_throws r"UInt64.*UInt64_input.*9007199254740993" solve(last(port_problem(0, UInt64(exact_bound) + UInt64(1))), Tsit5())
     end
 end
 
@@ -1583,6 +1589,40 @@ end
     end
     _run_erased_reinit(prob, sys, w)
 
+    # Single-slot erasure (save_discretes=false, save_everystep=false, save_end=false) retires
+    # prior histories even when OrdinaryDiffEqCore reuses sol.u[1] in place, while keeping
+    # genuine one-point erase_sol=false continuations.
+    function _run_single_slot_erased(p_ref, wrapper)
+        integ = init(
+            p_ref, Tsit5(); dt = 0.01, adaptive = false,
+            save_discretes = false, save_everystep = false, save_end = false
+        )
+        for k in 1:10
+            k > 1 && SciMLBase.reinit!(integ; erase_sol = true)
+            sol = solve!(integ)
+            @test SciMLBase.successful_retcode(sol)
+            @test length(sol.t) == 1
+            @test sol[sys.adder.out] == [1.0]
+        end
+        @test length(wrapper.archive.histories) == 1
+        @test length(wrapper.archive.owners) == 1
+        @test length(only(wrapper.archive.owners).histories) == 1
+        return nothing
+    end
+    _run_single_slot_erased(prob, w)
+
+    it_one = init(
+        prob, Tsit5(); dt = 0.01, adaptive = false,
+        save_discretes = false, save_everystep = false, save_end = false
+    )
+    solve!(it_one)
+    MTKBase.setp(sys, p)(it_one, 9.0)
+    SciMLBase.reinit!(it_one, copy(it_one.u); t0 = 0.04, tf = 0.08, erase_sol = false)
+    @test first(SciMLBase.savevalues!(it_one, true))
+    sol_one = solve!(it_one)
+    @test SciMLBase.successful_retcode(sol_one)
+    @test sol_one[sys.adder.out] == [1.0, 9.0]
+
     # CVODE_BDF repeated erase_sol=true with saveat
     fmu_c = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named adder_c = MTK.FMIComponent(Val(2); fmu = fmu_c, type = :ME)
@@ -1674,6 +1714,92 @@ end
     @test again_step_ns[sys.adder.out] == [1.0, 1.0, 1.0, 9.0, 9.0, 9.0, 9.0]
     @test_throws r"FMI.*snapshot.*0\.015" again_step_ns(0.015; idxs = sys.adder.out)
     @test again_step_ns(0.05; idxs = sys.adder.out) == 9.0
+
+    # P0: Manual save after step! before erase_sol=false restart preserves per-slot inputs/states
+    @testset "Retained manual save preserves post-step host state ($label)" for (label, alg, extra_kwargs) in (
+            ("default", Tsit5(), (; dt = 0.01, adaptive = false)),
+            ("save_discretes=false", Tsit5(), (; dt = 0.01, adaptive = false, save_discretes = false)),
+            ("save_everystep=false", Tsit5(), (; dt = 0.01, adaptive = false, save_everystep = false)),
+            ("CVODE_BDF", CVODE_BDF(), (;)),
+        )
+        fmu_m = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+        @named adder_m = MTK.FMIComponent(Val(2); fmu = fmu_m, type = :ME)
+        @variables xm(t) = 1.0 [irreducible = true]
+        @mtkcompile sys_m = System([adder_m.a ~ xm, adder_m.b ~ 0.0, D(xm) ~ 0.0], t; systems = [adder_m])
+        prob_m = ODEProblem(sys_m, [sys_m.adder_m.c => 0.0, sys_m.adder_m.value => 0.0], (0.0, 0.04))
+        it_m = init(prob_m, alg; extra_kwargs...)
+        SciMLBase.step!(it_m)
+        SciMLBase.step!(it_m)
+        MTKBase.setu(sys_m, sys_m.xm)(it_m, 9.0)
+        SciMLBase.derivative_discontinuity!(it_m, true)
+        @test first(SciMLBase.savevalues!(it_m, true))
+        step_t = it_m.t
+        SciMLBase.reinit!(it_m, copy(it_m.u); t0 = step_t, tf = 0.06, erase_sol = false)
+        sol_m = solve!(it_m)
+        @test SciMLBase.successful_retcode(sol_m)
+        @test sol_m[sys_m.adder_m.out] ≈ sol_m[sys_m.xm] atol = 1.0e-10
+        if alg isa Tsit5
+            @test sol_m(0.02; idxs = sys_m.adder_m.out, continuity = :right) == 9.0
+            if get(extra_kwargs, :save_everystep, true)
+                @test sol_m(0.02; idxs = sys_m.adder_m.out, continuity = :left) == 1.0
+            end
+        end
+    end
+
+    # Active inputs across manual save + retained restart
+    fmu_act = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder_act = MTK.FMIComponent(Val(2); fmu = fmu_act, type = :ME)
+    @variables xa(t) = 1.0 [irreducible = true]
+    @mtkcompile sys_act = System([adder_act.a ~ xa, adder_act.b ~ t, D(xa) ~ 0.0], t; systems = [adder_act])
+    prob_act = ODEProblem(sys_act, [sys_act.adder_act.c => 0.0, sys_act.adder_act.value => 0.0], (0.0, 0.04))
+    it_act = init(prob_act, Tsit5(); dt = 0.01, adaptive = false)
+    SciMLBase.step!(it_act)
+    SciMLBase.step!(it_act)
+    MTKBase.setu(sys_act, sys_act.xa)(it_act, 9.0)
+    SciMLBase.derivative_discontinuity!(it_act, true)
+    @test first(SciMLBase.savevalues!(it_act, true))
+    SciMLBase.reinit!(it_act, copy(it_act.u); t0 = 0.02, tf = 0.04, erase_sol = false)
+    sol_act = solve!(it_act)
+    @test SciMLBase.successful_retcode(sol_act)
+    @test sol_act[sys_act.adder_act.out] ≈ sol_act[sys_act.xa] .+ sol_act.t atol = 1.0e-10
+    @test sol_act(0.02; idxs = sys_act.adder_act.out, continuity = :left) ≈ 1.02
+    @test sol_act(0.02; idxs = sys_act.adder_act.out, continuity = :right) ≈ 9.02
+
+    # P2: Interior saveat grid preserves pending ordinary parameters across parameter change + restart
+    fmu_g = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder_g = MTK.FMIComponent(Val(2); fmu = fmu_g, type = :ME)
+    @variables xg(t) = 1.0
+    @parameters pg = 1.0
+    @mtkcompile sys_g = System([adder_g.a ~ pg * xg, adder_g.b ~ 0.0, D(xg) ~ 1.0], t; systems = [adder_g])
+    prob_g = ODEProblem(sys_g, [sys_g.adder_g.c => 0.0, sys_g.adder_g.value => 0.0], (0.0, 0.04))
+    it_g = init(prob_g, Tsit5(); dt = 0.01, adaptive = false, saveat = 0.0025)
+    SciMLBase.step!(it_g)
+    SciMLBase.step!(it_g)
+    MTKBase.setp(sys_g, pg)(it_g, 9.0)
+    SciMLBase.reinit!(it_g, copy(it_g.u); t0 = 0.02, tf = 0.04, erase_sol = false)
+    sol_g = solve!(it_g)
+    @test SciMLBase.successful_retcode(sol_g)
+    for (idx, ti) in enumerate(sol_g.t)
+        expected = (ti < 0.02 || (ti == 0.02 && idx == 9)) ? (1.0 + ti) : 9.0 * (1.0 + ti)
+        @test sol_g[sys_g.adder_g.out][idx] ≈ expected atol = 1.0e-10
+    end
+
+    # Parameter mutation between step! calls flushes prior pending segment cleanly
+    it_mid = init(prob_g, Tsit5(); dt = 0.01, adaptive = false, saveat = 0.0025)
+    SciMLBase.step!(it_mid)
+    MTKBase.setp(sys_g, pg)(it_mid, 5.0)
+    SciMLBase.step!(it_mid)
+    MTKBase.setp(sys_g, pg)(it_mid, 9.0)
+    SciMLBase.reinit!(it_mid, copy(it_mid.u); t0 = 0.02, tf = 0.04, erase_sol = false)
+    sol_mid = solve!(it_mid)
+    @test SciMLBase.successful_retcode(sol_mid)
+    @test sol_mid(0.005; idxs = sys_g.adder_g.out) ≈ 1.005 atol = 1.0e-10
+    @test sol_mid(0.015; idxs = sys_g.adder_g.out) ≈ 5.0 * 1.015 atol = 1.0e-10
+
+    # Docstring attachment sanity
+    FMIExt = Base.get_extension(ModelingToolkit, :MTKFMIExt)
+    @test occursin("retained restart", string(Docs.doc(FMIExt.seal_retained_history!)))
+    @test occursin("Model Exchange", string(Docs.doc(FMIExt.fmiMEInitialize!)))
 end
 
 @testset "Model Exchange prepared callback shares one typed dependency reader" begin
