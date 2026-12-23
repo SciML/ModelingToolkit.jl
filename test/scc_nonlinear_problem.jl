@@ -552,6 +552,74 @@ end
 end
 
 @testset "SteadyStateProblem SCC lowering regressions" begin
+    @parameters a = 1.0 b = 1.0 c = 1.0 d = 2.0
+    @variables p(t) = 0.0 h(t) = 0.0
+    @mtkcompile sys = System(
+        [a * D(p) + b * D(h) ~ p - 1, c * D(p) + d * D(h) ~ h - 2], t
+    )
+    sol = solve(SteadyStateProblem(sys, []), TrustRegion())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[p] ≈ 1.0 atol = 1.0e-8
+    @test sol[h] ≈ 2.0 atol = 1.0e-8
+
+    # The steady states are `±1` and `0`, so the solved root follows the
+    # problem's `u0`, including unknowns that are observed in the residual
+    # system and array unknowns.
+    # The ODE keeps `x` as its unknown and the residual system keeps `y`.
+    @variables x(t) = 0.9 y(t)
+    @mtkcompile sys = System([D(x) ~ y - x, y ~ x^3], t)
+    prob1 = remake(SteadyStateProblem(sys, []); u0 = [x => -0.9])
+    @variables x(t) y(t)
+    @mtkcompile sys = System([D(x) ~ y - x, y ~ x^3], t)
+    prob2 = SteadyStateProblem(sys, [x => -0.9])
+    for prob in (prob1, prob2)
+        sol = solve(prob, NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x] ≈ -1.0 atol = 1.0e-8
+    end
+    @variables q(t)[1:2] = [0.9, 0.8]
+    @mtkcompile sys = System([D(q[1]) ~ q[1]^2 + q[2]^2 - 2, D(q[2]) ~ q[1] - q[2]], t)
+    sol = solve(remake(SteadyStateProblem(sys, []); u0 = [q => [-0.9, -0.8]]), NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[q] ≈ [-1.0, -1.0] atol = 1.0e-8
+
+    # The ODE observes `y` through the dummy derivative `wˍt`, and the residual
+    # system solves for `y`, so its seed must be evaluated by the ODE problem.
+    @parameters a = 1.0 b = 1.0 c = 1.0 d = 2.0
+    @variables x(t) = 0.9 z(t) = 0.5 w(t) = 0.75
+    @variables y(t) [state_priority = 10]
+    @named raw = System(
+        [
+            a * D(z) + b * D(w) ~ z - 1,
+            c * D(z) + d * D(w) ~ w - 2,
+            D(x) ~ y - x,
+            y ~ D(z) + x^3,
+        ], t
+    )
+    sccprob = SCCNonlinearProblem(SteadyStateProblem(mtkcompile(raw), []))
+    @test getu(sccprob, y)(sccprob) ≈ 0.979
+    sol = solve(sccprob, NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[[x, y, z, w]] ≈ [1, 1, 1, 2] atol = 1.0e-8
+
+    @variables r(t)[1:2] = [0.9, 1.9]
+    @mtkcompile sys = System([D(r[1]) ~ r[1]^2 - 1, D(r[2]) ~ r[2]^2 - 4], t)
+    prob = remake(SteadyStateProblem(sys, []); u0 = [r => [-0.9, -1.9]])
+    sol = solve(SCCNonlinearProblem(prob), NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[r] ≈ [-1, -2] atol = 1.0e-8
+
+    @parameters k = 2.0
+    @variables q(t)[1:3]
+    @mtkcompile sys = System(
+        [D(q[1]) ~ q[1]^2 + q[2]^2 - k, D(q[2]) ~ q[1] - q[2], q[3] ~ q[1] + q[2]], t
+    )
+    prob = SteadyStateProblem(sys, [q[1] => 0.9, q[2] => 0.8])
+    prob = remake(prob; u0 = [q[1] => -0.9, q[2] => -0.8], p = [k => 8.0])
+    sol = solve(SCCNonlinearProblem(prob), NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[[q[1], q[2], q[3]]] ≈ [-2, -2, -4] atol = 1.0e-8
+
     # https://github.com/SciML/ModelingToolkit.jl/issues/5162
     @parameters α = 1.3 β = 0.9 γ = 0.8 δ = 1.8
     @variables x(t) = 3.1 y(t) = 1.5
@@ -668,6 +736,70 @@ end
         @test sol[s1] < 1.0e-2
         @test SciMLBase.successful_retcode(solve(prob, NewtonRaphson()))
     end
+end
+
+function scc_diagnostic_domain(x)
+    x > 0 || throw(DomainError(x))
+    return log(x)
+end
+@register_symbolic scc_diagnostic_domain(x)
+
+@testset "SteadyStateProblem SCC lowering: output-only observation" begin
+    @variables x(t) = 0.9 z(t) = 0.5 y(t)
+    @mtkcompile sys = System(
+        [D(x) ~ x^3 + x + z - 3, D(z) ~ z^3 - x, y ~ scc_diagnostic_domain(x)], t
+    )
+    prob = SteadyStateProblem(sys, [])
+    prob = remake(prob; u0 = map(v -> isequal(v, unwrap(x)) ? -0.5 : 0.5, unknowns(sys)))
+    @test getu(prob, x)(prob) == -0.5
+    @test getu(prob, z)(prob) == 0.5
+    sccprob = SCCNonlinearProblem(prob)
+    @test sccprob isa SciMLBase.AbstractNonlinearProblem
+    sol = solve(sccprob, NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[[x, z, y]] ≈ [1.0, 1.0, 0.0] atol = 1.0e-8
+end
+
+@testset "SteadyStateProblem SCC lowering: partially used array" begin
+    @parameters k = 2.0
+    @variables q(t)[1:4]
+    @mtkcompile sys = System(
+        [D(q[1]) ~ q[1]^2 + q[2]^2 - k, D(q[2]) ~ q[1] - q[2], q[3] ~ q[1] + q[2]], t
+    )
+    prob = SteadyStateProblem(sys, [q[1] => 0.9, q[2] => 0.8])
+    prob = remake(prob; u0 = [q[1] => -0.9, q[2] => -0.8], p = [k => 8.0])
+    @test getu(prob, q[3])(prob) ≈ -1.7
+    sccprob = SCCNonlinearProblem(prob)
+    @test sccprob isa SciMLBase.AbstractNonlinearProblem
+    sol = solve(sccprob, NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[[q[1], q[2], q[3]]] ≈ [-2, -2, -4] atol = 1.0e-8
+end
+
+struct SCCSeedRecord
+    x::Real
+    y::Real
+end
+@symstruct SCCSeedRecord
+
+@testset "SteadyStateProblem SCC lowering: record field seeds" begin
+    @variables u(t) = 0.8 p(t)::SCCSeedRecord
+    @mtkcompile sys = System(
+        [D(u) ~ 1 - u^2, p.x^2 ~ 1, p.y^2 ~ 4], t;
+        initial_conditions = [p => SCCSeedRecord(0.8, 1.8)]
+    )
+    prob = SteadyStateProblem(sys, [])
+    u0 = map(unknowns(sys)) do var
+        isequal(var, unwrap(p.x)) && return -0.8
+        isequal(var, unwrap(p.y)) && return -1.8
+        return 0.8
+    end
+    prob = remake(prob; u0)
+    sccprob = SCCNonlinearProblem(prob)
+    @test getu(sccprob, [p.x, p.y])(sccprob) ≈ [-0.8, -1.8]
+    sol = solve(sccprob, NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[[p.x, p.y]] ≈ [-1.0, -2.0] atol = 1.0e-8
 end
 
 @testset "SteadyStateProblem SCC lowering: connectors, array unknowns and `Initial` values" begin
