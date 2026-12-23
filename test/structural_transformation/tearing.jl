@@ -28,7 +28,7 @@ state = TearingState(sys)
 StateSelection.find_solvables!(state)
 
 io = IOBuffer()
-show(io, MIME"text/plain"(), state.structure)
+show(IOContext(io, :limit => true), MIME"text/plain"(), state.structure)
 prt = String(take!(io))
 
 @test occursin("Incidence matrix:", prt)
