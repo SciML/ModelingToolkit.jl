@@ -3,7 +3,7 @@ using ModelingToolkit: SciMLBase, t_nounits as t, D_nounits as D
 import ModelingToolkit as MTK
 import ModelingToolkitBase as MTKBase
 import FiniteDiff
-using DiffEqCallbacks: PresetTimeCallback
+using DiffEqCallbacks: PresetTimeCallback, SavedValues, SavingCallback
 
 const FIXTURE_FMUS = joinpath(@__DIR__, "fmus")
 
@@ -1674,4 +1674,52 @@ end
         @test sol(0.02; idxs = out, continuity = :left) == 4.0
         @test sol(0.02; idxs = out, continuity = :right) == 8.0
     end
+end
+
+@testset "Model Exchange preserves original callback for SavingCallback and identity hooks ($source)" for source in
+    (:problem, :solve)
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+    @parameters p = 1.0
+    @variables x(t) = 1.0 [irreducible = true]
+    @mtkcompile sys = System([adder.a ~ p * x, adder.b ~ 0.0, D(x) ~ 0.0], t; systems = [adder])
+
+    saved = SavedValues(Float64, Float64)
+    saving_cb = SavingCallback((u, ti, integ) -> ti, saved; saveat = [0.01, 0.03])
+
+    hook_events = Symbol[]
+    set_x! = MTKBase.setu(sys, sys.x)
+    raw_affect!(integ) = set_x!(integ, 3.0)
+    local id_cb
+    id_cb = DiscreteCallback(
+        (u, ti, integ) -> ti == 0.02, raw_affect!;
+        initialize = (c, u, ti, integ) -> begin
+            @test c === id_cb
+            @test c.affect! === raw_affect!
+            push!(hook_events, :init)
+            set_x!(integ, 2.0)
+        end,
+        finalize = (c, u, ti, integ) -> begin
+            @test c === id_cb
+            @test c.affect! === raw_affect!
+            push!(hook_events, :finalize)
+        end,
+        save_positions = (true, true)
+    )
+    cbs = CallbackSet(saving_cb, id_cb)
+    prob = ODEProblem(
+        sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04);
+        callback = source === :problem ? cbs : nothing
+    )
+    sol = source === :solve ?
+        solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], callback = cbs) :
+        solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02])
+    @test SciMLBase.successful_retcode(sol)
+    @test saved.t == [0.01, 0.03]
+    @test saved.saveval == [0.01, 0.03]
+    @test hook_events == [:init, :finalize]
+    @test sol(0.0; idxs = sys.adder.out, continuity = :left) == 1.0
+    @test sol(0.0; idxs = sys.adder.out, continuity = :right) == 2.0
+    @test sol(0.02; idxs = sys.adder.out, continuity = :left) == 2.0
+    @test sol(0.02; idxs = sys.adder.out, continuity = :right) == 3.0
 end
