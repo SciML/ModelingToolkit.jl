@@ -1503,11 +1503,13 @@ MTK.@register_symbolic _shared_dag_combine(a, b)
     @mtkcompile sys = System([D(z) ~ -y, adder.a ~ p, adder.b ~ 0.0], t; systems = [adder])
 
     FMIExt = Base.get_extension(ModelingToolkit, :MTKFMIExt)
+    prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04))
+    w = MTK.getp(sys, sys.adder.wrapper)(prob)
     wrapper_sym = only(
         filter(
             sym -> begin
                 idx = MTKBase.parameter_index(sys, sym)
-                idx !== nothing && MTKBase.getp(sys, sym)(ODEProblem(sys, [sys.adder.c => 0.0], (0.0, 0.04))) isa FMIExt.FMI2InstanceWrapper
+                idx !== nothing && MTK.getp(sys, sym)(prob) === w
             end,
             parameters(sys)
         )
@@ -1536,4 +1538,82 @@ MTK.@register_symbolic _shared_dag_combine(a, b)
     sol_mut = solve(prob, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], callback = cb_mut)
     @test SciMLBase.successful_retcode(sol_mut)
     @test_throws r"FMI.*snapshot.*0\.025" sol_mut(0.025; idxs = sys.adder.out)
+end
+
+@testset "Model Exchange erased reinit! discards prior histories and seals retained smooth segments" begin
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+    @parameters p = 1.0
+    @variables x(t) = 1.0 [irreducible = true]
+    @mtkcompile sys = System([adder.a ~ p * x, adder.b ~ 0.0, D(x) ~ 0.0], t; systems = [adder])
+    prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04))
+
+    # Repeated erase_sol=true restarts reusing sol.t with save_discretes=false keep bounded histories
+    integ = init(prob, Tsit5(); dt = 1.0e-4, adaptive = false, save_discretes = false)
+    w = MTK.getp(sys, sys.adder.wrapper)(integ)
+    sol_t_ref = WeakRef(SciMLBase.get_sol(integ).t)
+    for k in 1:16
+        k > 1 && SciMLBase.reinit!(integ; erase_sol = true)
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[sys.adder.c][end] ≈ 0.04
+    end
+    @test sol_t_ref.value === SciMLBase.get_sol(integ).t
+    @test length(w.archive.histories) == 1
+    @test length(w.archive.owners) == 1
+    @test length(only(w.archive.owners).histories) == 1
+    @test sum(h -> h.samples === nothing ? 0 : length(h.samples), values(w.archive.histories); init = 0) <= 401
+
+    # CVODE_BDF repeated erase_sol=true with saveat
+    fmu_c = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder_c = MTK.FMIComponent(Val(2); fmu = fmu_c, type = :ME)
+    @mtkcompile sys_c = System([adder_c.a ~ p * x, adder_c.b ~ 0.0, D(x) ~ 0.0], t; systems = [adder_c])
+    prob_c = ODEProblem(sys_c, [sys_c.adder_c.c => 0.0, sys_c.adder_c.value => 0.0], (0.0, 0.04))
+    integ_c = init(prob_c, CVODE_BDF(); saveat = 0.001)
+    wc = MTK.getp(sys_c, sys_c.adder_c.wrapper)(integ_c)
+    for k in 1:8
+        k > 1 && SciMLBase.reinit!(integ_c; erase_sol = true)
+        sol_c = solve!(integ_c)
+        @test SciMLBase.successful_retcode(sol_c)
+    end
+    @test length(wc.archive.histories) == 1
+    @test length(wc.archive.owners) == 1
+
+    # Distinct live solutions and GC cleanup
+    live = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+    temp = Ref{Any}(solve(prob, Tsit5(); dt = 0.01, adaptive = false))
+    @test temp[][sys.adder.out][end] == 1.0
+    temp[] = nothing
+    GC.gc(true)
+    sol_after_gc = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+    @test SciMLBase.successful_retcode(sol_after_gc)
+    @test any(b -> b.sol_t.value === live.t, w.archive.owners)
+    @test live(0.025; idxs = sys.adder.out) == 1.0
+
+    # Smooth finished segment followed by parameter mutation and erase_sol=false restart
+    it_fin = init(prob, Tsit5(); dt = 0.01, adaptive = false)
+    solve!(it_fin)
+    MTKBase.setp(sys, p)(it_fin, 9.0)
+    SciMLBase.reinit!(it_fin, copy(it_fin.u); t0 = 0.04, tf = 0.08, erase_sol = false)
+    @test first(SciMLBase.savevalues!(it_fin, true))
+    again_fin = solve!(it_fin)
+    @test SciMLBase.successful_retcode(again_fin)
+    @test again_fin(0.01; idxs = sys.adder.out) == 1.0
+    @test_throws r"FMI.*snapshot.*0\.015" again_fin(0.015; idxs = sys.adder.out)
+    @test again_fin(0.05; idxs = sys.adder.out) == 9.0
+
+    # Unfinished stepped smooth segment followed by parameter mutation and erase_sol=false restart
+    it_step = init(prob, Tsit5(); dt = 0.01, adaptive = false)
+    SciMLBase.step!(it_step)
+    SciMLBase.step!(it_step)
+    MTKBase.setp(sys, p)(it_step, 9.0)
+    SciMLBase.reinit!(it_step, copy(it_step.u); t0 = 0.02, tf = 0.06, erase_sol = false)
+    again_step = solve!(it_step)
+    @test SciMLBase.successful_retcode(again_step)
+    @test again_step(0.0; idxs = sys.adder.out) == 1.0
+    @test again_step(0.01; idxs = sys.adder.out) == 1.0
+    @test again_step(0.02; idxs = sys.adder.out, continuity = :left) == 1.0
+    @test again_step(0.02; idxs = sys.adder.out, continuity = :right) == 9.0
+    @test_throws r"FMI.*snapshot.*0\.015" again_step(0.015; idxs = sys.adder.out)
+    @test again_step(0.05; idxs = sys.adder.out) == 9.0
 end

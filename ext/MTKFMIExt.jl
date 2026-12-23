@@ -863,7 +863,7 @@ end
 mutable struct MEOutputHistory
     run_id::Int
     sol_t::WeakRef
-    samples::Dict{NTuple{3, Float64}, Vector{Float64}}
+    samples::Union{Nothing, Dict{NTuple{3, Float64}, Vector{Float64}}}
     next_saved::Int
     active::Bool
     eventful::Bool
@@ -876,49 +876,107 @@ mutable struct MEOutputHistory
     manual_boundaries::Dict{Int, MENativeBoundary}
     dep_checked::Bool
     dep_getter::Any
+    step_t::Float64
+    step_states::Vector{Float64}
+    step_inputs::Vector{Float64}
+    step_params::Vector{Float64}
+    flush_pending!::Any
 end
 
 function MEOutputHistory(run_id::Int, sol_t)
     return MEOutputHistory(
         run_id, WeakRef(sol_t), Dict{NTuple{3, Float64}, Vector{Float64}}(), 1, false,
         false, false, false, 0, WeakRef(nothing), nothing, 0, Dict{Int, MENativeBoundary}(),
-        false, nothing
+        false, nothing, NaN, Float64[], Float64[], Float64[], nothing
     )
 end
 
 has_me_output_history(history::MEOutputHistory) = history.eventful || history.native_affect_ran
 
+mutable struct MEOwnerBox
+    sol_t::WeakRef
+    histories::Vector{MEOutputHistory}
+    dead::Bool
+end
+
+function MEOwnerBox(sol_t)
+    box = MEOwnerBox(WeakRef(sol_t), MEOutputHistory[], false)
+    # Register one finalizer per owned time vector and avoid Dict operations inside GC.
+    finalizer(sol_t) do _
+        box.dead = true
+        for h in box.histories
+            h.samples = nothing
+            h.flush_pending! = nothing
+        end
+        empty!(box.histories)
+        return nothing
+    end
+    return box
+end
+
 mutable struct MEOutputArchive
     next_run_id::Int
     active_run_id::Int
     histories::Dict{Int, MEOutputHistory}
+    owners::Vector{MEOwnerBox}
 end
 
-MEOutputArchive() = MEOutputArchive(0, 0, Dict{Int, MEOutputHistory}())
+MEOutputArchive() = MEOutputArchive(0, 0, Dict{Int, MEOutputHistory}(), MEOwnerBox[])
 
 function active_me_history(wrapper)
     id = wrapper.archive.active_run_id
     return id > 0 ? get(wrapper.archive.histories, id, nothing) : nothing
 end
 
-function find_sol_history(wrapper, sol_t)
-    latest = nothing
-    for h in values(wrapper.archive.histories)
-        if h.sol_t.value === sol_t && (latest === nothing || h.run_id > latest.run_id)
-            latest = h
-        end
+function _retire_box!(archive::MEOutputArchive, box::MEOwnerBox)
+    for h in box.histories
+        h.samples = nothing
+        h.flush_pending! = nothing
+        empty!(h.manual_boundaries)
+        delete!(archive.histories, h.run_id)
     end
-    return latest
+    empty!(box.histories)
+    return nothing
 end
 
-function allocate_me_history!(wrapper, sol_t)
+function prune_dead_owners!(archive::MEOutputArchive)
+    filter!(archive.owners) do box
+        if box.dead || box.sol_t.value === nothing
+            _retire_box!(archive, box)
+            return false
+        end
+        return true
+    end
+    return nothing
+end
+
+function find_sol_box(archive::MEOutputArchive, sol_t)
+    prune_dead_owners!(archive)
+    for box in archive.owners
+        box.sol_t.value === sol_t && return box
+    end
+    return nothing
+end
+
+function find_sol_history(wrapper, sol_t)
+    box = find_sol_box(wrapper.archive, sol_t)
+    return box === nothing || isempty(box.histories) ? nothing : last(box.histories)
+end
+
+function allocate_me_history!(wrapper, sol_t; erase_prior = false)
     archive = wrapper.archive
+    box = find_sol_box(archive, sol_t)
+    if box === nothing
+        box = MEOwnerBox(sol_t)
+        push!(archive.owners, box)
+    elseif erase_prior
+        _retire_box!(archive, box)
+    end
     run_id = archive.next_run_id += 1
     history = MEOutputHistory(run_id, sol_t)
     archive.histories[run_id] = history
+    push!(box.histories, history)
     archive.active_run_id = run_id
-    # Release archived samples once the owning solution's time vector is collected.
-    finalizer(_ -> delete!(archive.histories, run_id), sol_t)
     return history
 end
 
@@ -1472,6 +1530,26 @@ function (::MEStepDue)(wrapper, states, inputs, params, time)
     wrapper.in_solve || return 0.0
     t = Float64(time)
     inputs_v = as_fmi_vector(inputs)
+    history = active_me_history(wrapper)
+    flushed = false
+    if history !== nothing && history.active
+        sol_t = history.sol_t.value
+        if sol_t !== nothing && length(sol_t) >= history.next_saved && history.flush_pending! !== nothing
+            flushed = history.flush_pending!(history)
+        end
+        # Cache only the latest step values in-place so an unfinished `step!` segment
+        # can still be sealed before a subsequent `reinit!(; erase_sol = false)`.
+        history.step_t = t
+        resize!(history.step_states, length(states))
+        copyto!(history.step_states, states)
+        resize!(history.step_inputs, length(inputs_v))
+        copyto!(history.step_inputs, inputs_v)
+        resize!(history.step_params, length(params))
+        copyto!(history.step_params, params)
+    end
+    if flushed && !wrapper.needs_completed_step && wrapper.instance !== nothing
+        sync_me_point!(wrapper, as_fmi_vector(states), inputs_v, as_fmi_vector(params), t)
+    end
     (t == wrapper.next_event_time || discrete_inputs_changed(wrapper, inputs_v)) && return 1.0
     if wrapper.needs_completed_step && t != wrapper.last_completed_step
         states_v = as_fmi_vector(states)
@@ -1498,10 +1576,13 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
     run_id = round(Int, Float64(run_tok))
     history = run_id > 0 ? get(wrapper.archive.histories, run_id, nothing) : nothing
     if history !== nothing && !history.active
-        key = (Float64(epoch), Float64(time), Float64(phase))
-        # The saved state already identifies the sample through its run id, epoch and phase.
-        sample = get(history.samples, key, nothing)
-        sample === nothing || return sample
+        samples = history.samples
+        if samples !== nothing
+            key = (Float64(epoch), Float64(time), Float64(phase))
+            # The saved state already identifies the sample through its run id, epoch and phase.
+            sample = get(samples, key, nothing)
+            sample === nothing || return sample
+        end
         if has_me_output_history(history)
             throw(ArgumentError("FMI Model Exchange has no continuous-output snapshot at time $time. Query a saved point or include this time in saveat."))
         end
@@ -1522,8 +1603,10 @@ end
 end
 
 function save_me_output!(wrapper, history, time, epoch, phase, states, inputs, params; synchronize = false)
+    samples = history.samples
+    samples === nothing && return zeros(length(wrapper.outputs_buffer))
     key = (Float64(epoch), Float64(time), Float64(phase))
-    return get!(history.samples, key) do
+    return get!(samples, key) do
         synchronize && sync_me_point!(wrapper, as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params), time)
         get_values!(zeros(length(wrapper.outputs_buffer)), wrapper, wrapper.outputs)
     end
@@ -2131,29 +2214,67 @@ An affect function for use inside an `ImperativeAffect`, run when a solve of a M
 Exchange FMU starts, resetting the instance and reading initial discrete outputs.
 `o` must contain the wrapper, inputs, and parameters.
 """
+function seal_retained_history!(existing, wrapper, observed_at, set_phase!, integrator)
+    sol = SciMLBase.get_sol(integrator)
+    existing.eventful = true
+    existing.retained_restart = false
+    existing.flush_pending! = nothing
+    if existing.active && wrapper.instance !== nothing && saves_me_observations(observed_at, sol)
+        live_parameters = integrator.p
+        for i in existing.next_saved:length(sol.t)
+            time = Float64(sol.t[i])
+            point = observed_at(sol, i; live_parameters)
+            if point.run_id == existing.run_id
+                states = as_fmi_vector(point.state_values)
+                use_step = !isnan(existing.step_t) && time == existing.step_t &&
+                    !isempty(existing.step_inputs)
+                inputs = use_step ? existing.step_inputs : as_fmi_vector(point.inputs)
+                params = use_step && !isempty(existing.step_params) ?
+                    existing.step_params : as_fmi_vector(point.params)
+                key = me_key(point, time)
+                samples = existing.samples
+                if samples !== nothing && (haskey(samples, key) || (i > firstindex(sol.t) && sol.t[i - 1] == time))
+                    set_saved_slot!(set_phase!, sol, i, -i)
+                    key = (key[1], time, -Float64(i))
+                end
+                save_me_output!(
+                    wrapper, existing, time, key[1], key[3], states, inputs, params;
+                    synchronize = true
+                )
+            end
+        end
+        existing.next_saved = length(sol.t) + 1
+    end
+    existing.active = false
+    return existing
+end
+
 function fmiMEInitialize!(
         m, o, ctx, integrator, observed_at, set_run!, set_epoch!, set_phase!, set_discrete_outputs! = nothing
     )
     wrapper = o.wrapper
     pre_init_changed = wrapper.pending_preinit !== nothing
-    reset_instance!(wrapper; keep_preinit = true)
     inputs = as_fmi_vector(o.inputs)
     params = as_fmi_vector(o.params)
     sol = SciMLBase.get_sol(integrator)
-    history = if haskey(m, :epoch)
-        existing = find_sol_history(wrapper, sol.t)
-        # A retained restart keeps the non-empty time vector. Its old saves belong to the
-        # previous run and must never be overwritten or sent to the new FMU.
-        retained = existing !== nothing && !isempty(sol.t) && (
-            existing.retained_restart ||
-                (existing.finalized_len > 1 && length(sol.t) >= existing.finalized_len) ||
-                (
-                existing.finalized_len == 1 && length(sol.t) == 1 &&
-                    (existing.finalized_u1.value === sol.u[1] || !isequal(first(sol.t), Float64(integrator.t)))
-            )
+    existing = haskey(m, :epoch) ? find_sol_history(wrapper, sol.t) : nothing
+    # A retained restart keeps the non-empty time vector. Its old saves belong to the
+    # previous run and must never be overwritten or sent to the new FMU.
+    retained = existing !== nothing && !isempty(sol.t) && (
+        existing.retained_restart ||
+            (existing.active && (length(sol.t) > 1 || !isequal(first(sol.t), Float64(integrator.t)))) ||
+            (existing.finalized_len > 1 && length(sol.t) >= existing.finalized_len) ||
+            (
+            existing.finalized_len == 1 && length(sol.t) == 1 &&
+                (existing.finalized_u1.value === sol.u[1] || !isequal(first(sol.t), Float64(integrator.t)))
         )
+    )
+    if retained
+        seal_retained_history!(existing, wrapper, observed_at, set_phase!, integrator)
+    end
+    reset_instance!(wrapper; keep_preinit = true)
+    history = if haskey(m, :epoch)
         if retained
-            existing.retained_restart = false
             fresh = allocate_me_history!(wrapper, sol.t)
             fresh.eventful = true
             fresh.next_saved = length(sol.t) + 1
@@ -2167,7 +2288,7 @@ function fmiMEInitialize!(
             wrapper.pending_preinit = nothing
             fresh
         else
-            fresh = allocate_me_history!(wrapper, sol.t)
+            fresh = allocate_me_history!(wrapper, sol.t; erase_prior = true)
             run_val = Float64(fresh.run_id)
             has_initial = !isempty(sol.t) && saves_me_observations(observed_at, sol)
             for (setter!, val) in ((set_run!, run_val), (set_epoch!, 0.0))
@@ -2225,6 +2346,14 @@ function fmiMEInitialize!(
     had_startup_change = (history !== nothing && history.eventful) || pre_init_changed || haskey(updates, :discrete_outputs)
     had_startup_change || SciMLBase.derivative_discontinuity!(integrator, false)
     history === nothing && return updates
+    if set_phase! !== nothing && saves_me_observations(observed_at, sol)
+        history.flush_pending! = function (h)
+            integ = wrapper.owner === nothing ? nothing : wrapper.owner.value
+            integ === nothing && return false
+            cur_o = observed_at(integ.u, integ.p, integ.t)
+            return save_me_points!(observed_at, set_phase!, h, cur_o, integ)
+        end
+    end
     history.active = true
     return updates
 end
@@ -2264,6 +2393,7 @@ function fmiMEFinalize!(m, o, ctx, integrator, observed_at, set_phase!)
                 WeakRef(SciMLBase.get_sol(integrator).u[1])
             history.native_boundary = nothing
             history.native_affect_depth = 0
+            history.flush_pending! = nothing
             empty!(history.manual_boundaries)
             history.active = false
         end
