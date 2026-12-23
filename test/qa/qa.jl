@@ -310,8 +310,11 @@ const NONPUBLIC_EXPLICIT_IMPORTS = (
 # non-public qualified accesses in ModelingToolkit itself. See the comment above
 # `NONPUBLIC_EXPLICIT_IMPORTS` for why each group is irreducible.
 const NONPUBLIC_QUALIFIED_ACCESSES = (
-    # ModelingToolkitBase: the FMI extension's variable metadata helpers.
+    # ModelingToolkitBase: the FMI extension's variable metadata and observation helpers.
     :default_toterm,
+    :observation_dependencies,
+    :observation_parameters,
+    :set_observation_parameters!,
     :setinput,
     :setoutput,
     # ModelingToolkit's own stub that MTKFMIExt implements; it is documented API but has
