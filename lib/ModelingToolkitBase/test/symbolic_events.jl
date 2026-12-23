@@ -2761,6 +2761,40 @@ end
     @test arr_reader[](arr_sol, 1).d == [1.0, 2.0]
 end
 
+@testset "Prepared affects support split=$split parameter indexing" for split in (true, false)
+    @variables x(t) = 0.0
+    @parameters a = 2.0
+    totals = Float64[]
+    obs_ref = Ref{Any}()
+    affect = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (push!(totals, o.total); (;));
+        prepare = (f, o, s) -> (obs_ref[] = o; (f, identity)),
+        observed = (; total = x + a)
+    )
+    @named raw = System(
+        [D(x) ~ a], t, [x], [a];
+        discrete_events = [SymbolicDiscreteCallback([0.25], affect)]
+    )
+    sys = mtkcompile(raw; split)
+    prob = ODEProblem(sys, [], (0.0, 0.5))
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test totals == [2.5]
+    @test sol[x][end] ≈ 1.0
+    integ = init(prob, Tsit5())
+    obs = obs_ref[]
+    uw_p = SciMLBase.unwrap_parameters(integ.p)
+    read_deps(o, u, p, ti) = ModelingToolkitBase.observation_dependencies(o, u, p, ti)
+    read_params(o, u, p, ti) = ModelingToolkitBase.observation_parameters(o, u, p, ti)
+    deps_vals = @inferred read_deps(obs, integ.u, uw_p, integ.t)
+    @test Set(deps_vals) == Set((0.0, 2.0))
+    @test (@inferred read_params(obs, integ.u, uw_p, integ.t)) == (2.0,)
+    @test (read_deps(obs, integ.u, uw_p, integ.t); @allocated read_deps(obs, integ.u, uw_p, integ.t)) == 0
+    ModelingToolkitBase.set_observation_parameters!(obs, integ, (9.0,))
+    @test read_params(obs, integ.u, uw_p, integ.t) == (9.0,)
+    ModelingToolkitBase.set_observation_parameters!(obs, integ, (2.0,))
+end
+
 @testset "Prepared affects preserve callback order unless requested ($order)" for order in
     (nothing, :identity, :default, :after_callbacks, :invalid)
     @variables x(t) = 0.0
