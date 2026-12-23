@@ -505,11 +505,15 @@ for (Portion, field, recurse) in [
     end
 end
 
+_copy_buffer(buf) = eltype(buf) <: Real ? copy(buf) : copy.(buf)
+
 function Base.copy(p::MTKParameters)
     tunable = copy(p.tunable)
     initials = copy(p.initials)
-    discrete = Tuple(eltype(buf) <: Real ? copy(buf) : copy.(buf) for buf in p.discrete)
-    constant = Tuple(eltype(buf) <: Real ? copy(buf) : copy.(buf) for buf in p.constant)
+    # `map` over the tuple keeps the type of every buffer; a `Tuple` of a generator is only
+    # inferred as `Tuple`.
+    discrete = map(_copy_buffer, p.discrete)
+    constant = map(_copy_buffer, p.constant)
     nonnumeric = isempty(p.nonnumeric) ? p.nonnumeric : copy.(p.nonnumeric)
     caches = isempty(p.caches) ? p.caches : copy.(p.caches)
     return MTKParameters(
@@ -1277,21 +1281,23 @@ function SymbolicIndexingInterface.with_updated_parameter_timeseries_values(
     return ps
 end
 
+# Type parameters, because Julia 1.10 doesn't infer a closure that captures a type.
+function _empty_partitions(::Type{U}, ::Type{T}, n) where {U, T}
+    return [DiffEqArray(U[], T[], (1, 1)) for _ in 1:n]
+end
+
 function SciMLBase.create_parameter_timeseries_collection(
         sys::AbstractSystem, ps::MTKParameters, tspan
     )
     ic = get_index_cache(sys) # this exists because the parameters are `MTKParameters`
     isempty(ps.discrete) && return nothing
     num_discretes = only(blocksize(ps.discrete[1]))
-    buffers = []
     partition_type = typeof(SciMLBase.get_saveable_values(sys, ps, 1))
-    for i in 1:num_discretes
-        ts = eltype(tspan)[]
-        us = partition_type[]
-        push!(buffers, DiffEqArray(us, ts, (1, 1)))
-    end
+    # The number of partitions is a value, not a type. All of them store the same type, so
+    # a vector of them (unlike a tuple) lets `init` and `reinit!` infer the collection.
+    buffers = _empty_partitions(partition_type, eltype(tspan), num_discretes)
 
-    return ParameterTimeseriesCollection(Tuple(buffers), copy(ps))
+    return ParameterTimeseriesCollection(buffers, copy(ps))
 end
 
 function SciMLBase.create_parameter_timeseries_collection(

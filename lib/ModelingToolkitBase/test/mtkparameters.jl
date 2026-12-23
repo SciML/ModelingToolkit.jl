@@ -6,6 +6,8 @@ using ModelingToolkitStandardLibrary.Electrical, ModelingToolkitStandardLibrary.
 using BlockArrays: BlockedArray, BlockedVector, Block
 using OrdinaryDiffEq
 using DiffEqBase
+import OrdinaryDiffEqCore
+using SciMLBase
 using ForwardDiff
 using OffsetArrays: OffsetArray
 using Test
@@ -904,4 +906,58 @@ end
     @test read_a(source) == [1.0, 2.0, 1.0]
     @test read_a(output) == [9.0, 2.0, 9.0]
     @test typeof(read_a(output)) === typeof(read_a(source))
+end
+
+@testset "Discrete parameter timeseries are inferred" begin
+    @variables x(t)
+    @discretes c(t) d(t)::Bool v(t)[1:2]
+    @parameters k[1:2] [tunable = false] n::String
+    events = [
+        ModelingToolkitBase.SymbolicDiscreteCallback(
+            0.25 => [c ~ Pre(c) + 1]; discrete_parameters = [c], iv = t
+        ),
+        ModelingToolkitBase.SymbolicDiscreteCallback(
+            0.5 => [d ~ !Pre(d), v ~ -Pre(v)]; discrete_parameters = [d, v], iv = t
+        ),
+    ]
+    @named sys = System([D(x) ~ c + sum(k) + sum(v)], t, [x], [c, d, v, k, n]; discrete_events = events)
+    sys = complete(sys)
+    vals = Dict(x => 0.0, c => 1.0, d => false, v => [1.0, 2.0], k => [3.0, 4.0], n => "n")
+    ps = MTKParameters(sys, vals)
+
+    ps_copy = @inferred copy(ps)
+    @test typeof(ps_copy) === typeof(ps)
+    @test all(f -> getfield(ps_copy, f) == getfield(ps, f), fieldnames(typeof(ps)))
+    setp(sys, v[1])(ps_copy, 5.0)
+    setp(sys, k[1])(ps_copy, 5.0)
+    @test getp(sys, v)(ps) == [1.0, 2.0]
+    @test getp(sys, k)(ps) == [3.0, 4.0]
+
+    collection = @inferred SciMLBase.create_parameter_timeseries_collection(sys, ps, (0.0, 1.0))
+    @test length(collection) == 2
+    @test all(partition -> isempty(partition.t) && isempty(partition.u), collection)
+    @test allunique(map(partition -> objectid(partition.t), parent(collection)))
+    @test parameter_values(collection) !== ps
+
+    prob = ODEProblem(sys, vals, (0.0, 1.0))
+    integ = init(prob, Tsit5())
+    solve!(integ)
+    storage = typeof(integ.sol.discretes)
+    @test isconcretetype(storage)
+    @test integ.sol[c] == [1.0, 2.0, 3.0, 4.0]
+    for (p, val) in (c => 1.0, d => false, v => [1.0, 2.0])
+        integ.ps[p] = val
+    end
+    reinit!(integ; tf = 0.6)
+    solve!(integ)
+    @test typeof(integ.sol.discretes) === storage
+    # Older versions keep the values of the earlier run in the storage.
+    if pkgversion(OrdinaryDiffEqCore) >= v"4.22"
+        fresh = solve(remake(prob; tspan = (0.0, 0.6)), Tsit5())
+        @test map(partition -> partition.t, collect(integ.sol.discretes)) ==
+            map(partition -> partition.t, collect(fresh.discretes))
+        for p in (c, d, v)
+            @test integ.sol[p] == fresh[p]
+        end
+    end
 end
