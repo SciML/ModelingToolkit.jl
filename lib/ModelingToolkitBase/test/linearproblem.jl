@@ -206,3 +206,25 @@ end
     # `f(x)`. This is verified by ensuring `calculate_A_b` works as intended.
     @test ModelingToolkitBase.calculate_A_b(sys; throw = false) !== nothing
 end
+
+@testset "Linear interface metadata survives wrapping and remake" begin
+    @variables mx my
+    @parameters ma
+    @named msys = System([0 ~ 4 - ma * mx - my, 0 ~ my - mx], [mx, my], [ma])
+    msys = complete(msys)
+    for static in (false, true)
+        prob = static ? LinearProblem{false}(msys, SA[ma => 1.0]) :
+            LinearProblem(msys, [ma => 1.0])
+        f = ModelingToolkitBase.LinearFunction{!static}(msys).interface
+        metadata = (; scc_dependency_caches = true)
+        f = SciMLBase.SymbolicLinearInterface(f.update_A!, f.update_b!, f.sys, f.observed, metadata)
+        f = ModelingToolkitBase.wrap_symbolic_linear_interface(f, !static, prob.A, prob.b, prob.p)
+        @test f.metadata === metadata
+        prob = remake(prob; f)
+        remade = remake(prob; p = [ma => 3.0])
+        @test remade.f.metadata === metadata
+        @test remade.A != prob.A
+        @test solve(remade).u ≈ [1, 1]
+        @test remake(remade; A = copy(remade.A), b = copy(remade.b)).f.metadata === metadata
+    end
+end
