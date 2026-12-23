@@ -94,7 +94,9 @@ in the PCNR augmented form:
 
 Solving therefore requires a solver that supports `postcondition` (e.g. `NewtonRaphson`
 and the other native NonlinearSolve.jl methods); unsupported solvers throw instead of
-silently ignoring the limiter.
+silently ignoring the limiter. With generated limiters, construct `NonlinearProblem` and
+`NonlinearLeastSquaresProblem` directly (`expression = Val{true}` cannot emit the runtime
+corrector).
 
 For **time-dependent** systems the operator is stripped to `actual` during `mtkcompile`,
 so the same component library compiles unchanged for transient simulation. The stripped
@@ -114,7 +116,8 @@ initialization system and compiled into its `postcondition` hook:
   - Otherwise (for example, a floating diode `limited(v1 - v2, ...)` or a nonlinear
     expression `limited(v^2, ...)`), the uncompiled initialization system is augmented in
     PCNR form with an irreducible auxiliary unknown and recompiled for square systems.
-    Non-affine limiters are omitted for least-squares initialization to preserve its objective.
+    For least-squares initialization, affine single-unknown limiters still apply while
+    non-affine limiters are omitted to preserve the objective.
   - Multi-block initialization problems (`SCCNonlinearProblem`) attach the `postcondition`
     only to the SCC blocks that contain limited unknowns, and underdetermined or
     overdetermined initialization problems (`NonlinearLeastSquaresProblem`) receive the

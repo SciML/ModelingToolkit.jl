@@ -584,15 +584,13 @@ end
 _limiter_iszero(x) = iszero(x)
 @register_symbolic _limiter_iszero(x)::Bool
 
-_is_const_one(x) = isconst(x) && (v = unwrap_const(x); v isa Number && isone(v))
-
 # `L` limits the physical quantity `a * z + b`; the solver only ever sees `z`, so the
 # corrector it needs is `L` conjugated by that affine map. The substituter rewrites each
 # node at most once, so the sentinels reintroduced by the replacements are not rewritten
 # again.
 function _conjugate_limiter(ir::IRStructure{VartypeT}, limiter, a, b)
     au, bu = unwrap(a), unwrap(b)
-    if _is_const_one(au) && SU._iszero(bu)
+    if SU._isone(au) && SU._iszero(bu)
         return unwrap(limiter)
     end
     rules = Dict{SymbolicT, SymbolicT}(
@@ -603,32 +601,16 @@ function _conjugate_limiter(ir::IRStructure{VartypeT}, limiter, a, b)
     return unwrap(SU.ifelse_branching(_limiter_iszero(a), limitnew, (wrap(conjugated) - b) / a))
 end
 
-function _bound_parameter_subber(sys::AbstractSystem)
-    pbg = get_parameter_bindings_graph(sys)
-    (pbg === nothing || isempty(pbg.bound_ps)) && return nothing
-    binds = bindings(sys)
-    rules = Dict{SymbolicT, SymbolicT}(
-        p => binds[p] for p in pbg.bound_ps if haskey(binds, p)
-    )
-    isempty(rules) && return nothing
-    return Symbolics.FixpointSubstituter(
-        SU.IRSubstituter{false}(get_irstructure(sys), rules);
-        maxiters = max(3, length(rules) + 1)
-    )
-end
-
-function _resolve_init_limited_expr(_sys::AbstractSystem, actual::SymbolicT)
-    q = unwrap(substitute_observed(_sys, unwrap(actual)))
+function _replace_differentials(ir::IRStructure{VartypeT}, q::SymbolicT)
     diffs = collect_applied_operators(q, Differential)
     isempty(diffs) && return q
-    ir = get_irstructure(_sys)
     rules = Dict{SymbolicT, SymbolicT}(d => default_toterm(d) for d in diffs)
     return SU.IRSubstituter{false}(ir, rules)(q)
 end
 
 function _augment_init_limiters(
-        _sys::AbstractSystem, isys0::AbstractSystem,
-        specs::Vector{Pair{SymbolicT, SymbolicT}}
+        isys0::AbstractSystem,
+        specs::Vector{Tuple{SymbolicT, SymbolicT, SymbolicT}}
     )
     ir = get_irstructure(isys0)
     existing = getmetadata(isys0, LimitedCtx, nothing)
@@ -642,18 +624,14 @@ function _augment_init_limiters(
     new_vars = SymbolicT[]
     new_eqs = Equation[]
     guessmap = Pair{SymbolicT, SymbolicT}[]
-    for (actual, limiter) in specs
-        actual_u, limiter_u = unwrap(actual), unwrap(limiter)
-        if has_limited(ir, actual_u) || has_limited(ir, limiter_u)
-            throw(ArgumentError("`limited` operators may not be nested; found `$(actual)`."))
-        end
-        q_src = unwrap(substitute_observed(_sys, actual_u))
-        q0 = _resolve_init_limited_expr(_sys, actual_u)
+    for (q_src, q0, limiter_u) in specs
         var = get!(q_to_var, q0) do
             name = Symbol("#limited_", offset + length(new_vars) + 1)
             v = unwrap(only(@variables $name [irreducible = true]))
             push!(new_vars, v)
             rules[q0] = v
+            neg_q0 = unwrap(-wrap(q0))
+            haskey(rules, neg_q0) || (rules[neg_q0] = unwrap(-wrap(v)))
             push!(new_eqs, wrap(v) ~ wrap(q0))
             push!(guessmap, v => q0)
             aux_map[v] = q_src
@@ -724,7 +702,7 @@ function attach_initialization_limiters(
     for (actual, limiter) in specs
         if has_limited(ir, unwrap(actual)) || has_limited(ir, unwrap(limiter))
             throw(
-                ArgumentError("`limited` operators may not be nested; found `$(actual)`.")
+                ArgumentError(lazy"`limited` operators may not be nested; found `$(actual)`.")
             )
         end
     end
@@ -735,40 +713,40 @@ function attach_initialization_limiters(
         return isys
     end
     _sys = reverse_transformations_for_initialization(sys)
-    bp_subber = _bound_parameter_subber(sys)
+    obs_subber = get_ir_info(_sys).obs_subber
+    ir_sys = get_irstructure(_sys)
     dvset = Set{SymbolicT}(unwrap.(dvs))
-    active_specs = Pair{SymbolicT, SymbolicT}[]
+    active_specs = Tuple{SymbolicT, SymbolicT, SymbolicT}[]
     init_specs = Pair{SymbolicT, SymbolicT}[]
     needs_pcnr = false
     for (actual, limiter) in specs
-        q0 = _resolve_init_limited_expr(_sys, unwrap(actual))
+        q_src = unwrap(obs_subber(unwrap(actual)))
+        q0 = _replace_differentials(ir_sys, q_src)
         q = unwrap(substitute_observed(isys, q0))
         zs = unique(filter(in(dvset), unwrap.(get_variables(q))))
         isempty(zs) && continue
-        limiter_u = bp_subber === nothing ? unwrap(limiter) : bp_subber(unwrap(limiter))
-        push!(active_specs, actual => limiter_u)
-        needs_pcnr && continue
+        limiter_u = unwrap(obs_subber(unwrap(limiter)))
+        push!(active_specs, (q_src, q0, limiter_u))
+        (needs_pcnr && allow_augmentation) && continue
         if length(zs) == 1
             z = only(zs)
             a, b, islinear = get_linear_expander_for!(isys, z, true)(q)
             if islinear && !SU._iszero(unwrap(a))
-                conj = _conjugate_limiter(ir, limiter_u, a, b)
-                bp_subber !== nothing && (conj = bp_subber(conj))
-                push!(init_specs, z => conj)
+                push!(init_specs, z => _conjugate_limiter(ir, limiter_u, a, b))
                 continue
             end
         end
         needs_pcnr = true
     end
     isempty(active_specs) && return isys
-    if !needs_pcnr
+    if !needs_pcnr || !allow_augmentation
+        isempty(init_specs) && return isys
         existing = getmetadata(isys, LimitedCtx, nothing)
         merged = existing === nothing ? init_specs : [existing; init_specs]
         return setmetadata(isys, LimitedCtx, merged)
     end
-    allow_augmentation || return isys
     if isys_uncompiled !== nothing && compile_fn !== nothing
-        augmented = _augment_init_limiters(_sys, isys_uncompiled, active_specs)
+        augmented = _augment_init_limiters(isys_uncompiled, active_specs)
         return compile_fn(augmented)
     end
     throw(
@@ -866,9 +844,7 @@ function generate_limited_postcondition(
         if !isempty(bad)
             throw(
                 ArgumentError(
-                    "the limiter expression `$(lexpr)` for `$(var)` may only reference " *
-                        "`limitnew`, `limitold`, and parameters; it references the " *
-                        "unknowns $(collect(bad))."
+                    lazy"the limiter expression `$(lexpr)` for `$(var)` may only reference `limitnew`, `limitold`, and parameters; it references the unknowns $(collect(bad))."
                 )
             )
         end

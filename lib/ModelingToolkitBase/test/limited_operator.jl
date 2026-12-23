@@ -704,10 +704,12 @@ end
             ip = oprob.f.initialization_data.initializeprob
             @test haskey(ip.kwargs, :postcondition)
             @test any(u -> occursin("limited_1", string(u)), string.(unknowns(ip.f.sys)))
+            aux = only(filter(u -> occursin("limited_1", string(u)), unknowns(ip.f.sys)))
+            u0_orig = copy(oprob.u0)
             sol = solve(ip, NewtonRaphson(); maxiters = 1000)
             @test SciMLBase.successful_retcode(sol)
             sv2 = sol[v2]
-            sv1 = 10 * (sv2 + 0.1 * sv2^3)
+            sv1 = sol[aux] + sv2
             @test (Vs_val - sv1) / R_val - Is_val * (exp((sv1 - sv2) / Vt_val) - 1) ≈ 0.0 atol = 1.0e-8
             @test sv2 + 0.1 * sv2^3 - 0.1 * sv1 ≈ 0.0 atol = 1.0e-8
             use_guesses && @test sol.stats.nsteps < 40
@@ -717,11 +719,25 @@ end
             @test haskey(ip2.kwargs, :postcondition)
             sol2 = solve(ip2, NewtonRaphson(); maxiters = 1000)
             @test SciMLBase.successful_retcode(sol2)
+            aux2 = only(filter(u -> occursin("limited_1", string(u)), unknowns(ip2.f.sys)))
             sv2_2 = sol2[v2]
-            sv1_2 = 10 * (sv2_2 + 0.1 * sv2_2^3)
+            sv1_2 = sol2[aux2] + sv2_2
             @test (6.0 - sv1_2) / R_val - Is_val * (exp((sv1_2 - sv2_2) / Vt_val) - 1) ≈ 0.0 atol = 1.0e-8
             @test sv2_2 + 0.1 * sv2_2^3 - 0.1 * sv1_2 ≈ 0.0 atol = 1.0e-8
             use_guesses && @test sol2.stats.nsteps < 40
+
+            oprob_fresh = ODEProblem(sys_lim, [x => 1.0, Vs => 6.0], (0.0, 1.0))
+            sol_fresh = solve(
+                oprob_fresh.f.initialization_data.initializeprob,
+                NewtonRaphson(); maxiters = 1000
+            )
+            @test SciMLBase.successful_retcode(sol_fresh)
+            @test sol2[v2] ≈ sol_fresh[v2] rtol = 1.0e-8
+
+            @test oprob.u0 == u0_orig
+            sol_repeat = solve(ip, NewtonRaphson(); maxiters = 1000)
+            @test SciMLBase.successful_retcode(sol_repeat)
+            @test sol_repeat[v2] ≈ sv2 rtol = 1.0e-10
         end
     end
 
@@ -832,7 +848,9 @@ end
         calls = Ref(0)
         function correct!(up, old, p, cache)
             calls[] += 1
-            up[1] = max(only(old) - 0.25, min(only(old) + 0.25, only(up)))
+            for i in eachindex(up, old)
+                up[i] = max(old[i] - 0.25, min(old[i] + 0.25, up[i]))
+            end
             return nothing
         end
         prob = ModelingToolkitBase.InitializationProblem(sys, 0.0, []; use_scc = false, postcondition = correct!)
@@ -840,8 +858,10 @@ end
         @test SciMLBase.successful_retcode(sol)
         @test calls[] > 0
         @test sol[v] ≈ 1.0382046846370843
+        @test !any(u -> occursin("limited_", string(u)), string.(unknowns(prob.f.sys)))
         generated = ModelingToolkitBase.InitializationProblem(sys, 0.0, []; use_scc = false)
         @test haskey(generated.kwargs, :postcondition)
+        @test length(prob.u0) < length(generated.u0)
     end
     @testset "zero runtime affine gain" begin
         @variables x(t)
@@ -861,6 +881,114 @@ end
             osol = solve(prob, ImplicitEuler(); dt = 0.01, adaptive = false)
             @test SciMLBase.successful_retcode(osol)
             @test osol[v, 1] ≈ sol[v] rtol = 1.0e-6
+        end
+    end
+    @testset "bound parameter in non-affine limited quantity" begin
+        @variables v(t)
+        @parameters a = 2.0 b = 2a
+        L = max(limitold - a, min(limitold + a, limitnew))
+        @mtkcompile s = System(
+            [D(v) ~ 16 - limited(b * v^2, L)], t;
+            initialization_eqs = [D(v) ~ 0], guesses = [v => 1.0]
+        )
+        prob = ODEProblem(s, [], (0.0, 0.1))
+        ip = prob.f.initialization_data.initializeprob
+        @test getmetadata(ip.f.sys, LimitedCtx, nothing) !== nothing
+        sol = ip isa SciMLBase.SCCNonlinearProblem ? solve(ip) : solve(ip, NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[v] ≈ 2.0 rtol = 1.0e-8
+
+        prob2 = remake(prob; p = [a => 4.0])
+        ip2 = prob2.f.initialization_data.initializeprob
+        @test getmetadata(ip2.f.sys, LimitedCtx, nothing) !== nothing
+        sol2 = ip2 isa SciMLBase.SCCNonlinearProblem ? solve(ip2) :
+            solve(ip2, NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol2)
+        @test sol2[v] ≈ sqrt(2.0) rtol = 1.0e-8
+
+        @mtkcompile s_c = System(
+            [D(v) ~ 16 - limited(b * v^2, L) - v], t;
+            initialization_eqs = [D(v) ~ 0], guesses = [v => 1.0]
+        )
+        prob_c = ODEProblem(s_c, [], (0.0, 0.1))
+        ip_c = prob_c.f.initialization_data.initializeprob
+        @test ip_c isa SciMLBase.NonlinearProblem
+        @test haskey(ip_c.kwargs, :postcondition)
+        @test any(u -> occursin("limited_1", string(u)), string.(unknowns(ip_c.f.sys)))
+        sol_c = solve(ip_c, NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol_c)
+        @test 4 * sol_c[v]^2 + sol_c[v] ≈ 16 rtol = 1.0e-8
+
+        prob_c2 = remake(prob_c; p = [a => 4.0])
+        ip_c2 = prob_c2.f.initialization_data.initializeprob
+        @test haskey(ip_c2.kwargs, :postcondition)
+        sol_c2 = solve(ip_c2, NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol_c2)
+        @test 8 * sol_c2[v]^2 + sol_c2[v] ≈ 16 rtol = 1.0e-8
+    end
+    @testset "mixed affine and non-affine least-squares initialization" begin
+        @variables v(t)
+        L = max(limitold - 0.25, min(limitold + 0.25, limitnew))
+        @mtkcompile sys_mixed = System(
+            [D(v) ~ sin(limited(v^2, L)) + limited(v, L)], t;
+            initialization_eqs = [exp(v^2) ~ exp(1.0), v^3 ~ 1.01],
+            guesses = [v => 1.0]
+        )
+        @mtkcompile sys_plain = System(
+            [D(v) ~ sin(v^2) + v], t;
+            initialization_eqs = [exp(v^2) ~ exp(1.0), v^3 ~ 1.01],
+            guesses = [v => 1.0]
+        )
+        ip_mixed = ModelingToolkitBase.InitializationProblem(
+            sys_mixed, 0.0, []; fully_determined = false
+        )
+        ip_plain = ModelingToolkitBase.InitializationProblem(
+            sys_plain, 0.0, []; fully_determined = false
+        )
+        @test ip_mixed isa SciMLBase.NonlinearLeastSquaresProblem
+        @test haskey(ip_mixed.kwargs, :postcondition)
+        @test !any(u -> occursin("limited_", string(u)), string.(unknowns(ip_mixed.f.sys)))
+        sol_mixed = solve(ip_mixed, GaussNewton(); abstol = 1.0e-12, reltol = 1.0e-12)
+        sol_plain = solve(ip_plain, GaussNewton(); abstol = 1.0e-12, reltol = 1.0e-12)
+        @test SciMLBase.successful_retcode(sol_mixed)
+        @test SciMLBase.successful_retcode(sol_plain)
+        @test sol_mixed[v] ≈ sol_plain[v] atol = 1.0e-8
+    end
+    @testset "expression = Val{true} rejected for NLLS with generated limiters" begin
+        @variables x
+        @parameters p = 1.0
+        @named raw_nlls = System([
+            0 ~ limited(x^2, max(limitold - p, min(limitold + p, limitnew))) - 1,
+            0 ~ x - 1,
+        ])
+        s_nlls = mtkcompile(raw_nlls; fully_determined = false)
+        @test_throws ArgumentError NonlinearLeastSquaresProblem(
+            s_nlls, [x => 0.5]; expression = Val{true}
+        )
+    end
+    @testset "standalone HomotopyProblem attaches limited postcondition" begin
+        @variables x
+        L = max(limitold - 0.5, min(limitold + 0.5, limitnew))
+        @mtkcompile s_h = System([0 ~ homotopy(limited(x, L)^2 - 2, x - 1.4)])
+        hprob = SciMLBase.HomotopyProblem(s_h, [x => 1.0])
+        @test haskey(hprob.kwargs, :postcondition)
+        sol = solve(hprob; abstol = 1.0e-10, reltol = 1.0e-10)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x] ≈ sqrt(2) atol = 1.0e-6
+    end
+    if @isdefined(ModelingToolkit)
+        @testset "SCCNonlinearProblem rejects limiter referencing another unknown" begin
+            @variables x y
+            @mtkcompile s_bad = System([0 ~ limited(x, limitnew + y) - 1, 0 ~ y^2 - 2])
+            err = try
+                SCCNonlinearProblem(s_bad, [x => 1.0, y => 1.0])
+                nothing
+            catch e
+                e
+            end
+            @test err isa ArgumentError
+            @test occursin("unknowns", sprint(showerror, err))
+            @test occursin("y", sprint(showerror, err))
         end
     end
 end

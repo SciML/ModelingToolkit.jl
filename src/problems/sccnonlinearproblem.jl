@@ -97,6 +97,29 @@ function __explicitfun_copy_states(@nospecialize(p), sols)
     return nothing
 end
 
+function _index_limited_specs(sys::System)
+    specs = getmetadata(sys, MTKBase.LimitedCtx, nothing)
+    specs === nothing && return nothing
+    all_dvset = Set{SymbolicT}(unknowns(sys))
+    ir = get_irstructure(sys)
+    varbuffer = Set{SymbolicT}()
+    by_var = Dict{SymbolicT, Vector{Pair{SymbolicT, SymbolicT}}}()
+    for (var, lexpr) in specs
+        empty!(varbuffer)
+        SU.search_variables!(SU.IRStructureSearchBuffer(ir, varbuffer), unwrap(lexpr))
+        bad = filter(in(all_dvset), varbuffer)
+        if !isempty(bad)
+            throw(
+                ArgumentError(
+                    lazy"the limiter expression `$(lexpr)` for `$(var)` may only reference `limitnew`, `limitold`, and parameters; it references the unknowns $(collect(bad))."
+                )
+            )
+        end
+        push!(get!(Vector{Pair{SymbolicT, SymbolicT}}, by_var, var), var => lexpr)
+    end
+    return by_var
+end
+
 """
     $TYPEDSIGNATURES
 
@@ -111,7 +134,8 @@ equations are subset, delete accordingly. Requires that `sys` is complete and fl
 """
 function subset_system(
         sys::System, vscc::Vector{Int}, escc::Vector{Int};
-        available_vars = Set{SymbolicT}()
+        available_vars = Set{SymbolicT}(),
+        limited_specs_by_var = nothing
     )
     check_complete(sys, "subset_system")
     @assert isempty(get_systems(sys)) "`subset_system` requires a flattened system"
@@ -142,28 +166,15 @@ function subset_system(
             subsys, MTKBase.ParameterArrayAssignments, cached_param_arr_assigns
         )
     end
-    specs = getmetadata(sys, MTKBase.LimitedCtx, nothing)
-    if specs !== nothing
-        dvset = Set{SymbolicT}(_dvs)
-        all_dvset = Set{SymbolicT}(dvs)
-        ir = get_irstructure(sys)
-        varbuffer = Set{SymbolicT}()
+    if limited_specs_by_var === nothing &&
+            getmetadata(sys, MTKBase.LimitedCtx, nothing) !== nothing
+        limited_specs_by_var = _index_limited_specs(sys)
+    end
+    if limited_specs_by_var !== nothing
         subspecs = Pair{SymbolicT, SymbolicT}[]
-        for (var, lexpr) in specs
-            var in dvset || continue
-            empty!(varbuffer)
-            SU.search_variables!(SU.IRStructureSearchBuffer(ir, varbuffer), unwrap(lexpr))
-            bad = filter(in(all_dvset), varbuffer)
-            if !isempty(bad)
-                throw(
-                    ArgumentError(
-                        "the limiter expression `$(lexpr)` for `$(var)` may only reference " *
-                            "`limitnew`, `limitold`, and parameters; it references the " *
-                            "unknowns $(collect(bad))."
-                    )
-                )
-            end
-            push!(subspecs, var => lexpr)
+        for var in _dvs
+            vspecs = get(limited_specs_by_var, var, nothing)
+            vspecs === nothing || append!(subspecs, vspecs)
         end
         subsys = setmetadata(
             subsys, MTKBase.LimitedCtx, isempty(subspecs) ? nothing : subspecs
@@ -205,6 +216,7 @@ function SCCDecomposition(
     active_decomposition = SCCDecomposition()
     final_decomposition = SCCDecomposition()
     available_vars = Set{SymbolicT}()
+    limited_specs_by_var = _index_limited_specs(sys)
     ts = get_tearing_state(sys)::TearingState
     icg = BipartiteGraphs.InducedCondensationGraph(ts.structure.graph, var_sccs)
     active = Set{Int}()
@@ -217,7 +229,7 @@ function SCCDecomposition(
             )
         end
         subsys = subset_system(
-            sys, vscc, escc; available_vars
+            sys, vscc, escc; available_vars, limited_specs_by_var
         )
         push!(active_decomposition.subsystems, subsys)
         push!(active_decomposition.var_sccs, vscc)
@@ -832,17 +844,17 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
                 end
             end
             _u0 = u0_constructor(u0_eltype.(_u0))
+            block_kwargs = MTKBase.merge_limited_postcondition(
+                decomposition.subsystems[i], iip, subprob_kwargs;
+                eval_expression, eval_module
+            )
             prob = if MTKBase.has_any_homotopy(decomposition.subsystems[i])
                 # `f` is the λ-swept residual for this block (see `SCCNonlinearFunction`);
                 # solving the block sweeps λ from the `simplified` form to `actual`. Blocks
                 # are solved in dependency order, so each one reaches `λ = 1` before the
                 # next begins.
-                SciMLBase.HomotopyProblem(f, _u0, p; λspan = (0.0, 1.0), subprob_kwargs...)
+                SciMLBase.HomotopyProblem(f, _u0, p; λspan = (0.0, 1.0), block_kwargs...)
             else
-                block_kwargs = MTKBase.merge_limited_postcondition(
-                    decomposition.subsystems[i], iip, subprob_kwargs;
-                    eval_expression, eval_module
-                )
                 NonlinearProblem(f, _u0, p; block_kwargs...)
             end
         end
