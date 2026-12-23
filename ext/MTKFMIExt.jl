@@ -2369,13 +2369,18 @@ function fmiMEInitialize!(
     end
     if history !== nothing && !retained && history.next_saved == firstindex(sol.t) &&
             !isempty(sol.t) && first(sol.t) == integrator.t && saves_me_observations(observed_at, sol)
-        init_point = observed_at(integrator.u, integrator.p, integrator.t)
-        save_me_output!(
-            wrapper, history, Float64(integrator.t), init_point.event_epoch,
-            init_point.observation_phase, init_point.state_values, inputs, params;
-            synchronize = true
-        )
-        history.next_saved += 1
+        uw_p = SciMLBase.unwrap_parameters(integrator.p)
+        init_point = observed_at(integrator.u, uw_p, integrator.t)
+        sol_point = observed_at(sol, firstindex(sol.t); live_parameters = uw_p)
+        if isequal(as_fmi_vector(sol_point.inputs), inputs) &&
+                isequal(as_fmi_vector(sol_point.state_values), as_fmi_vector(init_point.state_values))
+            save_me_output!(
+                wrapper, history, Float64(integrator.t), init_point.event_epoch,
+                init_point.observation_phase, init_point.state_values, inputs, params;
+                synchronize = true
+            )
+            history.next_saved += 1
+        end
     end
     had_startup_change = (!retained && history !== nothing && history.eventful) ||
         pre_init_changed || haskey(updates, :discrete_outputs)
