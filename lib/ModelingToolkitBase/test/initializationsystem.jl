@@ -1470,6 +1470,17 @@ end
         ]
         @test initsys(remake(prob; u0, p = ps)) !== initsys(prob)
     end
+
+    @testset "Keywords of the problem constructor are kept" begin
+        @mtkcompile sys2 = System(
+            [D(x) ~ -p * x + y, y^3 + y ~ q * x + p], t;
+            guesses = [y => 1.0], initialization_eqs = [y ~ p + 1]
+        )
+        op = Dict([x => 1.0, p => 1.0, q => 2.0])
+        prob = ODEProblem(sys2, op, (0.0, 1.0); algebraic_only = true)
+        integ = init(remake(prob; p = [p => 3.0]), Rodas5P(); abstol = 1.0e-10, reltol = 1.0e-10)
+        @test integ[y]^3 + integ[y] ≈ 5.0
+    end
 end
 
 struct Multiplier{T}
