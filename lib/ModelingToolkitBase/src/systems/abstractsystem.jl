@@ -673,7 +673,7 @@ using [`toggle_namespacing`](@ref).
 """
 function complete(
         sys::T; split = true, flatten = true, add_initial_parameters = true,
-        allow_parameter_eqs = false
+        allow_parameter_eqs = false, check_shaped = true
     ) where {T <: AbstractSystem}
     sys = discover_globalscoped(sys)
 
@@ -685,10 +685,11 @@ function complete(
             @set! newsys.ps = gather_array_param_elements(get_ps(newsys))
         end
         @set! newsys.parameter_bindings_graph = ParameterBindingsGraph(newsys)
+        declared_ps = get_ps(newsys)
         newsys = remove_bound_parameters_from_ps(newsys)
         check_no_bound_initial_conditions(newsys)
         if has_parent(newsys) && get_parent(sys) === nothing
-            @set! newsys.parent = complete(sys; split = false, flatten = false)::T
+            @set! newsys.parent = complete(sys; split = false, flatten = false, check_shaped = false)::T
         end
         sys = newsys
         allow_parameter_eqs || check_no_parameter_equations(sys)
@@ -720,6 +721,28 @@ function complete(
     else
         # reduce the potential for outdated information
         @set! sys.parameter_bindings_graph = nothing
+        declared_ps = check_shaped ? parameters(sys) : SymbolicT[]
+    end
+    if check_shaped
+        # `set_defaults` adds bindings after the `System` constructor has validated them. Its keys
+        # may be symbols equal to a declared one but without the metadata, so look up the declared.
+        binds = bindings(sys)
+        for p in Iterators.flatten((declared_ps, keys(binds)))
+            p = first(split_indexed_var(p))
+            is_shaped_parameter(p) || continue
+            val = get(binds, p, COMMON_NOTHING)
+            val === COMMON_NOTHING && continue
+            check_shaped_binding(p, val)
+            val === COMMON_MISSING || check_binding_shape(p, val, binds)
+        end
+    end
+    if !split && check_shaped && any(is_shaped_parameter ∘ first ∘ split_indexed_var, parameters(sys))
+        throw(
+            ArgumentError(
+                "systems with `shaped_parameter`s cannot be completed with `split = false`: " *
+                    "unsplit parameter vectors do not validate the declared shape."
+            )
+        )
     end
     if split && has_index_cache(sys)
         # The `IndexCache` constructor uses `is_parameter` and family. If the system already
@@ -773,7 +796,7 @@ function complete(
     if has_initializesystem(sys)
         isys = get_initializesystem(sys)
         if isys isa T
-            @set! sys.initializesystem = complete(isys::T; split)
+            @set! sys.initializesystem = complete(isys::T; split, check_shaped)
         end
     end
     sys = toggle_namespacing(sys, false; safe = true)

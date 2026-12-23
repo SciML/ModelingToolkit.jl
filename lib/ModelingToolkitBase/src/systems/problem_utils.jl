@@ -913,6 +913,17 @@ function (pca::PConstructorApplicator)(x::AbstractArray{<:AbstractArray})
 end
 
 """
+    $(TYPEDSIGNATURES)
+
+Concretize a buffer of shaped parameters of the declared type `T`. Entries of another type, such
+as arrays of dual numbers, are kept.
+"""
+function shaped_buffer(::Type{T}, buffer::AbstractArray) where {T}
+    eltype(buffer) <: T && return convert(Vector{T}, buffer)
+    return PConstructorApplicator(identity)(buffer)
+end
+
+"""
     $TYPEDEF
 
 Callable struct designed for use by `MTKParametersReconstructor`. Uses a fixed set of templates to
@@ -1399,7 +1410,20 @@ function MTKParametersReconstructor(
     const_getter = if isempty(syms[4])
         Returns(())
     else
-        Base.Fix1(broadcast, p_constructor) ∘ Tuple ∘ CopyParamsByTemplate(srcsys, syms[4]; kwargs...)
+        templates = get_index_cache(dstsys).constant_buffer_sizes
+        buffer_constructor = if all(isempty ∘ (x -> x.shapes), templates)
+            Base.Fix1(broadcast, p_constructor)
+        else
+            # `p_constructor` applied to the entries would change the declared type of a shaped
+            # parameter, so it is only applied to the buffer.
+            constructors = Tuple(
+                isempty(template.shapes) ? p_constructor :
+                    _p_constructor ∘ Base.Fix1(shaped_buffer, template.type)
+                    for template in templates
+            )
+            buffers -> map(call, constructors, buffers)
+        end
+        buffer_constructor ∘ Tuple ∘ CopyParamsByTemplate(srcsys, syms[4]; kwargs...)
     end
     nonnumeric_getter = if isempty(syms[5])
         Returns(())
