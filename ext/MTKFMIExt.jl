@@ -1938,12 +1938,15 @@ wrap_me_affect(affect!, observed_at, set_phase!) =
     isnothing(affect!) || affect! === MTKBase.EMPTY_AFFECT ? affect! :
     MENativeAffect(affect!, observed_at, set_phase!)
 
+const DEFAULT_CB_INITIALIZE = SciMLBase.DiscreteCallback(Returns(false), identity).initialize
+const DEFAULT_CB_FINALIZE = SciMLBase.DiscreteCallback(Returns(false), identity).finalize
+
 wrap_me_initialize(init, original_cb, observed_at) =
-    (isnothing(init) || init === SciMLBase.INITIALIZE_DEFAULT) ? init :
+    (isnothing(init) || init === DEFAULT_CB_INITIALIZE) ? init :
     MEInitHook(init, original_cb, observed_at)
 
 wrap_me_finalize(fin, original_cb) =
-    (isnothing(fin) || fin === SciMLBase.FINALIZE_DEFAULT) ? fin :
+    (isnothing(fin) || fin === DEFAULT_CB_FINALIZE) ? fin :
     MEFinalizeHook(fin, original_cb)
 
 adapt_me_callback(cb, observed_at, set_phase!) = cb
