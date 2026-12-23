@@ -574,6 +574,22 @@ end
     @test sol[x] ≈ 2.25 atol = 1.0e-8
     @test sol[y] ≈ 13 / 9 atol = 1.0e-8
 
+    # Only some elements of a whole-array unknown have derivative initialization
+    # equations; each element derivative still vanishes in the steady-state residual.
+    @variables ya(t)[1:2]
+    ya_eqs = [D(ya[1]) ~ 1 - ya[1], D(ya[2]) ~ ya[1] - ya[2]]
+    model = System(
+        ya_eqs, t, [ya], []; name = :array_init,
+        initialization_eqs = [D(ya[1]) ~ 0]
+    )
+    sys = mtkcompile(model)
+    prob = SteadyStateProblem(
+        sys, [ya => [0.5, 0.5]]; build_initializeprob = false
+    )
+    sol = solve(prob, NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[ya] ≈ [1.0, 1.0] atol = 1.0e-8
+
     # Bound parameters belong to the lowered system's `bindings`, not the
     # operating point.
     @parameters p2
