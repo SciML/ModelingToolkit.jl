@@ -883,8 +883,10 @@ end
 
     function TolSource(; name, rate, h0)
         @named port = TolPort()
-        @variables x(t) = h0
-        System([port.m ~ -rate, port.h ~ x, D(x) ~ 0], t; name, systems = [port])
+        @variables x(t) = h0 r(t) = rate
+        System(
+            [port.m ~ -r, port.h ~ x, D(x) ~ 0, D(r) ~ 0], t; name, systems = [port]
+        )
     end
 
     function TolReceiver(; name)
@@ -896,14 +898,18 @@ end
         )
     end
 
-    @named gp = TolPort()
-    @named s1 = TolSource(rate = 0.01, h0 = 2.0)
-    @named s2 = TolSource(rate = 0.02, h0 = 8.0)
-    @named c = TolReceiver()
-    @named g = System([connect(gp, s1.port, s2.port)], t; systems = [gp, s1, s2])
-    @named outer = System([connect(g.gp, c.port)], t; systems = [g, c])
-    @named inner = System([connect(s1.port, s2.port, c.port)], t; systems = [s1, s2, c])
-    for model in (outer, inner)
+    function tol_models(rate1, rate2)
+        @named gp = TolPort()
+        @named s1 = TolSource(rate = rate1, h0 = 2.0)
+        @named s2 = TolSource(rate = rate2, h0 = 8.0)
+        @named c = TolReceiver()
+        @named g = System([connect(gp, s1.port, s2.port)], t; systems = [gp, s1, s2])
+        @named outer = System([connect(g.gp, c.port)], t; systems = [g, c])
+        @named inner = System([connect(s1.port, s2.port, c.port)], t; systems = [s1, s2, c])
+        return outer, inner
+    end
+
+    for model in tol_models(0.01, 0.02)
         y = complete(model; flatten = false).c.y
         # The total flow is 0.03, so `tol = 0.06` gives the weights 0.035 and 0.04.
         for (kwargs, expected) in (((;), 6.0), ((; tol = 0.02), 6.0), ((; tol = 0.06), 5.2))
@@ -911,6 +917,15 @@ end
             prob = ODEProblem(sys, [], (0.0, 1.0))
             @test getu(prob, y)(prob) ≈ expected
         end
+    end
+
+    # The mixture stays finite when the flows stop, also without a positive `tol`.
+    for rate in (0.0, 1.0), model in tol_models(rate, rate), tol in (0, 0.0, -1.0, 0.02)
+        y = complete(model; flatten = false).c.y
+        sys = mtkcompile(expand_connections(model; tol))
+        prob = ODEProblem(sys, [], (0.0, 1.0); jac = true)
+        @test getu(prob, y)(prob) ≈ 5.0
+        @test all(isfinite, prob.f.jac(prob.u0, prob.p, 0.0))
     end
 end
 
