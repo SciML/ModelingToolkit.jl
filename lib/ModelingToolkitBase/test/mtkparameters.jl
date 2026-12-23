@@ -6,6 +6,8 @@ using ModelingToolkitStandardLibrary.Electrical, ModelingToolkitStandardLibrary.
 using BlockArrays: BlockedArray, BlockedVector, Block
 using OrdinaryDiffEq
 using DiffEqBase
+import OrdinaryDiffEqCore
+using SciMLBase
 using ForwardDiff
 using Test
 
@@ -605,4 +607,208 @@ end
     # Values referencing only specified elements still evaluate.
     ps = MTKParameters(sys, Dict(r[1] => 1.0, q => 1.0, p => 2 * r[1]))
     @test ps isa MTKParameters
+end
+
+@testset "Mixed indices with whole-array replacements" begin
+    @parameters a c[1:3] [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ a * sum(c)], t, [x], [a, c])
+    sys = complete(sys)
+    source = MTKParameters(sys, Dict(a => 1.0, c => [1.0, 2.0, 3.0]))
+    read_a, read_c = getp(sys, a), getp(sys, c)
+    aidx, cidx, element_idx = map(p -> parameter_index(sys, p), (a, c, c[1]))
+    whole = ModelingToolkitBase.ParameterIndex[cidx, aidx]
+    mixed = ModelingToolkitBase.ParameterIndex[cidx, aidx, element_idx]
+    replacement = [4.0, 5.0, 6.0]
+
+    whole_values = (replacement, 7.0)
+    mixed_values = (replacement, 7.0, 8.0)
+    result = remake_buffer(sys, source, whole, whole_values)
+    @test read_c(result) == replacement
+    @test read_a(result) == 7.0
+    @test read_c(source) == [1.0, 2.0, 3.0]
+    @test read_a(source) == 1.0
+
+    result = remake_buffer(sys, source, mixed, mixed_values)
+    @test read_c(result) == [8.0, 5.0, 6.0]
+    @test read_a(result) == 7.0
+    @test replacement == [4.0, 5.0, 6.0]
+    @test read_c(source) == [1.0, 2.0, 3.0]
+
+    push!(whole, cidx)
+    resize!(whole, 4)
+    result = remake_buffer(sys, source, whole, whole_values)
+    @test read_c(result) == [4.0, 5.0, 6.0]
+    @test read_a(result) == 7.0
+
+    result = remake_buffer(sys, source, whole, ())
+    @test read_c(result) == [1.0, 2.0, 3.0]
+    @test read_a(result) == 1.0
+end
+
+@testset "Out-of-place writes isolate viewed array parameters" begin
+    @parameters c[1:3] [tunable = false] q[1:3] [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ sum(c) + sum(q)], t, [x], [c, q])
+    sys = mtkcompile(sys)
+    read_c, read_q = getp(sys, c), getp(sys, q)
+
+    function view_entries(buf)
+        eltype(buf) <: AbstractArray || return buf
+        return [view(vcat(entry, 4.0), 1:3) for entry in buf]
+    end
+
+    function buffers()
+        return MTKParameters(
+            sys, Dict(c => [1.0, 2.0, 3.0], q => [7.0, 8.0, 9.0]);
+            p_constructor = view_entries
+        )
+    end
+
+    source = buffers()
+    output = @inferred setp_oop(sys, c[1])(source, 9.0)
+    @test read_c(source) == [1.0, 2.0, 3.0]
+    @test read_c(output) == [9.0, 2.0, 3.0]
+    @test typeof(output) === typeof(source)
+    @test parent(read_c(output)) !== parent(read_c(source))
+    @test read_q(output) === read_q(source)
+
+    source = buffers()
+    replacement = view(parent(read_q(source)), 2:4)
+    output = setp_oop(sys, (c, c[1]))(source, (replacement, 9.0))
+    @test read_c(source) == [1.0, 2.0, 3.0]
+    @test read_q(source) == [7.0, 8.0, 9.0]
+    @test replacement == [8.0, 9.0, 4.0]
+    @test read_c(output) == [9.0, 9.0, 4.0]
+    @test read_q(output) === read_q(source)
+
+    for (container, location) in (
+            (collect, collect),
+            (collect, Iterators.Stateful),
+            (identity, idx -> Iterators.filter(Returns(true), idx)),
+            (identity, Iterators.Stateful),
+            (identity, idx -> length(idx) == 2 ? (idx[1], CartesianIndex(idx[2])) : idx),
+        )
+        source = buffers()
+        indexes = map((c, c[1])) do sym
+            index = parameter_index(sys, sym)
+            ModelingToolkitBase.ParameterIndex(
+                index.portion, location(index.idx), index.validate_size
+            )
+        end
+        output = remake_buffer(sys, source, container(indexes), (read_q(source), 9.0))
+        @test read_c(output) == [9.0, 8.0, 9.0]
+        @test read_q(source) == [7.0, 8.0, 9.0]
+    end
+
+    source = buffers()
+    @test_throws MethodError setp_oop(sys, (c[1], c[2]))(source, (8.0, :invalid))
+    @test read_c(source) == [1.0, 2.0, 3.0]
+end
+
+@testset "Out-of-place writes isolate packed Boolean views" begin
+    @parameters b[1:2]::Bool [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ 1], t, [x], [b])
+    sys = complete(sys)
+    view_entries(buf) = eltype(buf) <: AbstractArray ?
+        [view(BitVector(entry), :) for entry in buf] : buf
+    source = MTKParameters(sys, Dict(b => [false, true]); p_constructor = view_entries)
+    output = @inferred setp_oop(sys, b[1])(source, true)
+    @test getp(sys, b)(source) == [false, true]
+    @test getp(sys, b)(output) == [true, true]
+    @test typeof(output) === typeof(source)
+end
+
+@testset "Out-of-place copies of constant and discrete views" begin
+    @parameters c[1:2] [tunable = false]
+    @discretes d(t)[1:2]
+    @variables x(t)
+    callback = ModelingToolkitBase.SymbolicDiscreteCallback(
+        1.0 => [d ~ [1.0, 2.0]]; discrete_parameters = d
+    )
+    @named sys = System([D(x) ~ sum(c) + sum(d)], t, [x], [c, d]; discrete_events = [callback])
+    sys = complete(sys)
+    viewify(buf) = eltype(buf) <: AbstractArray ? [view(a, :) for a in buf] : buf
+    source = MTKParameters(sys, Dict(c => [1.0, 2.0], d => [3.0, 4.0]); p_constructor = viewify)
+    read_c, read_d = getp(sys, c), getp(sys, d)
+    from_c, from_d = read_c(source), read_d(source)
+    cidx, didx = parameter_index(sys, c), parameter_index(sys, d)
+    @test nameof(typeof(cidx.portion)) == :Constants
+    @test nameof(typeof(didx.portion)) == :Discrete
+    @test cidx.idx == didx.idx
+    result = setp_oop(sys, (c, d, c[1], d[2], c[2]))(source, (from_d, from_c, 8.0, 9.0, 7.0))
+    @test read_c(source) == [1.0, 2.0]
+    @test read_d(source) == [3.0, 4.0]
+    @test read_c(result) == [8.0, 7.0]
+    @test read_d(result) == [1.0, 9.0]
+end
+
+@testset "Out-of-place writes preserve repeated view indices" begin
+    @parameters a[1:3] [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ sum(a)], t, [x], [a])
+    sys = complete(sys)
+    view_entries(buf) = eltype(buf) <: AbstractArray ?
+        Any[view(entry, [1, 2, 1]) for entry in buf] : buf
+    source = MTKParameters(sys, Dict(a => [1.0, 2.0, 3.0]); p_constructor = view_entries)
+    read_a = getp(sys, a)
+    output = setp_oop(sys, a[1])(source, 9.0)
+    @test read_a(source) == [1.0, 2.0, 1.0]
+    @test read_a(output) == [9.0, 2.0, 9.0]
+    @test typeof(read_a(output)) === typeof(read_a(source))
+end
+
+@testset "Discrete parameter timeseries are inferred" begin
+    @variables x(t)
+    @discretes c(t) d(t)::Bool v(t)[1:2]
+    @parameters k[1:2] [tunable = false] n::String
+    events = [
+        ModelingToolkitBase.SymbolicDiscreteCallback(
+            0.25 => [c ~ Pre(c) + 1]; discrete_parameters = [c], iv = t
+        ),
+        ModelingToolkitBase.SymbolicDiscreteCallback(
+            0.5 => [d ~ !Pre(d), v ~ -Pre(v)]; discrete_parameters = [d, v], iv = t
+        ),
+    ]
+    @named sys = System([D(x) ~ c + sum(k) + sum(v)], t, [x], [c, d, v, k, n]; discrete_events = events)
+    sys = complete(sys)
+    vals = Dict(x => 0.0, c => 1.0, d => false, v => [1.0, 2.0], k => [3.0, 4.0], n => "n")
+    ps = MTKParameters(sys, vals)
+
+    ps_copy = @inferred copy(ps)
+    @test typeof(ps_copy) === typeof(ps)
+    @test all(f -> getfield(ps_copy, f) == getfield(ps, f), fieldnames(typeof(ps)))
+    setp(sys, v[1])(ps_copy, 5.0)
+    setp(sys, k[1])(ps_copy, 5.0)
+    @test getp(sys, v)(ps) == [1.0, 2.0]
+    @test getp(sys, k)(ps) == [3.0, 4.0]
+
+    collection = @inferred SciMLBase.create_parameter_timeseries_collection(sys, ps, (0.0, 1.0))
+    @test length(collection) == 2
+    @test all(partition -> isempty(partition.t) && isempty(partition.u), collection)
+    @test allunique(map(partition -> objectid(partition.t), parent(collection)))
+    @test parameter_values(collection) !== ps
+
+    prob = ODEProblem(sys, vals, (0.0, 1.0))
+    integ = init(prob, Tsit5())
+    solve!(integ)
+    storage = typeof(integ.sol.discretes)
+    @test isconcretetype(storage)
+    @test integ.sol[c] == [1.0, 2.0, 3.0, 4.0]
+    for (p, val) in (c => 1.0, d => false, v => [1.0, 2.0])
+        integ.ps[p] = val
+    end
+    reinit!(integ; tf = 0.6)
+    solve!(integ)
+    @test typeof(integ.sol.discretes) === storage
+    # Older versions keep the values of the earlier run in the storage.
+    if pkgversion(OrdinaryDiffEqCore) >= v"4.22"
+        fresh = solve(remake(prob; tspan = (0.0, 0.6)), Tsit5())
+        @test map(partition -> partition.t, collect(integ.sol.discretes)) ==
+            map(partition -> partition.t, collect(fresh.discretes))
+        for p in (c, d, v)
+            @test integ.sol[p] == fresh[p]
+        end
+    end
 end

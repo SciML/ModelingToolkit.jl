@@ -505,11 +505,15 @@ for (Portion, field, recurse) in [
     end
 end
 
+_copy_buffer(buf) = eltype(buf) <: Real ? copy(buf) : copy.(buf)
+
 function Base.copy(p::MTKParameters)
     tunable = copy(p.tunable)
     initials = copy(p.initials)
-    discrete = Tuple(eltype(buf) <: Real ? copy(buf) : copy.(buf) for buf in p.discrete)
-    constant = Tuple(eltype(buf) <: Real ? copy(buf) : copy.(buf) for buf in p.constant)
+    # `map` over the tuple keeps the type of every buffer; a `Tuple` of a generator is only
+    # inferred as `Tuple`.
+    discrete = map(_copy_buffer, p.discrete)
+    constant = map(_copy_buffer, p.constant)
     nonnumeric = isempty(p.nonnumeric) ? p.nonnumeric : copy.(p.nonnumeric)
     caches = isempty(p.caches) ? p.caches : copy.(p.caches)
     return MTKParameters(
@@ -873,6 +877,102 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
     return newbuf
 end
 
+# Element writes need independent backing even when the entry came from a
+# preceding whole-array replacement.
+@inline _own_entry!(newbufs::Tuple{}, oldbufs::Tuple{}, i::Int, j, supplied) = throw(BoundsError(newbufs, i))
+@inline function _own_entry!(newbufs::Tuple, oldbufs::Tuple, i::Int, j, supplied)
+    if i === 1
+        buf = first(newbufs)
+        entry = buf[j]
+        if supplied || entry === first(oldbufs)[j]
+            copied = if entry isa SubArray && parent(entry) isa Union{Array, BitArray}
+                view(copy(parent(entry)), parentindices(entry)...)
+            elseif entry isa Union{Array, BitArray}
+                copy(entry)
+            else
+                return nothing
+            end
+            copied isa eltype(buf) && (buf[j] = copied)
+        end
+        return nothing
+    end
+    return _own_entry!(Base.tail(newbufs), Base.tail(oldbufs), i - 1, j, supplied)
+end
+
+function _tracks_array_replacements(idxs::Tuple)
+    nested = false
+    whole = false
+    for idx in idxs
+        portion, location = idx.portion, idx.idx
+        if portion isa Union{SciMLStructures.Constants, SciMLStructures.Discrete}
+            location isa Tuple || return true
+            if length(location) == 2
+                whole = true
+            else
+                nested = true
+            end
+        end
+    end
+    return nested && whole
+end
+
+# Only a concrete tuple type fixes the length of every index payload.
+function _tracks_array_replacements(::AbstractArray{I}) where {I <: ParameterIndex}
+    isconcretetype(I) || return true
+    location = fieldtype(I, :idx)
+    return !(location <: Tuple && isconcretetype(location))
+end
+
+function _remake_setindex!(
+        newbuf::MTKParameters, oldbuf::MTKParameters, val, pidx::ParameterIndex,
+        replacements, track_replacements
+    )
+    @unpack portion, idx = pidx
+    if portion isa Union{SciMLStructures.Constants, SciMLStructures.Discrete}
+        constant = portion isa SciMLStructures.Constants
+        i, j, k... = idx
+        new_entries = constant ? newbuf.constant : newbuf.discrete
+        key = (constant, i, j isa CartesianIndex{1} ? j[1] : j)
+        if isempty(k)
+            if track_replacements && val isa AbstractArray
+                if replacements === nothing
+                    # A single integer slot needs no set allocation.
+                    if key isa Tuple{Bool, Int, Int}
+                        replacements = key
+                    else
+                        replacements = Set{Tuple{Bool, Int, Any}}((key,))
+                    end
+                elseif replacements isa Tuple{Bool, Int, Int}
+                    if !isequal(replacements, key)
+                        replacements = Set{Tuple{Bool, Int, Any}}((replacements, key))
+                    end
+                else
+                    push!(replacements, key)
+                end
+            end
+        else
+            supplied = if replacements isa Tuple{Bool, Int, Int}
+                isequal(key, replacements)
+            else
+                replacements !== nothing && key in replacements
+            end
+            old_entries = constant ? oldbuf.constant : oldbuf.discrete
+            _own_entry!(new_entries, old_entries, i, j, supplied)
+            if supplied
+                if replacements isa Tuple{Bool, Int, Int}
+                    replacements = nothing
+                else
+                    delete!(replacements, key)
+                end
+            end
+        end
+        _buffer_setindex!(new_entries, val, i, j, k, pidx.validate_size)
+    else
+        set_parameter!(newbuf, val, pidx)
+    end
+    return replacements
+end
+
 # For type-inference when using `SII.setp_oop`
 @generated function _remake_buffer(
         indp, oldbuf::MTKParameters{T, I, D, C, N, H},
@@ -1005,17 +1105,27 @@ end
             tunables, initials, discretes, constants, nonnumerics, caches
         )
     end
+    push!(expr.args, :(track_replacements = $_tracks_array_replacements(idxs)))
+    push!(expr.args, :(replacements = nothing))
     if idxs <: AbstractArray
         push!(
             expr.args, :(
                 for (idx, val) in zip(idxs, vals)
-                    $setindex!(newbuf, val, idx)
+                    replacements = $_remake_setindex!(
+                        newbuf, oldbuf, val, idx, replacements, track_replacements
+                    )
                 end
             )
         )
     else
         for i in 1:fieldcount(idxs)
-            push!(expr.args, :($setindex!(newbuf, vals[$i], idxs[$i])))
+            push!(
+                expr.args, :(
+                    replacements = $_remake_setindex!(
+                        newbuf, oldbuf, vals[$i], idxs[$i], replacements, track_replacements
+                    )
+                )
+            )
         end
     end
     if !ArrayInterface.ismutable(oldbuf)
@@ -1115,21 +1225,23 @@ function SymbolicIndexingInterface.with_updated_parameter_timeseries_values(
     return ps
 end
 
+# Type parameters, because Julia 1.10 doesn't infer a closure that captures a type.
+function _empty_partitions(::Type{U}, ::Type{T}, n) where {U, T}
+    return [DiffEqArray(U[], T[], (1, 1)) for _ in 1:n]
+end
+
 function SciMLBase.create_parameter_timeseries_collection(
         sys::AbstractSystem, ps::MTKParameters, tspan
     )
     ic = get_index_cache(sys) # this exists because the parameters are `MTKParameters`
     isempty(ps.discrete) && return nothing
     num_discretes = only(blocksize(ps.discrete[1]))
-    buffers = []
     partition_type = typeof(SciMLBase.get_saveable_values(sys, ps, 1))
-    for i in 1:num_discretes
-        ts = eltype(tspan)[]
-        us = partition_type[]
-        push!(buffers, DiffEqArray(us, ts, (1, 1)))
-    end
+    # The number of partitions is a value, not a type. All of them store the same type, so
+    # a vector of them (unlike a tuple) lets `init` and `reinit!` infer the collection.
+    buffers = _empty_partitions(partition_type, eltype(tspan), num_discretes)
 
-    return ParameterTimeseriesCollection(Tuple(buffers), copy(ps))
+    return ParameterTimeseriesCollection(buffers, copy(ps))
 end
 
 function SciMLBase.create_parameter_timeseries_collection(
