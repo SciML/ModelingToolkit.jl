@@ -295,17 +295,58 @@ end
     return fa.reset_jumps && reset_aggregated_jumps!(integ)
 end
 
-struct AffectObservations{F, Names, Partitions, States, ModPartitions, DepsReader} <: Function
+struct AffectObservations{
+        F, Names, Partitions, States, ModPartitions, DepsReader, ParamReader, ParamSetter,
+    } <: Function
     f::F
     names::Names
     partitions::Partitions
     states::States
     mod_partitions::ModPartitions
     deps_reader::DepsReader
+    param_reader::ParamReader
+    param_setter::ParamSetter
 end
 
-function AffectObservations(f, names, partitions, states, mod_partitions)
-    return AffectObservations(f, names, partitions, states, mod_partitions, Returns(()))
+function AffectObservations(
+        f, names, partitions, states, mod_partitions, deps_reader = Returns(())
+    )
+    return AffectObservations(
+        f, names, partitions, states, mod_partitions, deps_reader,
+        Returns(()), Returns(nothing)
+    )
+end
+
+@inline function observation_dependencies(observed_at::AffectObservations, u, p, t)
+    return observed_at.deps_reader(
+        SymbolicIndexingInterface.ProblemState(;
+            u, p = SciMLBase.unwrap_parameters(p), t
+        )
+    )
+end
+
+@inline function observation_dependencies(observed_at::AffectObservations, ps)
+    return observation_dependencies(
+        observed_at, state_values(ps), parameter_values(ps), current_time(ps)
+    )
+end
+
+@inline function observation_parameters(observed_at::AffectObservations, u, p, t)
+    return observed_at.param_reader(
+        SymbolicIndexingInterface.ProblemState(;
+            u, p = SciMLBase.unwrap_parameters(p), t
+        )
+    )
+end
+
+@inline function observation_parameters(observed_at::AffectObservations, ps)
+    return observation_parameters(
+        observed_at, state_values(ps), parameter_values(ps), current_time(ps)
+    )
+end
+
+@inline function set_observation_parameters!(observed_at::AffectObservations, ps, vals)
+    return observed_at.param_setter(SciMLBase.unwrap_parameters(parameter_values(ps)), vals)
 end
 
 @inline function (observed_at::AffectObservations)(u, p, t)
@@ -402,10 +443,15 @@ function _enqueue_obs!(queue, item)
     return queue
 end
 
+function _is_numeric_param_index(pidx)
+    return pidx !== nothing && (!(pidx isa ParameterIndex) || pidx.portion !== NONNUMERIC_PORTION)
+end
+
 function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
     states = Int[]
     partitions = Int[]
     sym_deps = SymbolicT[]
+    param_deps = SymbolicT[]
     seen_sym_deps = collect_symbols ? Set{SymbolicT}() : nothing
     queue = Any[]
     for item in obs_exprs
@@ -440,7 +486,7 @@ function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
                 push!(partitions, Int(timeseries_parameter_index(sys, s).timeseries_idx))
                 if seen_sym_deps !== nothing && !(s in seen_sym_deps)
                     pidx = parameter_index(sys, s)
-                    if pidx !== nothing && pidx.portion !== NONNUMERIC_PORTION
+                    if _is_numeric_param_index(pidx)
                         push!(seen_sym_deps, s)
                         push!(sym_deps, s)
                     end
@@ -449,7 +495,7 @@ function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
                 union!(partitions, ts)
                 if seen_sym_deps !== nothing
                     pidx = parameter_index(sys, s)
-                    if pidx !== nothing && pidx.portion !== NONNUMERIC_PORTION
+                    if _is_numeric_param_index(pidx)
                         if !(s in seen_sym_deps)
                             push!(seen_sym_deps, s)
                             push!(sym_deps, s)
@@ -466,9 +512,10 @@ function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
             else
                 if seen_sym_deps !== nothing && is_parameter(sys, s) && !(s in seen_sym_deps)
                     pidx = parameter_index(sys, s)
-                    if pidx !== nothing && pidx.portion !== NONNUMERIC_PORTION
+                    if _is_numeric_param_index(pidx)
                         push!(seen_sym_deps, s)
                         push!(sym_deps, s)
+                        push!(param_deps, s)
                         continue
                     end
                 end
@@ -481,11 +528,11 @@ function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
             end
         end
     end
-    return sort!(unique!(states)), sort!(unique!(partitions)), sym_deps
+    return sort!(unique!(states)), sort!(unique!(partitions)), sym_deps, param_deps
 end
 
 function collect_observation_dependencies(sys, obs_exprs)
-    states, partitions, _ = _walk_observation_dependencies(sys, obs_exprs)
+    states, partitions, _, _ = _walk_observation_dependencies(sys, obs_exprs)
     return states, partitions
 end
 
@@ -691,15 +738,18 @@ function compile_functional_affect(
 
     upd_funs = NamedTuple{mod_names}(Tuple(setu(sys, sym) for sym in mod_exprs))
     user_affect = prepare_imperative_affect(func(affect), upd_funs) do
-        states, partitions, sym_deps = _walk_observation_dependencies(
+        states, partitions, sym_deps, param_deps = _walk_observation_dependencies(
             sys, obs_exprs; collect_symbols = true
         )
         mod_partitions = NamedTuple{mod_names}(
             Tuple(collect_observation_dependencies(sys, (sym,))[2] for sym in mod_exprs)
         )
         deps_reader = isempty(sym_deps) ? Returns(()) : getu(sys, Tuple(sym_deps))
+        param_reader = isempty(param_deps) ? Returns(()) : getu(sys, Tuple(param_deps))
+        param_setter = isempty(param_deps) ? Returns(nothing) : setu(sys, Tuple(param_deps))
         return AffectObservations(
-            obs_fun, Val(obs_sym_tuple), partitions, states, mod_partitions, deps_reader
+            obs_fun, Val(obs_sym_tuple), partitions, states, mod_partitions,
+            deps_reader, param_reader, param_setter
         )
     end
     hook_free_upd_funs = NamedTuple{mod_names}(
