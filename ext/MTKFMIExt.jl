@@ -1559,7 +1559,7 @@ end
 function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, phase)
     run_id = round(Int, Float64(run_tok))
     history = run_id > 0 ? get(wrapper.archive.histories, run_id, nothing) : nothing
-    if history !== nothing && !history.active && has_me_output_history(history)
+    if history !== nothing && !history.active
         samples = history.samples
         if samples !== nothing
             key = (Float64(epoch), Float64(time), Float64(phase))
@@ -1567,7 +1567,9 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
             sample = get(samples, key, nothing)
             sample === nothing || return sample
         end
-        throw(ArgumentError(lazy"FMI Model Exchange has no continuous-output snapshot at time $time. Query a saved point or include this time in saveat."))
+        if has_me_output_history(history)
+            throw(ArgumentError(lazy"FMI Model Exchange has no continuous-output snapshot at time $time. Query a saved point or include this time in saveat."))
+        end
     end
     states, inputs, params = as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params)
     get_instance_ME!(wrapper, inputs, params, time)
@@ -1691,11 +1693,22 @@ function save_me_points!(
     sol = SciMLBase.get_sol(integrator)
     history.next_saved > length(sol.t) && return false
     saves_me_observations(observed_at, sol) || return false
+    samples = history.samples
+    if samples !== nothing
+        sizehint!(samples, length(samples) + length(sol.t) - history.next_saved + 1)
+    end
+    uw_p = SciMLBase.unwrap_parameters(integrator.p)
+    return _save_me_points_loop!(
+        observed_at, set_phase!, history, o.wrapper, sol, uw_p, o.event_epoch, before,
+        match_epoch, Float64(run_id), SciMLBase.get_saved_subsystem(sol) === nothing && isempty(observed_at.partitions)
+    )
+end
+
+function _save_me_points_loop!(
+        observed_at, set_phase!, history, wrapper, sol, uw_p, event_epoch, before,
+        match_epoch::Bool, run_id::Float64, direct_slot::Bool
+    )
     after = history.native_boundary
-    # Inputs can depend on the output of another live FMU. Initialization
-    # saves the initial side and MENativeAffect flushes pending points before
-    # ordinary parameters change. Replay the discrete inputs at each slot.
-    live_parameters = integrator.p
     for i in history.next_saved:length(sol.t)
         time = Float64(sol.t[i])
         manual = isempty(history.manual_boundaries) ? nothing : pop!(history.manual_boundaries, i, nothing)
@@ -1707,29 +1720,31 @@ function save_me_points!(
         elseif after !== nothing && i == after.slot && time == after.key[2]
             boundary = after
         end
-        point = observed_at(sol, i; live_parameters)
-        if point.run_id == run_id && (!match_epoch || point.event_epoch == o.event_epoch)
+        point = direct_slot ? observed_at(sol.u[i], uw_p, sol.t[i]) :
+            observed_at(sol, i; live_parameters = uw_p)
+        if Float64(point.run_id) == run_id && (!match_epoch || point.event_epoch == event_epoch)
             states = as_fmi_vector(point.state_values)
             params = as_fmi_vector(point.params)
             key = me_key(point, time)
             # Native inputs belong to one save slot. Another callback at the same time
             # can already have changed a clock read by these observations.
             inputs = boundary !== nothing && key == boundary.key ? boundary.inputs : as_fmi_vector(point.inputs)
-            if boundary !== nothing || haskey(history.samples, key) || (i > firstindex(sol.t) && sol.t[i - 1] == time)
+            if boundary !== nothing || (history.samples !== nothing && haskey(history.samples, key)) ||
+                    (i > firstindex(sol.t) && sol.t[i - 1] == time)
                 # The saved slot disambiguates two solver saves at one event time.
                 set_phase! === nothing || set_saved_slot!(set_phase!, sol, i, -i)
                 key = (key[1], time, -Float64(i))
             end
             sample = save_me_output!(
-                o.wrapper, history, time, key[1], key[3], states, inputs, params; synchronize = true
+                wrapper, history, time, key[1], key[3], states, inputs, params; synchronize = true
             )
             # Dense output approaches the first save at this time with the preceding
             # slot's phase, whose derivative is zero. Both keys refer to the same sample.
             if i > firstindex(sol.t) && sol.t[i - 1] != time && (boundary === nothing || boundary === before)
                 previous = -Float64(i - 1)
-                left_phase = haskey(history.samples, (key[1], Float64(sol.t[i - 1]), previous)) ?
+                left_phase = (history.samples !== nothing && haskey(history.samples, (key[1], Float64(sol.t[i - 1]), previous))) ?
                     previous : Float64(point.observation_phase)
-                get!(history.samples, (key[1], time, left_phase), sample)
+                history.samples !== nothing && get!(history.samples, (key[1], time, left_phase), sample)
             end
         end
     end
@@ -2362,7 +2377,8 @@ function fmiMEInitialize!(
         )
         history.next_saved += 1
     end
-    had_startup_change = (history !== nothing && history.eventful) || pre_init_changed || haskey(updates, :discrete_outputs)
+    had_startup_change = (!retained && history !== nothing && history.eventful) ||
+        pre_init_changed || haskey(updates, :discrete_outputs)
     had_startup_change || SciMLBase.derivative_discontinuity!(integrator, false)
     history === nothing && return updates
     history.pending_params = _snapshot_pending_params(observed_at, integrator)
@@ -2388,7 +2404,9 @@ function fmiMEFinalize!(m, o, ctx, integrator, observed_at, set_phase!)
                 uw_p = SciMLBase.unwrap_parameters(integrator.p)
                 _sync_pending_params!(observed_at, set_phase!, history, integrator, integrator.u, uw_p, integrator.t)
             end
-            if has_me_output_history(history) && saves_me_observations(observed_at, sol)
+            # Even an event-free first segment can be retained across a restart
+            # with different inputs. Only the current instance can sample it.
+            if saves_me_observations(observed_at, sol)
                 save_me_points!(observed_at, set_phase!, history, o, integrator)
                 point = if !isempty(sol.t) && sol.t[end] == integrator.t
                     observed_at(sol, lastindex(sol.t); live_parameters = integrator.p)
