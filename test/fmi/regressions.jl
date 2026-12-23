@@ -1642,3 +1642,36 @@ end
     @test SciMLBase.successful_retcode(sol)
     @test sol(0.025; idxs = sys.adder.out) ≈ 0.005
 end
+
+@testset "Model Exchange CVODE_BDF preserves initial snapshot after callback (FMI $version)" for version in (2, 3)
+    fmu = version == 2 ?
+        loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME) :
+        loadFMU("Feedthrough", "ModelicaReferenceFMUs", "0.0.39", "3.0"; type = :ME)
+    @named comp = MTK.FMIComponent(Val(version); fmu, type = :ME)
+    @variables x(t) = 4.0 [irreducible = true]
+    eqs = if version == 2
+        [comp.a ~ x, comp.b ~ 0.0, D(x) ~ 0.0]
+    else
+        inputs = [MTK.getname(v) for v in unknowns(comp) if MTK.isinput(v)]
+        [
+            [getproperty(comp, n) ~ (n === :Float64_continuous_input ? x : 0.0) for n in inputs];
+            D(x) ~ 0.0
+        ]
+    end
+    @mtkcompile sys = System(eqs, t; systems = [comp])
+    set_x! = MTKBase.setu(sys, sys.x)
+    cb = DiscreteCallback(
+        (u, ti, integ) -> ti == 0.02, integ -> set_x!(integ, 8.0); save_positions = (true, true)
+    )
+    u0 = version == 2 ? [sys.comp.c => 0.0, sys.comp.value => 0.0] : Pair[]
+    prob = ODEProblem(sys, u0, (0.0, 0.04); callback = cb)
+    out = version == 2 ? sys.comp.out : sys.comp.Float64_continuous_output
+    for (alg, kwargs) in ((Tsit5(), (; dt = 0.01, adaptive = false)), (CVODE_BDF(), (;)))
+        sol = solve(prob, alg; tstops = [0.02], kwargs...)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol(0.0; idxs = out) == 4.0
+        @test sol[out][1] == 4.0
+        @test sol(0.02; idxs = out, continuity = :left) == 4.0
+        @test sol(0.02; idxs = out, continuity = :right) == 8.0
+    end
+end
