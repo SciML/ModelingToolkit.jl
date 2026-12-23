@@ -957,10 +957,12 @@ end
     @testset "expression = Val{true} rejected for NLLS with generated limiters" begin
         @variables x
         @parameters p = 1.0
-        @named raw_nlls = System([
-            0 ~ limited(x^2, max(limitold - p, min(limitold + p, limitnew))) - 1,
-            0 ~ x - 1,
-        ])
+        @named raw_nlls = System(
+            [
+                0 ~ limited(x^2, max(limitold - p, min(limitold + p, limitnew))) - 1,
+                0 ~ x - 1,
+            ]
+        )
         s_nlls = mtkcompile(raw_nlls; fully_determined = false)
         @test_throws ArgumentError NonlinearLeastSquaresProblem(
             s_nlls, [x => 0.5]; expression = Val{true}
