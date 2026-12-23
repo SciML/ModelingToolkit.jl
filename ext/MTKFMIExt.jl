@@ -1672,7 +1672,7 @@ function _build_me_dep_getter(wrapper, integrator)
     seen_deps = Set{Any}()
     queue = Any[args[2], args[3]]
     syms = Set{Any}()
-    iv = MTK.has_iv(sys) ? SymbolicUtils.unwrap(MTK.get_iv(sys)) : nothing
+    iv = MTKBase.has_iv(sys) ? SymbolicUtils.unwrap(MTKBase.get_iv(sys)) : nothing
     while !isempty(queue)
         item = SymbolicUtils.unwrap(pop!(queue))
         item isa SymbolicUtils.BasicSymbolic || continue
