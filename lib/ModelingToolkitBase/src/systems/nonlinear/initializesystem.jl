@@ -770,7 +770,8 @@ function _remake_initialization_data_impl(
     op = merge!(u0map, pmap)
 
     new_meta_op = replace_operating_point_constants(meta.op, op)
-    if new_meta_op !== nothing && has_rebuild_u0_constructor(meta, typeof(newu0), new_meta_op)
+    if new_meta_op !== nothing && has_rebuild_u0_constructor(meta, typeof(newu0), new_meta_op) &&
+            rebuild_evaluates_only_constants(sys, meta.op, oldinitdata.initializeprob)
         initdata = SciMLBase.remake_initialization_data(sys, odefn, newu0, t0, newp, newu0, newp)
         initdata === nothing && return nothing
         return @set initdata.metadata = @set meta.op = new_meta_op
@@ -842,6 +843,47 @@ function replace_operating_point_constants(op::SymmapT, updates::SymmapT)
     new_op = merge!(copy(op), updates)
     float_type_from_varmap(new_op) === float_type_from_varmap(op) || return nothing
     return new_op
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Check that rebuilding the initialization problem `initprob` of `sys` for the operating point
+`op` evaluates no expression.
+
+A rebuild throws if it cannot evaluate an expression at the new values, or cannot convert
+the result to the declared type. It evaluates the values in `op`, those of the unknowns of
+`initprob`, those of the variables of `sys` without a value in `op` (from the observed
+equations of `initprob`), and the coefficients of linear blocks.
+"""
+function rebuild_evaluates_only_constants(sys::AbstractSystem, op::SymmapT, initprob)
+    initprob === nothing && return false
+    blocks = initprob isa SCCNonlinearProblem ? initprob.probs : (initprob,)
+    any(Base.Fix2(isa, LinearProblem), blocks) && return false
+
+    is_value(v) = SU.isconst(v) && v !== COMMON_NOTHING && v !== COMMON_MISSING &&
+        !is_array_of_symbolics(unwrap_const(v))
+    all(v -> is_value(v) || v === COMMON_NOTHING || v === COMMON_MISSING, values(op)) ||
+        return false
+
+    initsys = initprob.f.sys::System
+    guesses = initial_conditions(initsys)
+    initdvs = unknowns(initsys)
+    all(initdvs) do v
+        is_value(get_possibly_indexed(op, v, COMMON_NOTHING)) ||
+            is_value(get_possibly_indexed(guesses, v, COMMON_NOTHING))
+    end || return false
+
+    binds = parent(bindings(sys))
+    solved = Set{SymbolicT}(initdvs)
+    return all(Iterators.flatten((unknowns(sys), parameters(sys)))) do v
+        is_value(get_possibly_indexed(op, v, COMMON_NOTHING)) && return true
+        bind = get_possibly_indexed(binds, v, COMMON_NOTHING)
+        bind === COMMON_NOTHING || bind === COMMON_MISSING || return true
+        v in solved && return true
+        return SU.is_array_shape(SU.shape(v)) &&
+            all(i -> v[i] in solved, SU.stable_eachindex(v))
+    end
 end
 
 """

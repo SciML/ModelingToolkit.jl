@@ -1438,10 +1438,10 @@ end
 
 @testset "`remake` reuses the initialization system when only constants change" begin
     @variables x(t) y(t)
-    @parameters p q r[1:2]
+    @parameters p q r[1:2] m::Int
     @mtkcompile sys = System(
         [D(x) ~ -p * x + y + sum(r), y^2 + 4y * p^2 ~ x^3 + q], t;
-        guesses = [x => 1.0, y => 2p, p => 1.0]
+        guesses = [x => 1.0, y => 2.0, p => 1.0]
     )
     op = Dict([x => 1.0, p => 1.0, q => 2.0, r => [1.0, 2.0]])
     prob = ODEProblem(sys, op, (0.0, 1.0))
@@ -1504,6 +1504,25 @@ end
         @test prob2.ps[n] == converts
         @test_throws ArgumentError remake(prob; p = [n => throws])
         @test_throws ArgumentError remake(prob2; p = [n => throws])
+    end
+
+    @testset "Rebuilt if it evaluates an expression: $name" for (name, eqs, op, kw) in [
+            ("parameter", [D(x) ~ p * x + m], [x => 1.0, p => 1.0, m => 2p], (;)),
+            ("unknown", [D(x) ~ p * x + m], [x => sqrt(p), p => 1.0, m => 1], (;)),
+            (
+                "guess", [D(x) ~ p * x + m, y^3 + y ~ x], [x => 1.0, p => 1.0, m => 1],
+                (; guesses = [y => sqrt(p)]),
+            ),
+            (
+                "initialization equation", [D(x) ~ p * x + m], [p => 1.0, m => 1],
+                (; initialization_eqs = [x ~ sqrt(p)], guesses = [x => 1.0]),
+            ),
+        ]
+        @named sys2 = System(eqs, t; kw...)
+        sys2 = mtkcompile(sys2)
+        prob = ODEProblem(sys2, Dict{Any, Any}(op), (0.0, 1.0))
+        @test initsys(remake(prob; p = [p => 2.0])) !== initsys(prob)
+        @test_throws Union{InexactError, DomainError} remake(prob; p = [p => name == "parameter" ? 1.25 : -1.0])
     end
 
     @testset "Declared type is checked after a complex `u0`" begin
