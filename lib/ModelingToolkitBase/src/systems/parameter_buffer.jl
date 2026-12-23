@@ -1209,13 +1209,136 @@ end
 # Required for DiffEqArray constructor to work during interpolation
 Base.size(::NestedGetIndex) = ()
 
+mutable struct TrackedDiscreteStorage{T, S, V, Time}
+    buffers::T
+    save_times::Union{Nothing, Vector{Time}}
+    positions::Vector{Vector{Int}}
+    slot_values::Dict{Tuple{Int, Int}, V}
+    initial_values::S
+
+    function TrackedDiscreteStorage(
+            buffers::T, initial_values::S, ::Type{V}, ::Type{Time}
+        ) where {T, S, V, Time}
+        return new{T, S, V, Time}(
+            buffers, nothing, [Int[] for _ in eachindex(buffers)],
+            Dict{Tuple{Int, Int}, V}(), initial_values
+        )
+    end
+end
+
+Base.eachindex(c::TrackedDiscreteStorage) = eachindex(c.buffers)
+Base.iterate(c::TrackedDiscreteStorage, args...) = iterate(c.buffers, args...)
+Base.length(c::TrackedDiscreteStorage) = length(c.buffers)
+Base.isempty(c::TrackedDiscreteStorage) = isempty(c.buffers)
+Base.getindex(c::TrackedDiscreteStorage, i) = c.buffers[i]
+Base.firstindex(c::TrackedDiscreteStorage) = firstindex(c.buffers)
+Base.lastindex(c::TrackedDiscreteStorage) = lastindex(c.buffers)
+Base.eltype(::Type{<:TrackedDiscreteStorage{T}}) where {T} = eltype(T)
+Base.keys(c::TrackedDiscreteStorage) = keys(c.buffers)
+
+function discrete_save_storage(discs::ParameterTimeseriesCollection)
+    storage = parent(discs)
+    return storage isa TrackedDiscreteStorage ? storage : nothing
+end
+
+is_full_discrete_partition(buffer) = eltype(state_values(buffer)) <: NestedGetIndex
+
+function discrete_save_storage(sol)
+    SymbolicIndexingInterface.is_parameter_timeseries(sol) == SymbolicIndexingInterface.Timeseries() || return nothing
+    return discrete_save_storage(SymbolicIndexingInterface.get_parameter_timeseries_collection(sol))
+end
+
+function track_discrete_save_times!(storage::TrackedDiscreteStorage{T, S, V, Time}, times) where {T, S, V, Time}
+    times isa Vector{Time} || return false
+    storage.save_times === nothing && (storage.save_times = times)
+    return storage.save_times === times
+end
+
+# Value providers other than integrators have no discrete saves to precede
+capture_discrete_values!(provider, partitions, endpoint = nothing) = nothing
+
+function capture_discrete_values!(integ::SciMLBase.DEIntegrator, partitions, endpoint = nothing)
+    isempty(partitions) && return
+    if hasproperty(integ, :opts)
+        opts = integ.opts
+        hasproperty(opts, :save_discretes) && !opts.save_discretes && return
+    end
+    sol = SciMLBase.get_sol(integ)
+    storage = discrete_save_storage(sol)
+    storage === nothing && return
+    times = current_time(sol)
+    time = current_time(integ)
+    endpoint !== nothing || (!isempty(times) && last(times) == time) || return
+    track_discrete_save_times!(storage, times) || return
+    ps = parameter_values(integ)
+    for ts_idx in partitions
+        is_full_discrete_partition(storage[ts_idx]) || continue
+        if endpoint !== nothing
+            # A transformed finalizer can save the endpoint itself before the solver does.
+            slot = max(endpoint, lastindex(times))
+            val = SciMLBase.get_saveable_values(sol, ps, ts_idx)
+            val === nothing || (storage.slot_values[(slot, ts_idx)] = val)
+            continue
+        end
+        isempty(current_time(storage[ts_idx])) || continue
+        val = nothing
+        j = lastindex(times)
+        while j >= firstindex(times) && times[j] == time
+            key = (j, ts_idx)
+            if !haskey(storage.slot_values, key)
+                val === nothing && (val = SciMLBase.get_saveable_values(sol, ps, ts_idx))
+                val === nothing && break
+                storage.slot_values[key] = val
+            end
+            j -= 1
+        end
+    end
+    return
+end
+
+function SciMLBase.save_discretes!(
+        sol::SciMLBase.AbstractODESolution, time, vals::NestedGetIndex, timeseries_idx;
+        skip_duplicates = false
+    )
+    storage = discrete_save_storage(sol)
+    result = invoke(
+        SciMLBase.save_discretes!, Tuple{SciMLBase.AbstractODESolution, Any, Any, Any},
+        sol, time, vals, timeseries_idx; skip_duplicates
+    )
+    times = current_time(sol)
+    if storage !== nothing && track_discrete_save_times!(storage, times)
+        positions = storage.positions[timeseries_idx]
+        if length(positions) < length(state_values(storage[timeseries_idx]))
+            # Each discrete save becomes visible at the state save after its affect.
+            i = lastindex(times)
+            push!(positions, i + (isempty(times) || times[i] != time))
+        end
+    end
+    return result
+end
+
+function SciMLBase.save_discretes!(
+        sol::SciMLBase.AbstractRODESolution, time, vals::NestedGetIndex, timeseries_idx;
+        skip_duplicates = false
+    )
+    return invoke(
+        SciMLBase.save_discretes!, Tuple{SciMLBase.AbstractODESolution, Any, NestedGetIndex, Any},
+        sol, time, vals, timeseries_idx; skip_duplicates
+    )
+end
+
 function SymbolicIndexingInterface.with_updated_parameter_timeseries_values(
         ::AbstractSystem, ps::MTKParameters,
         args::Pair{<:Any, <:NestedGetIndex}...
     )
     for (i, ngi) in args
         for (j, val) in enumerate(ngi.x)
-            copyto!(view(ps.discrete[j], Block(i)), val)
+            block = view(ps.discrete[j], Block(i))
+            if eltype(val) <: AbstractArray
+                block .= copy.(val)
+            else
+                copyto!(block, val)
+            end
         end
     end
     return ps
@@ -1235,7 +1358,11 @@ function SciMLBase.create_parameter_timeseries_collection(
         push!(buffers, DiffEqArray(us, ts, (1, 1)))
     end
 
-    return ParameterTimeseriesCollection(Tuple(buffers), copy(ps))
+    initial_values = Tuple(
+        SciMLBase.get_saveable_values(sys, ps, i) for i in 1:num_discretes
+    )
+    storage = TrackedDiscreteStorage(Tuple(buffers), initial_values, partition_type, eltype(tspan))
+    return ParameterTimeseriesCollection(storage, copy(ps))
 end
 
 function SciMLBase.create_parameter_timeseries_collection(
@@ -1246,6 +1373,25 @@ function SciMLBase.create_parameter_timeseries_collection(
     )
     collection === nothing && return nothing
     return ParameterTimeseriesCollection(parent(collection), copy(ps))
+end
+
+function SciMLBase.create_parameter_timeseries_collection(
+        sys::SciMLBase.SavedSubsystemWithFallback{<:SciMLBase.SavedSubsystem, <:AbstractSystem},
+        ps::Union{MTKParameters, SciMLBase.DespecializedParameters}, tspan
+    )
+    collection = invoke(
+        SciMLBase.create_parameter_timeseries_collection,
+        Tuple{SciMLBase.SavedSubsystemWithFallback, Any, Any}, sys, ps, tspan
+    )
+    collection === nothing && return nothing
+    buffers = parent(collection)
+    # SciMLBase owns the representation of partially saved clock partitions.
+    isempty(buffers) && return collection
+    any(is_full_discrete_partition, buffers) || return collection
+    fallback = SymbolicIndexingInterface.symbolic_container(sys)
+    initial_values = Tuple(SciMLBase.get_saveable_values(fallback, ps, i) for i in eachindex(buffers))
+    storage = TrackedDiscreteStorage(buffers, initial_values, typeof(first(initial_values)), eltype(tspan))
+    return ParameterTimeseriesCollection(storage, parameter_values(collection))
 end
 
 @inline __get_blocks(tsidx::Int) = ()
