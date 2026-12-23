@@ -1822,8 +1822,9 @@ function (f::MENativeAffect)(integrator, args...)
     return result
 end
 
-struct MEInitHook{F, O, D}
+struct MEInitHook{F, C, O, D}
     init::F
+    original_cb::C
     observed_at::O
     deps_reader::D
 end
@@ -1841,7 +1842,7 @@ function (h::MEInitHook)(cb, u, t, integrator)
             t = Float64(t),
         )
     end
-    res = h.init(cb, u, t, integrator)
+    res = h.init(h.original_cb, u, t, integrator)
     if wrapper.pending_preinit !== nothing && Float64(t) == wrapper.pending_preinit.t
         post = h.observed_at(integrator.u, integrator.p, t)
         post_deps = h.deps_reader(integrator)
@@ -1856,15 +1857,27 @@ function (h::MEInitHook)(cb, u, t, integrator)
     return res
 end
 
+struct MEFinalizeHook{F, C}
+    finalize::F
+    original_cb::C
+end
+
+(h::MEFinalizeHook)(cb, u, t, integrator) = h.finalize(h.original_cb, u, t, integrator)
+
 wrap_me_affect(affect!, observed_at, set_phase!) =
     isnothing(affect!) || affect! === MTKBase.EMPTY_AFFECT ? affect! :
     MENativeAffect(affect!, observed_at, set_phase!, observed_at.deps_reader)
 
 const DEFAULT_CB_INITIALIZE = SciMLBase.DiscreteCallback((u, t, integrator) -> false, identity).initialize
+const DEFAULT_CB_FINALIZE = SciMLBase.DiscreteCallback((u, t, integrator) -> false, identity).finalize
 
-wrap_me_initialize(init, observed_at) =
+wrap_me_initialize(init, original_cb, observed_at) =
     (isnothing(init) || init === DEFAULT_CB_INITIALIZE) ? init :
-    MEInitHook(init, observed_at, observed_at.deps_reader)
+    MEInitHook(init, original_cb, observed_at, observed_at.deps_reader)
+
+wrap_me_finalize(fin, original_cb) =
+    (isnothing(fin) || fin === DEFAULT_CB_FINALIZE) ? fin :
+    MEFinalizeHook(fin, original_cb)
 
 adapt_me_callback(cb, observed_at, set_phase!) = cb
 function adapt_me_callback(cb::SciMLBase.CallbackSet, observed_at, set_phase!)
@@ -1876,8 +1889,9 @@ end
 function adapt_me_callback(cb::SciMLBase.DiscreteCallback, observed_at, set_phase!)
     return SciMLBase.DiscreteCallback(
         cb.condition, wrap_me_affect(cb.affect!, observed_at, set_phase!);
-        initialize = wrap_me_initialize(cb.initialize, observed_at),
-        cb.finalize, cb.save_positions, cb.initializealg,
+        initialize = wrap_me_initialize(cb.initialize, cb, observed_at),
+        finalize = wrap_me_finalize(cb.finalize, cb),
+        cb.save_positions, cb.initializealg,
         cb.saved_clock_partitions, cb.initialize_save_discretes
     )
 end
@@ -1885,8 +1899,9 @@ function adapt_me_callback(cb::SciMLBase.ContinuousCallback, observed_at, set_ph
     return SciMLBase.ContinuousCallback(
         cb.condition, wrap_me_affect(cb.affect!, observed_at, set_phase!),
         wrap_me_affect(cb.affect_neg!, observed_at, set_phase!);
-        initialize = wrap_me_initialize(cb.initialize, observed_at),
-        cb.finalize, cb.idxs, cb.rootfind, cb.interp_points,
+        initialize = wrap_me_initialize(cb.initialize, cb, observed_at),
+        finalize = wrap_me_finalize(cb.finalize, cb),
+        cb.idxs, cb.rootfind, cb.interp_points,
         cb.save_positions, cb.dtrelax, cb.abstol, cb.reltol, cb.repeat_nudge,
         cb.initializealg, cb.saved_clock_partitions, cb.maybe_discontinuity, cb.initialize_save_discretes
     )
@@ -1894,8 +1909,9 @@ end
 function adapt_me_callback(cb::SciMLBase.VectorContinuousCallback, observed_at, set_phase!)
     return SciMLBase.VectorContinuousCallback(
         cb.condition, wrap_me_affect(cb.affect!, observed_at, set_phase!), cb.len;
-        initialize = wrap_me_initialize(cb.initialize, observed_at),
-        cb.finalize, cb.idxs, cb.rootfind, cb.interp_points,
+        initialize = wrap_me_initialize(cb.initialize, cb, observed_at),
+        finalize = wrap_me_finalize(cb.finalize, cb),
+        cb.idxs, cb.rootfind, cb.interp_points,
         cb.save_positions, cb.dtrelax, cb.abstol, cb.reltol, cb.repeat_nudge,
         cb.initializealg, cb.saved_clock_partitions, cb.maybe_discontinuity, cb.initialize_save_discretes
     )
