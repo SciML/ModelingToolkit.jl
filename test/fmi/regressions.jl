@@ -1425,10 +1425,10 @@ end
     @test sol_back[sys.adder.out] ≈ [1.0, 0.99, 0.98, 0.97, 0.96]
     @test sol_back(0.025; idxs = sys.adder.out) ≈ 0.985
 
-    # Ordered partial projections (symbolic without clocks, physical-only, and numeric)
+    # Ordered and reordered partial projections omitting unrelated host state sys.z
     sym_idxs = filter(!isequal(sys.z), unknowns(sys))
     num_idxs = findall(!isequal(sys.z), unknowns(sys))
-    for idxs in (sym_idxs, [sys.adder.c, sys.x], num_idxs)
+    for idxs in (sym_idxs, reverse(sym_idxs), num_idxs)
         sol_proj = solve(prob_iip, Tsit5(); dt = 0.01, adaptive = false, save_idxs = idxs)
         @test SciMLBase.successful_retcode(sol_proj)
         @test sol_proj[sys.adder.out] ≈ [1.0, 1.01, 1.02, 1.03, 1.04]
