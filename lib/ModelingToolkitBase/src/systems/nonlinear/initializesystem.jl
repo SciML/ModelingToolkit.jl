@@ -827,6 +827,9 @@ function replace_operating_point_constants(op::SymmapT, updates::SymmapT)
         old = get(op, k, COMMON_NOTHING)
         is_numeric_const_array(old) && is_numeric_const_array(v) || return nothing
         old, v = unwrap_const(old), unwrap_const(v)
+        # An untyped parameter can hold a tuple or another container of numbers without a `size`.
+        old isa Union{Number, AbstractArray} && v isa Union{Number, AbstractArray} ||
+            return nothing
         size(old) == size(v) || return nothing
         # A rebuild converts `v` to the declared type of `k`, or throws if it cannot.
         eltype(old) === eltype(v) ||

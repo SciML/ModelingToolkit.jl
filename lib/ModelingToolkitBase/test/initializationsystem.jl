@@ -1481,6 +1481,18 @@ end
         integ = init(remake(prob; p = [p => 3.0]), Rodas5P(); abstol = 1.0e-10, reltol = 1.0e-10)
         @test integ[y]^3 + integ[y] ≈ 5.0
     end
+
+    @testset "Rebuilt for a non-array container of numbers: $(typeof(new))" for (old, new) in [
+            ((1.0, 2.0), (3.0, 4.0)), ((a = 1.0, b = 2.0), (a = 3.0, b = 4.0)),
+            (Set([1.0]), Set([2.0])), (Ref(1.0), Ref(2.0)),
+        ]
+        @parameters c::Any
+        @mtkcompile sys2 = System([D(x) ~ x], t, [x], [c])
+        prob = ODEProblem(sys2, [x => 1.0, c => old], (0.0, 1.0))
+        prob2 = remake(prob; p = [c => new])
+        @test prob2.ps[c] === new
+        @test initsys(prob2) !== initsys(prob)
+    end
 end
 
 struct Multiplier{T}
