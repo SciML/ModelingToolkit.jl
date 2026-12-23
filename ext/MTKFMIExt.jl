@@ -898,16 +898,9 @@ end
 
 function MEOwnerBox(sol_t)
     box = MEOwnerBox(WeakRef(sol_t), MEOutputHistory[], false)
-    # Register one finalizer per owned time vector and avoid Dict operations inside GC.
-    finalizer(sol_t) do _
-        box.dead = true
-        for h in box.histories
-            h.samples = nothing
-            h.flush_pending! = nothing
-        end
-        empty!(box.histories)
-        return nothing
-    end
+    # Register one finalizer per owned time vector; only mark dead here so
+    # `prune_dead_owners!` retires both sample payloads and `archive.histories` entries safely.
+    finalizer(_ -> (box.dead = true; nothing), sol_t)
     return box
 end
 
@@ -2350,6 +2343,7 @@ function fmiMEFinalize!(m, o, ctx, integrator, observed_at, set_phase!)
         end
         wrapper.archive.active_run_id = 0
         reset_instance!(wrapper)
+        prune_dead_owners!(wrapper.archive)
     end
     return (;)
 end

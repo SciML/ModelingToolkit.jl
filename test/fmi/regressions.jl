@@ -1554,20 +1554,24 @@ end
     prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04))
 
     # Repeated erase_sol=true restarts reusing sol.t with save_discretes=false keep bounded histories
-    integ = init(prob, Tsit5(); dt = 1.0e-4, adaptive = false, save_discretes = false)
-    w = MTK.getp(sys, sys.adder.wrapper)(integ)
-    sol_t_ref = WeakRef(SciMLBase.get_sol(integ).t)
-    for k in 1:16
-        k > 1 && SciMLBase.reinit!(integ; erase_sol = true)
-        sol = solve!(integ)
-        @test SciMLBase.successful_retcode(sol)
-        @test sol[sys.adder.c][end] ≈ 0.04
+    w = MTK.getp(sys, sys.adder.wrapper)(prob)
+    function _run_erased_reinit(p_ref, sys_ref, wrapper)
+        integ = init(p_ref, Tsit5(); dt = 1.0e-4, adaptive = false, save_discretes = false)
+        sol_t_ref = WeakRef(SciMLBase.get_sol(integ).t)
+        for k in 1:16
+            k > 1 && SciMLBase.reinit!(integ; erase_sol = true)
+            sol = solve!(integ)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[sys_ref.adder.c][end] ≈ 0.04
+        end
+        @test sol_t_ref.value === SciMLBase.get_sol(integ).t
+        @test length(wrapper.archive.histories) == 1
+        @test length(wrapper.archive.owners) == 1
+        @test length(only(wrapper.archive.owners).histories) == 1
+        @test sum(h -> h.samples === nothing ? 0 : length(h.samples), values(wrapper.archive.histories); init = 0) <= 401
+        return nothing
     end
-    @test sol_t_ref.value === SciMLBase.get_sol(integ).t
-    @test length(w.archive.histories) == 1
-    @test length(w.archive.owners) == 1
-    @test length(only(w.archive.owners).histories) == 1
-    @test sum(h -> h.samples === nothing ? 0 : length(h.samples), values(w.archive.histories); init = 0) <= 401
+    _run_erased_reinit(prob, sys, w)
 
     # CVODE_BDF repeated erase_sol=true with saveat
     fmu_c = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
@@ -1584,16 +1588,40 @@ end
     @test length(wc.archive.histories) == 1
     @test length(wc.archive.owners) == 1
 
-    # Distinct live solutions and GC cleanup
+    # Distinct live solutions and GC cleanup (varying time vectors, reinit!, abandoned step!)
+    function _run_discarded(p_ref, wrapper)
+        discarded = Tuple{WeakRef, Int}[]
+        for k in 1:4
+            s = solve(p_ref, Tsit5(); dt = 0.01 / k, adaptive = false)
+            push!(discarded, (WeakRef(s.t), wrapper.archive.next_run_id))
+        end
+        it_re = init(p_ref, Tsit5(); dt = 0.01, adaptive = false)
+        solve!(it_re)
+        push!(discarded, (WeakRef(SciMLBase.get_sol(it_re).t), wrapper.archive.next_run_id))
+        SciMLBase.reinit!(it_re; erase_sol = true)
+        solve!(it_re)
+        push!(discarded, (WeakRef(SciMLBase.get_sol(it_re).t), wrapper.archive.next_run_id))
+        it_abandoned = init(p_ref, Tsit5(); dt = 0.01, adaptive = false)
+        SciMLBase.step!(it_abandoned)
+        push!(discarded, (WeakRef(SciMLBase.get_sol(it_abandoned).t), wrapper.archive.next_run_id))
+        return discarded
+    end
+
+    GC.gc(true); GC.gc(true)
     live = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
-    temp = Ref{Any}(solve(prob, Tsit5(); dt = 0.01, adaptive = false))
-    @test temp[][sys.adder.out][end] == 1.0
-    temp[] = nothing
-    GC.gc(true)
-    sol_after_gc = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
-    @test SciMLBase.successful_retcode(sol_after_gc)
-    @test any(b -> b.sol_t.value === live.t, w.archive.owners)
-    @test live(0.025; idxs = sys.adder.out) == 1.0
+    live_id = w.archive.next_run_id
+    GC.@preserve live begin
+        discarded = _run_discarded(prob, w)
+        GC.gc(true); GC.gc(true)
+        sol_after_gc = solve(prob, Tsit5(); dt = 0.005, adaptive = false)
+        @test SciMLBase.successful_retcode(sol_after_gc)
+        @test all(entry -> entry[1].value === nothing, discarded)
+        @test all(entry -> !haskey(w.archive.histories, entry[2]), discarded)
+        @test haskey(w.archive.histories, live_id)
+        @test length(w.archive.owners) == 2
+        @test length(w.archive.histories) == 2
+        @test live(0.025; idxs = sys.adder.out) == 1.0
+    end
 
     # Smooth finished segment followed by parameter mutation and erase_sol=false restart
     it_fin = init(prob, Tsit5(); dt = 0.01, adaptive = false)
