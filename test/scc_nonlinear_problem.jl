@@ -807,3 +807,210 @@ end
 include("scc_two_blocks_regression.jl")
 include("scc_zero_state_regression.jl")
 include("scc_array_cache_regression.jl")
+
+@testset "SCC bounds" begin
+    @testset "Bounds on nonlinear SCC blocks" begin
+        @variables bx [bounds = (0.0, 2.0), irreducible = true] by [irreducible = true]
+        @mtkcompile sys = System([0 ~ (bx - 1) * (bx - 3), 0 ~ by^2 - bx])
+        op = [bx => 2.8, by => 1.5]
+        unbounded = solve(NonlinearProblem(sys, op; lb = nothing, ub = nothing))
+        bounded = solve(NonlinearProblem(sys, op))
+        @test SciMLBase.successful_retcode(unbounded)
+        @test SciMLBase.successful_retcode(bounded)
+        @test unbounded[bx] ≈ 3.0
+        @test bounded[bx] ≈ 1.0
+        for iip in (true, false), combine_sccs in (true, false)
+            prob = SCCNonlinearProblem{iip}(sys, op; combine_sccs)
+            @test length(prob.probs) == 2
+            for block in prob.probs
+                expected = NonlinearProblem(block.f.sys, op)
+                @test block.lb == expected.lb
+                @test block.ub == expected.ub
+            end
+            sol = solve(prob)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[bx] ≈ 1.0
+            @test sol[by] ≈ 1.0
+        end
+    end
+    @testset "SCC bounds keywords, parameters, and arrays" begin
+        @parameters lo = 0.0 hi = 2.0
+        @variables x [bounds = (lo, hi), irreducible = true] y [irreducible = true]
+        @mtkcompile sys = System([0 ~ (x - 1) * (x - 3) + 0.1lo, 0 ~ y^2 - x + 0.1hi])
+        op = [x => 2.8, y => 1.5]
+        prob = SCCNonlinearProblem(sys, op)
+        for block in prob.probs
+            expected = NonlinearProblem(block.f.sys, op)
+            @test block.lb == expected.lb
+            @test block.ub == expected.ub
+        end
+        for kwargs in ((; lb = nothing, ub = nothing), (; lb = [-5.0, -6.0]), (; ub = [5.0, 6.0]), (; lb = [-5.0, -6.0], ub = [5.0, 6.0]))
+            whole = NonlinearProblem(sys, op; kwargs...)
+            split = SCCNonlinearProblem(sys, op; kwargs...)
+            for block in split.probs
+                idxs = [findfirst(isequal(v), unknowns(sys)) for v in unknowns(block.f.sys)]
+                @test block.lb == (whole.lb === nothing ? nothing : whole.lb[idxs])
+                @test block.ub == (whole.ub === nothing ? nothing : whole.ub[idxs])
+            end
+        end
+        changed = remake(prob; p = [lo => 0.25, hi => 1.75])
+        for (old, new) in zip(prob.probs, changed.probs)
+            @test new.lb == old.lb
+            @test new.ub == old.ub
+            @test getp(new, lo)(new) == 0.25
+            @test getp(new, hi)(new) == 1.75
+        end
+        changed_sol = solve(changed)
+        @test SciMLBase.successful_retcode(changed_sol)
+        @test changed_sol[x] ≈ 2 - sqrt(0.975)
+        rebuilt = SCCNonlinearProblem(sys, [op; lo => 0.25; hi => 1.75])
+        xb = only(filter(b -> any(isequal(x), unknowns(b.f.sys)), rebuilt.probs))
+        @test xb.lb == [0.25]
+        @test xb.ub == [1.75]
+
+        @variables a[1:2] [bounds = ([0.0, -Inf], [2.0, Inf]), irreducible = true]
+        @mtkcompile arrsys = System([0 ~ (a[1] - 1) * (a[1] - 3), 0 ~ a[2]^2 - a[1]])
+        arrprob = SCCNonlinearProblem(arrsys, [a => [2.8, 1.5]])
+        @test length(arrprob.probs) == 2
+        for block in arrprob.probs
+            if any(isequal(a[1]), unknowns(block.f.sys))
+                @test block.lb == [0.0]
+                @test block.ub == [2.0]
+            else
+                @test block.lb === nothing
+                @test block.ub === nothing
+            end
+        end
+        arrsol = solve(arrprob)
+        @test SciMLBase.successful_retcode(arrsol)
+        @test arrsol[a] ≈ ones(2)
+    end
+
+    @testset "Linear SCCs retain their exact solution" begin
+        @variables x [bounds = (0.0, 2.0), irreducible = true] y [irreducible = true]
+        @mtkcompile sys = System([x ~ 3, 0 ~ y^2 - x])
+        prob = SCCNonlinearProblem(sys, [x => 1.0, y => 1.5])
+        @test count(b -> b isa LinearProblem, prob.probs) == 1
+        @test all(b -> b isa LinearProblem || (b.lb === nothing && b.ub === nothing), prob.probs)
+        sol = solve(prob)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x] ≈ 3.0
+        @test sol[y] ≈ sqrt(3.0)
+    end
+
+    @testset "SCC bounds depending on unknowns are rejected" begin
+        @variables x [irreducible = true]
+        @variables y [bounds = (x, x + 2), irreducible = true]
+        @mtkcompile sys = System([0 ~ x^2 - 4, 0 ~ y^2 - 4x])
+        @test_throws ArgumentError SCCNonlinearProblem(sys, [x => 1.0, y => 2.5])
+        prob = SCCNonlinearProblem(sys, [x => 1.0, y => 2.5]; lb = nothing, ub = nothing)
+        @test all(b -> b.lb === nothing && b.ub === nothing, prob.probs)
+    end
+
+    @testset "Bounds depending on unknowns in the same block" begin
+        @variables y [irreducible = true]
+        @variables x [bounds = (y / 4, 3.0), irreducible = true] z [irreducible = true]
+        @mtkcompile sys = System([0 ~ x^2 + y^2 - 5, 0 ~ x^2 - y^2 + 3, 0 ~ z^2 - x])
+        op = [x => 1.1, y => 2.0, z => 1.0]
+        prob = SCCNonlinearProblem(sys, op)
+        @test length(prob.probs) == 2
+        block = only(filter(b -> any(isequal(x), unknowns(b.f.sys)), prob.probs))
+        idx = findfirst(isequal(x), unknowns(block.f.sys))
+        expected_lb = fill(-Inf, 2)
+        expected_ub = fill(Inf, 2)
+        expected_lb[idx] = 0.5
+        expected_ub[idx] = 3.0
+        @test block.lb == expected_lb
+        @test block.ub == expected_ub
+        sol = solve(prob)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x] ≈ 1.0
+    end
+
+    @testset "Observed variables in SCC bounds" begin
+        @testset "Parameter alias bound" begin
+            @parameters q = 2.0
+            @variables c
+            @variables a [bounds = (0.0, c), irreducible = true] b [irreducible = true]
+            @mtkcompile sys = System([c ~ q, 0 ~ (a - 1) * (a - 3), 0 ~ b^2 - a])
+            @test any(eq -> isequal(eq.lhs, c), observed(sys))
+            prob = SCCNonlinearProblem(sys, [a => 2.8, b => 1.5])
+            ablock = only(filter(block -> any(isequal(a), unknowns(block.f.sys)), prob.probs))
+            @test ablock.lb == [0.0]
+            @test ablock.ub == [2.0]
+            sol = solve(prob)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[a] ≈ 1.0
+            @test sol[b] ≈ 1.0
+        end
+
+        @testset "Torn same-block bound" begin
+            @variables a [irreducible = true] c
+            @variables b [bounds = (c / 10, 4.0), irreducible = true] d [irreducible = true]
+            @mtkcompile sys = System([c ~ 2a, 0 ~ a^2 + b^2 - 5, 0 ~ a^2 - b^2 + 3, 0 ~ d^2 - b])
+            @test any(eq -> isequal(eq.lhs, c), observed(sys))
+            prob = SCCNonlinearProblem(sys, [a => 1.1, b => 2.1, d => 1.5])
+            ablock = only(filter(block -> any(isequal(a), unknowns(block.f.sys)), prob.probs))
+            aidx = findfirst(isequal(a), unknowns(ablock.f.sys))
+            bidx = findfirst(isequal(b), unknowns(ablock.f.sys))
+            @test aidx !== nothing
+            @test bidx !== nothing
+            @test ablock.lb[aidx] == -Inf
+            @test ablock.lb[bidx] ≈ 0.22
+            @test ablock.ub[aidx] == Inf
+            @test ablock.ub[bidx] == 4.0
+            sol = solve(prob)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[a] ≈ 1.0
+            @test sol[b] ≈ 2.0
+            @test sol[d] ≈ sqrt(2.0)
+        end
+
+        @testset "Observed cross-block bound is rejected" begin
+            @variables x [irreducible = true] c
+            @variables y [bounds = (c, c + 2), irreducible = true]
+            @mtkcompile sys = System([0 ~ x^2 - 4, c ~ 2x, 0 ~ y^2 - 9])
+            @test any(eq -> isequal(eq.lhs, c), observed(sys))
+            @test_throws ArgumentError SCCNonlinearProblem(sys, [x => 1.5, y => 2.5])
+        end
+    end
+
+    @testset "Initialization SCC bounds" begin
+        @variables x(t) a(t) [bounds = (0.0, 2.0)] b(t)
+        @mtkcompile sys = System(
+            [D(x) ~ -x, 0 ~ (a - 1) * (a - 3), 0 ~ b^2 - a], t;
+            guesses = [a => 2.8, b => 1.5]
+        )
+        prob = ModelingToolkit.InitializationProblem(sys, 0.0, [x => 1.0])
+        @test prob isa SCCNonlinearProblem
+        sol = solve(prob)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[a] ≈ 1.0
+        @test sol[b] ≈ 1.0
+    end
+    @testset "Bounds refer to unknowns, not residual coordinates" begin
+        for transform in (identity, x -> -2x, conj)
+            lower, upper, guess, root = transform(1.0) == -2.0 ? (-1.0, 0.0, -1.4, -0.5) : (0.0, 2.0, 2.8, 1.0)
+            @variables x [bounds = (lower, upper), irreducible = true] y [irreducible = true]
+            z = transform(x)
+            @mtkcompile sys = System([0 ~ (z - 1) * (z - 3), 0 ~ y^2 - z])
+            sol = solve(SCCNonlinearProblem(sys, [x => guess, y => 1.5]))
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[x] ≈ root
+            @test sol[y] ≈ 1.0
+        end
+    end
+
+    @testset "Bounded SCC algorithm selection" begin
+        @variables x [bounds = (0.0, 2.0), irreducible = true] y [irreducible = true]
+        @mtkcompile sys = System([0 ~ (x - 1) * (x - 3), 0 ~ y^2 - x])
+        prob = SCCNonlinearProblem(sys, [x => 1.5, y => 1.5])
+        for alg in (nothing, NewtonRaphson(), TrustRegion(), FastShortcutNonlinearPolyalg(), SCCNonlinearSolve.SCCAlg())
+            sol = solve(prob, alg)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[x] ≈ 1.0
+            @test sol[y] ≈ 1.0
+        end
+    end
+
+end

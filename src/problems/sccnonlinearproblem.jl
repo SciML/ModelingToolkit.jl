@@ -520,6 +520,15 @@ Systems with multiple SCCs must be time-independent. Convert an algebraic time-d
 system with `mtkcompile(NonlinearSystem(sys))` before constructing the problem. On the
 multi-block path, `check_compatibility = true` raises an `ArgumentError` for a time-dependent
 system.
+
+On the multi-block path, ordinary nonlinear blocks derive box bounds from their own unknowns' `bounds` metadata. Explicit
+`lb`/`ub` keywords override metadata and use the ordering of `unknowns(sys)`. Supplying
+either keyword disables metadata derivation for both sides. Bounds are resolved at
+construction, as for `NonlinearProblem`; `remake` preserves the resolved bounds, so
+reconstruct the problem to resolve metadata with new parameter values. Bounds depending
+on unknowns in other blocks are rejected rather than frozen at an initial guess. Linear blocks ignore
+bounds and retain their exact linear solution, even when it lies outside the box.
+`HomotopyProblem` blocks do not currently support box bounds.
 """
 function SciMLBase.SCCNonlinearProblem(sys::System, op; kwargs...)
     return SCCNonlinearProblem{true}(sys, op; kwargs...)
@@ -744,8 +753,11 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
     else
         (;)
     end
+    lb = get(kwargs, :lb, MTKBase.DeriveBounds())
+    ub = get(kwargs, :ub, MTKBase.DeriveBounds())
     subprobs = []
     subber = Symbolics.FixpointSubstituter{true}(AtomicArrayDictSubstitutionWrapper(op))
+    bound_subber = Symbolics.FixpointSubstituter{true}(Dict(eq.lhs => eq.rhs for eq in observed(sys)))
     for (i, (f, vscc)) in enumerate(zip(nlfuns, decomposition.var_sccs))
         _u0 = SymbolicUtils.Code.create_array(
             typeof(u0), Any, Val(1), Val(length(vscc)), u0[vscc]...
@@ -805,14 +817,30 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
                 end
             end
             _u0 = u0_constructor(u0_eltype.(_u0))
-            prob = if MTKBase.has_any_homotopy(decomposition.subsystems[i])
+            subsys = decomposition.subsystems[i]
+            prob = if MTKBase.has_any_homotopy(subsys)
                 # `f` is the λ-swept residual for this block (see `SCCNonlinearFunction`);
                 # solving the block sweeps λ from the `simplified` form to `actual`. Blocks
                 # are solved in dependency order, so each one reaches `λ = 1` before the
                 # next begins.
                 SciMLBase.HomotopyProblem(f, _u0, p; λspan = (0.0, 1.0), subprob_kwargs...)
             else
-                NonlinearProblem(f, _u0, p; subprob_kwargs...)
+                block_lb, block_ub = if lb isa MTKBase.DeriveBounds && ub isa MTKBase.DeriveBounds
+                    block_unknowns = MTKBase.flat_unknowns(subsys)
+                    for var in block_unknowns, bound in getbounds(var)
+                        if any(v -> !isparameter(v) && !any(isequal(unwrap(v)), block_unknowns), Symbolics.get_variables(bound_subber(bound)))
+                            throw(ArgumentError("SCC bounds cannot depend on unknowns in other blocks; the bound $bound of $var has such a dependency."))
+                        end
+                    end
+                    MTKBase.generate_nonlinear_bounds(subsys, op)
+                else
+                    resolved_lb, resolved_ub = MTKBase.resolve_nonlinear_bounds(subsys, op, lb, ub)
+                    (
+                        resolved_lb === nothing || resolved_lb isa Number ? resolved_lb : resolved_lb[vscc],
+                        resolved_ub === nothing || resolved_ub isa Number ? resolved_ub : resolved_ub[vscc],
+                    )
+                end
+                NonlinearProblem(f, _u0, p; lb = block_lb, ub = block_ub, subprob_kwargs...)
             end
         end
         push!(subprobs, prob)
