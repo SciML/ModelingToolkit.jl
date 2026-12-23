@@ -1523,7 +1523,12 @@ MTK.@register_symbolic _shared_dag_combine(a, b)
     @test call !== nothing
     @test length(visited) <= 64
     input_vars = MTK.Symbolics.get_variables(MTK.SymbolicUtils.arguments(call)[2])
-    @test any(v -> isequal(v, MTK.SymbolicUtils.unwrap(sys.p)), input_vars)
+    @test any(v -> isequal(v, MTK.SymbolicUtils.unwrap(sys.adder.a)), input_vars)
+    @test any(
+        eq -> isequal(eq.lhs, MTK.SymbolicUtils.unwrap(sys.adder.a)) &&
+            any(v -> isequal(v, MTK.SymbolicUtils.unwrap(sys.p)), MTK.Symbolics.get_variables(eq.rhs)),
+        observed(sys)
+    )
 
     prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04))
     cb_noop = DiscreteCallback((u, ti, integ) -> ti == 0.02, integ -> nothing)
@@ -1608,6 +1613,7 @@ end
     SciMLBase.step!(it_step)
     MTKBase.setp(sys, p)(it_step, 9.0)
     SciMLBase.reinit!(it_step, copy(it_step.u); t0 = 0.02, tf = 0.06, erase_sol = false)
+    @test first(SciMLBase.savevalues!(it_step, true))
     again_step = solve!(it_step)
     @test SciMLBase.successful_retcode(again_step)
     @test again_step(0.0; idxs = sys.adder.out) == 1.0
@@ -1615,7 +1621,21 @@ end
     @test again_step(0.02; idxs = sys.adder.out, continuity = :left) == 1.0
     @test again_step(0.02; idxs = sys.adder.out, continuity = :right) == 9.0
     @test_throws r"FMI.*snapshot.*0\.015" again_step(0.015; idxs = sys.adder.out)
+    @test again_step(0.03; idxs = sys.adder.out) == 9.0
     @test again_step(0.05; idxs = sys.adder.out) == 9.0
+
+    # Stepped restart without an explicit boundary save still retains prior discrete points
+    MTKBase.setp(sys, p)(prob, 1.0)
+    it_step_ns = init(prob, Tsit5(); dt = 0.01, adaptive = false)
+    SciMLBase.step!(it_step_ns)
+    SciMLBase.step!(it_step_ns)
+    MTKBase.setp(sys, p)(it_step_ns, 9.0)
+    SciMLBase.reinit!(it_step_ns, copy(it_step_ns.u); t0 = 0.02, tf = 0.06, erase_sol = false)
+    again_step_ns = solve!(it_step_ns)
+    @test SciMLBase.successful_retcode(again_step_ns)
+    @test again_step_ns[sys.adder.out] == [1.0, 1.0, 1.0, 9.0, 9.0, 9.0, 9.0]
+    @test_throws r"FMI.*snapshot.*0\.015" again_step_ns(0.015; idxs = sys.adder.out)
+    @test again_step_ns(0.05; idxs = sys.adder.out) == 9.0
 end
 
 @testset "Model Exchange prepared callback shares one typed dependency reader" begin
@@ -1637,7 +1657,14 @@ end
     @test isconcretetype(typeof(hook.affect!))
     @test isconcretetype(typeof(hook.initialize))
     @test isconcretetype(typeof(hook.affect!.deps_reader))
-    @test @inferred(hook.affect!.deps_reader(integ)) == (1.0,)
+    prob_spec = ODEProblem{true, SciMLBase.FullSpecialize}(
+        sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04); callback = cb
+    )
+    integ_spec = init(prob_spec, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02])
+    hook_spec = only(filter(c -> c.affect! isa FMIExt.MENativeAffect, integ_spec.opts.callback.discrete_callbacks))
+    deps_vals = @inferred(hook_spec.affect!.deps_reader(integ_spec))
+    @test deps_vals isa Tuple{Float64, Float64}
+    @test sort!(collect(deps_vals)) == [0.0, 1.0]
     sol = solve!(integ)
     @test SciMLBase.successful_retcode(sol)
     @test sol(0.025; idxs = sys.adder.out) ≈ 0.005
@@ -1654,7 +1681,7 @@ end
     else
         inputs = [MTK.getname(v) for v in unknowns(comp) if MTK.isinput(v)]
         [
-            [getproperty(comp, n) ~ (n === :Float64_continuous_input ? x : 0.0) for n in inputs];
+            [getproperty(comp, n) ~ (n === :Float64_continuous_input ? x : n === :Enumeration_input ? 1.0 : 0.0) for n in inputs];
             D(x) ~ 0.0
         ]
     end
