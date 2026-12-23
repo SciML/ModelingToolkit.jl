@@ -152,16 +152,9 @@ function ChainRulesCore.rrule(
                 tunable, initials, discrete, constant, nonnumeric
             )
             idxs′ = NoTangent()
-            # The cotangent of an array parameter is a view into `buf′`; copy it, since
-            # Mooncake's `@from_rrule` accumulates plain arrays only.
-            vals′ = map(idxs) do i
-                val′ = MTK._ducktyped_parameter_values(buf′, i)
-                val′ isa SubArray ? copy(val′) : val′
-            end
-            # Mooncake and Zygote both need a `Tuple` cotangent for a `Tuple` of values.
-            if vals isa Tuple
-                vals′ = Tuple(vals′)
-            end
+            vals′ = map(i -> MTK._ducktyped_parameter_values(buf′, i), idxs)
+            # Zygote needs a `Tuple` cotangent for a `Tuple` of values.
+            vals isa Tuple && (vals′ = Tuple(vals′))
             return f′, indp′, oldbuf′, idxs′, vals′
         end
     end

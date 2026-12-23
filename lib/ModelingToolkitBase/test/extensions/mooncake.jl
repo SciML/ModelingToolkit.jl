@@ -38,6 +38,20 @@ loss(prob) = sum(abs2, Array(solve(prob, Tsit5(); saveat = 0.1)))
     α_q(c) = (ps = set_α_q(prob, (c[1], c[2:3])); get_α(ps) + sum(get_q(ps)))
     @test mooncake_gradient(α_q, [1.0, 0.3, 1.0]) == ones(3)
     @test Zygote.gradient(α_q, [1.0, 0.3, 1.0])[1] == ones(3)
+
+    # The array as a view, and the values in a `Vector{Any}`.
+    weighted(ps) = 3 * get_α(ps) + 5 * get_q(ps)[1] - 7 * get_q(ps)[2]
+    from_view(c) = weighted(set_α_q(prob, (c[1], @view(c[3:4]))))
+    @test mooncake_gradient(from_view, [1.0, 2.0, 0.3, 1.0, 4.0]) == [3.0, 0.0, 5.0, -7.0, 0.0]
+    from_vector(c) = weighted(set_α_q(prob, Any[c[1], c[2:3]]))
+    @test mooncake_gradient(from_vector, [1.0, 0.3, 1.0]) == [3.0, 5.0, -7.0]
+
+    # What is not set goes back to the old parameters.
+    p = parameter_values(prob)
+    kept(v) = weighted(set_αq1(SciMLStructures.replace(SciMLStructures.Tunable(), p, v), [2.0, 3.0]))
+    unset = [i for i in eachindex(p.tunable) if p.tunable[i] != set_αq1(prob, [2.0, 3.0]).tunable[i]]
+    @test all(iszero, mooncake_gradient(kept, collect(p.tunable))[unset])
+    @test sum(mooncake_gradient(kept, collect(p.tunable))) == -7.0
 end
 
 @testset "`u0` set with `remake`" begin # https://github.com/SciML/ModelingToolkit.jl/issues/4180
@@ -64,7 +78,7 @@ end
 end
 
 # The value of a callable parameter sits in the non-numeric portion; a Float64 field in it,
-# as in a ModelingToolkitNeuralNets network, gives it a Mooncake tangent.
+# as in a ModelingToolkitNeuralNets network, gives it a Mooncake tangent of its own.
 struct Gain
     k::Float64
 end
@@ -87,9 +101,11 @@ end
     β_gain(c) = (ps = set_β_gain(gain_prob, (c[1], Gain(3.0))); get_β(ps) * get_gain(ps)(2.0))
     @test mooncake_gradient(β_gain, [1.0]) == [6.0]
 
-    # Mooncake leaves the non-numeric portion out; Zygote still gets the cotangent of a
-    # callable built from the value it differentiates.
+    # A callable built from the value that is differentiated: d(2βk) at β = 3, k = 4.
+    β_k(c) = (ps = set_β_gain(gain_prob, (c[1], Gain(c[2]))); get_β(ps) * get_gain(ps)(2.0))
+    @test mooncake_gradient(β_k, [3.0, 4.0]) == [8.0, 6.0]
     p = parameter_values(gain_prob)
     gain_at_3(k) = MTKParameters(p.tunable, p.initials, p.discrete, p.constant, ([Gain(k)],), p.caches).nonnumeric[1][1](3.0)
+    @test mooncake_gradient(gain_at_3, 2.0) == 3.0
     @test Zygote.gradient(gain_at_3, 2.0)[1] == 3.0
 end
