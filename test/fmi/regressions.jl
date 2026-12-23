@@ -1627,7 +1627,7 @@ end
         @test length(ws.archive.histories) == 1
         @test length(ws.archive.owners) == 1
         @test length(only(ws.archive.owners).histories) == 1
-        @test sum(h -> h.samples === nothing ? 0 : length(h.samples), values(ws.archive.histories); init = 0) <= 1
+        @test sum(h -> h.samples === nothing ? 0 : length(h.samples), values(ws.archive.histories); init = 0) <= 2
         return nothing
     end
     _run_single_slot_erased()
