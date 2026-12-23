@@ -36,6 +36,8 @@ function (sj::SymbolicJacobian{T})(x, args...) where {T}
     return SparseMatrixCSC(m, n, copy(colptr), copy(rowval), vals)
 end
 
+_matrix_type(::SymbolicJacobian, ::Type{T}) where {T} = SparseMatrixCSC{T, Int}
+
 _num_rows(pj::PreparedJacobian) = length(pj.buf)
 _num_rows(sj::SymbolicJacobian) = size(sj.pattern, 1)
 
@@ -242,8 +244,8 @@ function _descriptor_system(linfun, lin)
         g[order] -= A * x[order]
         h -= C * x[order]
     end
-    if linfun.num_inputs > 0
-        input_vals = _linearization_input_vals(linfun, p)
+    input_vals = _linearization_input_vals(linfun, p)
+    if input_vals !== nothing
         g[order] -= B * input_vals
         h -= D * input_vals
     end

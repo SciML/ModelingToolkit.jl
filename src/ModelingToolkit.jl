@@ -77,7 +77,7 @@ using UnPack: @unpack
 RuntimeGeneratedFunctions.init(@__MODULE__)
 
 import DifferentiationInterface as DI
-using ADTypes: AutoForwardDiff, AutoFiniteDiff
+using ADTypes: AutoForwardDiff, AutoFiniteDiff, AutoSparse
 import SciMLPublic: @public
 import PreallocationTools
 import PreallocationTools: DiffCache

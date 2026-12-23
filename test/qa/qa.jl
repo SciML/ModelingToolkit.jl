@@ -4,6 +4,7 @@ using ModelingToolkitTearing
 using StateSelection
 using Aqua
 using JET
+using SafeTestsets
 using SciMLTesting
 using Test
 import ModelingToolkit: t_nounits as t, D_nounits as D
@@ -57,6 +58,8 @@ end
     g = build_explicit_observed_function(io_sys, [x + u * t]; inputs = [u])
     @test g([1.0], [2.0], p, 3.0) ≈ [7.0]
 end
+
+@safetestset "Inference of linearization" include("linearization_inference.jl")
 
 # The exact set of externally-owned bindings ModelingToolkit deliberately exposes as part
 # of its own public API. ModelingToolkit is a facade: `@reexport using ModelingToolkitBase`

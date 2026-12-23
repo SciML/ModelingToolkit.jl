@@ -453,7 +453,7 @@ function _linearization_function_compiled(
         length(unknowns(sys)),
         prob, h, u0 === nothing ? nothing : similar(u0, T), uf_jac, h_jac, pf_jac,
         hp_jac, initializealg, initialization_kwargs, initial_idxs_for_unknowns,
-        held_params, descriptor, affine_constants
+        held_params, affine_constants
     )
     return lin_fun, sys
 end
@@ -673,16 +673,16 @@ mutable struct LinearizationFunction{
     """
     const loop_opening_params::Vector{SymbolicT}
     """
-    Whether [`linearize`](@ref) returns the unreduced descriptor system by default.
-    """
-    const descriptor::Bool
-    """
     For the equations and for the outputs, the indices of those known to be affine and the
     function `(p, t) -> values` of their constant terms, if the function was built with
-    `descriptor = true`.
+    `descriptor = true`, else `nothing`.
     """
     const affine_constants::AF
 end
+
+# Whether `linearize` returns the descriptor system by default. It is read from the type of
+# `affine_constants`, so that the return type of `linearize` can be inferred.
+_is_descriptor(f::LinearizationFunction) = f.affine_constants !== nothing
 
 SymbolicIndexingInterface.symbolic_container(f::LinearizationFunction) = f.prob
 SymbolicIndexingInterface.state_values(f::LinearizationFunction) = state_values(f.prob)
@@ -1025,9 +1025,9 @@ matrices, operating_point = solve(prob)
 matrices.A == [-1.0;;]
 ```
 """
-function CommonSolve.solve(
+Base.@constprop :aggressive function CommonSolve.solve(
         prob::LinearizationProblem; allow_input_derivatives = false,
-        descriptor = prob.f.descriptor
+        descriptor = _is_descriptor(prob.f)
     )
     u0 = state_values(prob)
     p = parameter_values(prob)
@@ -1401,10 +1401,10 @@ lsys_sym, _ = ModelingToolkit.linearize_symbolic(cl, [f.u], [p.x])
 @assert substitute(lsys_sym.A, ModelingToolkit.defaults(cl)) == lsys.A
 ```
 """
-function linearize(
+Base.@constprop :aggressive function linearize(
         sys, lin_fun::LinearizationFunction; t = 0.0,
         op = Dict(), allow_input_derivatives = false,
-        p = SciMLBase.NullParameters(), descriptor = lin_fun.descriptor
+        p = SciMLBase.NullParameters(), descriptor = _is_descriptor(lin_fun)
     )
     if op isa LinearizationOpPoint && op.t isa AbstractVector
         ops = _build_op_from_solution(op)
@@ -1481,6 +1481,26 @@ function _check_held_signals(held_params, op)
     )
 end
 
+# The matrix type of the results of `solve` for the Jacobian `jac` of a `LinearizationFunction`
+# with element type `T`, or `nothing` if the type of `jac` does not determine it.
+_matrix_type(::Nothing, ::Type) = nothing
+_matrix_type(::PreparedJacobian, ::Type{T}) where {T} = Matrix{T}
+_matrix_type(::PreparedJacobian{<:Any, <:Any, <:Any, <:Any, <:AutoSparse}, ::Type) = nothing
+
+# The type of the matrices that `solve` returns for `lin_fun`, or `Any` if it is not known.
+# Inference cannot find it, since the initialization returns `u` and `p` as `Any`, so
+# `__linearize_multiple_op_barrier` asserts it.
+function _matrices_type(lin_fun::LinearizationFunction)
+    T = eltype(lin_fun.prob.u0)
+    M = _matrix_type(lin_fun.uf_jac, T)
+    M === nothing && return Any
+    return if _is_descriptor(lin_fun)
+        @NamedTuple{E::M, A::M, B::M, C::M, D::M, g::Vector{T}, h::Vector{T}}
+    else
+        @NamedTuple{A::M, B::M, C::M, D::M}
+    end
+end
+
 function __linearize_multiple_op_barrier(ssys, lin_fun; ops, ts, allow_input_derivatives)
     # Build the linearization problem once and reuse it across all time points, mutating
     # only the operating point and `.t`. This avoids reconstructing the problem and
@@ -1496,7 +1516,10 @@ function __linearize_multiple_op_barrier(ssys, lin_fun; ops, ts, allow_input_der
     targets = map(k -> is_parameter(prob, Initial(k)) ? Initial(k) : k, op_keys)
     setters = map(target -> setu(prob, target), targets)
 
-    results = map(zip(ops, ts)) do (op, t)
+    results = Vector{_matrices_type(lin_fun)}(undef, length(ops))
+    Point = @NamedTuple{x::typeof(lin_fun.prob.u0), p::typeof(lin_fun.prob.p), t::eltype(ts)}
+    xpts = Vector{Point}(undef, length(ops))
+    for (i, (op, t)) in enumerate(zip(ops, ts))
         op = as_atomic_dict_with_defaults(Dict{SymbolicT, SymbolicT}(op), COMMON_NOTHING)
         evaluate_varmap!(op, keys(op))
         for (setter, target, k) in zip(setters, targets, op_keys)
@@ -1506,9 +1529,10 @@ function __linearize_multiple_op_barrier(ssys, lin_fun; ops, ts, allow_input_der
             setter(prob, _complete_array_value(prob, target, _resolve_op_value(prob, v)))
         end
         prob.t = t
-        solve(prob; allow_input_derivatives)
+        results[i], xpts[i] = solve(prob; allow_input_derivatives)
     end
-    return first.(results), last.(results)
+    # narrows the element type if `_matrices_type` does not know it
+    return map(identity, results), xpts
 end
 
 function linearize(
