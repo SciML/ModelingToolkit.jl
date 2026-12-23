@@ -1722,23 +1722,6 @@ function prepare_me_affect(f, observed_at, setters)
     return MEAffect(f, observed_at, set_run!, set_epoch!, set_phase!, set_discrete_outputs!), adapt
 end
 
-function _find_wrapper_call(
-        expr, w_raw, visited = Base.IdSet{SymbolicUtils.BasicSymbolic}()
-    )
-    ex = SymbolicUtils.unwrap(expr)
-    ex isa SymbolicUtils.BasicSymbolic || return nothing
-    SymbolicUtils.iscall(ex) || return nothing
-    ex in visited && return nothing
-    push!(visited, ex)
-    op = SymbolicUtils.operation(ex)
-    (op === w_raw || isequal(op, w_raw)) && return ex
-    for arg in SymbolicUtils.arguments(ex)
-        found = _find_wrapper_call(arg, w_raw, visited)
-        found === nothing || return found
-    end
-    return nothing
-end
-
 function record_me_native_save!(observed_at, integrator, i, finalizing)
     o = observed_at(integrator.u, integrator.p, integrator.t)
     history = active_me_history(o.wrapper)

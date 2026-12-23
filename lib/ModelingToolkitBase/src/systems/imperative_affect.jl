@@ -489,11 +489,6 @@ function collect_observation_dependencies(sys, obs_exprs)
     return states, partitions
 end
 
-function _observation_deps_reader(sys, obs_exprs)
-    _, _, sym_deps = _walk_observation_dependencies(sys, obs_exprs; collect_symbols = true)
-    return isempty(sym_deps) ? Returns(()) : getu(sys, Tuple(sym_deps))
-end
-
 """
     $(TYPEDSIGNATURES)
 
@@ -702,12 +697,7 @@ function compile_functional_affect(
         mod_partitions = NamedTuple{mod_names}(
             Tuple(collect_observation_dependencies(sys, (sym,))[2] for sym in mod_exprs)
         )
-        dep_exprs = Any[
-            expr for (sym, expr) in zip(obs_syms, obs_exprs) if sym in (:inputs, :params)
-        ]
-        deps_reader = isempty(dep_exprs) ?
-            (isempty(sym_deps) ? Returns(()) : getu(sys, Tuple(sym_deps))) :
-            _observation_deps_reader(sys, dep_exprs)
+        deps_reader = isempty(sym_deps) ? Returns(()) : getu(sys, Tuple(sym_deps))
         return AffectObservations(
             obs_fun, Val(obs_sym_tuple), partitions, states, mod_partitions, deps_reader
         )
