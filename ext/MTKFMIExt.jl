@@ -2,8 +2,7 @@ module MTKFMIExt
 
 using ModelingToolkit
 using SymbolicIndexingInterface: NotSymbolic, symbolic_type, parameter_index, parameter_values,
-    is_parameter_timeseries, Timeseries, get_parameter_timeseries_collection, state_values,
-    getu, is_parameter, is_variable
+    is_parameter_timeseries, Timeseries, get_parameter_timeseries_collection, state_values
 using ModelingToolkitBase: t_nounits, D_nounits
 using DocStringExtensions: TYPEDEF, TYPEDFIELDS, TYPEDSIGNATURES
 import ModelingToolkit as MTK
@@ -874,8 +873,6 @@ mutable struct MEOutputHistory
     native_boundary::Union{Nothing, MENativeBoundary}
     native_affect_depth::Int
     manual_boundaries::Dict{Int, MENativeBoundary}
-    dep_checked::Bool
-    dep_getter::Any
     step_t::Float64
     step_states::Vector{Float64}
     step_inputs::Vector{Float64}
@@ -887,7 +884,7 @@ function MEOutputHistory(run_id::Int, sol_t)
     return MEOutputHistory(
         run_id, WeakRef(sol_t), Dict{NTuple{3, Float64}, Vector{Float64}}(), 1, false,
         false, false, false, 0, WeakRef(nothing), nothing, 0, Dict{Int, MENativeBoundary}(),
-        false, nothing, NaN, Float64[], Float64[], Float64[], nothing
+        NaN, Float64[], Float64[], Float64[], nothing
     )
 end
 
@@ -1749,80 +1746,6 @@ function _find_wrapper_call(
     return nothing
 end
 
-function _build_me_dep_getter(wrapper, integrator)
-    sol = SciMLBase.get_sol(integrator)
-    sys = SciMLBase.get_root_indp(sol.prob)
-    sys === nothing && return nothing
-    w_raw = nothing
-    for sym in MTK.parameters(sys)
-        idx = parameter_index(sys, sym)
-        idx === nothing && continue
-        if parameter_values(integrator, idx) === wrapper
-            w_raw = SymbolicUtils.unwrap(sym)
-            break
-        end
-    end
-    w_raw === nothing && return nothing
-    visited = Base.IdSet{SymbolicUtils.BasicSymbolic}()
-    call = nothing
-    for eq in Iterators.flatten((MTK.equations(sys), MTK.observed(sys)))
-        call = _find_wrapper_call(eq.rhs, w_raw, visited)
-        call === nothing || break
-    end
-    call === nothing && return nothing
-    args = SymbolicUtils.arguments(call)
-    length(args) >= 3 || return nothing
-    obs_map = Dict{Any, Any}(SymbolicUtils.unwrap(eq.lhs) => eq.rhs for eq in MTK.observed(sys))
-    seen_obs = Set{Any}()
-    deps = Any[]
-    seen_deps = Set{Any}()
-    queue = Any[args[2], args[3]]
-    syms = Set{Any}()
-    iv = MTKBase.has_iv(sys) ? SymbolicUtils.unwrap(MTKBase.get_iv(sys)) : nothing
-    while !isempty(queue)
-        item = SymbolicUtils.unwrap(pop!(queue))
-        item isa SymbolicUtils.BasicSymbolic || continue
-        empty!(syms)
-        SymbolicUtils.search_variables!(syms, item)
-        for v in syms
-            iv !== nothing && isequal(v, iv) && continue
-            if haskey(obs_map, v)
-                if !(v in seen_obs)
-                    push!(seen_obs, v)
-                    push!(queue, obs_map[v])
-                end
-            elseif is_variable(sys, v) || is_parameter(sys, v)
-                if !(v in seen_deps)
-                    push!(seen_deps, v)
-                    if is_variable(sys, v)
-                        push!(deps, v)
-                    else
-                        pidx = parameter_index(sys, v)
-                        if pidx !== nothing && parameter_values(integrator, pidx) isa Union{Number, AbstractArray}
-                            push!(deps, v)
-                        end
-                    end
-                end
-            end
-        end
-    end
-    isempty(deps) && return nothing
-    return getu(sys, Tuple(deps))
-end
-
-function _read_me_deps(history, wrapper, integrator)
-    if history !== nothing
-        if !history.dep_checked
-            history.dep_getter = _build_me_dep_getter(wrapper, integrator)
-            history.dep_checked = true
-        end
-        return history.dep_getter === nothing ? () : history.dep_getter(integrator)
-    else
-        getter = _build_me_dep_getter(wrapper, integrator)
-        return getter === nothing ? () : getter(integrator)
-    end
-end
-
 function record_me_native_save!(observed_at, integrator, i, finalizing)
     o = observed_at(integrator.u, integrator.p, integrator.t)
     history = active_me_history(o.wrapper)
@@ -1853,10 +1776,11 @@ function prepare_me_step(f, observed_at, setters)
     return affect, adapt, :after_callbacks, on_save
 end
 
-struct MENativeAffect{F, O, S}
+struct MENativeAffect{F, O, S, D}
     affect!::F
     observed_at::O
     set_phase!::S
+    deps_reader::D
 end
 
 function (f::MENativeAffect)(integrator, args...)
@@ -1869,7 +1793,7 @@ function (f::MENativeAffect)(integrator, args...)
     pre_params = copy(as_fmi_vector(o.params))
     pre_states = copy(as_fmi_vector(o.state_values))
     pre_epoch = Float64(o.event_epoch)
-    pre_deps = _read_me_deps(history, o.wrapper, integrator)
+    pre_deps = f.deps_reader(integrator)
     before = MENativeBoundary(me_key(o, integrator.t), lastindex(times), pre_inputs)
     if save_me_points!(observed_at, f.set_phase!, history, o, integrator, before)
         # Saving older points can leave the FMU at a different time.
@@ -1882,7 +1806,7 @@ function (f::MENativeAffect)(integrator, args...)
         history.native_affect_depth -= 1
     end
     post = observed_at(integrator.u, integrator.p, integrator.t)
-    post_deps = _read_me_deps(history, o.wrapper, integrator)
+    post_deps = f.deps_reader(integrator)
     mutated = !(
         isequal(pre_inputs, as_fmi_vector(post.inputs)) &&
             isequal(pre_params, as_fmi_vector(post.params)) &&
@@ -1898,16 +1822,17 @@ function (f::MENativeAffect)(integrator, args...)
     return result
 end
 
-struct MEInitHook{F, O}
+struct MEInitHook{F, O, D}
     init::F
     observed_at::O
+    deps_reader::D
 end
 
 function (h::MEInitHook)(cb, u, t, integrator)
     o = h.observed_at(u, integrator.p, t)
     wrapper = o.wrapper
     if !wrapper.in_solve && wrapper.pending_preinit === nothing && haskey(o, :state_values)
-        pre_deps = _read_me_deps(nothing, wrapper, integrator)
+        pre_deps = h.deps_reader(integrator)
         wrapper.pending_preinit = (
             inputs = copy(as_fmi_vector(o.inputs)),
             params = copy(as_fmi_vector(o.params)),
@@ -1919,7 +1844,7 @@ function (h::MEInitHook)(cb, u, t, integrator)
     res = h.init(cb, u, t, integrator)
     if wrapper.pending_preinit !== nothing && Float64(t) == wrapper.pending_preinit.t
         post = h.observed_at(integrator.u, integrator.p, t)
-        post_deps = _read_me_deps(nothing, wrapper, integrator)
+        post_deps = h.deps_reader(integrator)
         pre = wrapper.pending_preinit
         if isequal(pre.inputs, as_fmi_vector(post.inputs)) &&
                 isequal(pre.params, as_fmi_vector(post.params)) &&
@@ -1933,13 +1858,13 @@ end
 
 wrap_me_affect(affect!, observed_at, set_phase!) =
     isnothing(affect!) || affect! === MTKBase.EMPTY_AFFECT ? affect! :
-    MENativeAffect(affect!, observed_at, set_phase!)
+    MENativeAffect(affect!, observed_at, set_phase!, observed_at.deps_reader)
 
 const DEFAULT_CB_INITIALIZE = SciMLBase.DiscreteCallback((u, t, integrator) -> false, identity).initialize
 
 wrap_me_initialize(init, observed_at) =
     (isnothing(init) || init === DEFAULT_CB_INITIALIZE) ? init :
-    MEInitHook(init, observed_at)
+    MEInitHook(init, observed_at, observed_at.deps_reader)
 
 adapt_me_callback(cb, observed_at, set_phase!) = cb
 function adapt_me_callback(cb::SciMLBase.CallbackSet, observed_at, set_phase!)
