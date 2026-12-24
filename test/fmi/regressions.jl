@@ -1852,7 +1852,19 @@ end
     deps_default = @inferred(read_obs_deps(hook.affect!.observed_at, integ.u, uw_p_default, integ.t))
     @test all(v -> v isa Float64, deps_default)
     @test 0.0 in deps_default && 1.0 in deps_default
-    @test (read_obs_deps(hook.affect!.observed_at, integ.u, uw_p_default, integ.t); @allocated read_obs_deps(hook.affect!.observed_at, integ.u, uw_p_default, integ.t)) == 0
+    ps_default = MTKBase.SymbolicIndexingInterface.ProblemState(;
+        u = integ.u, p = uw_p_default, t = integ.t
+    )
+    alloc_reader(r, st) = (r(st); @allocated r(st))
+    alloc_obs_deps(o, u, p, ti) = (read_obs_deps(o, u, p, ti); @allocated read_obs_deps(o, u, p, ti))
+    @test alloc_reader(hook.affect!.observed_at.deps_reader, ps_default) == 0
+    obs_allocs = alloc_obs_deps(hook.affect!.observed_at, integ.u, uw_p_default, integ.t)
+    if VERSION >= v"1.11"
+        @test obs_allocs == 0
+    else
+        # Julia 1.10 escape analysis heap-boxes the ProblemState wrapper (128 B).
+        @test obs_allocs <= 128
+    end
     prob_spec = ODEProblem{true, SciMLBase.FullSpecialize}(
         sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04); callback = cb
     )
