@@ -17,6 +17,7 @@ import DiffEqBase
 using SymbolicIndexingInterface
 using Setfield
 using LinearAlgebra
+using SparseArrays: sparse
 rng = StableRNG(12345)
 
 function get_callback(prob)
@@ -1688,6 +1689,72 @@ if @isdefined(ModelingToolkit)
         sol = solve(prob, FBDF())
         @test SciMLBase.successful_retcode(sol)
     end
+end
+
+@testset "Conflicting assignments in symbolic affects (#5427)" begin
+    @variables x(t) y(t) a(t)[1:2] m(t)[1:2, 1:2]
+    function compile_affect(affect, eqs = [D(x) ~ 0, D(y) ~ x])
+        @named sys = System(eqs, t; discrete_events = [[1.0] => affect])
+        return mtkcompile(sys)
+    end
+
+    conflict = r"^ArgumentError: Conflicting equations in symbolic affect:"
+    for affect in (
+            [x ~ 2.0, x ~ 3.0],
+            [x ~ 3.0, x ~ 2.0],
+            [x ~ Pre(x) + 1, x ~ Pre(x) + 2],
+            [x ~ y + 1, x ~ 2.0, x ~ 3.0],
+            [2.0 ~ x, x ~ 3.0],
+            [[x, x] ~ [2.0, 3.0]],
+        )
+        @test_throws conflict compile_affect(affect)
+    end
+    @test_throws conflict compile_affect([D(x) ~ 2.0, D(x) ~ 3.0], [D(D(x)) ~ 0])
+    array_eqs = [D(a) ~ [0.0, 0.0]]
+    @test_throws conflict compile_affect([a ~ [2.0, 4.0], a ~ [3.0, 4.0]], array_eqs)
+    @test_throws conflict compile_affect([a ~ [2.0, 4.0], a[1] ~ 3.0], array_eqs)
+
+    for (affect, expected_y) in (
+            ([x ~ y + 1, x ~ 2y], 2.0),
+            ([x ~ 2.0, x ~ 2.0], 1.0),
+            ([[x, x] ~ [2.0, 2.0]], 1.0),
+        )
+        sys = compile_affect(affect)
+        sol = solve(ODEProblem(sys, [x => 0.0, y => 0.0], (0.0, 2.0)), Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol(0.5; idxs = x) ≈ 0.0
+        @test sol(0.5; idxs = y) ≈ 0.0
+        @test sol(1.5; idxs = x) ≈ 2.0
+        @test sol(1.5; idxs = y) ≈ expected_y
+    end
+
+    sys = compile_affect([a ~ [2.0, 4.0], a[1] ~ 2.0], array_eqs)
+    sol = solve(ODEProblem(sys, [a => [0.0, 0.0]], (0.0, 2.0)), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol(0.5; idxs = a) ≈ [0.0, 0.0]
+    @test sol(1.5; idxs = a) ≈ [2.0, 4.0]
+
+    matrix_eqs = [D(m) ~ zeros(2, 2), D(x) ~ 0]
+    diagonal = [2.0 0.0; 0.0 3.0]
+    @test_throws conflict compile_affect([m ~ sparse(diagonal), m[1, 2] ~ 1.0], matrix_eqs)
+    sys = compile_affect([m ~ sparse(diagonal), x ~ 4.0], matrix_eqs)
+    sol = solve(ODEProblem(sys, [m => zeros(2, 2), x => 0.0], (0.0, 2.0)), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol(0.5; idxs = m) ≈ zeros(2, 2)
+    @test sol(1.5; idxs = m) ≈ diagonal
+    @test sol(1.5; idxs = x) ≈ 4.0
+
+    # Rewriting log(exp(Pre(y))) to Pre(y) would change the result when exp overflows.
+    sys = compile_affect(
+        [
+            x ~ 1 + ifelse(Pre(y) > 1500, 2, 1),
+            x ~ ifelse(log(exp(Pre(y))) > 1500, 2, 1),
+        ]
+    )
+    sol = solve(ODEProblem(sys, [x => 0.0, y => 1000.0], (0.0, 2.0)), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol(0.5; idxs = x) ≈ 0.0
+    @test sol(1.5; idxs = x) ≈ 2.0
 end
 
 @testset "Algebraic equation with input variable in symbolic affect" begin
