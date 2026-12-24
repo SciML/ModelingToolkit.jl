@@ -2247,6 +2247,10 @@ rows it occupies in the generated code and in the mass matrix.
 See also [`equations`](@ref) and [`ModelingToolkitBase.get_eqs`](@ref).
 """
 function full_equations(sys::AbstractSystem; simplify = false)
+    return scalarize_array_equations(unscalarized_full_equations(sys; simplify))
+end
+
+function unscalarized_full_equations(sys::AbstractSystem; simplify = false)
     subsys = get_systems(sys)
     # Fast path using `IRInfo`
     if isempty(subsys)
@@ -2259,11 +2263,11 @@ function full_equations(sys::AbstractSystem; simplify = false)
         for (eq, rhs_idx) in zip(eqs, info.eqs_idxs)
             push!(new_eqs, eq.lhs ~ ir[rhs_idx])
         end
-        return scalarize_array_equations(new_eqs)
+        return new_eqs
     end
-    empty_substitutions(sys) && return scalarize_array_equations(equations(sys))
+    empty_substitutions(sys) && return equations(sys)
     subs = get_substitutions(sys)
-    neweqs = map(equations(sys)) do eq
+    return map(equations(sys)) do eq
         if iscall(eq.lhs) && operation(eq.lhs) isa Union{Shift, Differential}
             return substitute_and_simplify(eq.lhs, subs, simplify) ~
                 substitute_and_simplify(
@@ -2279,7 +2283,6 @@ function full_equations(sys::AbstractSystem; simplify = false)
         end
         eq
     end
-    return scalarize_array_equations(neweqs)
 end
 
 """
