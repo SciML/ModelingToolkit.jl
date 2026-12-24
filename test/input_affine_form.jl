@@ -2,6 +2,7 @@ using ModelingToolkit, Test
 using ModelingToolkit: t_nounits as t, D_nounits as D
 using Symbolics
 using StaticArrays
+using ForwardDiff
 using Symbolics.DomainSets: ClosedInterval
 
 # Evaluate the expressions `exprs` at the values `vals` of the variables.
@@ -78,6 +79,49 @@ end
         test_reconstruction(eqs, f, g, [x], [u])
         @test evaluate(g, Dict(x => 1.0)) == reshape([7.0], 1, 1)
         @test evaluate(g, Dict(x => -1.0)) == reshape([-1.0], 1, 1)
+    end
+
+    @testset "Shared subexpressions" begin
+        @variables x(t) u(t)
+        r = unwrap(x)
+        for i in 1:16
+            r = unwrap(sin(r) + cos(r))
+        end
+        visits = 0
+        ModelingToolkit._any_subexpression(r) do e
+            visits += 1
+            nothing
+        end
+        @test visits < 5000
+
+        r = x
+        for i in 1:10
+            r = sin(r) + cos(r)
+        end
+        eqs = [D(x) ~ r + u]
+        f, g = input_affine_form(eqs, [u])
+        @test isequal(g, Num[1;;])
+        test_reconstruction(eqs, f, g, [x], [u]; n = 2)
+
+        r = u
+        for i in 1:12
+            r = ifelse(x > i, r + 1, r - 1)
+        end
+        eqs = [D(x) ~ r]
+        f, g = input_affine_form(eqs, [u])
+        test_reconstruction(eqs, f, g, [x], [u]; n = 2)
+    end
+
+    @testset "Input-independent factors stay compact" begin
+        @variables x(t) u(t) X(t)[1:8]
+        z = sum(Symbolics.scalarize(X))
+        factor = z^4
+        eqs = [D(x) ~ u * factor]
+        f, g = input_affine_form(eqs, [u])
+        @test isequal(g[1, 1], factor)
+        @test length(string(g[1, 1])) < 1000
+        @test isequal(f, Num[0])
+        test_reconstruction(eqs, f, g, [x; Symbolics.scalarize(X)], [u]; n = 2)
     end
 
     @testset "Equations that are not affine in the inputs" begin
@@ -219,6 +263,10 @@ end
         fn, gn = compiled(y * u)
         @test fn(0.5) ≈ 0 atol = 1.0e-14
         @test gn(0.5) ≈ yref(0.5)
+        fn, gn = compiled(ifelse(y > 0, u, 0))
+        @test fn(2.0) ≈ 0 atol = 1.0e-14
+        @test gn(2.0) ≈ 1
+        @test gn(0.0) ≈ 0 atol = 1.0e-14
         fn, gn = compiled(v, [(2 + y^2) * v + (x + 1) * w ~ u, (x + 1) * v + (x + 3) * w ~ u + x])
         vref(xv, uv) = first([2 + yref(xv)^2 xv + 1; xv + 1 xv + 3] \ [uv, uv + xv])
         @test fn(0.5) ≈ vref(0.5, 0.0)
@@ -262,7 +310,7 @@ end
         @test_throws ArgumentError input_affine_form([D(x) ~ 2], [2])
     end
 
-    @testset "Segway dynamics" begin
+    @testset "Two-wheeled inverted pendulum dynamics" begin
         grav = 9.81
         R = 0.195
         M = 2 * 2.485
@@ -275,7 +323,7 @@ end
         Km = 2 * 1.262
         bt = 2 * 1.225
 
-        # Dynamics of the Segway in Euler-Lagrange form
+        # Dynamics of the two-wheeled inverted pendulum in Euler-Lagrange form
         Dq(q) = [m0 m * L * cos(q[2]); m * L * cos(q[2]) J0]
         function H(q, q̇)
             return SA[
@@ -335,5 +383,19 @@ end
         val(e) = Symbolics.value(substitute(e, Dict(x => 1); fold = Val(true)))
         @test val(g[1, 1]) ≈ ([2 1; 1 3] \ [0, 1])[1]
         @test val(f[1]) ≈ ([2 1; 1 3] \ [1, 0])[1]
+
+        A32 = Float32[2 1; 1 3]
+        bmixed = [1.0, 2.0]
+        xmixed = ModelingToolkit.affine_form_ldiv(A32, bmixed)
+        @test eltype(xmixed) == Float64
+        @test xmixed ≈ A32 \ bmixed
+
+        Adual = [ForwardDiff.Dual(2.0, 0.1) 1.0; 0.5 ForwardDiff.Dual(3.0, 0.2)]
+        bdual = [1.0, 2.0]
+        xdual = ModelingToolkit.affine_form_ldiv(Adual, bdual)
+        refdual = Adual \ bdual
+        @test eltype(xdual) == eltype(refdual)
+        @test ForwardDiff.value.(xdual) ≈ ForwardDiff.value.(refdual)
+        @test only.(ForwardDiff.partials.(xdual)) ≈ only.(ForwardDiff.partials.(refdual))
     end
 end
