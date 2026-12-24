@@ -242,8 +242,8 @@ end
 end
 
 @testset "`paramjac` columns of an array parameter are column-major" begin
-    # A problem cannot be built for a system with a matrix parameter yet, so pin the
-    # column layout symbolically against the index cache instead. Every entry of `MM` has
+    # Pin the split-system index-cache layout symbolically; unsplit matrix-problem
+    # construction is covered in `initial_values.jl`. Every entry of `MM` has
     # to appear in the equations: an array parameter with an unused entry is missing from
     # the index cache entirely, which breaks `generate_rhs`/`generate_jacobian` too.
     @variables x(t) y(t)
