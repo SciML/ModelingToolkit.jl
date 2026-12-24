@@ -253,7 +253,12 @@ function generate_initializesystem_timevarying(
         initialization_eqs = [get_initialization_eqs(sys); initialization_eqs]
     end
     for eq in initialization_eqs
+        # Lower registered derivatives, including whole arrays, before expanding what's left.
         eq = subber(der_subber(eq))
+        if recursive_hasoperator(Differential, eq.lhs) ||
+                recursive_hasoperator(Differential, eq.rhs)
+            eq = subber(der_subber(expand_derivatives(eq)))
+        end
         push!(eqs_ics, eq)
     end
     # TODO
@@ -859,6 +864,17 @@ function promote_u0_p(u0, p, t0)
     return u0, p
 end
 
+# `remake` gives `u0` the promoted type of its values, so the integer `u0` of a
+# `DiscreteProblem` without initialization data (e.g. a pure-jump `JumpProblem`'s) becomes a
+# float when a default depends on a float parameter. Keep the problem's integer type.
+keep_integer_u0_eltype(prob, u0, newu0) = newu0
+function keep_integer_u0_eltype(prob::DiscreteProblem, u0, newu0::AbstractArray{<:AbstractFloat})
+    eltype(u0) <: Pair || return newu0
+    T = eltype(state_values(prob))
+    T <: Integer || return newu0
+    return promote_with_nothing(T, newu0)
+end
+
 @static if isdefined(SciMLBase, :LateBindingUpdateU0PContext)
     function SciMLBase.late_binding_update_u0_p(
             prob, sys::AbstractSystem, u0, p, t0, newu0, newp,
@@ -891,7 +907,7 @@ function _late_binding_update_u0_p_impl(
     initdata = prob.f.initialization_data
     # Also catches the JumpProblem case
     if initdata === nothing && prob isa Union{ODEProblem, SDEProblem, DiscreteProblem}
-        return newu0, newp
+        return keep_integer_u0_eltype(prob, u0, newu0), newp
     end
 
     meta = initdata === nothing ? nothing : initdata.metadata
@@ -971,6 +987,19 @@ function _late_binding_update_u0_p_impl(
     return newu0, newp
 end
 
+"""
+    $(TYPEDSIGNATURES)
+
+Return the `initializealg` requested for solving `prob`: the solve keyword in `kw` if
+present, otherwise the one stored in the problem's keyword arguments, otherwise `nothing`.
+"""
+function requested_initializealg(prob, kw)
+    alg = get(kw, :initializealg, nothing)
+    alg === nothing || return alg
+    hasproperty(prob, :kwargs) || return nothing
+    return get(prob.kwargs, :initializealg, nothing)
+end
+
 function SciMLBase.get_updated_symbolic_problem(
         sys::AbstractSystem, prob; u0 = state_values(prob),
         p = parameter_values(prob), kw...
@@ -981,6 +1010,9 @@ function SciMLBase.get_updated_symbolic_problem(
     meta = initdata.metadata
     meta isa InitializationMetadata || return prob
     meta.get_updated_u0 === nothing && return prob
+    # The update below only prepares `u0` for initialization. `NoInit` runs none and
+    # must start exactly at the given `u0`.
+    requested_initializealg(prob, kw) isa SciMLBase.NoInit && return prob
 
     u0 === nothing && return remake(prob; p)
 

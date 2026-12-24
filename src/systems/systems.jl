@@ -10,6 +10,7 @@ function MTKBase.__mtkcompile(
     sys, source_info = expand_connections(sys, Val(true))
     sys = MTKBase.discover_maybe_zeros(sys)
     sys, source_info = MTKBase.apply_limited_lowering(sys, source_info)
+    sys, source_info = MTKBase.expand_record_equations(sys, source_info; lower_arguments = true)
     state = TearingState(sys, source_info; sort_eqs, defer_scalarization = true)
     append!(state.statemachines, statemachines)
 
@@ -209,7 +210,11 @@ function map_variables_to_equations(sys::AbstractSystem; rename_dummy_derivative
             all(!Base.Fix1(StateSelection.isdervar, ts.structure), 𝑠neighbors(graph, eq))
         end
     )
-    alge_var_eq_matching = complete(maximal_matching(graph, in(algeqs), in(algvars)))
+    alge_var_eq_matching = complete(
+        maximal_matching(
+            graph; srcfilter = in(algeqs), dstfilter = in(algvars)
+        )
+    )
     for (i, eq) in enumerate(alge_var_eq_matching)
         eq isa Unassigned && continue
         mapping[get(dummy_sub, ts.fullvars[i], ts.fullvars[i])] = eqs[eq]
