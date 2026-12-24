@@ -1328,14 +1328,17 @@ Use various heuristics to discover parameters that may be zero in `sys`. Useful 
 simplifying the system to avoid accidentally dividing by zero.
 """
 function discover_maybe_zeros(sys::System)
-    defs = copy(parent(bindings(sys)))
+    binds = parent(bindings(sys))
+    defs = copy(binds)
     left_merge!(defs, initial_conditions(sys))
     filter!(Base.Fix2(!==, COMMON_MISSING) ∘ last, defs)
     subber = Symbolics.FixpointSubstituter{true}(
         AADSubWrapper(defs); maxiters = clamp(length(defs), 10, 1000), warn_maxiters = false
     )
     mbzs = copy(maybe_zeros(sys))
-    for k in [parameters(sys); unknowns(sys)]
+    # `complete` removes bound parameters from `parameters(sys)`, so take them from the bindings
+    candidates = union!(OrderedSet{SymbolicT}(), parameters(sys), unknowns(sys), keys(binds))
+    for k in candidates
         is_variable_numeric(k) || continue
         sh = SU.shape(k)
         sh isa SU.ShapeVecT || continue
