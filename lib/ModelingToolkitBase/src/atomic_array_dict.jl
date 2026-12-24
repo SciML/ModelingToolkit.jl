@@ -522,8 +522,7 @@ with non-constant indices and `arr` is present:
 - if `allow_symbolic_indices` is `true`, return the symbolic `getindex` of the
   substituted array value so a fixpoint substituter can resolve the indices next.
 
-Slice / `ArrayOp` and other non-`getindex` forms always go through
-[`get_stable_index`](@ref), which throws.
+Array slices are resolved when `allow_symbolic_indices` is `true`.
 """
 function get_possibly_indexed(
         dd::AtomicArrayDict, k::SymbolicT, default; allow_symbolic_indices::Bool = false
@@ -535,7 +534,8 @@ function get_possibly_indexed(
         return record_ancestor_value(dd, k, default)
     end
     res === default && return record_ancestor_value(dd, k, default)
-    if !has_const_int_indices(k) && is_getindex_indexed(k)
+    if !has_const_int_indices(k) &&
+            (is_getindex_indexed(k) || (allow_symbolic_indices && SU.is_array_shape(SU.shape(k))))
         allow_symbolic_indices || return default
         return index_substituted_array(res, k)
     end
@@ -575,18 +575,30 @@ end
 """
     $TYPEDSIGNATURES
 
-Build `getindex(res, idxs...)` using the (possibly symbolic) indices of the
-indexed term `k`. Recurses through wrapping [`Operator`](@ref)s.
+Build `getindex(res, idxs...)` using the indices of `k`, including symbolic
+indices and slices. Recurses through wrapping [`Operator`](@ref)s.
 """
 function index_substituted_array(res::SymbolicT, k::SymbolicT)
     return Moshi.Match.@match k begin
         BSImpl.Term(; f, args) && if f === getindex end => begin
-            return res[args[2:end]...]::SymbolicT
+            indices = args[2:end]
+            if SU.is_array_shape(SU.shape(k))
+                # Symbolic slice composition distinguishes ranges and colons from scalar indices.
+                slice_indices = map(indices) do idx
+                    selector = unwrap_const(idx)
+                    return selector isa Union{AbstractRange{Int}, Colon} ? selector : idx
+                end
+                return res[slice_indices...]::SymbolicT
+            end
+            return res[indices...]::SymbolicT
         end
         BSImpl.Term(; f, args) && if f isa Operator && length(args) == 1 end => begin
             # `res` is already the value of `f(arr)`; do not re-apply `f`
             # (mirrors `_get_stable_index`, which discards the operator).
             return index_substituted_array(res, args[1]::SymbolicT)::SymbolicT
+        end
+        BSImpl.ArrayOp(; term) && if term isa SymbolicT end => begin
+            return index_substituted_array(res, term)::SymbolicT
         end
         _ => throw(ArgumentError(lazy"Invalid variable $k for `index_substituted_array`."))
     end
