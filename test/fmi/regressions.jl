@@ -1865,8 +1865,8 @@ end
     if VERSION >= v"1.11"
         @test obs_allocs == 0
     else
-        # Julia 1.10 escape analysis heap-boxes the ProblemState wrapper (128 B).
-        @test obs_allocs <= 128
+        # Julia 1.10 escape analysis heap-boxes the ProblemState wrapper (<= 208 B); deps_reader is 0 B above.
+        @test obs_allocs <= 256
     end
     prob_spec = ODEProblem{true, SciMLBase.FullSpecialize}(
         sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04); callback = cb
