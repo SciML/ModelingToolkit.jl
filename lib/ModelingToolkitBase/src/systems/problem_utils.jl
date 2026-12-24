@@ -1023,6 +1023,8 @@ function (cp::CopyParamsByTemplate{IsRoot})(src) where {IsRoot}
             )
         else
             fb = cp.fallback_getter(src)
+            # A single batch that covers the whole output needs no copy
+            length(cp.template) == 1 && return reshape(__as_root_vector(fb), cp.size)
             reshape(
                 __as_root_vector(mapreduce(t -> __apply_root_template(src, t, fb), vcat, cp.template)),
                 cp.size
@@ -1061,11 +1063,21 @@ end
 
 @inline _static_buffer(bufs::Tuple, ::StaticBufferIndex{P, I}) where {P, I} = bufs[I]
 
+# Template entries that may share a `Union` vector. Enzyme fails on a `Union` vector that also
+# holds constant-buffer or observed-function entries (ModelingToolkit.jl#5362).
+const UnionSafeTemplate = Union{
+    ParameterIndex{SciMLStructures.Tunable, UnitRange{Int}},
+    ParameterIndex{SciMLStructures.Initials, UnitRange{Int}},
+    UnitRange{Int}, IndepVarTemplate, FallbackSlice,
+}
+
 Base.@nospecializeinfer function __specialize_templates(
         template::Vector{Any}, elem_types::Set{DataType}, despecialize::Bool = false
     )
     if !despecialize && length(template) <= 4
         return Tuple(template)
+    elseif length(elem_types) > 1 && !all(T -> T <: UnionSafeTemplate, elem_types)
+        return template
     elseif length(elem_types) <= 4
         return Vector{Union{collect(elem_types)...}}(template)
     else
@@ -1204,12 +1216,8 @@ function CopyParamsByTemplate(srcsys::AbstractSystem, syms::AbstractArray{Symbol
         template[i] isa Vector{SymbolicT} && push!(fallback_idxs, i)
     end
     fallback_getter = nothing
-    if length(fallback_idxs) == 1
-        i = fallback_idxs[1]
-        template[i] = cached_template_getu(srcsys, template[i]::Vector{SymbolicT}; kws...)
-        delete!(elem_types, Vector{SymbolicT})
-        push!(elem_types, typeof(template[i]))
-    elseif length(fallback_idxs) > 1
+    # A single batch also goes through `FallbackSlice`, which keeps the getter out of the template
+    if !isempty(fallback_idxs)
         all_fallback = SymbolicT[]
         for i in fallback_idxs
             append!(all_fallback, template[i]::Vector{SymbolicT})
@@ -1250,7 +1258,9 @@ function CopyParamsByTemplate(srcsys::AbstractSystem, syms::AbstractArray; despe
         push!(template, CopyParamsByTemplate(srcsys, sym; despecialize, kws...))
         push!(elem_types, typeof(template[end]))
     end
-    return CopyParamsByTemplate{false}(__specialize_templates(template, elem_types, despecialize), size(syms))
+    # One entry per buffer, like the buffer tuples of `MTKParameters`, so a tuple here does not
+    # make the type depend on the model size
+    return CopyParamsByTemplate{false}(__specialize_templates(template, elem_types), size(syms))
 end
 
 struct MTKParametersReconstructor{T, I, D, C, N}
@@ -2474,8 +2484,10 @@ function maybe_build_initialization_problem(
     end
 
     orig_op = copy(op)
+    # The outer problem constructor already warns about these keywords.
+    init_kwargs = (; (k => v for (k, v) in kwargs if !haskey(STRUCTURAL_KWARGS, k))...)
     initializeprob = ModelingToolkitBase.InitializationProblem{iip, specialize}(
-        sys, t, op, opts; guesses, fast_path = true, kwargs...
+        sys, t, op, opts; guesses, fast_path = true, init_kwargs...
     )
     initsys = initializeprob.f.sys::System
     needs_remake = false
@@ -2717,7 +2729,16 @@ $PROBLEM_INTERNAL_KWARGS
 All other keyword arguments are passed as-is to `constructor`.
 """
 Base.@nospecializeinfer function process_SciMLProblem(
-        @nospecialize(constructor), sys::AbstractSystem, @nospecialize(op);
+        @nospecialize(constructor), sys::AbstractSystem, @nospecialize(op); kwargs...
+    )
+    opts, kwargs = _scimlproblem_options(sys; kwargs...)
+    process_SciMLProblem(constructor, sys, op, opts; kwargs...)
+end
+
+# Kept apart from `process_SciMLProblem` because Julia drops `@nospecialize` on arguments
+# past the 32nd, and the keyword body method puts these keywords before `constructor` and `op`.
+function _scimlproblem_options(
+        sys::AbstractSystem;
         u0_eltype = nothing, u0_constructor = identity, p_constructor = identity,
         symbolic_u0 = false,
         build_initializeprob = supports_initialization(sys),
@@ -2748,7 +2769,7 @@ Base.@nospecializeinfer function process_SciMLProblem(
         is_initializeprob, is_steadystateprob, return_operating_point, init_compiler_options,
     )
 
-    process_SciMLProblem(constructor, sys, op, opts; kwargs...)
+    return opts, kwargs
 end
 
 """
@@ -3006,6 +3027,52 @@ function SciMLBase.detect_cycles(sys::AbstractSystem, varmap::Dict{Any, Any}, va
     return !isempty(cycles)
 end
 
+"""
+    build_bounds_isoutofdomain(sys)
+
+Compile the `bounds` metadata of `sys`'s unknowns into an `isoutofdomain`-style
+predicate `(u, p, t) -> Bool` that returns `true` when any bounded unknown leaves
+its `[lo, hi]` range in the proposed state `u`. Returns `nothing` if no enforceable
+bounds are found.
+
+The predicate checks real state entries with concrete real endpoints. Bounds on
+eliminated (observed) variables and non-concrete or non-real endpoints emit a warning.
+"""
+function build_bounds_isoutofdomain(sys)
+    idxs = Int[]
+    los = Real[]
+    his = Real[]
+    for (idx, v) in enumerate(flat_unknowns(sys))
+        lo, hi = map(Symbolics.value, getbounds(v))
+        if !(lo isa Real && hi isa Real)
+            @warn "Variable $v has symbolic bounds or non-real endpoints ($lo, $hi). Only concrete real bounds can be enforced."
+            continue
+        end
+        (isfinite(lo) || isfinite(hi)) || continue
+        push!(idxs, idx)
+        push!(los, lo)
+        push!(his, hi)
+    end
+    for eq in unique(eq -> eq.lhs, observed(sys))
+        v = eq.lhs
+        hasbounds(v) || continue
+        is_variable(sys, v) && continue
+        @warn "Variable $v declares `bounds` but was eliminated during simplification. Its bounds cannot be enforced via isoutofdomain."
+    end
+    isempty(idxs) && return nothing
+    idxs_t = Tuple(idxs)
+    los_t = Tuple(los)
+    his_t = Tuple(his)
+    return function (u, p, t)
+        for k in eachindex(idxs_t)
+            val = u[firstindex(u) + idxs_t[k] - 1]
+            val isa Real || continue
+            (val < los_t[k] || val > his_t[k]) && return true
+        end
+        return false
+    end
+end
+
 # The `Symbolics.CodegenFunctionOptions` passed to a problem that also apply to the code of
 # its events. The others describe the signature, output or memory of one function.
 const EVENT_CODEGEN_OPTIONS = Tuple(
@@ -3018,15 +3085,16 @@ const EVENT_CODEGEN_OPTIONS = Tuple(
 event_codegen_kwargs(kwargs) = filter(kv -> first(kv) in EVENT_CODEGEN_OPTIONS, kwargs)
 
 function process_kwargs(
-        sys::System; expression = Val{false}, callback = nothing,
+        sys::System, problem_type = nothing; expression = Val{false}, callback = nothing,
         eval_expression = false, eval_module = @__MODULE__,
-        _skip_events = false, _skip_tstops = false, tspan = nothing, kwargs...
+        _skip_events = false, _skip_tstops = false, tspan = nothing,
+        affect_transform = nothing, enforce_bounds = false, kwargs...
     )
     # Read before `filter_kwargs`, which removes an `MTKVerbosity` value.
     mtk_verbosity = _problem_verbosity(kwargs)
     # Read before `filter_kwargs`, which keeps only solver keywords.
     codegen_kwargs = event_codegen_kwargs(kwargs)
-    kwargs = filter_kwargs(kwargs)
+    kwargs = filter_kwargs(kwargs, problem_type)
     kwargs1 = (;)
 
     if is_time_dependent(sys)
@@ -3034,6 +3102,7 @@ function process_kwargs(
             cbs = if _has_symbolic_events(sys)
                 @invokelatest process_events(
                     sys; callback, eval_expression, eval_module, tspan, mtk_verbosity,
+                    affect_transform,
                     kwargs..., codegen_kwargs...
                 )
             else
@@ -3052,13 +3121,45 @@ function process_kwargs(
                 kwargs1 = merge(kwargs1, (; tstops))
             end
         end
+
+        if enforce_bounds && expression == Val{false}
+            bounds_isoutofdomain = build_bounds_isoutofdomain(sys)
+            if bounds_isoutofdomain !== nothing
+                caller_isoutofdomain = get(kwargs, :isoutofdomain, nothing)
+                isoutofdomain = if caller_isoutofdomain === nothing
+                    bounds_isoutofdomain
+                else
+                    (u, p, t) -> caller_isoutofdomain(u, p, t) || bounds_isoutofdomain(u, p, t)
+                end
+                kwargs = (; kwargs..., isoutofdomain)
+            end
+        end
     end
 
     return merge(kwargs1, kwargs)
 end
 
-function filter_kwargs(kwargs)
+# Keywords that SciMLBase problems carry but that MTK derives from the system's structure,
+# with how to apply a different value to the returned problem.
+const STRUCTURAL_KWARGS = (
+    differential_vars = (DAEProblem, "`remake(prob; differential_vars = mask)`"),
+    mass_matrix = (ODEProblem, "`remake(prob; f = remake(prob.f; mass_matrix = M))`"),
+)
+
+function filter_kwargs(kwargs, problem_type = nothing)
     kwargs = Dict(kwargs)
+    for (key, (supported_problem, remedy)) in pairs(STRUCTURAL_KWARGS)
+        haskey(kwargs, key) || continue
+        if problem_type === supported_problem
+            @warn LazyString(
+                "Ignoring keyword argument `", key, "`: the system derives it from its structure. ",
+                "Apply a different value to the returned problem with ", remedy, "."
+            )
+        else
+            @warn LazyString("Ignoring unsupported keyword argument `", key, "` for this problem constructor.")
+        end
+        delete!(kwargs, key)
+    end
     for key in keys(kwargs)
         key in SciMLBase.allowedkeywords || delete!(kwargs, key)
     end

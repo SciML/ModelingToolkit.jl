@@ -6,14 +6,14 @@ on:
       - master
       - 'release-'
       - as/su-v4
-    paths-ignore:
-      - 'docs/**'
+    paths:
+      - 'lib/**'
   push:
     branches:
       - master
-    paths-ignore:
-      - 'docs/**'
-      - 'benchmark/**'
+    paths:
+      - 'lib/**'
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -24,4 +24,5 @@ jobs:
     uses: "SciML/.github/.github/workflows/sublibrary-project-tests.yml@v1"
     with:
       check-bounds: auto
+      test-all: ${{ github.event_name == 'workflow_dispatch' }}
     secrets: "inherit"

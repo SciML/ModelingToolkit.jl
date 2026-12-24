@@ -102,13 +102,32 @@ function get_assertions_expr(sys::AbstractSystem)
     return term
 end
 
+# `u` is the flat state vector, while an array unknown occupies `length` consecutive entries of it.
+function unknowns_substitution_map(unks, u)
+    u = collect(Iterators.Stateful(u)) # `u` may be indexed from any origin; read it in iteration order
+    map = Dict{SymbolicT, SymbolicT}()
+    offset = 0
+    for unk in unks
+        if SymbolicUtils.symtype(unk) <: AbstractArray
+            n = length(unk)
+            slice = reshape(u[(offset + 1):(offset + n)], size(unk))
+            map[unk] = SymbolicUtils.Const{SymReal}(offset_array(first.(axes(unk)), slice))
+            offset += n
+        else
+            offset += 1
+            map[unk] = u[offset]
+        end
+    end
+    return map
+end
+
 function SciMLBase.diagnose_symbolic_instability(sys::AbstractSystem, u, uprev)
     diagnosis = String[]
 
     #check for assertion failures
     unks = unknowns(sys)
-    curr_substitution_map = Dict{SymbolicT, SymbolicT}(zip(unks, u))
-    prev_substitution_map = Dict{SymbolicT, SymbolicT}(zip(unknowns(sys), uprev))
+    curr_substitution_map = unknowns_substitution_map(unks, u)
+    prev_substitution_map = unknowns_substitution_map(unks, uprev)
 
     for (cond, msg) in assertions(sys)
         subclauses = String[]
@@ -129,6 +148,29 @@ function SciMLBase.diagnose_symbolic_instability(sys::AbstractSystem, u, uprev)
     if !isempty(singularities)
         push!(diagnosis, "\nSymbolic Analysis of MTK System:")
         append!(diagnosis, singularities)
+    end
+
+    bound_violations = String[]
+    for (v, state_value) in zip(flat_unknowns(sys), u)
+        val = Symbolics.value(state_value)
+        val isa Real || continue
+        lo, hi = map(Symbolics.value, getbounds(v))
+        (lo isa Real && hi isa Real) || continue
+        if val > hi
+            push!(
+                bound_violations,
+                "   $v exceeded its upper bound $hi (value: $val)"
+            )
+        elseif val < lo
+            push!(
+                bound_violations,
+                "   $v fell below its lower bound $lo (value: $val)"
+            )
+        end
+    end
+    if !isempty(bound_violations)
+        push!(diagnosis, "\nDeclared variable bounds violated:")
+        append!(diagnosis, bound_violations)
     end
 
     return isempty(diagnosis) ? "" : join(diagnosis, "\n")
