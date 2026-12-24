@@ -352,6 +352,14 @@ are also welcome.
 For more information on the split and surrounding changes, please follow the discussion in
 [this Discourse thread](https://discourse.julialang.org/t/modelingtoolkit-v11-library-split-and-licensing-community-feedback-requested/134396).
 
+## FMI Co-Simulation experiment stop time (v11.49.0)
+
+An omitted Co-Simulation `stop_time` stays undefined. When the `stop_time` keyword of
+`FMIComponent` is omitted or `NaN`, FMI 2 and FMI 3 Co-Simulation FMUs are initialized
+without a native experiment stop time. Up to v11.48.0, the solve endpoint `tspan[2]` was
+passed as the FMU's stop time instead. Host communication still ends at the solve endpoint.
+Pass `stop_time` explicitly to give the FMU a hard experiment limit.
+
 # ModelingToolkit v10 Release Notes
 
 ## Callbacks

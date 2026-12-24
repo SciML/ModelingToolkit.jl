@@ -353,6 +353,11 @@ function _all_ts_idxs!(ts_idxs, ::ScalarSymbolic, sys, sym::Symbol)
         push!(ts_idxs, timeseries_parameter_index(sys, sym).timeseries_idx)
     end
 end
+# A record wrapper holds the symbolic rather than being one, so `search_variables!`
+# finds nothing in it. Unwrap before the generic method walks it.
+function _all_ts_idxs!(ts_idxs, st::ScalarSymbolic, sys, sym::Symbolics.SymStruct)
+    return _all_ts_idxs!(ts_idxs, st, sys, unwrap(sym))
+end
 function _all_ts_idxs!(ts_idxs, ::NotSymbolic, sys, sym::AbstractArray)
     for s in sym
         _all_ts_idxs!(ts_idxs, sys, s)
@@ -610,6 +615,8 @@ function add_initialization_parameters(sys::AbstractSystem; split = true, _unhac
 end
 
 """
+    isinitial(p)
+
 Returns true if the parameter `p` is of the form `Initial(x)`.
 """
 function isinitial(p::SymbolicT)
@@ -2517,10 +2524,11 @@ end
 # keyword wrapper around it) are defined in `codegen_utils.jl`, since they need
 # `GeneratedFunctionOptions` to already exist.
 
-# This is hit because ensemble problems do a deepcopy
+# This is hit because ensemble problems do a deepcopy. Pass `stackdict` on: a callback in
+# the system can hold the problem or integrator that owns this cache.
 function Base.deepcopy_internal(ofc::ObservedFunctionCache, stackdict::IdDict)
-    sys = deepcopy(ofc.sys)
-    dict = deepcopy(ofc.dict)
+    sys = Base.deepcopy_internal(ofc.sys, stackdict)
+    dict = Base.deepcopy_internal(ofc.dict, stackdict)
     steady_state = ofc.steady_state
     eval_expression = ofc.eval_expression
     eval_module = ofc.eval_module
