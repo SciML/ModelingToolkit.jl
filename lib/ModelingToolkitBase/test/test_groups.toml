@@ -20,7 +20,9 @@ versions = ["lts", "1", "pre"]
 
 [Extended]
 versions = ["lts", "1", "pre"]
-# `multithreading.jl` needs more than one thread to exercise concurrent access.
+
+[Multithreading]
+versions = ["lts", "1", "pre"]
 num_threads = 2
 
 [RegressionI]

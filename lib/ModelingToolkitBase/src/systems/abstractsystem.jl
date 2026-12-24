@@ -2490,16 +2490,15 @@ end
 ###
 ### System utils
 ###
-mutable struct ObservedFunctionCache{S, O}
-    const sys::S
-    # Never mutated once published, so lookups need no lock. Inserts replace it under `lock`.
-    @atomic dict::Dict{Any, Any}
-    const steady_state::Bool
-    const eval_expression::Bool
-    const eval_module::Module
-    const checkbounds::Bool
-    const optimize::O
-    const lock::ReentrantLock
+struct ObservedFunctionCache{S, O}
+    sys::S
+    dict::Dict{Any, Any}
+    steady_state::Bool
+    eval_expression::Bool
+    eval_module::Module
+    checkbounds::Bool
+    optimize::O
+    lock::ReentrantLock
 end
 
 function ObservedFunctionCache(
@@ -2518,7 +2517,8 @@ end
 # This is hit because ensemble problems do a deepcopy
 function Base.deepcopy_internal(ofc::ObservedFunctionCache, stackdict::IdDict)
     sys = deepcopy(ofc.sys)
-    dict = deepcopy(@atomic ofc.dict)
+    snapshot = @lock ofc.lock copy(ofc.dict)
+    dict = deepcopy(snapshot)
     steady_state = ofc.steady_state
     eval_expression = ofc.eval_expression
     eval_module = ofc.eval_module
@@ -2531,25 +2531,17 @@ function Base.deepcopy_internal(ofc::ObservedFunctionCache, stackdict::IdDict)
     return newofc
 end
 
-# Separate from the call method so that the `try`/`finally` of `@lock` is only reached on a
-# cache miss: Mooncake cannot build a rule for a method that contains one.
+function get_observed_function(ofc::ObservedFunctionCache, key)
+    return @lock ofc.lock get(ofc.dict, key, nothing)
+end
+
 function insert_observed_function!(ofc::ObservedFunctionCache, key, newobs)
-    return @lock ofc.lock begin
-        dict = @atomic :monotonic ofc.dict
-        obs = get(dict, key, nothing)
-        if obs === nothing
-            newdict = copy(dict)
-            newdict[key] = newobs
-            @atomic :release ofc.dict = newdict
-            obs = newobs
-        end
-        obs
-    end
+    return @lock ofc.lock get!(ofc.dict, key, newobs)
 end
 
 function (ofc::ObservedFunctionCache)(obsvar, args...)
     key = value(obsvar)
-    obs = get(@atomic(:acquire, ofc.dict), key, nothing)
+    obs = get_observed_function(ofc, key)
     if obs === nothing
         # Built outside the lock, so that threads asking for different expressions do not
         # wait on each other's code generation. The first insert wins.

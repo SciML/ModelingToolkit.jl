@@ -60,14 +60,32 @@ ensemble = EnsembleProblem(
             vals[i] = prob[w^2 + i]
         end
         @test vals == 1.0 .+ (1:200)
+        dict = prob.f.observed.dict
+        @test length(dict) == 200
+        @test all(i -> haskey(dict, ModelingToolkitBase.value(w^2 + i)), 1:200)
     end
     prob = ODEProblem(obs_sys, [], (0.0, 1.0))
     @test ModelingToolkitBase.EnzymeCore.EnzymeRules.inactive_type(typeof(prob.f.observed))
-    # Lookups read the published dict without a lock, so an insert must leave it unchanged
-    ofc = prob.f.observed
-    published = @atomic ofc.dict
-    nkeys = length(published)
     prob[w^3]
-    @test length(published) == nkeys
-    @test length(@atomic ofc.dict) == nkeys + 1
+    copied = deepcopy(prob)
+    @test copied[w^3] == 1.0
+    @test copied[w^4] == 1.0
+    @test length(prob.f.observed.dict) == 1
+    @test length(copied.f.observed.dict) == 2
+
+    insert = ModelingToolkitBase.insert_observed_function!
+    fn = prob.f.observed(w^3)
+    function fill_cache!(cache, n)
+        for i in 1:n
+            insert(cache, i, fn)
+        end
+    end
+    fill_cache!(ODEProblem(obs_sys, [], (0.0, 1.0)).f.observed, 16)
+    small = ODEProblem(obs_sys, [], (0.0, 1.0)).f.observed
+    large = ODEProblem(obs_sys, [], (0.0, 1.0)).f.observed
+    small_bytes = @allocated fill_cache!(small, 1024)
+    large_bytes = @allocated fill_cache!(large, 4096)
+    @test all(i -> get(small.dict, i, nothing) === fn, 1:1024)
+    @test all(i -> get(large.dict, i, nothing) === fn, 1:4096)
+    @test large_bytes < 8 * small_bytes
 end

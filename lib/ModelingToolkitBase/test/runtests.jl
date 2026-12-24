@@ -134,10 +134,16 @@ end
         @safetestset "Test Big System Usage" include("bigsystem.jl")
         println("C compilation test requires gcc available in the path!")
         @safetestset "C Compilation Test" include("ccompile.jl")
-        @safetestset "Multithreading test" include("multithreading.jl")
         @safetestset "PerTaskValue test" include("per_task_value.jl")
         @testset "Distributed Test" include("distributed.jl")
         @testset "Serialization" include("serialization.jl")
+    end
+
+    if GROUP == "All" || GROUP == "Multithreading"
+        if GROUP == "Multithreading"
+            @assert Threads.nthreads() >= 2 "The Multithreading group requires at least two threads"
+        end
+        @safetestset "Multithreading test" include("multithreading.jl")
     end
 
     if GROUP == "All" || GROUP == "RegressionI"

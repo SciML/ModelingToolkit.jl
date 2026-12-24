@@ -45,6 +45,8 @@ Mooncake.tangent_type(::Type{<:GeneratedFunctionWrapper}) = NoTangent
 
 # ObservedFunctionCache contains System reference and Dict{Any,Any}.
 Mooncake.tangent_type(::Type{<:ObservedFunctionCache}) = NoTangent
+# The lookup only selects a generated function. Its evaluation still needs a derivative.
+@zero_adjoint MinimalCtx Tuple{typeof(MTK.get_observed_function), ObservedFunctionCache, Any}
 
 # MissingGuessValue is a Moshi @data tagged union with a
 # Union{Error, Constant, Random} storage field. Mooncake's FData/RData
