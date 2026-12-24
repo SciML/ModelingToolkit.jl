@@ -122,9 +122,9 @@ restart can change the inputs or FMU state. Use saved times for continuous outpu
 queries across a restart, as for other events.
 
 Smooth event-free output queries and indexed reads work without saving discrete clocks
-(`save_discretes = false`), during reverse-time integration, and under ordered state
-projections that keep the FMU component's states and physical dependencies (only omitting
-unrelated host states from `unknowns(sys)`). For time queries such as
+(`save_discretes = false`), during reverse-time integration, and under ordered, reordered,
+or numeric state projections that keep the FMU component's states and physical dependencies
+(only omitting unrelated host states from `unknowns(sys)`). For time queries such as
 `sol(t; idxs = output)`, save the full state: a time query on a solution with only some
 states saved can use the wrong state, even at a saved time. Under replay after an event or
 parameter mutation, read outputs by saved index and keep all FMU component states (only
