@@ -28,7 +28,56 @@ struct DiscreteIndex
     idx_in_clock::Int
 end
 
-const MaybeUnknownArrayIndexT = Union{Int, UnitRange{Int}, AbstractArray{Int}}
+"""
+    $(TYPEDEF)
+
+The index of a record unknown: its leaves' indices in [`record_leaves`](@ref) order, plus
+the root they belong to. Indexing a state vector with it assembles the record, assigning
+scatters the fields back over the leaves. A record is thus an ordinary variable whose
+index knows how to rebuild it, the way an array variable's index is a range.
+"""
+struct RecordIndex
+    root::SymbolicT
+    idxs::Vector{Int}
+end
+
+Base.hash(ri::RecordIndex, h::UInt) = hash(ri.idxs, hash(ri.root, h))
+Base.isequal(a::RecordIndex, b::RecordIndex) = isequal(a.root, b.root) && a.idxs == b.idxs
+Base.:(==)(a::RecordIndex, b::RecordIndex) = isequal(a, b)
+
+"""
+    RecordStateVector
+
+The vector types that hold a system's unknowns and can be indexed by a [`RecordIndex`](@ref).
+They are listed because a method on `AbstractVector` is ambiguous with every vector type
+that leaves the index arguments of its own `getindex` or `setindex!` untyped.
+"""
+const RecordStateVector = Union{
+    DenseVector, SubArray{<:Any, 1}, Base.ReshapedArray{<:Any, 1},
+    Base.ReinterpretArray{<:Any, 1}, StaticVector, AbstractSparseArray{<:Any, <:Any, 1},
+    ArrayPartition, NamedArrayPartition, ExtendedJumpArray,
+}
+
+function Base.getindex(u::RecordStateVector, ri::RecordIndex)
+    # A plain vector, since `u[ri.idxs]` depends on how `u` allocates a slice of itself.
+    leaves = eltype(u)[u[i] for i in ri.idxs]
+    return record_node_value(ri.root, ri.root, leaves)
+end
+
+Base.setindex!(u::RecordStateVector, val, ri::RecordIndex) = set_record!(u, val, ri)
+# `ExtendedJumpArray` leaves its own indices untyped, so it needs an exact method.
+Base.setindex!(u::ExtendedJumpArray, val, ri::RecordIndex) = set_record!(u, val, ri)
+
+"Scatter the fields of the record `val` over the entries of `u` that `ri` refers to."
+function set_record!(u::AbstractVector, val, ri::RecordIndex)
+    cval = BSImpl.Const{VartypeT}(val)
+    for (i, leaf) in enumerate(record_leaves(ri.root))
+        u[ri.idxs[i]] = unwrap_const(record_leaf_entry(leaf, ri.root, cval))
+    end
+    return val
+end
+
+const MaybeUnknownArrayIndexT = Union{Int, UnitRange{Int}, AbstractArray{Int}, RecordIndex}
 const MaybeArrayIndexT = Union{Int, UnitRange{Int}, Base.ReshapedArray{Int, N, UnitRange{Int}} where {N}}
 const ParamIndexMap = Dict{SymbolicT, Tuple{Int, Int}}
 const NonnumericMap = Dict{SymbolicT, Tuple{Int, Int}}
@@ -116,8 +165,8 @@ function IndexCache(sys::AbstractSystem)
             unk_idxs[arrsym] = idxs
             unk_idxs[rsym] = idxs
         end
-        # record whose leaves are all unknowns maps to their indices, so
-        # `is_variable` resolves it. Every ancestor is registered, so nested fields work.
+        # A record whose leaves are all unknowns gets a `RecordIndex`, so it indexes and
+        # assigns as one value. Every ancestor is registered, so nested fields work too.
         found_record_syms = Set{SymbolicT}()
         for sym in unks
             is_symstruct_field(sym) || continue
@@ -147,8 +196,9 @@ function IndexCache(sys::AbstractSystem)
                     idxs[i] = leafidx
                 end
                 valid_record || continue
-                unk_idxs[node] = idxs
-                unk_idxs[renamespace(sys, node)] = idxs
+                ridx = RecordIndex(node, idxs)
+                unk_idxs[node] = ridx
+                unk_idxs[renamespace(sys, node)] = ridx
             end
         end
     end
