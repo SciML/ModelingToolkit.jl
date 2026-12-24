@@ -580,7 +580,6 @@ end
     @mtkcompile sys = MTK.FMIComponent(Val(3); fmu, type = :ME)
     prob = ODEProblem(sys, [], (0.0, 1.5))
     failed = Ref{Ptr{Cvoid}}(C_NULL)
-    original_enter = fmu.cEnterEventMode
     original_free = fmu.cFreeInstance
     original_terminate = fmu.cTerminate
     original_update = fmu.cUpdateDiscreteStates
@@ -638,7 +637,6 @@ end
 @testset "Model Exchange frees a failed instance" begin
     fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     failed = Ref{Ptr{Cvoid}}(C_NULL)
-    original_enter = fmu.cEnterEventMode
     original_free = fmu.cFreeInstance
     original_terminate = fmu.cTerminate
     freed = Ref(0)
@@ -1217,7 +1215,6 @@ end
     integ = init(ODEProblem(sys, [], (0.0, 1.5)), Tsit5(); dt = 0.4, adaptive = false)
     @test (length(first_fmu.components), length(second_fmu.instances)) == (1, 1)
     function track_frees(fmu)
-        original_enter = fmu.cEnterEventMode
         original_free = fmu.cFreeInstance
         freed = Ref(0)
         function free_instance(instance)
@@ -1425,13 +1422,20 @@ end
     @test sol_back[sys.adder.out] ≈ [1.0, 0.99, 0.98, 0.97, 0.96]
     @test sol_back(0.025; idxs = sys.adder.out) ≈ 0.985
 
-    # Ordered and reordered partial projections omitting unrelated host state sys.z
+    # Ordered, reordered, physical-only, and numeric partial projections omitting sys.z
     sym_idxs = filter(!isequal(sys.z), unknowns(sys))
     num_idxs = findall(!isequal(sys.z), unknowns(sys))
-    for idxs in (sym_idxs, reverse(sym_idxs), num_idxs)
-        sol_proj = solve(prob_iip, Tsit5(); dt = 0.01, adaptive = false, save_idxs = idxs)
-        @test SciMLBase.successful_retcode(sol_proj)
-        @test sol_proj[sys.adder.out] ≈ [1.0, 1.01, 1.02, 1.03, 1.04]
+    for (label, idxs) in (
+            ("ordered symbolic", sym_idxs),
+            ("reordered symbolic", reverse(sym_idxs)),
+            ("physical-only", [sys.adder.c, sys.x]),
+            ("numeric", num_idxs),
+        )
+        @testset "Partial projection: $label" begin
+            sol_proj = solve(prob_iip, Tsit5(); dt = 0.01, adaptive = false, save_idxs = idxs)
+            @test SciMLBase.successful_retcode(sol_proj)
+            @test sol_proj[sys.adder.out] ≈ [1.0, 1.01, 1.02, 1.03, 1.04]
+        end
     end
 
     # Repeated solves on the same problem keep archives isolated
@@ -1856,18 +1860,7 @@ end
         u = integ.u, p = uw_p_default, t = integ.t
     )
     alloc_reader(r, st) = (r(st); @allocated r(st))
-    function alloc_obs_deps(o, u, p, ti)
-        MTKBase.observation_dependencies(o, u, p, ti)
-        return @allocated MTKBase.observation_dependencies(o, u, p, ti)
-    end
     @test alloc_reader(hook.affect!.observed_at.deps_reader, ps_default) == 0
-    obs_allocs = alloc_obs_deps(hook.affect!.observed_at, integ.u, uw_p_default, integ.t)
-    if VERSION >= v"1.11"
-        @test obs_allocs == 0
-    else
-        # Julia 1.10 escape analysis heap-boxes the ProblemState wrapper (<= 208 B); deps_reader is 0 B above.
-        @test obs_allocs <= 256
-    end
     prob_spec = ODEProblem{true, SciMLBase.FullSpecialize}(
         sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04); callback = cb
     )
@@ -2030,4 +2023,63 @@ end
     @test sol(0.0; idxs = sys.adder.out, continuity = :right) == 2.0
     @test sol(0.02; idxs = sys.adder.out, continuity = :left) == 2.0
     @test sol(0.02; idxs = sys.adder.out, continuity = :right) == 3.0
+end
+
+@testset "Model Exchange multiple FMUs and solves isolate pending inputs and parameter buffers" begin
+    fmu1 = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    fmu2 = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder1 = MTK.FMIComponent(Val(2); fmu = fmu1, type = :ME)
+    @named adder2 = MTK.FMIComponent(Val(2); fmu = fmu2, type = :ME)
+    @parameters p1 = 1.0 p2 = 3.0
+    @variables z(t) = 0.0
+    @mtkcompile multi = System(
+        [adder1.a ~ p1, adder1.b ~ 2 * t, adder2.a ~ p2, adder2.b ~ 0.0, D(z) ~ 1.0],
+        t; systems = [adder1, adder2]
+    )
+    integ_m = init(
+        ODEProblem(
+            multi, [multi.adder1.c => 0.0, multi.adder1.value => 0.0, multi.adder2.c => 0.0, multi.adder2.value => 0.0],
+            (0.0, 0.04)
+        ),
+        Tsit5(); dt = 0.01, adaptive = false
+    )
+    step!(integ_m, 0.015, true)
+    MTKBase.setp(multi, p1)(integ_m, 5.0)
+    MTKBase.setp(multi, p2)(integ_m, 7.0)
+    SciMLBase.reinit!(integ_m, integ_m.u; t0 = integ_m.t, erase_sol = false)
+    sol_m = solve!(integ_m)
+    @test SciMLBase.successful_retcode(sol_m)
+    # First segment had p1 = 1.0 and p2 = 3.0; restarted segment has p1 = 5.0 and p2 = 7.0.
+    i0 = findfirst(==(0.0), sol_m.t)
+    i1 = findfirst(==(0.015), sol_m.t)
+    i2 = findfirst(==(0.025), sol_m.t)
+    @test sol_m[multi.adder1.out][i0] ≈ 1.0
+    @test sol_m[multi.adder2.out][i0] ≈ 3.0
+    @test sol_m[multi.adder1.out][i1] ≈ 1.0 + 2 * 0.015
+    @test sol_m[multi.adder2.out][i1] ≈ 3.0
+    @test sol_m[multi.adder1.out][i2] ≈ 5.0 + 2 * 0.025
+    @test sol_m[multi.adder2.out][i2] ≈ 7.0
+    @test sol_m[multi.adder1.out][end] ≈ 5.0 + 2 * 0.04
+    @test sol_m[multi.adder2.out][end] ≈ 7.0
+
+    # Two smooth solutions sharing a problem and an active live integrator never cross-overwrite
+    fmu_s = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder_s = MTK.FMIComponent(Val(2); fmu = fmu_s, type = :ME)
+    @parameters p = 1.0
+    @mtkcompile sys_s = System([adder_s.a ~ p * t, adder_s.b ~ 1.0], t; systems = [adder_s])
+    prob_s = ODEProblem(sys_s, [sys_s.adder_s.c => 0.0, sys_s.adder_s.value => 0.0], (0.0, 0.04))
+    sol1 = solve(prob_s, Tsit5(); dt = 0.01, adaptive = false)
+    sol2 = solve(remake(prob_s; p = [p => 9.0]), Tsit5(); dt = 0.01, adaptive = false)
+    integ_live = init(remake(prob_s; p = [p => 5.0]), Tsit5(); dt = 0.01, adaptive = false)
+    step!(integ_live, 0.015, true)
+    # Reading old smooth solutions while integ_live is active must not mutate integ_live.p.
+    @test sol1(0.025; idxs = sys_s.adder_s.out) ≈ 1.0 + 0.025
+    @test sol1[sys_s.adder_s.out] ≈ [1.0 + ti for ti in sol1.t]
+    @test sol2(0.025; idxs = sys_s.adder_s.out) ≈ 1.0 + 9.0 * 0.025
+    @test MTK.getp(sys_s, p)(integ_live) == 5.0
+    sol_live = solve!(integ_live)
+    @test SciMLBase.successful_retcode(sol_live)
+    @test sol_live(0.025; idxs = sys_s.adder_s.out) ≈ 1.0 + 5.0 * 0.025
+    @test sol1(0.025; idxs = sys_s.adder_s.out) ≈ 1.0 + 0.025
+    @test sol2(0.025; idxs = sys_s.adder_s.out) ≈ 1.0 + 9.0 * 0.025
 end

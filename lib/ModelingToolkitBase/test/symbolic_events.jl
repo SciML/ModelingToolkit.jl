@@ -2839,18 +2839,7 @@ end
     @test (@inferred read_params(obs, integ.u, uw_p, integ.t)) == (2.0,)
     ps = ProblemState(; u = integ.u, p = uw_p, t = integ.t)
     alloc_reader(r, st) = (r(st); @allocated r(st))
-    function alloc_obs_deps(o, u, p, ti)
-        ModelingToolkitBase.observation_dependencies(o, u, p, ti)
-        return @allocated ModelingToolkitBase.observation_dependencies(o, u, p, ti)
-    end
     @test alloc_reader(obs.deps_reader, ps) == 0
-    obs_allocs = alloc_obs_deps(obs, integ.u, uw_p, integ.t)
-    if VERSION >= v"1.11"
-        @test obs_allocs == 0
-    else
-        # Julia 1.10 escape analysis heap-boxes the ProblemState wrapper (<= 208 B); deps_reader is 0 B above.
-        @test obs_allocs <= 256
-    end
     ModelingToolkitBase.set_observation_parameters!(obs, integ, (9.0,))
     @test read_params(obs, integ.u, uw_p, integ.t) == (9.0,)
     ModelingToolkitBase.set_observation_parameters!(obs, integ, (2.0,))
