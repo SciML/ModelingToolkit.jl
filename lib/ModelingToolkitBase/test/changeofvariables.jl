@@ -107,7 +107,7 @@ end
 
 # logistic equation
 # Change of variables: w = log(x / (1 - x))
-# the exact solution is x(t) = 1 / (1 + (1 - x0 / x0)*exp(-r*t)), and it is compared with new_sol[x] at t = 1.0
+# the exact solution is x(t) = 1 / (1 + ((1 - x0) / x0) * exp(-r*t)), and it is compared with new_sol[x] at t = 1.0
 # the substitution guarantees that x is always between 0 and 1.
 @parameters r
 @variables x(t)
