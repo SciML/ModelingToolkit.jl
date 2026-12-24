@@ -317,6 +317,15 @@ function AffectObservations(
     )
 end
 
+"""
+    observation_dependencies(observe, ps)
+    observation_dependencies(observe, u, p, t)
+
+Return a tuple of the current values of states and parameters referenced by the
+expressions passed to `ImperativeAffect` via `observed`.
+"""
+function observation_dependencies end
+
 @inline function observation_dependencies(observed_at::AffectObservations, u, p, t)
     return observed_at.deps_reader(
         SymbolicIndexingInterface.ProblemState(;
@@ -330,6 +339,15 @@ end
         observed_at, state_values(ps), parameter_values(ps), current_time(ps)
     )
 end
+
+"""
+    observation_parameters(observe, ps)
+    observation_parameters(observe, u, p, t)
+
+Return a tuple of the current values of ordinary numeric parameters referenced by
+the expressions passed to `ImperativeAffect` via `observed`.
+"""
+function observation_parameters end
 
 @inline function observation_parameters(observed_at::AffectObservations, u, p, t)
     return observed_at.param_reader(
@@ -345,6 +363,12 @@ end
     )
 end
 
+"""
+    set_observation_parameters!(observe, ps, vals)
+
+Write `vals` (in the order returned by [`observation_parameters`](@ref)) back into
+the ordinary numeric parameters of value provider `ps`.
+"""
 @inline function set_observation_parameters!(observed_at::AffectObservations, ps, vals)
     return observed_at.param_setter(SciMLBase.unwrap_parameters(parameter_values(ps)), vals)
 end
