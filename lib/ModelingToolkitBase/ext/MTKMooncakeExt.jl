@@ -6,8 +6,8 @@ using ModelingToolkitBase: System
 import ModelingToolkitBase as MTK
 import Mooncake
 using Mooncake: @is_primitive, @zero_adjoint, CoDual, MinimalCtx, NoFData, NoRData, NoTangent,
-    fdata, increment!!, increment_and_get_rdata!, instantiate, lazy_zero_rdata,
-    prepare_pullback_cache, rdata, value_and_pullback!!, zero_tangent
+    ReverseMode, fdata, increment!!, increment_and_get_rdata!, prepare_pullback_cache, rdata,
+    set_to_zero!!, value_and_pullback!!, zero_rdata, zero_tangent
 import SciMLStructures
 import SymbolicIndexingInterface: remake_buffer, parameter_index
 
@@ -60,30 +60,39 @@ Mooncake.tangent_type(::Type{<:MissingGuessValue.Type}) = NoTangent
 # The cotangent of a slot that was written belongs to the value written there, and that of
 # every other slot to `oldbuf`. The slots are found symbolically, so the rule does that part
 # without differentiating it. Scratch space in `caches` is written before it is read and
-# carries nothing back.
-@is_primitive MinimalCtx Tuple{typeof(remake_buffer), Any, MTKParameters, Any, Any}
+# carries nothing back. Forward mode needs no rule: it differentiates the copies and writes.
+@is_primitive MinimalCtx ReverseMode Tuple{typeof(remake_buffer), Any, MTKParameters, Any, Any}
 function Mooncake.rrule!!(
         ::CoDual{typeof(remake_buffer)}, indp::CoDual, oldbuf::CoDual{<:MTKParameters},
         idxs::CoDual, vals::CoDual
     )
-    slots = map(collect(idxs.x)) do idx
-        idx isa ParameterIndex ? idx : parameter_index(indp.x, idx)
-    end
-    newbuf = remake_buffer(indp.x, oldbuf.x, slots, vals.x)
+    # `idxs` goes in as it came, its types decide how the buffers are promoted.
+    newbuf = remake_buffer(indp.x, oldbuf.x, idxs.x, vals.x)
     dnew = fdata(zero_tangent(newbuf))
-    zero_rdatas = map(x -> lazy_zero_rdata(x.x), (indp, oldbuf, idxs, vals))
+    slots = _written_slots(indp.x, idxs.x)
+    zero_rdatas = map(x -> zero_rdata(x.x), (indp, oldbuf, idxs, vals))
     function remake_buffer_pullback(drnew)
         _check_static_buffers(drnew)
-        dvals = Vector{Any}(nothing, length(slots))
         # A slot written twice holds the last value, so it is read and cleared first.
-        for n in reverse(eachindex(slots))
-            slots[n] === nothing || (dvals[n] = _take_slot!(dnew, newbuf, slots[n]))
-        end
+        dvals = reverse!([_take_slot!(dnew, slot) for slot in Iterators.reverse(slots)])
         _increment_buffers!(oldbuf.dx, dnew)
-        rindp, rold, ridxs, rvals = map(instantiate, zero_rdatas)
+        rindp, rold, ridxs, rvals = zero_rdatas
         return NoRData(), rindp, rold, ridxs, _increment_values!(vals.x, vals.dx, rvals, dvals)
     end
     return CoDual(newbuf, dnew), remake_buffer_pullback
+end
+
+# The slot that each value is written to, `nothing` for a value that is not used: a symbol that
+# is no parameter is skipped, and so is one that came before.
+function _written_slots(indp, idxs)
+    seen = Set{Any}((nothing,))
+    return map(collect(idxs)) do idx
+        idx isa ParameterIndex && return idx
+        slot = parameter_index(indp, idx)
+        slot in seen && return nothing
+        push!(seen, slot)
+        return slot
+    end
 end
 
 const FLAT_PORTIONS = Union{SciMLStructures.Tunable, SciMLStructures.Initials}
@@ -94,11 +103,11 @@ _portion_name(::SciMLStructures.Constants) = :constant
 _portion_name(portion) = :nonnumeric
 
 # The cotangent of a slot of the new buffers, which is zeroed; `nothing` if it has none.
-function _take_slot!(dnew, newbuf, slot)
+_take_slot!(_, ::Nothing) = nothing
+function _take_slot!(dnew, slot)
     (; portion, idx) = slot
     (dnew isa NoFData || portion isa SciMLStructures.Caches) && return nothing
-    name = _portion_name(portion)
-    buffer = getfield(dnew.data, name)
+    buffer = getfield(dnew.data, _portion_name(portion))
     buffer isa NoFData && return nothing
     if portion isa FLAT_PORTIONS
         eltype(buffer) <: NoTangent && return nothing
@@ -110,8 +119,9 @@ function _take_slot!(dnew, newbuf, slot)
     elements = _elements(buffer[i])
     (elements isa NoFData || elements[j] isa NoTangent) && return nothing
     if isempty(k)
-        taken = elements[j]
-        elements[j] = zero_tangent(getfield(newbuf, name)[i][j])
+        # Slots that hold the same array share one cotangent. Zeroed in place, it is added once.
+        taken = deepcopy(elements[j])
+        elements[j] = set_to_zero!!(elements[j])
     else
         taken = elements[j][k...]
         elements[j][k...] = zero(taken)
@@ -141,37 +151,40 @@ _increment_buffer!(::NoFData, _) = nothing
 _increment_buffer!(old::AbstractArray{<:AbstractFloat}, new) = (old .+= new; nothing)
 function _increment_buffer!(old::AbstractArray, new)
     for j in eachindex(old, new)
-        old[j] isa NoTangent || (old[j] = increment!!(old[j], new[j]))
+        old[j] isa NoTangent && continue
+        old[j] = _increment_value(old[j], new[j])
+        new[j] = set_to_zero!!(new[j]) # as in `_take_slot!`
     end
     return nothing
 end
 
 # Give every value the cotangent `dvals[n]` of the slot it was written to, and return the
 # rdata of the collection of values.
-function _increment_values!(vals::AbstractVector, dx, rvals, dvals)
+function _increment_values!(vals::AbstractArray, dx, rvals, dvals)
     if dx isa Array
         for n in eachindex(dx)
             (dvals[n] === nothing || dx[n] isa NoTangent) && continue
-            dx[n] = _increment_value(vals[n], dx[n], dvals[n])
+            dx[n] = _increment_value(dx[n], dvals[n])
         end
         return rvals
     end
     all(isnothing, dvals) && return rvals
-    return _collect_pullback!(vals, dx, [d === nothing ? zero(eltype(vals)) : d for d in dvals])
+    d = [d === nothing ? zero(eltype(vals)) : d for d in dvals]
+    return _collect_pullback!(vals, dx, reshape(d, size(vals)))
 end
-function _increment_values!(vals::Tuple, dx, rvals, dvals)
+function _increment_values!(vals::Union{Tuple, NamedTuple}, dx, rvals, dvals)
     rvals isa NoRData && dx isa NoFData && return rvals
     r = ntuple(length(vals)) do n
         f = dx isa NoFData ? NoFData() : dx[n]
         r0 = rvals isa NoRData ? NoRData() : rvals[n]
         _increment_fdata_rdata!(vals[n], f, r0, dvals[n])
     end
-    return rvals isa NoRData ? rvals : r
+    return rvals isa NoRData ? rvals : typeof(rvals)(r)
 end
 
-_increment_value(_, dx::AbstractFloat, d) = dx + oftype(dx, d)
-_increment_value(_, dx::Array{<:AbstractFloat}, d) = (dx .+= d; dx)
-_increment_value(_, dx, d) = increment!!(dx, d)
+_increment_value(dx::AbstractFloat, d) = dx + oftype(dx, d)
+_increment_value(dx::Array{<:AbstractFloat}, d) = (dx .+= d; dx)
+_increment_value(dx, d) = increment!!(dx, d)
 
 function _increment_fdata_rdata!(val, f, r, d)
     (d === nothing || (f isa NoFData && r isa NoRData)) && return r

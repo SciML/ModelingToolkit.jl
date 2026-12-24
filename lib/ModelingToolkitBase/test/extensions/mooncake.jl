@@ -1,18 +1,20 @@
 using ModelingToolkitBase
-using ModelingToolkitBase: t_nounits as t, D_nounits as D, MTKParameters, SetInitialUnknowns
+using ModelingToolkitBase: t_nounits as t, D_nounits as D, Initial, MTKParameters, SetInitialUnknowns,
+    SymbolicDiscreteCallback
 using OrdinaryDiffEqTsit5
 using SciMLSensitivity
 using SciMLStructures
-using SymbolicIndexingInterface: getp, setp_oop, parameter_values
+using SymbolicIndexingInterface: getp, setp_oop, parameter_index, parameter_values, remake_buffer
 using ForwardDiff
 using Mooncake
 using Zygote
 
-function mooncake_gradient(f, x)
+function mooncake_value_and_gradient(f, x)
     cache = Mooncake.prepare_gradient_cache(f, x)
-    _, (_, dx) = Mooncake.value_and_gradient!!(cache, f, x)
-    return dx
+    value, (_, dx) = Mooncake.value_and_gradient!!(cache, f, x)
+    return value, dx
 end
+mooncake_gradient(f, x) = mooncake_value_and_gradient(f, x)[2]
 
 @parameters α q[1:2]
 @variables x(t) y(t)
@@ -52,6 +54,86 @@ loss(prob) = sum(abs2, Array(solve(prob, Tsit5(); saveat = 0.1)))
     unset = [i for i in eachindex(p.tunable) if p.tunable[i] != set_αq1(prob, [2.0, 3.0]).tunable[i]]
     @test all(iszero, mooncake_gradient(kept, collect(p.tunable))[unset])
     @test sum(mooncake_gradient(kept, collect(p.tunable))) == -7.0
+end
+
+@testset "Same result as `remake_buffer` without differentiation" begin
+    get_α, p = getp(sys, α), parameter_values(prob)
+    idx, idx_x = parameter_index(sys, α), parameter_index(sys, Initial(x))
+
+    # The types in a `Tuple` of indices promote a `Float32` buffer for a `Float64` value.
+    p32 = SciMLStructures.replace(SciMLStructures.Tunable(), p, Float32.(p.tunable))
+    one_index(c) = 2.0^30 * (get_α(remake_buffer(sys, p32, (idx,), (c[1],))) - 1)
+    two_indices(c) = 2.0^30 * (get_α(remake_buffer(sys, p32, (idx, idx_x), (c[1], 1.0))) - 1)
+    for f in (one_index, two_indices)
+        @test mooncake_value_and_gradient(f, [1 + 2.0^-30]) == (1.0, [2.0^30])
+    end
+
+    # Of two equal symbols the first value is used, of two equal indices the last.
+    symbols, indices = [α, α], [idx, idx]
+    from_symbols(c) = get_α(remake_buffer(sys, p, symbols, c))
+    from_indices(c) = get_α(remake_buffer(sys, p, indices, c))
+    @test mooncake_value_and_gradient(from_symbols, [3.0, 4.0]) == (3.0, [1.0, 0.0])
+    @test mooncake_value_and_gradient(from_indices, [3.0, 4.0]) == (4.0, [0.0, 1.0])
+
+    from_matrix(c) = get_α(remake_buffer(sys, p, [idx, idx_x], reshape(c, 1, 2)))
+    from_named_tuple(c) = get_α(remake_buffer(sys, p, [idx, idx_x], (a = c[1], b = c[2])))
+    for f in (from_matrix, from_named_tuple)
+        @test mooncake_value_and_gradient(f, [3.0, 4.0]) == (3.0, [1.0, 0.0])
+    end
+end
+
+@testset "Array parameters that hold the same vector" begin
+    @parameters a[1:2] [tunable = false] b[1:2] [tunable = false]
+    @variables z(t)
+    @mtkcompile ab_sys = System([D(z) ~ a[1] * b[2] - a[2] * b[1] * z], t)
+    ab_prob = ODEProblem(ab_sys, [z => 1.0, a => [1.0, 2.0], b => [3.0, 4.0]], (0.0, 1.0))
+    p, get_a, get_b = parameter_values(ab_prob), getp(ab_sys, a), getp(ab_sys, b)
+    loss_ab(p) = 2 * sum(get_a(p)) - 3 * sum(get_b(p))
+
+    idxs = (parameter_index(ab_sys, a), parameter_index(ab_sys, b))
+    new_values(v) = loss_ab(remake_buffer(ab_sys, p, idxs, (v, v)))
+    @test mooncake_gradient(new_values, [1.0, 2.0]) == [-1.0, -1.0]
+
+    # The same in the old parameters, which keep both arrays.
+    idx_z = (parameter_index(ab_sys, Initial(z)),)
+    old_ab(v) = MTKParameters(p.tunable, p.initials, p.discrete, ([v, v],), p.nonnumeric, p.caches)
+    old_values(v) = loss_ab(remake_buffer(ab_sys, old_ab(v), idx_z, (2.0,)))
+    @test mooncake_gradient(old_values, [1.0, 2.0]) == [-1.0, -1.0]
+end
+
+# Parameters that an event changes are stored in blocked arrays.
+@testset "Discrete parameters" begin
+    @variables z(t)
+    @discretes d(t)[1:2] e(t)
+    event = [0.5] => [d[1] ~ Pre(d[1]) + 1, d[2] ~ Pre(d[2]), e ~ Pre(e) + 1]
+    callback = SymbolicDiscreteCallback(event; discrete_parameters = [d, e])
+    @mtkcompile de_sys = System([D(z) ~ e - d[1] * z - d[2]], t, [z], [d, e]; discrete_events = [callback])
+    de_prob = ODEProblem(de_sys, [z => 1.0, d => [1.0, 2.0], e => 3.0], (0.0, 1.0))
+    p, get_d, get_e = parameter_values(de_prob), getp(de_sys, d), getp(de_sys, e)
+    loss_de(p) = 2 * get_d(p)[1] + 3 * get_d(p)[2] + 5 * get_e(p)
+
+    idx_d, idx_d1, idx_e = parameter_index.((de_sys,), (d, d[1], e))
+    set_both(c) = remake_buffer(de_sys, p, (idx_d, idx_e), (c[1:2], c[3]))
+    @test mooncake_gradient(c -> loss_de(set_both(c)), [1.0, 2.0, 3.0]) == [2.0, 3.0, 5.0]
+    # One entry of `d`. The other one and `e` stay with the old parameters.
+    set_d1(p, c) = remake_buffer(de_sys, p, [idx_d1], c)
+    @test mooncake_gradient(c -> loss_de(set_d1(p, c)), [4.0]) == [2.0]
+    @test mooncake_gradient(c -> loss_de(set_d1(set_both(c), [4.0])), [1.0, 2.0, 3.0]) == [0.0, 3.0, 5.0]
+end
+
+# The rule of `remake_buffer` is for reverse mode, forward mode goes through the function.
+@testset "Forward mode" begin
+    function mooncake_derivative(f, x, dx)
+        cache = Mooncake.prepare_derivative_cache(f, x)
+        return Mooncake.value_and_derivative!!(cache, (f, Mooncake.zero_tangent(f)), (x, dx))
+    end
+    get_α, get_q = getp(sys, α), getp(sys, q)
+    p, idx = parameter_values(prob), parameter_index(sys, α)
+    @test mooncake_derivative(v -> get_α(remake_buffer(sys, p, [idx], [v])), 3.0, 1.0) == (3.0, 1.0)
+
+    set_α_q = setp_oop(prob, [α, q])
+    α_q(c) = (ps = set_α_q(prob, (c[1], c[2:3])); get_α(ps) * get_q(ps)[2])
+    @test mooncake_derivative(α_q, [3.0, 0.3, 2.0], [1.0, 0.0, 10.0]) == (6.0, 32.0)
 end
 
 @testset "`u0` set with `remake`" begin # https://github.com/SciML/ModelingToolkit.jl/issues/4180
