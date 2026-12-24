@@ -2791,7 +2791,10 @@ end
     @test (@inferred read_params(obs, integ.u, uw_p, integ.t)) == (2.0,)
     ps = ProblemState(; u = integ.u, p = uw_p, t = integ.t)
     alloc_reader(r, st) = (r(st); @allocated r(st))
-    alloc_obs_deps(o, u, p, ti) = (read_deps(o, u, p, ti); @allocated read_deps(o, u, p, ti))
+    function alloc_obs_deps(o, u, p, ti)
+        ModelingToolkitBase.observation_dependencies(o, u, p, ti)
+        return @allocated ModelingToolkitBase.observation_dependencies(o, u, p, ti)
+    end
     @test alloc_reader(obs.deps_reader, ps) == 0
     obs_allocs = alloc_obs_deps(obs, integ.u, uw_p, integ.t)
     if VERSION >= v"1.11"

@@ -1856,7 +1856,10 @@ end
         u = integ.u, p = uw_p_default, t = integ.t
     )
     alloc_reader(r, st) = (r(st); @allocated r(st))
-    alloc_obs_deps(o, u, p, ti) = (read_obs_deps(o, u, p, ti); @allocated read_obs_deps(o, u, p, ti))
+    function alloc_obs_deps(o, u, p, ti)
+        MTKBase.observation_dependencies(o, u, p, ti)
+        return @allocated MTKBase.observation_dependencies(o, u, p, ti)
+    end
     @test alloc_reader(hook.affect!.observed_at.deps_reader, ps_default) == 0
     obs_allocs = alloc_obs_deps(hook.affect!.observed_at, integ.u, uw_p_default, integ.t)
     if VERSION >= v"1.11"
