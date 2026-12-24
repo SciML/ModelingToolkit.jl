@@ -319,6 +319,8 @@ end
     @mtkcompile xbsys = System([D(xb) ~ 1 / xb], t; bindings = [xb => 1.0])
     @test occursin("division by very small value xb(t)", diagnose(xbsys, [0.0], [0.0]))
     @test isempty(diagnose(xbsys, [1.0], [1.0]))
+    @mtkcompile xb0sys = System([D(xb) ~ 1 / xb], t; bindings = [xb => 0.0])
+    @test isempty(diagnose(xb0sys, [1.0], [1.0]))
 
     # a term whose value is not finite although its arguments are
     @mtkcompile esys = System([D(x) ~ exp(y), y ~ 900 + x], t)
@@ -390,6 +392,8 @@ throws_unprintable(x) = x < 0 ? throw(UnprintableError()) : x
     msg = diagnose(sys2, [-1.0e-12], [-1.0e-12])
     @test occursin("in the equation for z(t): sqrt(x(t)) threw DomainError at the last accepted state (arguments: -1e-12)", msg)
     @test count("threw", msg) == 1
+    # and not again by the check for `sqrt`
+    @test !occursin("sqrt of", msg)
     @test occursin("division by very small value x(t)", msg)
 
     # an error whose message cannot be printed
@@ -460,6 +464,15 @@ end
     @test occursin("division by very small value", msg)
     @test occursin("w(t)", msg)
     @test isempty(diagnose(ssys, [3.0], [3.0]))
+    # and an observed variable that uses a whole observed array
+    @variables zs(t)
+    @named zsys = System([D(x) ~ 1 / zs], t, [x], []; observed = [w ~ [x - 1, x - 1], zs ~ sum(w)])
+    zsys = complete(zsys)
+    @test occursin("division by very small value zs(t)", diagnose(zsys, [1.0], [1.0]))
+    @test isempty(diagnose(zsys, [3.0], [3.0]))
+    @mtkcompile zcsys = System([D(x) ~ 1 / zs, w ~ [x - 1, x - 1], zs ~ sum(w)], t)
+    @test occursin("division by very small value", diagnose(zcsys, [1.0], [1.0]))
+    @test isempty(diagnose(zcsys, [3.0], [3.0]))
 
     # an observed array equation that nothing uses is not scalarized, however large
     @variables big(t)[1:100_000]

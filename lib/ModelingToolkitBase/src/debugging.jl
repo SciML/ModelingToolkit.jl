@@ -247,10 +247,16 @@ function find_singularities(sys::AbstractSystem, substitution_map)
     for (_, eq) in obs
         val = value_at_state(eq.rhs, ctx)
         val === nothing && continue
-        ctx.subber.rules[unwrap(eq.lhs)] = SymbolicUtils.Const{SymReal}(val)
-        push!(ctx.evaluable_atoms, unwrap(eq.lhs))
+        lhs = unwrap(eq.lhs)
+        ctx.subber.rules[lhs] = SymbolicUtils.Const{SymReal}(val)
+        push!(ctx.evaluable_atoms, lhs)
+        # an observed array is valued as soon as its last element is, so that the observed
+        # variables after it that use the whole array, such as `z ~ sum(w)`, are valued too
+        if SU.iscall(lhs) && SU.operation(lhs) === getindex &&
+                value_observed_array!(ctx, unwrap(SU.arguments(lhs)[1]))
+            empty!(ctx.evaluable)
+        end
     end
-    value_observed_arrays!(ctx, obs)
     # what can be evaluated has changed with the observed variables valued
     empty!(ctx.evaluable)
     for (i, eq) in enumerate(eqs), seq in scalarize_array_equations([eq])
@@ -353,29 +359,20 @@ end
 """
     $(TYPEDSIGNATURES)
 
-Value the observed array variables whose elements in `obs` all have values, so that terms
-that use a whole array, such as `sum(w)`, can be evaluated.
+Value the observed array variable `root` if all of its elements have values, so that terms
+that use the whole array, such as `sum(w)`, can be evaluated. Returns whether it was valued.
 """
-function value_observed_arrays!(ctx::SingularityAnalysis, obs)
-    roots = Set{SymbolicT}()
-    for (_, eq) in obs
-        lhs = unwrap(eq.lhs)
-        if SU.iscall(lhs) && SU.operation(lhs) === getindex
-            push!(roots, unwrap(SU.arguments(lhs)[1]))
-        end
-    end
+function value_observed_array!(ctx::SingularityAnalysis, root)
     rules = ctx.subber.rules
-    for root in roots
-        haskey(rules, root) && continue
-        els = map(unwrap, Symbolics.scalarize(root))
-        all(el -> haskey(rules, el), els) || continue
-        vals = map(el -> unwrap_const(rules[el]), els)
-        all(v -> v isa Number, vals) || continue
-        vals = map(identity, vals)
-        rules[root] = SymbolicUtils.Const{SymReal}(offset_array(first.(axes(root)), vals))
-        push!(ctx.evaluable_atoms, root)
-    end
-    return nothing
+    haskey(rules, root) && return false
+    els = map(unwrap, Symbolics.scalarize(root))
+    all(el -> haskey(rules, el), els) || return false
+    vals = map(el -> unwrap_const(rules[el]), els)
+    all(v -> v isa Number, vals) || return false
+    vals = map(identity, vals)
+    rules[root] = SymbolicUtils.Const{SymReal}(offset_array(first.(axes(root)), vals))
+    push!(ctx.evaluable_atoms, root)
+    return true
 end
 
 # Where a finding is: the equation for its left-hand side, or for an algebraic equation,
@@ -516,9 +513,19 @@ function find_singular_subterms(at::EquationLabel, expr, ctx::SingularityAnalysi
     args = SymbolicUtils.arguments(expr)
     nfindings = length(ctx.findings)
     # valuing the whole term first values all of its subterms in one substitution
-    val = value_at_state(expr, ctx, at)
+    threw = false
+    val = try
+        evaluate_at_state(expr, ctx)
+    catch err
+        err isa Union{InterruptException, OutOfMemoryError} && rethrow()
+        threw = true
+        evaluation_failed!(at, expr, err, ctx)
+        nothing
+    end
 
-    if op === (/) #division, singular if we divide by small thing
+    # a term that throws is reported as such, and not again by the checks of its operator
+    if threw
+    elseif op === (/) #division, singular if we divide by small thing
         d = value_at_state(args[2], ctx, at)
         if d isa Number && abs(d) < 1.0e-10
             add_finding!(ctx) do
