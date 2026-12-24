@@ -117,7 +117,9 @@ end
     SciMLBase.LinearProblem{iip}(sys::System, op, opts::SciMLProblemOptions; kwargs...)
 
 Public entry point that builds a `LinearProblem` directly from a pre-assembled
-`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
+`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above. Forming `A` and `b` needs
+the symbolic initial state and the processed operating point, so `opts.symbolic_u0` and
+`opts.return_operating_point` are set to `true` regardless of their values in `opts`.
 """
 function SciMLBase.LinearProblem{iip}(
         sys::System, op, opts::SciMLProblemOptions{E}; kwargs...
@@ -125,6 +127,7 @@ function SciMLBase.LinearProblem{iip}(
     check_complete(sys, LinearProblem)
     opts.fn_opts.check_compatibility && check_compatible_system(LinearProblem, sys)
 
+    opts = setproperties(opts; symbolic_u0 = true, return_operating_point = true)
     u0Type = typeof(op)
     f, u0, p, op = process_SciMLProblem(
         LinearFunction{iip}, sys, op, opts; options_struct = Val(true), kwargs...

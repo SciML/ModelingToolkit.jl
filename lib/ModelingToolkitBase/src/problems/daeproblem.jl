@@ -146,7 +146,9 @@ end
     SciMLBase.DAEProblem{iip, spec}(sys::System, op, tspan, opts::SciMLProblemOptions; callback = nothing, kwargs...)
 
 Public entry point that builds a `DAEProblem` directly from a pre-assembled
-`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
+`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above. The problem is always built
+in implicit DAE form, so `opts.implicit_dae` is set to `true` regardless of its value in
+`opts`.
 """
 function SciMLBase.DAEProblem{iip, spec}(
         sys::System, op, tspan, opts::SciMLProblemOptions{E};
@@ -156,6 +158,7 @@ function SciMLBase.DAEProblem{iip, spec}(
     opts.fn_opts.check_compatibility && check_compatible_system(DAEProblem, sys)
 
     opts = maybe_derive_t_from_tspan(opts, tspan)
+    opts = setproperties(opts; implicit_dae = true)
 
     _iip = resolve_iip(iip, op)
     f, du0,

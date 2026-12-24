@@ -93,6 +93,11 @@ explicit keyword here — not part of `kwargs` — since it's relevant only to t
 `SciMLBase.DDEProblem` construction, not the inner `DDEFunction` build; the opts-accepting
 `DDEFunction` method has no generic `kwargs...` sink to harmlessly absorb it the way its
 keyword-based wrapper does.
+
+`constant_lags` is forwarded to the problem when it is a collection of numbers (or `nothing`,
+which means no lags). A collection with a symbolic entry such as a parameter is not
+forwarded: the problem stores a numeric snapshot that `remake(prob; p = ...)` would leave
+stale, so pass numeric lags explicitly, and again to `remake` when parameters change.
 """
 function SciMLBase.DDEProblem{iip, spec}(
         sys::System, op, tspan, opts::SciMLProblemOptions{E};
@@ -135,7 +140,7 @@ function SciMLBase.DDEProblem{iip, spec}(
         kwargs...
     )
     args = (; f, u0, h, tspan, p)
-    constant_lags = resolve_constant_lags(sys, constant_lags, p)
+    constant_lags = resolve_constant_lags(constant_lags)
     constant_lags_kw = constant_lags === missing ? (;) : (; constant_lags)
     kwargs = (; constant_lags_kw..., kwargs...)
 

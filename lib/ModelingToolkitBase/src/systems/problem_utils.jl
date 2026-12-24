@@ -2473,19 +2473,22 @@ end
 """
     $(TYPEDSIGNATURES)
 
-Return `constant_lags` with every symbolic entry (e.g. a reference to a parameter of `sys`,
-such as `sys.osc1.τ`) replaced by its concrete value as given by `p`. Non-symbolic entries
-(plain numbers baked in by the caller) are returned unchanged. Returns `missing` as-is.
-Used by `DDEProblem`/`SDDEProblem`, which accept `constant_lags` as a bespoke keyword that
-bypasses `process_SciMLProblem`'s `op`-based substitution entirely (it is never part of the
-system's unknowns or the operating point), so it must be resolved separately here using the
-already-built `p`.
+Return the `constant_lags` to forward to the final `DDEProblem`/`SDDEProblem`, or `missing`
+if none should be forwarded. `missing` (not supplied) and `nothing` both mean "no lags".
+A collection of plain numbers is forwarded unchanged.
+
+A collection containing any symbolic entry (e.g. a reference to a parameter of `sys`) is
+not forwarded. The problem stores `constant_lags` as a numeric snapshot, and
+`remake(prob; p = ...)` replaces `p` but retains that snapshot, so a lag resolved from `p`
+here would go stale (and `MethodOfSteps(...; constrained = true)` would then cap the step
+at an obsolete lag). Pass the numeric lags explicitly, and again to `remake` when
+parameters change, to have them honored.
 """
-function resolve_constant_lags(sys::AbstractSystem, constant_lags, p)
-    constant_lags === missing && return constant_lags
-    return map(constant_lags) do cl
-        symbolic_type(cl) == NotSymbolic() ? cl : SymbolicIndexingInterface.getp(sys, cl)(p)
-    end
+function resolve_constant_lags(constant_lags)
+    (constant_lags === missing || constant_lags === nothing) && return missing
+    constant_lags isa Union{Tuple, AbstractArray} || return constant_lags
+    any(cl -> symbolic_type(cl) != NotSymbolic(), constant_lags) && return missing
+    return constant_lags
 end
 
 """
@@ -2514,8 +2517,10 @@ to the `SciMLFunction` constructor. Requires the system `sys`, whether the resul
 user-provided `guesses`. `opts.implicit_dae` denotes whether the `SciMLProblem` being
 constructed is in implicit DAE form (`DAEProblem`). `opts.check_initialization_units` and
 `opts.init_compiler_options` are forwarded to `InitializationProblem` as `check_units` and
-`compiler_options` respectively. All other keyword arguments are forwarded as-is to
-`InitializationProblem`.
+`compiler_options` respectively, together with the `jac`, `sparse`, `sparsity` and
+`simplify` function options. The problem's `checkbounds`, `nanmath`, `sort_addmul` and
+`optimize` code-generation options, as stored in `opts.fn_opts.codegen`, are forwarded to
+the getters that read the initialization solution.
 """
 function maybe_build_initialization_problem(
         sys::AbstractSystem, iip::Bool, op::SymmapT, t, guesses,
@@ -2543,6 +2548,8 @@ function maybe_build_initialization_problem(
 
     orig_op = copy(op)
     (; jac, sparse, sparsity, simplify) = opts.fn_opts
+    (; checkbounds, nanmath, sort_addmul, optimize) = opts.fn_opts.codegen.codegen
+    codegen_kwargs = (; checkbounds, nanmath, sort_addmul, optimize)
     initializeprob = ModelingToolkitBase.InitializationProblem{iip, specialize}(
         sys, t, op, opts; guesses, fast_path = true, jac, sparse, sparsity, simplify
     )
@@ -2598,7 +2605,7 @@ function maybe_build_initialization_problem(
     get_initial_unknowns = if time_dependent_init
         GetUpdatedU0(
             sys, initsys, op; eval_expression, eval_module,
-            despecialize = specialize === SciMLBase.AutoDespecialize
+            despecialize = specialize === SciMLBase.AutoDespecialize, codegen_kwargs...
         )
     else
         nothing
@@ -2611,7 +2618,7 @@ function maybe_build_initialization_problem(
         ReconstructInitializeprob(
             sys, initsys; u0_constructor,
             p_constructor, eval_expression, eval_module, is_steadystateprob,
-            despecialize = specialize === SciMLBase.AutoDespecialize
+            despecialize = specialize === SciMLBase.AutoDespecialize, codegen_kwargs...
         ),
         get_initial_unknowns, SetInitialUnknowns(sys), missing_guess_value
     )
@@ -2633,7 +2640,8 @@ function maybe_build_initialization_problem(
                     CopyParamsByTemplate(
                         initializeprob.f.sys, solved_unknowns;
                         eval_expression, eval_module,
-                        despecialize = map_specialize === SciMLBase.AutoDespecialize
+                        despecialize = map_specialize === SciMLBase.AutoDespecialize,
+                        codegen_kwargs...
                     ),
                     floatT
                 )
@@ -2657,7 +2665,7 @@ function maybe_build_initialization_problem(
     else
         initializeprobpmap = construct_initializeprobpmap(
             sys, initsys; p_constructor, eval_expression, eval_module,
-            despecialize = map_specialize === SciMLBase.AutoDespecialize
+            despecialize = map_specialize === SciMLBase.AutoDespecialize, codegen_kwargs...
         )
     end
 

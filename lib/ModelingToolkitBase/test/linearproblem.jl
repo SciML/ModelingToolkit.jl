@@ -6,6 +6,7 @@ using SparseArrays
 using Test
 using ModelingToolkitBase: t_nounits as t, D_nounits as D, SystemCompatibilityError
 import SymbolicUtils as SU
+using SymbolicIndexingInterface: all_symbols
 
 @testset "Rejects non-affine systems" begin
     @variables x y
@@ -205,4 +206,35 @@ end
     # `x` and `y` are observed. `full_equations` should then contain `f([2, 3])` instead of
     # `f(x)`. This is verified by ensuring `calculate_A_b` works as intended.
     @test ModelingToolkitBase.calculate_A_b(sys; throw = false) !== nothing
+end
+
+@testset "`LinearProblem` from `SciMLProblemOptions` with default flags" begin
+    opts = ModelingToolkitBase.SciMLProblemOptions(
+        sys; fn_opts = ModelingToolkitBase.SciMLFunctionOptions(),
+        time_dependent_init = false,
+        circular_dependency_max_cycle_length = length(all_symbols(sys))
+    )
+    @test !opts.return_operating_point
+    optprob = LinearProblem{true}(sys, ps, opts)
+    kwprob = LinearProblem(sys, ps)
+    @test optprob.u0 === nothing
+    @test optprob.A ≈ kwprob.A ≈ A
+    @test optprob.b ≈ kwprob.b ≈ b
+    @test solve(optprob).u ≈ A \ b
+    @test !opts.return_operating_point
+
+    @variables z
+    @parameters m c
+    @mtkcompile scalar_sys = System([0 ~ m * z - c])
+    scalar_opts = ModelingToolkitBase.SciMLProblemOptions(
+        scalar_sys; fn_opts = ModelingToolkitBase.SciMLFunctionOptions(),
+        time_dependent_init = false,
+        circular_dependency_max_cycle_length = length(all_symbols(scalar_sys))
+    )
+    scalar_ps = [m => 2.0, c => 6.0]
+    scalar_prob = LinearProblem{true}(scalar_sys, scalar_ps, scalar_opts)
+    scalar_kwprob = LinearProblem(scalar_sys, scalar_ps)
+    @test scalar_prob.A ≈ scalar_kwprob.A
+    @test scalar_prob.b ≈ scalar_kwprob.b
+    @test only(solve(scalar_prob).u) ≈ 3.0
 end
