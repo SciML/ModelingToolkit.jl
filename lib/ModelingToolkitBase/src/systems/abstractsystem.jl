@@ -353,6 +353,11 @@ function _all_ts_idxs!(ts_idxs, ::ScalarSymbolic, sys, sym::Symbol)
         push!(ts_idxs, timeseries_parameter_index(sys, sym).timeseries_idx)
     end
 end
+# A record wrapper holds the symbolic rather than being one, so `search_variables!`
+# finds nothing in it. Unwrap before the generic method walks it.
+function _all_ts_idxs!(ts_idxs, st::ScalarSymbolic, sys, sym::Symbolics.SymStruct)
+    return _all_ts_idxs!(ts_idxs, st, sys, unwrap(sym))
+end
 function _all_ts_idxs!(ts_idxs, ::NotSymbolic, sys, sym::AbstractArray)
     for s in sym
         _all_ts_idxs!(ts_idxs, sys, s)
@@ -610,6 +615,8 @@ function add_initialization_parameters(sys::AbstractSystem; split = true, _unhac
 end
 
 """
+    isinitial(p)
+
 Returns true if the parameter `p` is of the form `Initial(x)`.
 """
 function isinitial(p::SymbolicT)
@@ -946,6 +953,8 @@ const SYS_PROPS = [
     :domain
     :ivs
     :dvs
+    :analytic
+    :analytic_func
     :connector_type
     :preface
     :initializesystem
@@ -2514,11 +2523,12 @@ end
 # keyword wrapper around it) are defined in `codegen_utils.jl`, since they need
 # `GeneratedFunctionOptions` to already exist.
 
-# This is hit because ensemble problems do a deepcopy
+# This is hit because ensemble problems do a deepcopy. Pass `stackdict` on: a callback in
+# the system can hold the problem or integrator that owns this cache.
 function Base.deepcopy_internal(ofc::ObservedFunctionCache, stackdict::IdDict)
-    sys = deepcopy(ofc.sys)
+    sys = Base.deepcopy_internal(ofc.sys, stackdict)
     snapshot = @lock ofc.lock copy(ofc.dict)
-    dict = deepcopy(snapshot)
+    dict = Base.deepcopy_internal(snapshot, stackdict)
     steady_state = ofc.steady_state
     eval_expression = ofc.eval_expression
     eval_module = ofc.eval_module
@@ -3013,7 +3023,7 @@ end
         y[1:10] = foo(x)
         z = foo(x)
     end # returns `[y; z]`
-    @named y 1:10 i -> foo(x*i)  # This is not recommended
+    @named y 1:10 i -> foo(x * i)  # This is not recommended
 
 Pass the LHS name to the model. When it's calling anything that's not an
 AbstractSystem, it wraps all keyword arguments in `default_to_parentscope` so
@@ -3860,8 +3870,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 
 is_diff_equation(eq1) # true
 is_diff_equation(eq2) # false
@@ -3888,8 +3898,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 
 is_alg_equation(eq1) # false
 is_alg_equation(eq2) # true
@@ -3911,8 +3921,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys = System([eq1, eq2], t)
 
 alg_equations(osys) # returns `[0 ~ p - d*X(t)]`.
@@ -3931,8 +3941,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys = System([eq1, eq2], t)
 
 diff_equations(osys) # returns `[Differential(t)(X(t)) ~ p - d*X(t)]`.
@@ -3952,8 +3962,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = System([eq1], t)
 @named osys2 = System([eq2], t)
 
@@ -3974,8 +3984,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = System([eq1], t)
 @named osys2 = System([eq2], t)
 
@@ -3997,8 +4007,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = ([eq1], t)
 @named osys2 = ([eq2], t)
 osys12 = compose(sys1, [osys2])
@@ -4022,8 +4032,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = tem([eq1], t)
 @named osys2 = tem([eq2], t)
 osys12 = compose(osys1, [osys2])
@@ -4047,8 +4057,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = System([eq1], t)
 @named osys2 = System([eq2], t)
 osys12 = compose(osys1, [osys2])
@@ -4073,8 +4083,8 @@ using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 @parameters p d
 @variables X(t)
-eq1 = D(X) ~ p - d*X
-eq2 = 0 ~ p - d*X
+eq1 = D(X) ~ p - d * X
+eq2 = 0 ~ p - d * X
 @named osys1 = tem([eq1], t)
 @named osys2 = tem([eq2], t)
 osys12 = compose(osys1, [osys2])

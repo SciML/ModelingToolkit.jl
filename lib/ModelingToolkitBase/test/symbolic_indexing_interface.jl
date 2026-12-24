@@ -294,3 +294,33 @@ end
         @test SII.observed(pr, y)(pr.u0, pr.p, 0.0) == SII.getu(pr, y)(pr)
     end
 end
+
+@testset "Issue#5508: elements of operator-term array parameters" begin
+    @variables w(t) x(t)[1:2]
+    p = ModelingToolkitBase.toparam(ModelingToolkitBase.unwrap(Sample(Clock(0.1))(x)))
+    @discretes q(t)[1:2]
+    cb = SymbolicDiscreteCallback(
+        1.0, ModelingToolkitBase.ImperativeAffect(Returns(nothing); modified = (; p, q))
+    )
+    @named sys = System([D(w) ~ 1.0], t, [w], [p, q]; discrete_events = [cb])
+    sys = complete(sys)
+
+    pidx = parameter_index(sys, p)
+    @test pidx !== nothing
+    for i in 1:2
+        @test is_parameter(sys, p[i])
+        @test parameter_index(sys, p[i]) ==
+            ParameterIndex(pidx.portion, (pidx.idx..., i), pidx.validate_size)
+    end
+    # the plain `getindex` path is unchanged
+    @test parameter_index(sys, q[1]) !== nothing
+
+    # initialization with operator-term array parameters fails independently of this fix
+    prob = ODEProblem(
+        sys, [w => 0.0, p => [1.0, 2.0], q => [3.0, 4.0]], (0.0, 1.0);
+        build_initializeprob = false
+    )
+    @test getp(prob, p[2])(prob) == 2.0
+    setp(prob, p[1])(prob, 5.0)
+    @test getp(prob, p)(prob) == [5.0, 2.0]
+end
