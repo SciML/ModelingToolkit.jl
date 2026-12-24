@@ -230,6 +230,12 @@ end
         @test isequal(g, Num[1 0; 0 1])
         @test isequal(f, Num[-X[1], -X[2]])
         @test_throws ArgumentError input_affine_form([D(x * X[1]) ~ U[1]], U)
+        # A raw broadcast of equations, as opposed to a collected one
+        @variables XM(t)[1:2, 1:2] UM(t)[1:2, 1:2]
+        fb, gb = input_affine_form(D.(XM) .~ (-XM + UM), UM)
+        fc, gc = input_affine_form(collect(D.(XM) .~ (-XM + UM)), UM)
+        @test isequal(fb, fc) && isequal(gb, gc)
+        @test isequal(gb, Num[1 0 0 0; 0 1 0 0; 0 0 1 0; 0 0 0 1])
     end
 
     @testset "Linear systems of equations" begin
@@ -294,6 +300,13 @@ end
         )
         @test_throws ArgumentError input_affine_form(
             [D(x) ~ Integral(s in ClosedInterval(0, u^2))(s)], [u]
+        )
+        # Derivatives of composite expressions are derivatives all the same
+        for rhs in [D(x + y) + u, D(x * y) + u, D(2x) + u, D(D(x + y)) + u]
+            @test_throws ArgumentError input_affine_form([D(x) ~ rhs], [u])
+        end
+        @test_throws ArgumentError input_affine_form(
+            [D(x) ~ Integral(s in ClosedInterval(0, D(x + y)))(s)], [u]
         )
         integral = Integral(s in ClosedInterval(0, x))(s)
         f, g = input_affine_form([D(x) ~ integral + u], [u])

@@ -19,8 +19,10 @@ column `j` is the coefficient of `inputs[j]`. Neither `f` nor `g` depends on the
 
 # Returns
 
-  - `f`: vector of the drift terms, of the same length as `eqs`.
-  - `g`: matrix of size `(length(eqs), length(inputs))`.
+  - `f`: vector of the drift terms, with one element per scalar equation.
+  - `g`: matrix with one row per scalar equation and one column per scalar input.
+
+Array equations and array inputs are scalarized, in scalarization order.
 
 The right-hand sides may contain
 
@@ -55,6 +57,8 @@ f, g = input_affine_form(eqs, [u1, u2])
 function input_affine_form(eqs, inputs)
     # Array equations, array inputs and array reductions such as `sum(u)` are expanded into
     # their elements.
+    # Materialize a broadcast of equations before converting its elements.
+    eqs = eqs isa AbstractArray ? collect(eqs) : eqs
     eqs = Equation[e for eq in eqs for e in _scalarized(eq)]
     rhss = map(eqs) do eq
         _is_derivative_term(unwrap(eq.lhs)) || throw(
@@ -88,7 +92,10 @@ function _is_derivative_term(ex)
     return _is_derivative_term(arg) || isvariable(arg)
 end
 
-_is_derivative_or_nothing(ex) = _is_derivative_term(ex) ? true : nothing
+function _is_derivative_or_nothing(ex)
+    iscall(ex) && operation(ex) isa Differential && return true
+    return nothing
+end
 
 # Whether `pred` holds for `ex` or one of its subexpressions. `pred` returns `true` or
 # `false` to decide for a subexpression, or `nothing` to continue with its arguments. The
