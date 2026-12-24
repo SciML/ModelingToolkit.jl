@@ -1473,7 +1473,26 @@ function ReconstructInitializeprob(
     dst_dvs = if aux_map === nothing
         unknowns(dstsys)
     else
-        SymbolicT[get(aux_map, unwrap(u), unwrap(u)) for u in unknowns(dstsys)]
+        ics = get_initial_conditions(dstsys)
+        gs = get_guesses(dstsys)
+        dvs = SymbolicT[]
+        for u in unknowns(dstsys)
+            u_un = unwrap(u)
+            if haskey(aux_map, u_un) && !haskey(ics, u_un) && !haskey(gs, u_un)
+                # No explicit guess was recorded for this auxiliary, so a fresh
+                # initialization problem would fill it with
+                # `MissingGuessValue.HashedRandom`. Evaluating its source
+                # expression on `srcsys` instead substitutes through `srcsys`
+                # observed equations at guessed values, which can amplify a
+                # bounded guess arbitrarily (e.g. through a diode equation) and
+                # leave Newton with an intractable starting point. Use the same
+                # hashed value a fresh problem would assign.
+                push!(dvs, Symbolics.SConst(hashed_value(guess_eltype(u_un), hash(u_un))))
+            else
+                push!(dvs, get(aux_map, u_un, u_un))
+            end
+        end
+        dvs
     end
     ugetter = u0_constructor ∘
         concrete_getu(

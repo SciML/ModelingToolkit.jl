@@ -724,7 +724,7 @@ end
             sv1_2 = sol2[aux2] + sv2_2
             @test (6.0 - sv1_2) / R_val - Is_val * (exp((sv1_2 - sv2_2) / Vt_val) - 1) ≈ 0.0 atol = 1.0e-8
             @test sv2_2 + 0.1 * sv2_2^3 - 0.1 * sv1_2 ≈ 0.0 atol = 1.0e-8
-            use_guesses && @test sol2.stats.nsteps < 40
+            @test sol2.stats.nsteps < 40
 
             oprob_fresh = ODEProblem(sys_lim, [x => 1.0, Vs => 6.0], (0.0, 1.0))
             sol_fresh = solve(
