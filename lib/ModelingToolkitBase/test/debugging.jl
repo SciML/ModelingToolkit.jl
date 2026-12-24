@@ -288,6 +288,11 @@ end
     @mtkcompile bsys = System([D(x) ~ 1 / (x - pb)], t; bindings = [pb => 1.0])
     @test occursin("division by very small value", diagnose(bsys, [1.0], [1.0]))
     @test isempty(diagnose(bsys, [3.0], [3.0]))
+    # a variable bound to a number is valued from the state, not from its binding
+    @variables xb(t)
+    @mtkcompile xbsys = System([D(xb) ~ 1 / xb], t; bindings = [xb => 1.0])
+    @test occursin("division by very small value xb(t)", diagnose(xbsys, [0.0], [0.0]))
+    @test isempty(diagnose(xbsys, [1.0], [1.0]))
 
     # a term whose value is not finite although its arguments are
     @mtkcompile esys = System([D(x) ~ exp(y), y ~ 900 + x], t)

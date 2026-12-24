@@ -213,12 +213,15 @@ function SingularityAnalysis(sys::AbstractSystem, substitution_map)
     # IR does not grow with every diagnosis
     # and the observed variables' values are added to a copy of the substitutions
     rules = Dict{SymbolicT, SymbolicT}(substitution_map)
-    # a parameter bound to a number has a value without the parameter object
+    # a parameter bound to a number has a value without the parameter object. A variable's
+    # binding is only its initial value, so the state at hand is used instead.
     for (k, v) in bindings(sys)
+        k = unwrap(k)
+        (isparameter(k) && !haskey(rules, k)) || continue
         v = unwrap(v)
         val = SymbolicUtils.isconst(v) ? unwrap_const(v) : v
         (val isa Number || (val isa AbstractArray && all(x -> x isa Number, val))) || continue
-        rules[unwrap(k)] = SymbolicUtils.Const{SymReal}(val)
+        rules[k] = SymbolicUtils.Const{SymReal}(val)
     end
     subber = SymbolicUtils.IRSubstituter{true}(copy(get_irstructure(sys)), rules)
     return SingularityAnalysis(
