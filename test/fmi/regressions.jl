@@ -580,6 +580,7 @@ end
     @mtkcompile sys = MTK.FMIComponent(Val(3); fmu, type = :ME)
     prob = ODEProblem(sys, [], (0.0, 1.5))
     failed = Ref{Ptr{Cvoid}}(C_NULL)
+    original_enter = fmu.cEnterEventMode
     original_free = fmu.cFreeInstance
     original_terminate = fmu.cTerminate
     original_update = fmu.cUpdateDiscreteStates
