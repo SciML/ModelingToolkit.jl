@@ -139,7 +139,13 @@ function SciMLBase.diagnose_symbolic_instability(sys::AbstractSystem, u, uprev)
     end
 
     #find the terms that blow up
-    singularities = find_singularities(sys, prev_substitution_map)
+    # the analysis must not replace the solver's result with an exception
+    singularities = try
+        find_singularities(sys, prev_substitution_map)
+    catch err
+        err isa Union{InterruptException, OutOfMemoryError} && rethrow()
+        String["The analysis itself failed with $(nameof(typeof(err)))."]
+    end
     if !isempty(singularities)
         push!(diagnosis, "\nSymbolic Analysis of MTK System:")
         append!(diagnosis, singularities)
@@ -204,8 +210,12 @@ struct SingularityAnalysis{S}
     # valued from them can be evaluated
     evaluable_atoms::Set{SymbolicT}
     evaluable::IdDict{SymbolicT, Bool}
-    # equations in which an evaluation threw; this is reported once per equation
+    # equations in which an evaluation threw, and the terms reported as throwing: each is
+    # reported once
     failed::Set{Equation}
+    throwing::Set{SymbolicT}
+    # whether a subexpression contains an `ifelse`
+    has_ifelse::IdDict{SymbolicT, Bool}
 end
 
 function SingularityAnalysis(sys::AbstractSystem, substitution_map)
@@ -221,12 +231,16 @@ function SingularityAnalysis(sys::AbstractSystem, substitution_map)
         v = unwrap(v)
         val = SymbolicUtils.isconst(v) ? unwrap_const(v) : v
         (val isa Number || (val isa AbstractArray && all(x -> x isa Number, val))) || continue
+        if val isa AbstractArray
+            val = offset_array(first.(axes(k)), val)
+        end
         rules[k] = SymbolicUtils.Const{SymReal}(val)
     end
     subber = SymbolicUtils.IRSubstituter{true}(copy(get_irstructure(sys)), rules)
     return SingularityAnalysis(
         subber, Tuple{Int, Any}[], IdDict{SymbolicT, Nothing}(),
-        Set{SymbolicT}(keys(rules)), IdDict{SymbolicT, Bool}(), Set{Equation}()
+        Set{SymbolicT}(keys(rules)), IdDict{SymbolicT, Bool}(), Set{Equation}(),
+        Set{SymbolicT}(), IdDict{SymbolicT, Bool}()
     )
 end
 
@@ -280,15 +294,25 @@ function list_findings(ctx::SingularityAnalysis)
     return diagnosis
 end
 
-"""
-    $(TYPEDSIGNATURES)
-
-The (scalarized) observed equations in `obs` that the equations `eqs` use, directly or
-through other observed equations, in the order of `obs`, each with its index in `obs`.
-"""
-function used_observed(eqs, obs)
+# The observed equations that the equations use, found by `visit_observed!`. An array
+# equation is scalarized only once it is used, since scalarizing every one of them is slow
+# on systems with large arrays.
+struct ObservedUses
+    obs::Vector{Equation}
     # the observed equations that define each variable: an array variable is defined by
     # those of its elements, or by an array equation
+    defs::Dict{SymbolicT, Vector{Int}}
+    # the scalarized observed equations, and the index of each one's left-hand side
+    elements::Dict{Int, Vector{Equation}}
+    element_index::Dict{Int, Dict{SymbolicT, Int}}
+    # the scalarized observed equations used so far, as (observed index, element index)
+    used::Set{Tuple{Int, Int}}
+    queue::Vector{Tuple{Int, Int}}
+    seen::IdDict{SymbolicT, Nothing}
+end
+
+function ObservedUses(obs)
+    obs = collect(Equation, obs)
     defs = Dict{SymbolicT, Vector{Int}}()
     for (i, eq) in enumerate(obs)
         lhs = unwrap(eq.lhs)
@@ -297,63 +321,85 @@ function used_observed(eqs, obs)
             push!(get!(() -> Int[], defs, unwrap(SU.arguments(lhs)[1])), i)
         end
     end
-    # an array equation is scalarized only once it is used, since scalarizing every one of
-    # them is slow on systems with large arrays
-    elements = Dict{Int, Vector{Equation}}()
-    element_index = Dict{Int, Dict{SymbolicT, Int}}()
-    function scalarized(i)
-        return get!(elements, i) do
-            seqs = is_array_equation(obs[i]) ? vec(Symbolics.scalarize(obs[i])) : Equation[obs[i]]
-            element_index[i] = Dict{SymbolicT, Int}(
-                unwrap(seq.lhs) => k for (k, seq) in enumerate(seqs)
-            )
-            seqs
+    return ObservedUses(
+        obs, defs, Dict{Int, Vector{Equation}}(), Dict{Int, Dict{SymbolicT, Int}}(),
+        Set{Tuple{Int, Int}}(), Tuple{Int, Int}[], IdDict{SymbolicT, Nothing}()
+    )
+end
+
+function scalarized(uses::ObservedUses, i::Int)
+    return get!(uses.elements, i) do
+        seqs = scalarize_array_equations(Equation[uses.obs[i]])
+        uses.element_index[i] = Dict{SymbolicT, Int}(
+            unwrap(seq.lhs) => k for (k, seq) in enumerate(seqs)
+        )
+        seqs
+    end
+end
+
+function use_observed!(uses::ObservedUses, i::Int, k::Int)
+    (i, k) in uses.used && return nothing
+    push!(uses.used, (i, k))
+    push!(uses.queue, (i, k))
+    return nothing
+end
+
+function use_all_observed!(uses::ObservedUses, i::Int)
+    for k in eachindex(scalarized(uses, i))
+        use_observed!(uses, i, k)
+    end
+    return nothing
+end
+
+function visit_observed!(uses::ObservedUses, expr)
+    expr = unwrap(expr)
+    expr isa SymbolicT || return nothing
+    haskey(uses.seen, expr) && return nothing
+    uses.seen[expr] = nothing
+    for i in get(uses.defs, expr, ())
+        use_all_observed!(uses, i)
+    end
+    SU.iscall(expr) || return nothing
+    args = SU.arguments(expr)
+    root = SU.operation(expr) === getindex ? unwrap(args[1]) : nothing
+    if root isa SymbolicT && haskey(uses.defs, root)
+        # an element of an observed array variable: only its own equation is used, not
+        # those of the other elements
+        if !haskey(uses.defs, expr)
+            for i in uses.defs[root]
+                is_array_equation(uses.obs[i]) || continue
+                scalarized(uses, i)
+                k = get(uses.element_index[i], expr, nothing)
+                k === nothing ? use_all_observed!(uses, i) : use_observed!(uses, i, k)
+            end
+        end
+        for k in 2:length(args)
+            visit_observed!(uses, args[k])
+        end
+    else
+        for arg in args
+            visit_observed!(uses, arg)
         end
     end
-    used = Set{Tuple{Int, Int}}()
-    queue = Tuple{Int, Int}[]
-    function use!(i, k)
-        (i, k) in used && return
-        push!(used, (i, k))
-        push!(queue, (i, k))
-        return
+    return nothing
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+The (scalarized) observed equations in `obs` that the equations `eqs` use, directly or
+through other observed equations, in the order of `obs`, each with its index in `obs`.
+"""
+function used_observed(eqs, obs)
+    uses = ObservedUses(obs)
+    for eq in eqs
+        visit_observed!(uses, eq.rhs)
     end
-    use_all!(i) = foreach(k -> use!(i, k), eachindex(scalarized(i)))
-    seen = IdDict{SymbolicT, Nothing}()
-    function visit(expr)
-        expr = unwrap(expr)
-        expr isa SymbolicT || return
-        haskey(seen, expr) && return
-        seen[expr] = nothing
-        foreach(use_all!, get(defs, expr, ()))
-        SU.iscall(expr) || return
-        args = SU.arguments(expr)
-        root = SU.operation(expr) === getindex ? unwrap(args[1]) : nothing
-        if root isa SymbolicT && haskey(defs, root)
-            # an element of an observed array variable: only its own equation is used, not
-            # those of the other elements
-            if !haskey(defs, expr)
-                for i in defs[root]
-                    is_array_equation(obs[i]) || continue
-                    scalarized(i)
-                    k = get(element_index[i], expr, nothing)
-                    k === nothing ? use_all!(i) : use!(i, k)
-                end
-            end
-            for k in 2:length(args)
-                visit(args[k])
-            end
-        else
-            foreach(visit, args)
-        end
-        return
+    while !isempty(uses.queue)
+        i, k = pop!(uses.queue)
+        visit_observed!(uses, scalarized(uses, i)[k].rhs)
     end
-    foreach(eq -> visit(eq.rhs), eqs)
-    while !isempty(queue)
-        i, k = pop!(queue)
-        visit(scalarized(i)[k].rhs)
-    end
-    return Tuple{Int, Equation}[(i, scalarized(i)[k]) for (i, k) in sort!(collect(used))]
+    return Tuple{Int, Equation}[(i, scalarized(uses, i)[k]) for (i, k) in sort!(collect(uses.used))]
 end
 
 """
@@ -365,11 +411,16 @@ that use the whole array, such as `sum(w)`, can be evaluated. Returns whether it
 function value_observed_array!(ctx::SingularityAnalysis, root)
     rules = ctx.subber.rules
     haskey(rules, root) && return false
-    els = map(unwrap, Symbolics.scalarize(root))
-    all(el -> haskey(rules, el), els) || return false
-    vals = map(el -> unwrap_const(rules[el]), els)
-    all(v -> v isa Number, vals) || return false
-    vals = map(identity, vals)
+    vals = Any[]
+    for idx in SU.stable_eachindex(root)
+        el = unwrap(root[idx])
+        haskey(rules, el) || return false
+        val = unwrap_const(rules[el])
+        val isa Number || return false
+        push!(vals, val)
+    end
+    # `stable_eachindex` runs through the indices in column-major order
+    vals = reshape(map(identity, vals), size(root))
     rules[root] = SymbolicUtils.Const{SymReal}(offset_array(first.(axes(root)), vals))
     push!(ctx.evaluable_atoms, root)
     return true
@@ -420,10 +471,48 @@ function evaluate_at_state(expr, ctx::SingularityAnalysis)
     expr = unwrap(expr)
     expr isa SymbolicT || return expr isa Number ? expr : nothing
     is_evaluable(expr, ctx) || return nothing
-    val = Symbolics.value(ctx.subber(expr))
+    val = has_ifelse(expr, ctx) ? evaluate_taken_branches(expr, ctx) :
+        Symbolics.value(ctx.subber(expr))
     val isa Number && return val
     val isa AbstractArray && all(x -> x isa Number, val) && return val
     return nothing
+end
+
+function has_ifelse(expr, ctx::SingularityAnalysis)
+    expr = unwrap(expr)
+    expr isa SymbolicT && SU.iscall(expr) || return false
+    return get!(ctx.has_ifelse, expr) do
+        SU.operation(expr) === ifelse || any(arg -> has_ifelse(arg, ctx), SU.arguments(expr))
+    end
+end
+
+# Substituting folds both branches of an `ifelse`, and the one that its condition does not
+# take can throw, e.g. `sqrt(x)` in `ifelse(x > 0, sqrt(x), 0)` at `x < 0`. So a term with an
+# `ifelse` is evaluated argument by argument, and an `ifelse` only in the branch it takes.
+function evaluate_taken_branches(expr, ctx::SingularityAnalysis)
+    has_ifelse(expr, ctx) || return Symbolics.value(ctx.subber(expr))
+    vals = Any[]
+    for arg in taken_args(expr, ctx)
+        val = evaluate_at_state(arg, ctx)
+        val === nothing && return nothing
+        push!(vals, val)
+    end
+    return SU.operation(expr) === ifelse ? vals[2] : SU.operation(expr)(vals...)
+end
+
+# The arguments of `expr` that its value depends on at the last accepted state: for an
+# `ifelse` whose condition has a value, the condition and the branch that it takes.
+function taken_args(expr, ctx::SingularityAnalysis)
+    args = SU.arguments(expr)
+    SU.operation(expr) === ifelse || return args
+    cond = try
+        evaluate_at_state(args[1], ctx)
+    catch err
+        err isa Union{InterruptException, OutOfMemoryError} && rethrow()
+        nothing
+    end
+    cond isa Bool || return args
+    return [args[1], cond ? args[2] : args[3]]
 end
 
 """
@@ -434,9 +523,9 @@ numbers, or `nothing` if it does not evaluate to either.
 
 Evaluating it can throw, e.g. `sqrt` of a negative number. The analysis must not replace
 the solver's result with an exception, so the term that throws is reported as a finding
-`at` the given equation (if any) and `nothing` is returned. Only the evaluation of the
-model's own expressions is guarded, and interrupts and running out of memory are rethrown;
-errors in the analysis itself are not caught.
+`at` the given equation (if any) and `nothing` is returned. The whole substitution is
+guarded, so an error in it is reported as the term throwing; interrupts and running out of
+memory are rethrown.
 """
 function value_at_state(expr, ctx::SingularityAnalysis, at = nothing)
     return try
@@ -459,6 +548,9 @@ function evaluation_failed!(at::EquationLabel, expr, err, ctx::SingularityAnalys
     at.eq in ctx.failed && return nothing
     push!(ctx.failed, at.eq)
     term, args = throwing_term(expr, ctx)
+    # a term that several equations use is reported once
+    term in ctx.throwing && return nothing
+    push!(ctx.throwing, term)
     add_finding!(ctx) do
         "$at: $term threw $(nameof(typeof(err))) at the last accepted state$(argument_values(args))."
     end
@@ -474,7 +566,7 @@ do not throw).
 function throwing_term(expr, ctx::SingularityAnalysis)
     expr = unwrap(expr)
     while SU.iscall(expr)
-        args = SU.arguments(expr)
+        args = taken_args(expr, ctx)
         vals = Any[]
         next = nothing
         for arg in args
@@ -565,10 +657,11 @@ function find_singular_subterms(at::EquationLabel, expr, ctx::SingularityAnalysi
     end
     # a term that is not finite although its arguments are, e.g. `exp` overflowing
     if val isa Number && !isfinite(val) && length(ctx.findings) == nfindings
-        nonfinite_term!(at, expr, val, args, ctx)
+        nonfinite_term!(at, expr, val, ctx)
     end
 
-    for arg in args
+    # a branch of an `ifelse` that its condition does not take cannot blow up
+    for arg in taken_args(expr, ctx)
         find_singular_subterms(at, arg, ctx)
     end
     return nothing
@@ -576,11 +669,14 @@ end
 
 # Report `expr`, whose value `val` is not finite, if the values of its arguments are: the
 # terms that contain it are not finite either, but only this one blows up.
-function nonfinite_term!(at::EquationLabel, expr, val, args, ctx::SingularityAnalysis)
+function nonfinite_term!(at::EquationLabel, expr, val, ctx::SingularityAnalysis)
     vals = Any[]
-    for arg in args
+    for arg in taken_args(expr, ctx)
         v = value_at_state(arg, ctx)
-        (v isa Number && isfinite(v)) || return nothing
+        # an array argument, such as a whole observed array in `sum(w)`, is finite if all of
+        # its elements are
+        finite = v isa Number ? isfinite(v) : v isa AbstractArray && all(isfinite, v)
+        finite || return nothing
         push!(vals, v)
     end
     add_finding!(ctx) do

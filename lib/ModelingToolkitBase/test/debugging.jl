@@ -321,6 +321,11 @@ end
     @test isempty(diagnose(xbsys, [1.0], [1.0]))
     @mtkcompile xb0sys = System([D(xb) ~ 1 / xb], t; bindings = [xb => 0.0])
     @test isempty(diagnose(xb0sys, [1.0], [1.0]))
+    # a bound parameter array keeps its axes
+    @parameters kk[0:2]
+    @mtkcompile kksys = System([D(x) ~ 1 / (x - kk[0])], t; bindings = [kk => [1.0, 2.0, 3.0]])
+    @test occursin("division by very small value", diagnose(kksys, [1.0], [1.0]))
+    @test isempty(diagnose(kksys, [3.0], [3.0]))
 
     # a term whose value is not finite although its arguments are
     @mtkcompile esys = System([D(x) ~ exp(y), y ~ 900 + x], t)
@@ -341,8 +346,9 @@ end
         return mtkcompile(System(eqs, t; name = :chain))
     end
     csys = chain(200)
+    diagnose(csys, [3.0], [3.0])
     stats = @timed diagnose(csys, [3.0], [3.0])
-    @test stats.time < 5
+    @test stats.bytes < 50_000_000
     @test count("raised to power", stats.value) == 1
     @test length(stats.value) < 500
 
@@ -395,6 +401,24 @@ throws_unprintable(x) = x < 0 ? throw(UnprintableError()) : x
     # and not again by the check for `sqrt`
     @test !occursin("sqrt of", msg)
     @test occursin("division by very small value x(t)", msg)
+
+    # a term that throws in several equations is reported once
+    @variables ys(t)[1:5]
+    @named msys = System([D(ys[i]) ~ i + sqrt(x) for i in 1:5], t, [collect(ys); x], [])
+    msys = complete(msys)
+    @test count("threw", diagnose(msys, [ones(5); -1.0], [ones(5); -1.0])) == 1
+
+    # the branch of an `ifelse` that its condition does not take is not evaluated
+    @variables ya(t) a(t)
+    @named isys = System(
+        [D(x) ~ 1.0, D(ya) ~ 1 / a], t, [x, ya], [];
+        observed = [a ~ ifelse(x > 0, sqrt(x), 0.0)]
+    )
+    isys = complete(isys)
+    msg = diagnose(isys, [-1.0, 1.0], [-1.0, 1.0])
+    @test occursin("division by very small value a(t) ≈ 0", msg)
+    @test !occursin("threw", msg)
+    @test isempty(diagnose(isys, [4.0, 1.0], [4.0, 1.0]))
 
     # an error whose message cannot be printed
     @mtkcompile usys = System([D(x) ~ -x + y, y ~ throws_unprintable(x)], t)
@@ -469,6 +493,10 @@ end
     @named zsys = System([D(x) ~ 1 / zs], t, [x], []; observed = [w ~ [x - 1, x - 1], zs ~ sum(w)])
     zsys = complete(zsys)
     @test occursin("division by very small value zs(t)", diagnose(zsys, [1.0], [1.0]))
+    # a reduction that overflows although the elements are finite
+    @named osys2 = System([D(x) ~ -zs], t, [x], []; observed = [w ~ [x * 1e200, x * 1e200], zs ~ sum(w)])
+    osys2 = complete(osys2)
+    @test occursin("= Inf is not finite", diagnose(osys2, [1e108], [1e108]))
     @test isempty(diagnose(zsys, [3.0], [3.0]))
     @mtkcompile zcsys = System([D(x) ~ 1 / zs, w ~ [x - 1, x - 1], zs ~ sum(w)], t)
     @test occursin("division by very small value", diagnose(zcsys, [1.0], [1.0]))
@@ -481,7 +509,7 @@ end
     diagnose(bsys, [0.0], [0.0])
     stats = @timed diagnose(bsys, [0.0], [0.0])
     @test occursin("division by very small value x(t)", stats.value)
-    @test stats.time < 1
+    @test stats.bytes < 10_000_000
 
     # the analysis does not grow the system's IR
     ir = ModelingToolkitBase.get_irstructure(osys)
