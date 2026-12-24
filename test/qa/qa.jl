@@ -63,6 +63,15 @@ end
     @test hasmethod(
         ModelingToolkit.saves_observations, Tuple{ModelingToolkitBase.AffectObservations, Any}
     )
+    for fn in (
+            :saves_observations, :observation_dependencies,
+            :observation_parameters, :set_observation_parameters!,
+        )
+        @static if VERSION >= v"1.11"
+            @test Base.ispublic(ModelingToolkitBase, fn)
+        end
+        @test Base.Docs.doc(getfield(ModelingToolkitBase, fn)) !== nothing
+    end
 end
 
 # The exact set of externally-owned bindings ModelingToolkit deliberately exposes as part
@@ -159,13 +168,13 @@ const REEXPORTED_API = (
     :modelingtoolkitize, :modified_unknowns!, :mtkcompile, :MTKParameters,
     :MTKVariableTypeCtx, :MTKVerbosity, :MTKVerbosityCtx, :namespace_equations,
     :noise_to_brownians, :NonlinearSystem, :notify_discrete_save!,
-    :observables, :observed, :ODESystem, :open_loop, :OptimizationSystem, :outputs,
+    :observables, :observation_dependencies, :observation_parameters, :observed, :ODESystem, :open_loop, :OptimizationSystem, :outputs,
     :parameters, :parameters_toplevel, :ParentScope, :PDESystem, :poissonians, :Pre,
     :ProblemTypeCtx,
     :PyomoCollocation, :PyomoDynamicOptProblem, :renamespace, :reorder_dimension_by_tunables,
     :reorder_dimension_by_tunables!, :respecialize, :Sample, :SampleTime,
     :saves_observations, :SDESystem,
-    :set_defaults, :setdefault, :setguess, :setnominal, :Shift, :ShiftIndex,
+    :set_defaults, :set_observation_parameters!, :setdefault, :setguess, :setnominal, :Shift, :ShiftIndex,
     :should_invalidate_mutable_cache_entry, :state_priorities, :state_priority,
     :stochastic_integral_transform, :store_to_mutable_cache!, :Stream, :strip_homotopy,
     :structural_simplify,
@@ -310,11 +319,8 @@ const NONPUBLIC_EXPLICIT_IMPORTS = (
 # non-public qualified accesses in ModelingToolkit itself. See the comment above
 # `NONPUBLIC_EXPLICIT_IMPORTS` for why each group is irreducible.
 const NONPUBLIC_QUALIFIED_ACCESSES = (
-    # ModelingToolkitBase: the FMI extension's variable metadata and observation helpers.
+    # ModelingToolkitBase: the FMI extension's variable metadata helpers.
     :default_toterm,
-    :observation_dependencies,
-    :observation_parameters,
-    :set_observation_parameters!,
     :setinput,
     :setoutput,
     # ModelingToolkit's own stub that MTKFMIExt implements; it is documented API but has
