@@ -261,6 +261,16 @@ end
     u = state_values(integ)
     p = parameter_values(integ)
     t = current_time(integ)
+    if p isa SciMLBase.DespecializedParameters
+        # Keep the results of both readers on the concrete side of the barrier.
+        return apply_functional_affect!(
+            fa, integ, u, SciMLBase.unwrap_parameters(p), t
+        )
+    end
+    return apply_functional_affect!(fa, integ, u, p, t)
+end
+
+@inline function apply_functional_affect!(fa::FunctionalAffect, integ, u, p, t)
     # Read the current values of the modified variables (pre-affect baseline)
     modvals = fa.mod_og_val_fun(u, p, t)
     upd_component_array = NamedTuple{unval(fa.mod_names)}(modvals)
