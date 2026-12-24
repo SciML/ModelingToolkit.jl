@@ -1,5 +1,6 @@
 using ModelingToolkitBase, OrdinaryDiffEq, StochasticDiffEq, JumpProcesses, Test
 import SciMLLogging
+import OrdinaryDiffEqCore: PIController
 using OrdinaryDiffEqRosenbrock
 using SciMLStructures: canonicalize, Discrete
 using ModelingToolkitBase: SymbolicContinuousCallback,
@@ -320,6 +321,37 @@ end
     sol = solve(prob, Tsit5())
     @test minimum(t -> abs(t - 1), sol.t) < 1.0e-9 # test that the solver stepped at the first root
     @test minimum(t -> abs(t - 2), sol.t) < 1.0e-9 # test that the solver stepped at the second root
+end
+
+@testset "Scalar continuous event with discontinuity detection" begin
+    @variables x(t) = 0.1
+    @discretes k(t) = 0.0
+    event = SymbolicContinuousCallback(
+        [x ~ 1.0], [k ~ Pre(k) + 1.0]; discrete_parameters = [k]
+    )
+    @mtkcompile sys = System(
+        [D(x) ~ ifelse(x < 1, 2x, 5 - 3x) + k], t; continuous_events = [event]
+    )
+    alg = Tsit5()
+    event_time = log(10) / 2
+    exact(time) = time <= event_time ? 0.1 * exp(2 * time) : 2 - exp(-3 * (time - event_time))
+    for iip in (true, false)
+        @testset "in-place = $iip" begin
+            prob = ODEProblem{iip}(sys, [], (0.0, 1.5))
+            controller = PIController(alg; discontinuity_detection = true)
+            sol = solve(prob, alg; reltol = 1.0e-6, controller)
+
+            @test SciMLBase.successful_retcode(sol)
+            @test sol.t[end] == last(prob.tspan)
+            @test sol.stats.nreject > 0
+            @test sol[k] == [0.0, 1.0]
+            probes = (
+                left + fraction * (right - left)
+                    for (left, right) in zip(sol.t, sol.t[2:end]) for fraction in (0.0, 0.25, 0.5, 0.75, 1.0)
+            )
+            @test maximum(time -> abs(sol(time; idxs = x) - exact(time)), probes) < 5.0e-4
+        end
+    end
 end
 
 @testset "Bouncing Ball" begin
