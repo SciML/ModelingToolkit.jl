@@ -321,12 +321,13 @@ Provider of operating-point values for [`linearize_hybrid`](@ref). Values are lo
 the user-provided dictionary first, and then, when the operating point was given as a
 [`LinearizationOpPoint`](@ref), evaluated from the solution at the requested time.
 """
-struct HybridOperatingPoint{S}
+struct HybridOperatingPoint{S, T}
     dict::Dict{SymbolicT, Any}
     """The symbols whose values were given explicitly by the user."""
     explicit::Vector{SymbolicT}
     sol::S
-    t::Float64
+    """The time at which the solution is evaluated, of the type given by the user."""
+    t::T
 end
 
 function HybridOperatingPoint(op::AbstractDict, t)
@@ -346,7 +347,7 @@ function HybridOperatingPoint(op::LinearizationOpPoint, t)
         )
     )
     sol = op.sol
-    t = Float64(op.t)
+    t = op.t
     sol_sys = MTKBase.indp_to_system(sol)
     dict = Dict{SymbolicT, Any}()
     u = sol(t)
@@ -365,11 +366,19 @@ function HybridOperatingPoint(op::LinearizationOpPoint, t)
     explicit = SymbolicT[]
     for (k, v) in op.op
         k = _normalize_op_key(unwrap(k))
-        dict[k] = v
+        dict[k] = _solution_op_value(sol, t, v)
         push!(explicit, k)
     end
     _expand_array_values!(dict, explicit)
     return HybridOperatingPoint(dict, explicit, sol, t)
+end
+
+# Symbolic values of a `LinearizationOpPoint` refer to the model of the solution and are
+# evaluated from it, element by element for arrays of values.
+function _solution_op_value(sol, t, v)
+    v = unwrap(v)
+    v isa AbstractArray && return map(vi -> _solution_op_value(sol, t, vi), v)
+    return _is_symbolic_op_value(v) ? sol(t; idxs = v) : v
 end
 
 # A shifted variable `x(k - n)` in an operating point refers to the history variable `xₜ₋ₙ`
@@ -1296,7 +1305,7 @@ function linearize_hybrid(
     end
     sys = system_modifier(sys)
     hop = HybridOperatingPoint(op, t)
-    t = hop.t
+    t = Float64(hop.t)
 
     if warn_unsupported
         if !isempty(continuous_events(sys)) || !isempty(discrete_events(sys))
