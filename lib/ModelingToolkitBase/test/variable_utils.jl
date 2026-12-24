@@ -431,5 +431,6 @@ end
 
     @variables y(tunits) [unit = u"kg"]
     shifted = default_toterm(Symbolics.unwrap(Shift(tunits, 1)(y)))
-    @test get_unit(shifted) == u"kg"
+    @test get_unit(shifted) == u"kg/s"
+    @test get_unit(shifted) == get_unit(default_toterm(Symbolics.unwrap(Dt(y))))
 end

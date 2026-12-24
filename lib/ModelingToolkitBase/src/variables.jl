@@ -275,7 +275,7 @@ function default_toterm(x::SymbolicT)
                 newf = normalize_to_differential(f)
                 f === newf && return x
                 x = BSImpl.Term{VartypeT}(newf, args; type, shape, metadata)
-                return Symbolics.diff2term(x)
+                return diff2term_preserve_unit(x)
             end
         end
         _ => return x
