@@ -3529,4 +3529,89 @@ end
     @test sol_s_ok(0.015; idxs = sys_s.add_s2.out) ≈ 1.0
     @test isempty(fmu_s1.components)
     @test isempty(fmu_s2.components)
+
+    # fmiMEEvent! terminate on step >= 2 re-syncs before caching final state-dependent output
+    fmu_t2 = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    completed_t2 = Ref(0)
+    orig_comp_t2 = fmu_t2.cCompletedIntegratorStep
+    function complete_t2(instance, no_reset, event, terminate)
+        completed_t2[] += 1
+        unsafe_store!(event, Cint(0))
+        unsafe_store!(terminate, Cint(completed_t2[] == 2))
+        return zero(Cuint)
+    end
+    comp_hook_t2 = @cfunction($complete_t2, Cuint, (Ptr{Cvoid}, Cint, Ptr{Cint}, Ptr{Cint}))
+    fmu_t2.cCompletedIntegratorStep = Base.unsafe_convert(Ptr{Cvoid}, comp_hook_t2)
+    GC.@preserve comp_hook_t2 begin
+        try
+            sys_t2 = adder_system(fmu_t2, :ME)
+            prob_t2 = ODEProblem(sys_t2, [sys_t2.adder.c => 0.0], (0.0, 0.05))
+            sol_t2 = solve(prob_t2, Tsit5(); dt = 0.01, adaptive = false)
+            @test sol_t2.retcode == SciMLBase.ReturnCode.Terminated
+            @test sol_t2.t[end] ≈ 0.02
+            @test sol_t2(0.01; idxs = sys_t2.adder.out2) ≈ 0.08
+            @test sol_t2(0.02; idxs = sys_t2.adder.out2) ≈ 0.16
+            @test sol_t2[sys_t2.adder.out2][end] ≈ 0.16
+            @test isempty(fmu_t2.components)
+        finally
+            fmu_t2.cCompletedIntegratorStep = orig_comp_t2
+        end
+    end
+
+    # Manual savevalues! after out-of-callback setp splits pre/post slots (smooth and eventful)
+    fmu_msv = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_msv = MTK.FMIComponent(Val(2); fmu = fmu_msv, type = :ME)
+    @parameters p_msv = 1.0
+    @mtkcompile sys_msv = System([add_msv.a ~ p_msv, add_msv.b ~ 0.0], t; systems = [add_msv])
+    prob_msv = ODEProblem(sys_msv, [sys_msv.add_msv.c => 0.0, sys_msv.add_msv.value => 0.0], (0.0, 0.05))
+    it_msv = init(prob_msv, Tsit5(); dt = 0.01, adaptive = false)
+    step!(it_msv, 0.02, true)
+    MTKBase.setp(sys_msv, p_msv)(it_msv, 5.0)
+    SciMLBase.savevalues!(it_msv, true)
+    sol_msv = solve!(it_msv)
+    @test SciMLBase.successful_retcode(sol_msv)
+    @test sol_msv[sys_msv.add_msv.out, 1] ≈ 1.0
+    @test sol_msv[sys_msv.add_msv.out, 2] ≈ 1.0
+    @test sol_msv[sys_msv.add_msv.out, 3] ≈ 1.0
+    @test sol_msv[sys_msv.add_msv.out, 4] ≈ 5.0
+    @test sol_msv(0.02; idxs = sys_msv.add_msv.out, continuity = :left) ≈ 1.0
+    @test sol_msv(0.02; idxs = sys_msv.add_msv.out, continuity = :right) ≈ 5.0
+    @test sol_msv[sys_msv.add_msv.out][end] ≈ 5.0
+    @test isempty(fmu_msv.components)
+
+    fmu_msve = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_msve = MTK.FMIComponent(Val(2); fmu = fmu_msve, type = :ME)
+    @parameters p_msve = 1.0
+    @discretes d_msve(t) = 0.0
+    @mtkcompile sys_msve = System(
+        [add_msve.a ~ p_msve + d_msve, add_msve.b ~ 0.0], t; systems = [add_msve],
+        discrete_events = [
+            [0.01] => MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; d_msve = 1.0); modified = (; d_msve)),
+        ]
+    )
+    prob_msve = ODEProblem(sys_msve, [sys_msve.add_msve.c => 0.0, sys_msve.add_msve.value => 0.0], (0.0, 0.05))
+    it_msve = init(prob_msve, Tsit5(); dt = 0.01, adaptive = false)
+    step!(it_msve, 0.03, true)
+    MTKBase.setp(sys_msve, p_msve)(it_msve, 5.0)
+    SciMLBase.savevalues!(it_msve, true)
+    i_02_mid = findfirst(==(0.02), it_msve.sol.t)
+    i_pre_mid = findfirst(==(0.03), it_msve.sol.t)
+    i_post_mid = findlast(==(0.03), it_msve.sol.t)
+    @test i_02_mid !== nothing && i_pre_mid !== nothing && i_post_mid !== nothing && i_pre_mid < i_post_mid
+    @test it_msve.sol[sys_msve.add_msve.out, i_02_mid] ≈ 2.0
+    @test it_msve.sol[sys_msve.add_msve.out, i_pre_mid] ≈ 2.0
+    @test it_msve.sol[sys_msve.add_msve.out, i_post_mid] ≈ 6.0
+    @test it_msve.sol(0.03; idxs = sys_msve.add_msve.out, continuity = :left) ≈ 2.0
+    @test it_msve.sol(0.03; idxs = sys_msve.add_msve.out, continuity = :right) ≈ 6.0
+    sol_msve = solve!(it_msve)
+    @test SciMLBase.successful_retcode(sol_msve)
+    i_02_end = findfirst(==(0.02), sol_msve.t)
+    i_pre_end = findfirst(==(0.03), sol_msve.t)
+    i_post_end = findlast(==(0.03), sol_msve.t)
+    @test sol_msve[sys_msve.add_msve.out, i_02_end] ≈ 2.0
+    @test sol_msve[sys_msve.add_msve.out, i_pre_end] ≈ 2.0
+    @test sol_msve[sys_msve.add_msve.out, i_post_end] ≈ 6.0
+    @test sol_msve(0.03; idxs = sys_msve.add_msve.out, continuity = :left) ≈ 2.0
+    @test sol_msve(0.03; idxs = sys_msve.add_msve.out, continuity = :right) ≈ 6.0
+    @test isempty(fmu_msve.components)
 end
