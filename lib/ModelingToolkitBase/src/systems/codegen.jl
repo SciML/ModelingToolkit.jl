@@ -721,6 +721,18 @@ function generate_W(
     )
 end
 
+# The matrix `γ * J′ + J` of `generate_dae_jacobian`. The generated in-place function fills the
+# stored entries of a sparse `jac_prototype` in order, so the prototype has to be made from
+# this matrix too.
+function calculate_dae_jacobian(sys::System; simplify::Bool = false, sparse::Bool = false)
+    check_symbolic_ad_allowed(sys)
+    residuals = SymbolicT[eq.rhs - eq.lhs for eq in full_equations(sys)]
+    dvs = flat_unknowns(sys)
+    derivatives = Differential(get_iv(sys)).(dvs)
+    jac = sparse ? sparsejacobian : jacobian
+    return W_GAMMA * jac(residuals, derivatives; simplify) + jac(residuals, dvs; simplify)
+end
+
 """
     $(TYPEDSIGNATURES)
 
@@ -731,7 +743,8 @@ standard jacobian.
 # Keyword Arguments
 
 $GENERATE_X_KWARGS
-- `simplify`, `sparse`: Forwarded to [`calculate_jacobian`](@ref).
+- `simplify`: Forwarded to `Symbolics.jacobian`.
+- `sparse`: Generate a sparse Jacobian.
 
 All other keyword arguments are forwarded to [`build_function_wrapper`](@ref).
 """
@@ -744,15 +757,9 @@ function generate_dae_jacobian(
     wrap_gfw = wrap_gfw_val(opts)
     dvs = flat_unknowns(sys)
     ps = parameters(sys; initial_parameters = true)
-    jac_u = calculate_jacobian(sys; simplify = simplify, sparse = sparse)
     t = get_iv(sys)
-    derivatives = Differential(t).(flat_unknowns(sys))
-    jac_du = calculate_jacobian(
-        sys; simplify = simplify, sparse = sparse,
-        dvs = derivatives
-    )
-    dvs = flat_unknowns(sys)
-    jac = W_GAMMA * jac_du + jac_u
+    derivatives = Differential(t).(dvs)
+    jac = calculate_dae_jacobian(sys; simplify, sparse)
     p = reorder_parameters(sys, ps)
     res = build_function_wrapper(
         sys, jac, [Any[derivatives, dvs]; p; Any[W_GAMMA, t]],
