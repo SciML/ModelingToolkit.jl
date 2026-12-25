@@ -2560,9 +2560,10 @@ function fmiMEFinalize!(m, o, ctx, integrator, observed_at, set_phase!)
                 uw_p = SciMLBase.unwrap_parameters(integrator.p)
                 _sync_pending_params!(observed_at, set_phase!, history, integrator, integrator.u, uw_p, integrator.t)
             end
-            # Only eventful runs need eager snapshot capture at finalize;
-            # `seal_retained_history!` seals event-free segments lazily on restart.
-            if has_me_output_history(history) && saves_me_observations(observed_at, sol)
+            # Capture saved observations while this instance is live so post-solve reads
+            # hit cached samples (keeping `fmu.components` empty), continuous-state resets
+            # flush their boundary, and retained restarts never query prior times.
+            if saves_me_observations(observed_at, sol)
                 save_me_points!(observed_at, set_phase!, history, o, integrator)
                 point = if !isempty(sol.t) && sol.t[end] == integrator.t
                     observed_at(sol, lastindex(sol.t); live_parameters = integrator.p)
