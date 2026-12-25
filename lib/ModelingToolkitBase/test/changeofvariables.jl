@@ -166,6 +166,10 @@ new_sys = change_of_variables(sys, t, forward_subs, backward_subs; simplify = fa
     @variables x(t) y(t) p(t) q(t)
     D = Differential(t)
 
+    # `mtkcompile` may reorder equations, so look them up by their unknown
+    drift_of(sys, v) = only(eq.rhs for eq in equations(sys) if isequal(eq.lhs, D(v)))
+    noise_of(sys, v) = noise_eqs(sys)[findfirst(isequal(value(v)), unknowns(sys)), 1]
+
     # Example 1: p = x + 2y (uncompiled brownians and compiled noise_eqs)
     @named s_lin = System([D(x) ~ μ1 + σ1 * B, D(y) ~ μ2 + σ2 * B], t)
     new_lin = change_of_variables(
@@ -180,8 +184,8 @@ new_sys = change_of_variables(sys, t, forward_subs, backward_subs; simplify = fa
     new_lin_c = change_of_variables(
         s_lin_c, t, [x + 2y => p, y => q], [x => p - 2q, y => q]; simplify = true
     )
-    @test isequal(value(simplify(equations(new_lin_c)[1].rhs - (μ1 + 2μ2); expand = true)), 0)
-    @test isequal(value(simplify(noise_eqs(new_lin_c)[1, 1] - (σ1 + 2σ2); expand = true)), 0)
+    @test isequal(value(simplify(drift_of(new_lin_c, p) - (μ1 + 2μ2); expand = true)), 0)
+    @test isequal(value(simplify(noise_of(new_lin_c, p) - (σ1 + 2σ2); expand = true)), 0)
 
     # Example 2: p = x * y (cross-term σ1 * σ2 and distinct partial derivatives)
     @named s_prod = System([D(x) ~ μ1 + σ1 * B, D(y) ~ μ2 + σ2 * B], t)
@@ -206,14 +210,14 @@ new_sys = change_of_variables(sys, t, forward_subs, backward_subs; simplify = fa
     @test isequal(
         value(
             simplify(
-                equations(new_prod_c)[1].rhs - ((p * μ2) / q + q * μ1 + σ1 * σ2);
+                drift_of(new_prod_c, p) - ((p * μ2) / q + q * μ1 + σ1 * σ2);
                 expand = true
             )
         ),
         0
     )
     @test isequal(
-        value(simplify(noise_eqs(new_prod_c)[1, 1] - (q * σ1 + (p * σ2) / q); expand = true)),
+        value(simplify(noise_of(new_prod_c, p) - (q * σ1 + (p * σ2) / q); expand = true)),
         0
     )
 
@@ -276,4 +280,19 @@ new_sys = change_of_variables(sys, t, forward_subs, backward_subs; simplify = fa
     @test isequal(
         value(simplify(equations(new_sq)[1].rhs - expected_sq; expand = true)), 0
     )
+
+    # No noise: `isSDE = true` must return the ODE drift, with no Itô correction
+    @named s_ode = System([D(x) ~ μ1 * x, D(y) ~ μ2 * y], t)
+    for isSDE in (true, false)
+        new_sq_ode = change_of_variables(
+            s_ode, t, [x^2 => p, y => q], [x => sqrt(p), y => q]; isSDE
+        )
+        @test isequal(value(simplify(drift_of(new_sq_ode, p) - 2μ1 * p; expand = true)), 0)
+        new_prod_ode = change_of_variables(
+            s_ode, t, [x * y => p, y => q], [x => p / q, y => q]; isSDE
+        )
+        @test isequal(
+            value(simplify(drift_of(new_prod_ode, p) - (μ1 + μ2) * p; expand = true)), 0
+        )
+    end
 end

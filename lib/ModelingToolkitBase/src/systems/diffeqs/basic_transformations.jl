@@ -107,6 +107,7 @@ function change_of_variables(
     brownvars = brownians(sys)
 
     if neqs === nothing && length(brownvars) === 0
+        isSDE = false
         neqs = ones(1, length(old_eqs))
     elseif neqs !== nothing
         isSDE = true
