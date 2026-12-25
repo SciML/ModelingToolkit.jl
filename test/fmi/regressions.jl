@@ -457,6 +457,19 @@ end
         @test exact_sol[exact_sys.ports.UInt64_output][end] == Float64(exact_bound)
         @test_throws r"Int64.*Int64_input.*9007199254740993" solve(last(port_problem(exact_bound + 1, 0)), Tsit5())
         @test_throws r"UInt64.*UInt64_input.*9007199254740993" solve(last(port_problem(0, UInt64(exact_bound) + UInt64(1))), Tsit5())
+        if type == :ME
+            fmu_nan = loadFMU("Feedthrough", "ModelicaReferenceFMUs", "0.0.39", "3.0"; type = :ME)
+            @named ports_nan = MTK.FMIComponent(Val(3); fmu = fmu_nan, type = :ME)
+            @variables z_nan(t) = 0.0
+            eqs_nan = [
+                getproperty(ports_nan, name) ~ (name == :Int32_input ? NaN : 0)
+                    for name in (MTK.getname(v) for v in unknowns(ports_nan) if MTK.isinput(v))
+            ]
+            @mtkcompile sys_nan = System([eqs_nan; D(z_nan) ~ 1.0], t; systems = [ports_nan])
+            prob_nan = ODEProblem(sys_nan, [], (0.0, 0.2))
+            @test_throws InexactError solve(prob_nan, Tsit5())
+            @test isempty(fmu_nan.instances)
+        end
     end
 end
 
@@ -2860,7 +2873,7 @@ end
     @test SciMLBase.successful_retcode(sol_mr)
     @test isempty(fmu_mr.components)
 
-    # Direct slot-4 read after savevalues! + step! + setp (tests prev_next before _sync_pending_params!)
+    # Direct slot-4 read after savevalues! + step! + setp
     it_mr2 = init(prob_mr, Tsit5(); dt = 0.01, adaptive = false)
     step!(it_mr2, 0.02, true)
     MTKBase.setp(sys_mr, p_mr)(it_mr2, 5.0)
@@ -3056,4 +3069,161 @@ end
     @test rf_hits[] == 1
     @test rf_time[] ≈ 0.5 atol = 1.0e-6
     @test isempty(fmu_rf.components)
+
+    # Missed-root direction: threshold lies between pre-event (3.2) and post-event (2.2), crossed at t = 0.25
+    fmu_rfm = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_rfm = MTK.FMIComponent(Val(2); fmu = fmu_rfm, type = :ME)
+    @discretes d_rfm(t) = 3.0
+    @variables z_rfm(t) = 0.0
+    rfm_hits = Ref(0)
+    rfm_time = Ref(NaN)
+    @mtkcompile sys_rfm = System(
+        [add_rfm.a ~ d_rfm + z_rfm, add_rfm.b ~ 0.0, D(z_rfm) ~ 1.0], t; systems = [add_rfm],
+        discrete_events = [
+            [0.2] => MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; d_rfm = 2.0); modified = (; d_rfm)),
+        ],
+        continuous_events = [
+            [add_rfm.out ~ 2.25] => MTKBase.ImperativeAffect(
+                (m, o, ctx, integ) -> (rfm_hits[] += 1; rfm_time[] = integ.t; (;))
+            ),
+        ]
+    )
+    prob_rfm = ODEProblem(sys_rfm, [sys_rfm.add_rfm.c => 0.0, sys_rfm.add_rfm.value => 0.0], (0.0, 1.0))
+    sol_rfm = solve(prob_rfm, Tsit5(); dt = 0.1, adaptive = false)
+    @test SciMLBase.successful_retcode(sol_rfm)
+    @test rfm_hits[] == 1
+    @test rfm_time[] ≈ 0.25 atol = 1.0e-6
+    @test isempty(fmu_rfm.components)
+
+    # Spurious-root direction: threshold lies between pre-event (1.2) and post-event (2.2), never crossed continuously
+    fmu_rfs = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_rfs = MTK.FMIComponent(Val(2); fmu = fmu_rfs, type = :ME)
+    @discretes d_rfs(t) = 1.0
+    @variables z_rfs(t) = 0.0
+    rfs_hits = Ref(0)
+    @mtkcompile sys_rfs = System(
+        [add_rfs.a ~ d_rfs + z_rfs, add_rfs.b ~ 0.0, D(z_rfs) ~ 1.0], t; systems = [add_rfs],
+        discrete_events = [
+            [0.2] => MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; d_rfs = 2.0); modified = (; d_rfs)),
+        ],
+        continuous_events = [
+            [add_rfs.out ~ 1.5] => MTKBase.ImperativeAffect(
+                (m, o, ctx, integ) -> (rfs_hits[] += 1; (;))
+            ),
+        ]
+    )
+    prob_rfs = ODEProblem(sys_rfs, [sys_rfs.add_rfs.c => 0.0, sys_rfs.add_rfs.value => 0.0], (0.0, 1.0))
+    sol_rfs = solve(prob_rfs, Tsit5(); dt = 0.1, adaptive = false)
+    @test SciMLBase.successful_retcode(sol_rfs)
+    @test rfs_hits[] == 0
+    @test isempty(fmu_rfs.components)
+
+    # save_everystep = false + save_start = false with off-grid continuous root (at t = 0.35)
+    fmu_rfe = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_rfe = MTK.FMIComponent(Val(2); fmu = fmu_rfe, type = :ME)
+    @discretes d_rfe(t) = 1.0
+    @variables z_rfe(t) = 0.0
+    rfe_hits = Ref(0)
+    rfe_time = Ref(NaN)
+    @mtkcompile sys_rfe = System(
+        [add_rfe.a ~ d_rfe + z_rfe, add_rfe.b ~ 0.0, D(z_rfe) ~ 1.0], t; systems = [add_rfe],
+        discrete_events = [
+            [0.2] => MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; d_rfe = 2.0); modified = (; d_rfe)),
+        ],
+        continuous_events = [
+            [add_rfe.out ~ 2.35] => MTKBase.ImperativeAffect(
+                (m, o, ctx, integ) -> (rfe_hits[] += 1; rfe_time[] = integ.t; (;))
+            ),
+        ]
+    )
+    prob_rfe = ODEProblem(sys_rfe, [sys_rfe.add_rfe.c => 0.0, sys_rfe.add_rfe.value => 0.0], (0.0, 1.0))
+    sol_rfe = solve(prob_rfe, Tsit5(); dt = 0.1, adaptive = false, save_everystep = false, save_start = false)
+    @test SciMLBase.successful_retcode(sol_rfe)
+    @test rfe_hits[] == 1
+    @test rfe_time[] ≈ 0.35 atol = 1.0e-6
+    @test isempty(fmu_rfe.components)
+
+    # Mid-solve reads with save_discretes = false
+    it_mf_nd = init(prob_mf, Tsit5(); dt = 0.01, adaptive = false, save_discretes = false)
+    step!(it_mf_nd, 0.03, true)
+    @test it_mf_nd.sol[sys_mf.add_mf.out, 4] ≈ 5.0
+    @test it_mf_nd.sol(0.02; idxs = sys_mf.add_mf.out, continuity = :left) ≈ 1.0
+    @test it_mf_nd.sol(0.02; idxs = sys_mf.add_mf.out, continuity = :right) ≈ 5.0
+    @test SciMLBase.successful_retcode(solve!(it_mf_nd))
+    @test isempty(fmu_mf.components)
+
+    # Mid-solve reads with CVODE_BDF
+    it_mf_cv = init(prob_mf, CVODE_BDF())
+    step!(it_mf_cv, 0.03, true)
+    i_pre_cv = findfirst(==(0.02), it_mf_cv.sol.t)
+    i_post_cv = findlast(==(0.02), it_mf_cv.sol.t)
+    @test i_pre_cv !== nothing && i_post_cv !== nothing && i_pre_cv < i_post_cv
+    @test it_mf_cv.sol[sys_mf.add_mf.out, i_post_cv] ≈ 5.0
+    @test it_mf_cv.sol(0.02; idxs = sys_mf.add_mf.out, continuity = :left) ≈ 1.0
+    @test it_mf_cv.sol(0.02; idxs = sys_mf.add_mf.out, continuity = :right) ≈ 5.0
+    @test SciMLBase.successful_retcode(solve!(it_mf_cv))
+    @test isempty(fmu_mf.components)
+
+    # Mid-solve retained-restart slot-4 read with save_discretes = false and CVODE_BDF
+    for (alg_mr, kw_mr) in ((Tsit5(), (; dt = 0.01, adaptive = false, save_discretes = false)), (CVODE_BDF(), (;)))
+        it_mr_alt = init(prob_mr, alg_mr; kw_mr...)
+        step!(it_mr_alt, 0.02, true)
+        MTKBase.setp(sys_mr, p_mr)(it_mr_alt, 5.0)
+        SciMLBase.reinit!(it_mr_alt, copy(it_mr_alt.u); t0 = 0.02, tf = 0.05, erase_sol = false)
+        SciMLBase.savevalues!(it_mr_alt, true)
+        i_restart = length(it_mr_alt.sol.t)
+        step!(it_mr_alt, 0.01, true)
+        MTKBase.setp(sys_mr, p_mr)(it_mr_alt, 9.0)
+        @test it_mr_alt.sol[sys_mr.add_mr.out, i_restart] ≈ 5.0
+        sol_mr_alt = solve!(it_mr_alt)
+        @test SciMLBase.successful_retcode(sol_mr_alt)
+        @test sol_mr_alt[sys_mr.add_mr.out][end] ≈ 9.0
+        @test isempty(fmu_mr.components)
+    end
+
+    # Eventful state-only callback preserves mid-solve out2 reads on default Tsit5
+    fmu_so = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_so = MTK.FMIComponent(Val(2); fmu = fmu_so, type = :ME)
+    @discretes d_so(t) = 1.0
+    @mtkcompile sys_so = System(
+        [add_so.a ~ d_so, add_so.b ~ 0.0], t; systems = [add_so],
+        discrete_events = [
+            [0.01] => MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; d_so = 2.0); modified = (; d_so)),
+        ]
+    )
+    prob_so = ODEProblem(sys_so, [sys_so.add_so.c => 0.0, sys_so.add_so.value => 0.0], (0.0, 0.05))
+    set_c_so! = MTKBase.setu(sys_so, sys_so.add_so.c)
+    cb_so = PresetTimeCallback([0.02], integ -> set_c_so!(integ, 5.0))
+    it_so = init(prob_so, Tsit5(); dt = 0.01, adaptive = false, callback = cb_so)
+    step!(it_so, 0.03, true)
+    i_pre_so = findfirst(==(0.02), it_so.sol.t)
+    i_post_so = findlast(==(0.02), it_so.sol.t)
+    @test i_pre_so !== nothing && i_post_so !== nothing && i_pre_so < i_post_so
+    pre_out2_so = it_so.sol[sys_so.add_so.out2, i_pre_so]
+    @test pre_out2_so < 1.0
+    @test it_so.sol[sys_so.add_so.out2, i_post_so] ≈ 10.0
+    @test it_so.sol(0.02; idxs = sys_so.add_so.out2, continuity = :left) ≈ pre_out2_so
+    @test it_so.sol(0.02; idxs = sys_so.add_so.out2, continuity = :right) ≈ 10.0
+    @test SciMLBase.successful_retcode(solve!(it_so))
+    @test isempty(fmu_so.components)
+
+    # Coupled sibling ME FMUs preserve mid-solve downstream reads after upstream event
+    fmu_st_ms = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    fmu_ad_ms = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named st_ms = MTK.FMIComponent(Val(2); fmu = fmu_st_ms, type = :ME)
+    @named add_ms = MTK.FMIComponent(Val(2); fmu = fmu_ad_ms, type = :ME)
+    @mtkcompile sys_ms = System([add_ms.a ~ st_ms.counter, add_ms.b ~ 0.0], t; systems = [add_ms, st_ms])
+    prob_ms = ODEProblem(sys_ms, [sys_ms.add_ms.c => 0.0, sys_ms.add_ms.value => 0.0], (0.0, 1.5))
+    it_ms = init(prob_ms, Tsit5(); dt = 0.25, adaptive = false)
+    step!(it_ms, 1.25, true)
+    i_pre_ms = findfirst(==(1.0), it_ms.sol.t)
+    i_post_ms = findlast(==(1.0), it_ms.sol.t)
+    @test i_pre_ms !== nothing && i_post_ms !== nothing && i_pre_ms < i_post_ms
+    @test it_ms.sol[sys_ms.add_ms.out, i_pre_ms] ≈ 1.0
+    @test it_ms.sol[sys_ms.add_ms.out, i_post_ms] ≈ 2.0
+    @test it_ms.sol(1.0; idxs = sys_ms.add_ms.out, continuity = :left) ≈ 1.0
+    @test it_ms.sol(1.0; idxs = sys_ms.add_ms.out, continuity = :right) ≈ 2.0
+    @test SciMLBase.successful_retcode(solve!(it_ms))
+    @test isempty(fmu_st_ms.components)
+    @test isempty(fmu_ad_ms.components)
 end

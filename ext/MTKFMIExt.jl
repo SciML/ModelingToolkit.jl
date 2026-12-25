@@ -285,21 +285,7 @@ function _prepare_fmi_values(g::TypedValueGroup{T}, values) where {T}
     return buf
 end
 
-function _set_group!(wrapper, ::Val{2}, g::TypedValueGroup, values; terminate_on_error::Bool = true)
-    converted = try
-        _prepare_fmi_values(g, values)
-    catch err
-        cleanup_failed_instance!(wrapper, err; terminate = terminate_on_error)
-        rethrow()
-    end
-    vrs = g.vrs
-    checked_call!(
-        wrapper, g.set, wrapper.instance, vrs, Csize_t(length(vrs)), converted; terminate_on_error
-    )
-    return nothing
-end
-
-function _set_group!(wrapper, ::Val{3}, g::TypedValueGroup, values; terminate_on_error::Bool = true)
+function _set_group!(wrapper, version, g::TypedValueGroup, values; terminate_on_error::Bool = true)
     converted = try
         _prepare_fmi_values(g, values)
     catch err
@@ -308,9 +294,11 @@ function _set_group!(wrapper, ::Val{3}, g::TypedValueGroup, values; terminate_on
     end
     vrs = g.vrs
     n = Csize_t(length(vrs))
-    checked_call!(
-        wrapper, g.set, wrapper.instance, vrs, n, converted, n; terminate_on_error
-    )
+    if version isa Val{2}
+        checked_call!(wrapper, g.set, wrapper.instance, vrs, n, converted; terminate_on_error)
+    else
+        checked_call!(wrapper, g.set, wrapper.instance, vrs, n, converted, n; terminate_on_error)
+    end
     return nothing
 end
 
@@ -1719,8 +1707,15 @@ function (::MEStepDue)(wrapper, states, inputs, params, time)
     t = Float64(time)
     history = active_me_history(wrapper)
     needs_step = wrapper.needs_completed_step && t != wrapper.last_completed_step
-    if history !== nothing && history.pending_params !== nothing && history.flush_pending! !== nothing
-        history.flush_pending!(wrapper, history)
+    if history !== nothing && history.flush_pending! !== nothing && history.native_affect_depth == 0
+        history.pending_params !== nothing && history.flush_pending!(wrapper, history)
+        sol_t = wrapper.instance !== nothing ? history.sol_t.value : nothing
+        if sol_t !== nothing && history.next_saved <= length(sol_t) && (
+                has_me_output_history(history) ||
+                    (history.next_saved == history.start_slot && history.start_slot > firstindex(sol_t))
+            )
+            history.flush_pending!(wrapper, history, Val(:flush_samples))
+        end
     end
     t == wrapper.next_event_time && return 1.0
     has_disc = !isempty(wrapper.input_split.discrete_positions)
@@ -1792,16 +1787,19 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
                     active_ts = history.start_slot <= length(ts) ?
                         view(ts, history.start_slot:lastindex(ts)) : view(ts, 1:0)
                     t_f = Float64(time)
-                    step_floor = !isempty(active_ts) ? Float64(last(active_ts)) : (integ.tdir > 0 ? -Inf : Inf)
+                    has_unsaved_cur = isempty(active_ts) ||
+                        integ.tdir * (cur_t - Float64(last(active_ts))) > 0
+                    step_floor = !isempty(active_ts) ? Float64(last(active_ts)) : (
+                            isdefined(integ, :tprev) ? Float64(integ.tprev) : (integ.tdir > 0 ? -Inf : Inf)
+                        )
                     if isdefined(integ, :tprev)
                         tprev_f = Float64(integ.tprev)
                         if integ.tdir * (tprev_f - step_floor) > 0
                             step_floor = tprev_f
                         end
                     end
-                    in_unsaved_step = !isempty(active_ts) &&
-                        integ.tdir * (t_f - step_floor) > 0 &&
-                        integ.tdir * (cur_t - Float64(last(active_ts))) > 0
+                    in_unsaved_step = has_unsaved_cur && phase_val > -0.5 &&
+                        isfinite(step_floor) && integ.tdir * (t_f - step_floor) >= 0
                     strictly_past = !in_unsaved_step && integ.tdir * (t_f - cur_t) < 0
                     # Exempt only narrow bands around actual forward/central FD tgrad steps
                     # (including large-|dt| stiff probes) while catching off-grid past queries.
@@ -2258,6 +2256,9 @@ function _save_me_points_loop!(
     history.last_epoch = last_epoch
     history.last_neg_phase = last_neg_phase
     history.next_saved = stop_slot + 1
+    if after !== nothing && stop_slot >= after.slot && history.native_boundary === after
+        history.native_boundary = nothing
+    end
     return true
 end
 
@@ -2316,12 +2317,16 @@ function record_me_native_save!(observed_at, set_phase!, integrator, i, finalizi
         if wrapper.in_solve && wrapper.instance !== nothing && history.next_saved <= i
             save_me_points!(observed_at, set_phase!, history, o, integrator)
         end
-    elseif history.native_boundary !== nothing && i == history.native_boundary.slot &&
-            saved_time == history.native_boundary.key[2] &&
-            wrapper.in_solve && wrapper.instance !== nothing && history.next_saved <= i
-        if save_me_points!(observed_at, set_phase!, history, o, integrator)
-            history.native_boundary = nothing
-        end
+    elseif wrapper.in_solve && wrapper.instance !== nothing && history.next_saved <= i && (
+            (
+                history.native_boundary !== nothing && i == history.native_boundary.slot &&
+                    saved_time == history.native_boundary.key[2]
+            ) || (
+                has_me_output_history(history) && i > firstindex(sol.t) &&
+                    Float64(sol.t[i - 1]) == saved_time
+            )
+        )
+        save_me_points!(observed_at, set_phase!, history, o, integrator)
     end
     return nothing
 end
@@ -2665,11 +2670,17 @@ function set_initial_states!(wrapper, states)
     settable = settable_states(wrapper)
     isempty(settable) && return
     references = wrapper.state_value_references[settable]
-    values = collect(Float64, states[settable])
+    values = try
+        collect(Float64, states[settable])
+    catch err
+        cleanup_failed_instance!(wrapper, err; terminate = true)
+        rethrow()
+    end
+    n = Csize_t(length(references))
     if wrapper isa FMI2InstanceWrapper
-        @statuscheck FMI.fmi2SetReal(wrapper.instance, references, Csize_t(length(references)), values)
+        @statuscheck FMI.fmi2SetReal(wrapper.instance, references, n, values)
     else
-        @statuscheck FMI.fmi3SetFloat64(wrapper.instance, references, values)
+        @statuscheck FMI.fmi3SetFloat64(wrapper.instance, references, n, values, n)
     end
     return nothing
 end
