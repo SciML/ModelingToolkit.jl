@@ -1548,7 +1548,7 @@ function _active_solve_end(integrator)
         Float64(integrator.tdir * DiffEqBase.get_tstops_max(integrator))
 end
 
-function _foreach_sibling_wrapper(f, wrapper, integrator; include_self::Bool = false)
+function _foreach_sibling_wrapper(f, wrapper, integrator)
     sys = SciMLBase.get_root_indp(SciMLBase.get_sol(integrator).prob)
     buffer = SciMLBase.unwrap_parameters(integrator.p)
     for param in MTK.parameters(sys)
@@ -1556,7 +1556,7 @@ function _foreach_sibling_wrapper(f, wrapper, integrator; include_self::Bool = f
         idx === nothing && continue
         other = parameter_values(buffer, idx)
         other isa Union{FMI2InstanceWrapper, FMI3InstanceWrapper} || continue
-        !include_self && other === wrapper && continue
+        other === wrapper && continue
         other.owner !== nothing && other.owner.value === integrator || continue
         f(other)
     end
@@ -1578,7 +1578,7 @@ function cleanup_failed_instance!(wrapper, cause; terminate)
     if integrator !== nothing
         # A failed callback can exit before the solver invokes sibling finalizers.
         try
-            _foreach_sibling_wrapper(wrapper, integrator; include_self = true) do other
+            _foreach_sibling_wrapper(wrapper, integrator) do other
                 release!(other, true)
             end
         catch err
@@ -1696,9 +1696,7 @@ function (::MEStepDue)(wrapper, states, inputs, params, time)
     history = archive.active_run_id > 0 ? get(archive.histories, archive.active_run_id, nothing) : nothing
     needs_step = wrapper.needs_completed_step && t != wrapper.last_completed_step
     if history !== nothing && history.pending_params !== nothing && history.flush_pending! !== nothing
-        if history.flush_pending!(wrapper, history) && !needs_step && wrapper.instance !== nothing
-            sync_me_point!(wrapper, as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params), t)
-        end
+        history.flush_pending!(wrapper, history)
     end
     t == wrapper.next_event_time && return 1.0
     has_disc = !isempty(wrapper.input_split.discrete_positions)
@@ -1818,8 +1816,16 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
                 if history.active && wrapper.instance !== nothing && history.flush_pending! !== nothing
                     sol_t = history.sol_t.value
                     if sol_t !== nothing && history.next_saved <= length(sol_t)
+                        prev_next = history.next_saved
                         history.flush_pending!(wrapper, history, Val(:flush_samples))
                         sample = get(samples, key, nothing)
+                        if sample === nothing && phase_val == 0.0 && prev_next < history.next_saved
+                            sample = history.flush_pending!(
+                                wrapper, history, Val(:lookup_flushed),
+                                prev_next, epoch_val, Float64(time),
+                                as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params)
+                            )
+                        end
                         sample === nothing || return sample
                     end
                 end
@@ -1978,20 +1984,39 @@ end
 
 function (fp::MEFlushPending)(wrapper, history, ::Val{:pre_sibling_event}, src_parts)
     src_parts !== nothing && !any(p -> p in src_parts, fp.observed_at.partitions) && return false
-    integ = wrapper.owner === nothing ? nothing : wrapper.owner.value
-    integ === nothing && return false
-    uw_p = SciMLBase.unwrap_parameters(integ.p)
-    _sync_pending_params!(fp.observed_at, fp.set_phase!, history, integ, integ.u, uw_p, integ.t)
-    o = fp.observed_at(integ.u, uw_p, integ.t)
-    flushed = save_me_points!(fp.observed_at, fp.set_phase!, history, o, integ)
-    if flushed && wrapper.instance !== nothing
-        sync_me_point!(
-            wrapper, as_fmi_vector(o.state_values), as_fmi_vector(o.inputs),
-            as_fmi_vector(o.params), Float64(integ.t)
-        )
-    end
+    fp(wrapper, history, Val(:flush_samples))
     history.eventful = true
     return true
+end
+
+function (fp::MEFlushPending)(
+        wrapper, history, ::Val{:lookup_flushed}, prev_next::Int, epoch_val::Float64,
+        t_f::Float64, states_v, inputs_v, params_v
+    )
+    integ = wrapper.owner === nothing ? nothing : wrapper.owner.value
+    integ === nothing && return nothing
+    samples = history.samples
+    samples === nothing && return nothing
+    sol = SciMLBase.get_sol(integ)
+    MTKBase.saves_observations(fp.observed_at, sol) || return nothing
+    stop_slot = min(history.next_saved - 1, length(sol.t))
+    candidates = Int[]
+    for i in prev_next:stop_slot
+        Float64(sol.t[i]) == t_f && haskey(samples, (epoch_val, t_f, -Float64(i))) &&
+            push!(candidates, i)
+    end
+    isempty(candidates) && return nothing
+    length(candidates) == 1 && return samples[(epoch_val, t_f, -Float64(only(candidates)))]
+    uw_p = SciMLBase.unwrap_parameters(integ.p)
+    for i in candidates
+        pt = fp.observed_at(sol, i; live_parameters = uw_p)
+        if isequal(as_fmi_vector(pt.state_values), states_v) &&
+                isequal(as_fmi_vector(pt.inputs), inputs_v) &&
+                isequal(as_fmi_vector(pt.params), params_v)
+            return samples[(epoch_val, t_f, -Float64(i))]
+        end
+    end
+    return samples[(epoch_val, t_f, -Float64(first(candidates)))]
 end
 
 function (fp::MEFlushPending)(wrapper, history, ::Val{:post_sibling_event}, src_parts)
@@ -2008,6 +2033,17 @@ struct MEInitResync{O, SD}
     set_discrete_outputs!::SD
 end
 
+function _discrete_output_notify_parts(observed_at, sol)
+    src_parts = get(observed_at.mod_partitions, :discrete_outputs, Int[])
+    if !isempty(src_parts)
+        return src_parts
+    elseif !_is_split_system(SciMLBase.get_root_indp(sol.prob))
+        return nothing
+    else
+        return Int[]
+    end
+end
+
 function _write_init_discrete_outputs!(
         wrapper, integrator, observed_at, set_discrete_outputs!, do_vals, visited
     )
@@ -2016,7 +2052,10 @@ function _write_init_discrete_outputs!(
     set_discrete_outputs!(integrator, do_vals)
     if is_parameter_timeseries(sol) == Timeseries()
         disc = get_parameter_timeseries_collection(sol)
-        save_enabled = !(hasfield(typeof(integrator.opts), :save_discretes) && !integrator.opts.save_discretes)
+        save_enabled = !(
+            isdefined(integrator, :opts) && hasfield(typeof(integrator.opts), :save_discretes) &&
+                !integrator.opts.save_discretes
+        )
         if save_enabled
             for idx in do_partitions
                 idx in eachindex(disc) || continue
@@ -2029,13 +2068,7 @@ function _write_init_discrete_outputs!(
             end
         end
     end
-    resync_parts = if !isempty(do_partitions)
-        do_partitions
-    elseif !_is_split_system(SciMLBase.get_root_indp(sol.prob))
-        nothing
-    else
-        Int[]
-    end
+    resync_parts = _discrete_output_notify_parts(observed_at, sol)
     (resync_parts === nothing || !isempty(resync_parts)) &&
         _notify_sibling_me_init!(wrapper, integrator, resync_parts, visited)
     return nothing
@@ -2063,7 +2096,9 @@ function (r::MEInitResync)(wrapper, integ, src_parts, visited)
     if history !== nothing && history.active
         history.pending_params = _snapshot_pending_params(r.observed_at, integ.u, uw_p, integ.t)
     end
-    if wrapper.instance !== nothing && !isequal(inputs, wrapper.input_split.last)
+    if wrapper.instance !== nothing && (
+            !isequal(inputs, wrapper.input_split.last) || !isequal(params, wrapper.instance_params)
+        )
         saved_resync = wrapper.init_resync!
         reset_instance!(wrapper)
         wrapper.init_resync! = saved_resync
@@ -2200,6 +2235,7 @@ function _save_me_points_loop!(
                     last_neg_phase = previous
                 end
             end
+            prev_neg_phase = last_neg_phase
             if boundary !== nothing || cached_sample !== nothing ||
                     (i > firstindex(sol.t) && sol.t[i - 1] == time) ||
                     time == disambiguate_time
@@ -2222,7 +2258,7 @@ function _save_me_points_loop!(
             # Dense output approaches the first save at this time with the preceding
             # slot's phase (including across multiple saveat points in one step).
             if i > firstindex(sol.t) && sol.t[i - 1] != time && (boundary === nothing || boundary === before)
-                left_phase = last_neg_phase < 0.0 ? last_neg_phase : Float64(point.observation_phase)
+                left_phase = prev_neg_phase < 0.0 ? prev_neg_phase : Float64(point.observation_phase)
                 history.samples !== nothing && get!(history.samples, (key[1], time, left_phase), sample)
             end
         end
@@ -2526,29 +2562,23 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
     sync_me_point!(wrapper, states, inputs, params, time)
 
     step_event = false
+    terminate = false
     if time == wrapper.pending_step_time
         step_event, terminate = wrapper.pending_step_result
         wrapper.pending_step_time = NaN
         wrapper.pending_step_result = (false, false)
-        if terminate
-            history !== nothing &&
-                save_me_output!(wrapper, history, time, o.event_epoch, o.observation_phase, states, inputs, params)
-            wrapper.in_solve = false
-            SciMLBase.terminate!(integrator)
-            return (;)
-        end
     elseif time != wrapper.last_completed_step
         wrapper.last_completed_step = time
         if wrapper.needs_completed_step
             step_event, terminate = completed_step!(wrapper)
-            if terminate
-                history !== nothing &&
-                    save_me_output!(wrapper, history, time, o.event_epoch, o.observation_phase, states, inputs, params)
-                wrapper.in_solve = false
-                SciMLBase.terminate!(integrator)
-                return (;)
-            end
         end
+    end
+    if terminate
+        history !== nothing &&
+            save_me_output!(wrapper, history, time, o.event_epoch, o.observation_phase, states, inputs, params)
+        wrapper.in_solve = false
+        SciMLBase.terminate!(integrator)
+        return (;)
     end
     input_event = discrete_inputs_changed(wrapper, inputs)
     if !(step_event || input_event || time == wrapper.next_event_time || root !== nothing)
@@ -2586,14 +2616,7 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
     # Flush siblings before writing new discrete_outputs, then resync them immediately
     # so pending_params never goes stale if step! returns before the next MEStepDue.
     if !isempty(wrapper.discrete_outputs.groups)
-        src_parts = get(observed_at.mod_partitions, :discrete_outputs, Int[])
-        notify_parts = if !isempty(src_parts)
-            src_parts
-        elseif !_is_split_system(SciMLBase.get_root_indp(SciMLBase.get_sol(integrator).prob))
-            nothing
-        else
-            Int[]
-        end
+        notify_parts = _discrete_output_notify_parts(observed_at, SciMLBase.get_sol(integrator))
         should_notify = notify_parts === nothing || !isempty(notify_parts)
         should_notify &&
             _notify_sibling_me_wrappers!(wrapper, integrator, Val(:pre_sibling_event), notify_parts)
@@ -2782,6 +2805,7 @@ function seal_retained_history!(existing, wrapper, observed_at, set_phase!, inte
         end
         try
             if wrapper.instance === nothing
+                wrapper.owner = WeakRef(integrator)
                 pt = observed_at(sol, existing.next_saved; live_parameters = integrator.p)
                 get_instance_ME!(
                     wrapper, as_fmi_vector(pt.inputs), as_fmi_vector(pt.params),
@@ -3255,7 +3279,7 @@ function fmiCSStep!(m, o, _, integrator)
         end
     end
     states = haskey(m, :states) ? m.states : ()
-    get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, ctx.stop_time)
+    get_instance_CS!(wrapper, states, o.inputs, o.params, Float64(o.t), ctx.stop_time)
     do_cs_step!(wrapper, from, h)
     ctx.t_last[] = to
     ctx.step_index[] += 1
