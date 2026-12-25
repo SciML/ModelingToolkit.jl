@@ -476,11 +476,14 @@ end
             term_hook_nan = @cfunction($term_nan, Cuint, (Ptr{Cvoid},))
             fmu_nan.cTerminate = Base.unsafe_convert(Ptr{Cvoid}, term_hook_nan)
             GC.@preserve term_hook_nan begin
-                @test_throws InexactError solve(prob_nan, Tsit5())
-                @test terminated_nan[] == 0
-                @test isempty(fmu_nan.instances)
+                try
+                    @test_throws InexactError solve(prob_nan, Tsit5())
+                    @test terminated_nan[] == 0
+                    @test isempty(fmu_nan.instances)
+                finally
+                    fmu_nan.cTerminate = orig_term_nan
+                end
             end
-            fmu_nan.cTerminate = orig_term_nan
         end
     end
 end
@@ -3277,39 +3280,43 @@ end
     spy_hook_ns = @cfunction($spy_set_time_ns, Cuint, (Ptr{Cvoid}, Cdouble))
     fmu_ns.cSetTime = Base.unsafe_convert(Ptr{Cvoid}, spy_hook_ns)
     GC.@preserve spy_hook_ns begin
-        @named add_ns = MTK.FMIComponent(Val(2); fmu = fmu_ns, type = :ME)
-        @parameters p_ns = 1.0
-        @mtkcompile sys_ns = System([add_ns.a ~ p_ns, add_ns.b ~ 0.0], t; systems = [add_ns])
-        prob_ns = ODEProblem(sys_ns, [sys_ns.add_ns.c => 0.0, sys_ns.add_ns.value => 0.0], (0.0, 0.04))
-        it_ns1 = init(prob_ns, Tsit5(); dt = 0.01, adaptive = false, save_everystep = false)
-        step!(it_ns1)
-        spy_inst_ns[] = MTK.getp(sys_ns, sys_ns.add_ns.wrapper)(it_ns1).instance.addr
-        spy_ns[] = true
-        @test it_ns1.sol[sys_ns.add_ns.out, 1] ≈ 1.0
-        spy_ns[] = false
-        @test !rewound_ns[]
-        @test SciMLBase.successful_retcode(solve!(it_ns1))
-        @test isempty(fmu_ns.components)
+        try
+            @named add_ns = MTK.FMIComponent(Val(2); fmu = fmu_ns, type = :ME)
+            @parameters p_ns = 1.0
+            @mtkcompile sys_ns = System([add_ns.a ~ p_ns, add_ns.b ~ 0.0], t; systems = [add_ns])
+            prob_ns = ODEProblem(sys_ns, [sys_ns.add_ns.c => 0.0, sys_ns.add_ns.value => 0.0], (0.0, 0.04))
+            it_ns1 = init(prob_ns, Tsit5(); dt = 0.01, adaptive = false, save_everystep = false)
+            step!(it_ns1)
+            spy_inst_ns[] = MTK.getp(sys_ns, sys_ns.add_ns.wrapper)(it_ns1).instance.addr
+            spy_ns[] = true
+            @test it_ns1.sol[sys_ns.add_ns.out, 1] ≈ 1.0
+            spy_ns[] = false
+            @test !rewound_ns[]
+            @test SciMLBase.successful_retcode(solve!(it_ns1))
+            @test isempty(fmu_ns.components)
 
-        it_ns2 = init(prob_ns, Tsit5(); dt = 0.01, adaptive = false, save_everystep = false)
-        step!(it_ns2)
-        MTKBase.setp(sys_ns, p_ns)(it_ns2, 9.0)
-        @test it_ns2.sol[sys_ns.add_ns.out, 1] ≈ 1.0
-        sol_ns2 = solve!(it_ns2)
-        @test SciMLBase.successful_retcode(sol_ns2)
-        @test sol_ns2[sys_ns.add_ns.out, 1] ≈ 1.0
-        @test sol_ns2[sys_ns.add_ns.out, end] ≈ 9.0
-        @test isempty(fmu_ns.components)
+            it_ns2 = init(prob_ns, Tsit5(); dt = 0.01, adaptive = false, save_everystep = false)
+            step!(it_ns2)
+            MTKBase.setp(sys_ns, p_ns)(it_ns2, 9.0)
+            @test it_ns2.sol[sys_ns.add_ns.out, 1] ≈ 1.0
+            sol_ns2 = solve!(it_ns2)
+            @test SciMLBase.successful_retcode(sol_ns2)
+            @test sol_ns2[sys_ns.add_ns.out, 1] ≈ 1.0
+            @test sol_ns2[sys_ns.add_ns.out, end] ≈ 9.0
+            @test isempty(fmu_ns.components)
 
-        it_ns3 = init(prob_ns, Tsit5(); dt = 0.01, adaptive = false, saveat = [0.0, 0.01, 0.03])
-        step!(it_ns3, 0.02, true)
-        MTKBase.setp(sys_ns, p_ns)(it_ns3, 9.0)
-        @test it_ns3.sol[sys_ns.add_ns.out, 2] ≈ 1.0
-        sol_ns3 = solve!(it_ns3)
-        @test SciMLBase.successful_retcode(sol_ns3)
-        @test sol_ns3[sys_ns.add_ns.out, 2] ≈ 1.0
-        @test sol_ns3[sys_ns.add_ns.out, end] ≈ 9.0
-        @test isempty(fmu_ns.components)
+            it_ns3 = init(prob_ns, Tsit5(); dt = 0.01, adaptive = false, saveat = [0.0, 0.01, 0.03])
+            step!(it_ns3, 0.02, true)
+            MTKBase.setp(sys_ns, p_ns)(it_ns3, 9.0)
+            @test it_ns3.sol[sys_ns.add_ns.out, 2] ≈ 1.0
+            sol_ns3 = solve!(it_ns3)
+            @test SciMLBase.successful_retcode(sol_ns3)
+            @test sol_ns3[sys_ns.add_ns.out, 2] ≈ 1.0
+            @test sol_ns3[sys_ns.add_ns.out, end] ≈ 9.0
+            @test isempty(fmu_ns.components)
+        finally
+            fmu_ns.cSetTime = orig_set_time_ns
+        end
     end
 
     # Startup initialize parameter mutation with saveat excluding t0 / save_start = false and alias_p = false
@@ -3339,4 +3346,120 @@ end
     @test sol_pi2[sys_pi.add_pi.out][end] ≈ 5.0
     @test_throws r"FMI.*snapshot" sol_pi2(0.02; idxs = sys_pi.add_pi.out)
     @test isempty(fmu_pi.components)
+
+    # Mid-solve pre-event snapshot replay at it.t == t_event for FMI step event with internal output offset
+    fmu_eo = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    completed_eo = Ref(0)
+    orig_get_eo = fmu_eo.cGetReal
+    orig_enter_eo = fmu_eo.cEnterEventMode
+    output_ref_eo = fmu_eo.modelDescription.stringValueReferences["out2"]
+    offsets_eo = Dict{Ptr{Cvoid}, Float64}()
+    function complete_eo(instance, no_reset, event, terminate)
+        completed_eo[] += 1
+        unsafe_store!(event, Cint(completed_eo[] == 1))
+        unsafe_store!(terminate, Cint(0))
+        return zero(Cuint)
+    end
+    function enter_eo(instance)
+        offsets_eo[instance] = 100.0
+        return ccall(orig_enter_eo, Cuint, (Ptr{Cvoid},), instance)
+    end
+    function get_real_eo(instance, refs, n, values)
+        status = ccall(orig_get_eo, Cuint, (Ptr{Cvoid}, Ptr{UInt32}, Csize_t, Ptr{Cdouble}), instance, refs, n, values)
+        for i in 1:Int(n)
+            if unsafe_load(refs, i) == output_ref_eo
+                unsafe_store!(values, unsafe_load(values, i) + get(offsets_eo, instance, 0.0), i)
+            end
+        end
+        return status
+    end
+    complete_hook_eo = @cfunction($complete_eo, Cuint, (Ptr{Cvoid}, Cint, Ptr{Cint}, Ptr{Cint}))
+    enter_hook_eo = @cfunction($enter_eo, Cuint, (Ptr{Cvoid},))
+    get_hook_eo = @cfunction($get_real_eo, Cuint, (Ptr{Cvoid}, Ptr{UInt32}, Csize_t, Ptr{Cdouble}))
+    orig_comp_eo = fmu_eo.cCompletedIntegratorStep
+    fmu_eo.cCompletedIntegratorStep = Base.unsafe_convert(Ptr{Cvoid}, complete_hook_eo)
+    fmu_eo.cEnterEventMode = Base.unsafe_convert(Ptr{Cvoid}, enter_hook_eo)
+    fmu_eo.cGetReal = Base.unsafe_convert(Ptr{Cvoid}, get_hook_eo)
+    GC.@preserve complete_hook_eo enter_hook_eo get_hook_eo begin
+        try
+            sys_eo = adder_system(fmu_eo, :ME)
+            prob_eo = ODEProblem(sys_eo, [sys_eo.adder.c => 0.0], (0.0, 0.05))
+            it_eo = init(prob_eo, Tsit5(); dt = 0.01, adaptive = false)
+            step!(it_eo, 0.01, true)
+            i_pre_eo = findfirst(==(0.01), it_eo.sol.t)
+            i_post_eo = findlast(==(0.01), it_eo.sol.t)
+            @test i_pre_eo !== nothing && i_post_eo !== nothing && i_pre_eo < i_post_eo
+            @test it_eo.sol[sys_eo.adder.out2, i_pre_eo] ≈ 0.08
+            @test it_eo.sol(0.01; idxs = sys_eo.adder.out2, continuity = :left) ≈ 0.08
+            @test it_eo.sol[sys_eo.adder.out2, i_post_eo] ≈ 100.08
+            @test it_eo.sol(0.01; idxs = sys_eo.adder.out2, continuity = :right) ≈ 100.08
+            @test SciMLBase.successful_retcode(solve!(it_eo))
+            @test isempty(fmu_eo.components)
+        finally
+            fmu_eo.cCompletedIntegratorStep = orig_comp_eo
+            fmu_eo.cEnterEventMode = orig_enter_eo
+            fmu_eo.cGetReal = orig_get_eo
+        end
+    end
+
+    # Coupled sibling ME FMUs: pre-event snapshot replay at it.t == 1.0 under save_discretes = false and mutated param
+    it_ms_nd = init(prob_ms, Tsit5(); dt = 0.25, adaptive = false, save_discretes = false)
+    step!(it_ms_nd, 1.0, true)
+    i_pre_mnd = findfirst(==(1.0), it_ms_nd.sol.t)
+    i_post_mnd = findlast(==(1.0), it_ms_nd.sol.t)
+    @test i_pre_mnd !== nothing && i_post_mnd !== nothing && i_pre_mnd < i_post_mnd
+    @test it_ms_nd.sol[sys_ms.add_ms.out, i_pre_mnd] ≈ 1.0
+    @test it_ms_nd.sol(1.0; idxs = sys_ms.add_ms.out, continuity = :left) ≈ 1.0
+    @test it_ms_nd.sol[sys_ms.add_ms.out, i_post_mnd] ≈ 2.0
+    @test it_ms_nd.sol(1.0; idxs = sys_ms.add_ms.out, continuity = :right) ≈ 2.0
+    @test SciMLBase.successful_retcode(solve!(it_ms_nd))
+    @test isempty(fmu_st_ms.components)
+    @test isempty(fmu_ad_ms.components)
+
+    fmu_st_msp = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    fmu_ad_msp = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named st_msp = MTK.FMIComponent(Val(2); fmu = fmu_st_msp, type = :ME)
+    @named add_msp = MTK.FMIComponent(Val(2); fmu = fmu_ad_msp, type = :ME)
+    @parameters p_msp = 1.0
+    @mtkcompile sys_msp = System([add_msp.a ~ st_msp.counter + p_msp, add_msp.b ~ 0.0], t; systems = [add_msp, st_msp])
+    prob_msp = ODEProblem(sys_msp, [sys_msp.add_msp.c => 0.0, sys_msp.add_msp.value => 0.0], (0.0, 1.5))
+    it_msp = init(prob_msp, Tsit5(); dt = 0.25, adaptive = false)
+    step!(it_msp, 1.0, true)
+    i_pre_msp = findfirst(==(1.0), it_msp.sol.t)
+    i_post_msp = findlast(==(1.0), it_msp.sol.t)
+    @test i_pre_msp !== nothing && i_post_msp !== nothing && i_pre_msp < i_post_msp
+    MTKBase.setp(sys_msp, p_msp)(it_msp, 9.0)
+    @test it_msp.sol[sys_msp.add_msp.out, i_pre_msp] ≈ 2.0
+    @test it_msp.sol(1.0; idxs = sys_msp.add_msp.out, continuity = :left) ≈ 2.0
+    @test SciMLBase.successful_retcode(solve!(it_msp))
+    @test isempty(fmu_st_msp.components)
+    @test isempty(fmu_ad_msp.components)
+
+    # Throwing second callback initialize hook clears pending_preinit so the next smooth solve stays clean
+    fmu_ih = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_ih = MTK.FMIComponent(Val(2); fmu = fmu_ih, type = :ME)
+    @parameters p_ih = 1.0
+    @mtkcompile sys_ih = System([add_ih.a ~ p_ih, add_ih.b ~ 0.0], t; systems = [add_ih])
+    set_p_ih! = MTKBase.setp(sys_ih, p_ih)
+    cb1_ih = DiscreteCallback(
+        (u, tv, integ) -> false, integ -> nothing;
+        initialize = (cb, u, tv, integ) -> set_p_ih!(integ, 5.0)
+    )
+    cb2_ih = DiscreteCallback(
+        (u, tv, integ) -> false, integ -> nothing;
+        initialize = (cb, u, tv, integ) -> error("boom init")
+    )
+    prob_ih = ODEProblem(sys_ih, [sys_ih.add_ih.c => 0.0, sys_ih.add_ih.value => 0.0], (0.0, 0.04))
+    @test_throws ErrorException("boom init") solve(
+        prob_ih, Tsit5(); dt = 0.01, adaptive = false,
+        callback = SciMLBase.CallbackSet(cb1_ih, cb2_ih),
+        alias = SciMLBase.ODEAliasSpecifier(; alias_p = false)
+    )
+    @test MTK.getp(sys_ih, sys_ih.add_ih.wrapper)(prob_ih).pending_preinit === nothing
+    @test isempty(fmu_ih.components)
+    sol_ih = solve(prob_ih, Tsit5(); dt = 0.01, adaptive = false)
+    @test SciMLBase.successful_retcode(sol_ih)
+    @test sol_ih[sys_ih.add_ih.out][1] ≈ 1.0
+    @test sol_ih(0.015; idxs = sys_ih.add_ih.out) ≈ 1.0
+    @test isempty(fmu_ih.components)
 end

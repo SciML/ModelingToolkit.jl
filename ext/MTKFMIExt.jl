@@ -1265,6 +1265,8 @@ function reset_instance!(wrapper; terminate = true, keep_preinit = false)
     wrapper.in_solve = false
     wrapper.owner = nothing
     wrapper.solve_end = Inf
+    wrapper.next_event_time = NaN
+    wrapper.last_completed_step = NaN
     wrapper.last_step_time = NaN
     wrapper.pending_step_time = NaN
     wrapper.pending_step_result = (false, false)
@@ -1825,7 +1827,7 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
                     integ_dt = isdefined(integ, :dt) ? abs(Float64(integ.dt)) : 0.0
                     is_fd_probe = abs_dt <= 1.0e-10 ||
                         _in_fd_band(abs_dt, max(1.0, abs(cur_t))) ||
-                        _in_fd_band(abs_dt, abs(cur_t)) ||
+                        (abs(cur_t) < 1.0 && _in_fd_band(abs_dt, abs(cur_t))) ||
                         _in_fd_band(abs_dt, integ_dt)
                     is_past = phase_val <= -0.5 || (
                         strictly_past && (!is_fd_probe || _has_saved_time(active_ts, t_f, integ.tdir))
@@ -2003,13 +2005,13 @@ function (fp::MEFlushPending)(wrapper, history)
     return _sync_pending_params!(fp.observed_at, fp.set_phase!, history, integ, integ.u, uw_p, integ.t)
 end
 
-function (fp::MEFlushPending)(wrapper, history, ::Val{:flush_samples})
+function (fp::MEFlushPending)(wrapper, history, ::Val{:flush_samples}; disambiguate_current::Bool = false)
     integ = wrapper.owner === nothing ? nothing : wrapper.owner.value
     integ === nothing && return false
     uw_p = SciMLBase.unwrap_parameters(integ.p)
     _sync_pending_params!(fp.observed_at, fp.set_phase!, history, integ, integ.u, uw_p, integ.t)
     o = fp.observed_at(integ.u, uw_p, integ.t)
-    flushed = save_me_points!(fp.observed_at, fp.set_phase!, history, o, integ)
+    flushed = save_me_points!(fp.observed_at, fp.set_phase!, history, o, integ; disambiguate_current)
     if flushed && wrapper.instance !== nothing
         sync_me_point!(
             wrapper, as_fmi_vector(o.state_values), as_fmi_vector(o.inputs),
@@ -2021,7 +2023,7 @@ end
 
 function (fp::MEFlushPending)(wrapper, history, ::Val{:pre_sibling_event}, src_parts)
     src_parts !== nothing && !any(p -> p in src_parts, fp.observed_at.partitions) && return false
-    fp(wrapper, history, Val(:flush_samples))
+    fp(wrapper, history, Val(:flush_samples); disambiguate_current = true)
     history.eventful = true
     return true
 end
@@ -2456,7 +2458,6 @@ function _run_me_init_hook!(h::MEInitHook, cb, u, t, integrator, uw_p)
     o = observed_at(u, uw_p, t)
     wrapper = o.wrapper
     has_clocks = !isempty(observed_at.partitions)
-    populated = false
     if wrapper.pending_preinit === nothing && haskey(o, :state_values)
         pre_ord_params = _copy_param_values(
             MTKBase.observation_parameters(observed_at, u, uw_p, t)
@@ -2471,12 +2472,11 @@ function _run_me_init_hook!(h::MEInitHook, cb, u, t, integrator, uw_p)
                 _copy_param_values(MTKBase.observation_dependencies(observed_at, u, uw_p, t)) : (),
             t = Float64(t),
         )
-        populated = true
     end
     res = try
         h.init(h.original_cb, u, t, integrator)
     catch
-        populated && (wrapper.pending_preinit = nothing)
+        wrapper.pending_preinit = nothing
         rethrow()
     end
     if wrapper.pending_preinit !== nothing && Float64(t) == wrapper.pending_preinit.t
@@ -2594,7 +2594,6 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
     if history !== nothing
         uw_p = SciMLBase.unwrap_parameters(integrator.p)
         _sync_pending_params!(observed_at, set_phase!, history, integrator, integrator.u, uw_p, integrator.t)
-        save_me_points!(observed_at, set_phase!, history, o, integrator)
     end
     sync_me_point!(wrapper, states, inputs, params, time)
 
@@ -2611,8 +2610,10 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
         end
     end
     if terminate
-        history !== nothing &&
+        if history !== nothing
+            save_me_points!(observed_at, set_phase!, history, o, integrator)
             save_me_output!(wrapper, history, time, o.event_epoch, o.observation_phase, states, inputs, params)
+        end
         wrapper.in_solve = false
         SciMLBase.terminate!(integrator)
         return (;)
@@ -2625,6 +2626,9 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
 
     if history !== nothing
         history.eventful = true
+        if save_me_points!(observed_at, set_phase!, history, o, integrator; disambiguate_current = true)
+            sync_me_point!(wrapper, states, inputs, params, time)
+        end
         save_me_output!(wrapper, history, time, o.event_epoch, o.observation_phase, states, inputs, params)
     end
     enter_event_mode!(wrapper)
