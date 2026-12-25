@@ -509,13 +509,17 @@ function wrap_optional_observed(sys::AbstractSystem, sym, f)
     dvs = flat_unknowns(sys)
     any(v -> observed_sentinel(v) !== nothing, dvs) || return f
 
-    raw_items = if sym isa Tuple
-        collect(Any, sym)
-    elseif symbolic_type(sym) == NotSymbolic() && sym isa AbstractArray
-        collect(Any, sym)
-    else
-        Any[sym]
+    function _flatten_observed_items!(out, x)
+        if x isa Tuple || (symbolic_type(x) == NotSymbolic() && x isa AbstractArray)
+            for item in x
+                _flatten_observed_items!(out, item)
+            end
+        else
+            push!(out, x)
+        end
+        return out
     end
+    raw_items = _flatten_observed_items!(Any[], sym)
     allsyms = all_symbols(sys)
     sym_list = SymbolicT[]
     for item in raw_items

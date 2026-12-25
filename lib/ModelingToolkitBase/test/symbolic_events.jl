@@ -3063,6 +3063,68 @@ end
     @test plain_hits[] >= 1
     @test extra_hits[] == 1
 
+    # Chained CallbackSet-returning adapter + wrapping adapter must fire extra_cb once,
+    # and an all-prepared VectorContinuousCallback with default hooks is returned unchanged.
+    chain_extra_hits = Ref(0)
+    chain_extra = SciMLBase.DiscreteCallback((u, t, integ) -> t == 0.2, integ -> (chain_extra_hits[] += 1))
+    chain_a1 = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (;);
+        prepare = (f, observe, setters) -> (f, cb -> SciMLBase.CallbackSet(cb, chain_extra))
+    )
+    chain_a2 = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (;);
+        prepare = (f, observe, setters) -> (
+            f,
+            cb -> cb isa SciMLBase.DiscreteCallback ?
+                SciMLBase.DiscreteCallback(
+                    cb.condition, cb.affect!; initialize = cb.initialize, finalize = cb.finalize
+                ) : cb,
+        )
+    )
+    @named sys_chain = System(
+        [D(x) ~ -1.0], t;
+        discrete_events = [
+            SymbolicDiscreteCallback([0.2], chain_a1),
+            SymbolicDiscreteCallback([0.2], chain_a2),
+        ],
+        continuous_events = [
+            SymbolicContinuousCallback([x ~ 0.5], plain_cb_affect; rootfind = SciMLBase.RightRootFind),
+            SymbolicContinuousCallback([x ~ 0.7], plain_cb_affect; rootfind = SciMLBase.RightRootFind),
+        ]
+    )
+    sys_chain = mtkcompile(sys_chain)
+    sol_chain = solve(ODEProblem(sys_chain, [], (0.0, 1.0)), Tsit5())
+    @test SciMLBase.successful_retcode(sol_chain)
+    @test chain_extra_hits[] == 1
+
+    all_prep_vec = SciMLBase.VectorContinuousCallback(
+        Returns(nothing),
+        ModelingToolkitBase.VectorAffect(
+            [1, 2],
+            [prep_cb_affect, prep_cb_affect],
+            [ModelingToolkitBase.EMPTY_AFFECT, ModelingToolkitBase.EMPTY_AFFECT]
+        ),
+        2
+    )
+    @test ModelingToolkitBase.adapt_if_unprepared(all_prep_vec, (cb -> error("should not adapt"),)) ===
+        all_prep_vec
+
+    # Partial clock-partition save_idxs must report saves_observations == false
+    @discretes p1(t) = 1.0 p2(t) = 2.0
+    obs_part = Ref{Any}()
+    tick_part = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; p1 = o.p1 + 1.0, p2 = o.p2 + 1.0);
+        modified = (; p1, p2), observed = (; p1, p2),
+        prepare = (f, o, s) -> (obs_part[] = o; (f, identity))
+    )
+    @mtkcompile sys_part = System(
+        [D(x) ~ p1 + p2], t, [x], [p1, p2];
+        discrete_events = [SymbolicDiscreteCallback([0.5], tick_part)]
+    )
+    sol_part = solve(ODEProblem(sys_part, [], (0.0, 1.0)), Tsit5(); save_idxs = [sys_part.x, sys_part.p1])
+    @test !ModelingToolkitBase.saves_observations(obs_part[], sol_part)
+    @test_throws ArgumentError obs_part[](sol_part, 1)
+
     # EMPTY_AFFECT ContinuousCallback with custom initialize hook must still be adapted
     init_adapted = Ref(false)
     disc_init = ModelingToolkitBase.ImperativeAffect(
@@ -3168,4 +3230,8 @@ Base.getindex(v::_UnsavedIdxView, i::Int) =
     nsol = solve(nprob, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [nsys.sub.sub_x])
     @test nsol[nsys.sub.sub_y] ≈ [12.0, 12.01]
     @test_throws ArgumentError nsol[nsys.sub.sub_y + nsys.sub.sub_opt]
+
+    # Nested tuple queries flatten recursively for sentinel and explicit-state checks
+    @test sol_proj[(sys.y, (sys.x, sys.y))][1][1] ≈ 12.0
+    @test_throws ArgumentError sol_proj[(sys.y, (sys.opt,))]
 end

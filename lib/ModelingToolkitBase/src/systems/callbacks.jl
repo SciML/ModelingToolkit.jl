@@ -1897,11 +1897,16 @@ function _replace_vector_callback(cs::SciMLBase.CallbackSet, new_va, orig_cond)
     return SciMLBase.CallbackSet(new_cont, cs.discrete_callbacks)
 end
 
-function adapt_if_unprepared(cb::SciMLBase.VectorContinuousCallback, adapters)
+function _adapt_vector_layer(cb::SciMLBase.VectorContinuousCallback, adapt)
     va = cb.affect!
     if va isa VectorAffect
+        if all(_is_prepared_or_empty, va.affects) &&
+                all(_is_prepared_or_empty, va.affect_negs) && _has_default_hooks(cb)
+            return cb
+        end
         extras = Any[]
-        new_affects = _adapt_vector_affect_entries(va.affects, adapters, extras)
+        one_adapter = (adapt,)
+        new_affects = _adapt_vector_affect_entries(va.affects, one_adapter, extras)
         new_affect_negs = map(eachindex(va.affect_negs)) do i
             f = va.affect_negs[i]
             if i <= length(va.affects) && f === va.affects[i]
@@ -1910,21 +1915,34 @@ function adapt_if_unprepared(cb::SciMLBase.VectorContinuousCallback, adapters)
                 f
             else
                 _extract_adapted_discrete_affect(
-                    apply_callback_adapters(SciMLBase.DiscreteCallback(Returns(false), f), adapters),
+                    adapt(SciMLBase.DiscreteCallback(Returns(false), f)),
                     extras
                 )
             end
         end
         new_va = VectorAffect(va.eq2affect, new_affects, new_affect_negs)
-        # Run adapters on a placeholder affect so initialize/finalize hooks are still adapted
+        # Run this adapter on a placeholder affect so initialize/finalize hooks are adapted
         # without wrapping prepared FMU affects inside the VectorAffect.
-        adapted_shell = apply_callback_adapters(_rebuild_vector_callback(cb, EMPTY_AFFECT), adapters)
+        adapted_shell = adapt(_rebuild_vector_callback(cb, EMPTY_AFFECT))
         result = _replace_vector_callback(adapted_shell, new_va, cb.condition)
         filter!(x -> !_cb_present(result, x), extras)
         return isempty(extras) ? result : SciMLBase.CallbackSet(result, extras...)
     end
-    return (_is_prepared_or_empty(va) && _has_default_hooks(cb)) ? cb :
-        apply_callback_adapters(cb, adapters)
+    return (_is_prepared_or_empty(va) && _has_default_hooks(cb)) ? cb : adapt(cb)
+end
+
+function _adapt_vector_layer(cs::SciMLBase.CallbackSet, adapt)
+    one_adapter = (adapt,)
+    new_cont = map(cs.continuous_callbacks) do c
+        c isa SciMLBase.VectorContinuousCallback ? _adapt_vector_layer(c, adapt) :
+            adapt_if_unprepared(c, one_adapter)
+    end
+    new_disc = map(d -> adapt_if_unprepared(d, one_adapter), cs.discrete_callbacks)
+    return SciMLBase.CallbackSet(new_cont..., new_disc...)
+end
+
+function adapt_if_unprepared(cb::SciMLBase.VectorContinuousCallback, adapters)
+    return foldl(_adapt_vector_layer, adapters; init = cb)
 end
 function adapt_if_unprepared(cb::SciMLBase.CallbackSet, adapters)
     return SciMLBase.CallbackSet(
