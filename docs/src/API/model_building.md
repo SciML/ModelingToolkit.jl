@@ -235,6 +235,7 @@ and discrete clock partitions suffice before reading `observe(sol, i; live_param
 ```@docs
 ModelingToolkitBase.saves_observations
 ModelingToolkitBase.notify_discrete_save!
+ModelingToolkitBase.is_prepared_affect
 ModelingToolkitBase.observation_dependencies
 ModelingToolkitBase.observation_parameters
 ModelingToolkitBase.set_observation_parameters!

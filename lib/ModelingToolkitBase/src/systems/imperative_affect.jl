@@ -497,6 +497,9 @@ function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
         _enqueue_obs!(queue, item)
     end
     obs_map = Dict{SymbolicT, Any}(unwrap(eq.lhs) => eq.rhs for eq in observed(sys))
+    for (k, v) in bindings(sys)
+        obs_map[unwrap(k)] = v
+    end
     seen_obs = Set{SymbolicT}()
     allsyms = Set{SymbolicT}()
     ic = has_index_cache(sys) ? get_index_cache(sys) : nothing
@@ -546,7 +549,7 @@ function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
                     push!(seen_sym_deps, s)
                     push!(sym_deps, s)
                     push!(param_deps, s)
-                    continue
+                    haskey(obs_map, s) || continue
                 end
                 _enqueue_observed_symbol!(queue, obs_map, seen_obs, s)
             end

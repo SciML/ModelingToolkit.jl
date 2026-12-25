@@ -62,7 +62,7 @@ macro statuscheck(expr)
     return esc(:(checked_call!(wrapper, $(expr.args...))))
 end
 
-function checked_call!(wrapper, f::F, args...) where {F}
+function checked_call!(wrapper, f::F, args...; terminate_on_error::Bool = true) where {F}
     version = fmi_version(wrapper)
     result = try
         f(args...)
@@ -73,8 +73,10 @@ function checked_call!(wrapper, f::F, args...) where {F}
     end
     status = result isa Tuple ? first(result) : result
     if fmu_status_is_error(version, status, nameof(f))
-        terminate = version isa Val{2} ? status != FMI.fmi2StatusFatal :
-            status != FMI.fmi3StatusFatal && status != FMI.fmi3StatusError
+        terminate = terminate_on_error && (
+            version isa Val{2} ? status != FMI.fmi2StatusFatal :
+                status != FMI.fmi3StatusFatal && status != FMI.fmi3StatusError
+        )
         err = ErrorException("FMU Error in $(nameof(f)): status $status")
         cleanup_failed_instance!(wrapper, err; terminate)
         throw(err)
@@ -151,19 +153,15 @@ struct TypedValueReferences
     groups::Vector{TypedValueGroup}
 end
 
-function TypedValueReferences(keys::Vector{FMIReference}, accessors = nothing)
+function TypedValueReferences(keys::Vector{FMIReference}, accessors)
     kinds = first.(keys)
     vrs = last.(keys)
     groups = TypedValueGroup[]
     for kind in unique(kinds)
         positions = findall(==(kind), kinds)
         group_vrs = vrs[positions]
-        if accessors === nothing
-            push!(groups, TypedValueGroup(kind, positions, group_vrs, nothing, nothing, Float64[]))
-        else
-            T, set, get! = accessors[kind]
-            push!(groups, TypedValueGroup(kind, positions, group_vrs, set, get!, zeros(T, length(group_vrs))))
-        end
+        T, set, get! = accessors[kind]
+        push!(groups, TypedValueGroup(kind, positions, group_vrs, set, get!, zeros(T, length(group_vrs))))
     end
     return TypedValueReferences(groups)
 end
@@ -214,7 +212,7 @@ struct ParameterSplit
     tunable::TypedValueReferences
 end
 
-function ParameterSplit(refs::Vector{FMIReference}, tunable::AbstractVector{Bool}, accessors = nothing)
+function ParameterSplit(refs::Vector{FMIReference}, tunable::AbstractVector{Bool}, accessors)
     positions = findall(tunable)
     return ParameterSplit(positions, TypedValueReferences(refs[positions], accessors))
 end
@@ -247,7 +245,7 @@ struct InputSplit
     last::Vector{Float64}
 end
 
-function InputSplit(refs, discrete, accessors = nothing)
+function InputSplit(refs, discrete, accessors)
     cpos, dpos = findall(!, discrete), findall(discrete)
     return InputSplit(
         cpos, TypedValueReferences(refs[cpos], accessors), dpos, TypedValueReferences(refs[dpos], accessors),
@@ -274,35 +272,28 @@ number_of_events(fmu) = Int(something(FMI.getNumberOfEventIndicators(fmu), 0))
 
 Write `values` to `wrapper.instance` with one typed FMI call per group.
 """
-function _set_group!(wrapper, ::Val{2}, g::TypedValueGroup{T}, values) where {T}
+function _prepare_fmi_values(g::TypedValueGroup{T}, values) where {T}
     positions = g.positions
-    vrs = g.vrs
-    converted = if values isa Vector{T} && length(positions) == length(values)
-        values
-    else
-        buf = g.buf
-        @inbounds for j in eachindex(positions)
-            buf[j] = to_fmi(T, values[positions[j]])
-        end
-        buf
+    if values isa Vector{T} && length(positions) == length(values)
+        return values
     end
-    n = Csize_t(length(vrs))
-    checked_call!(wrapper, g.set, wrapper.instance, vrs, n, converted)
+    buf = g.buf
+    @inbounds for j in eachindex(positions)
+        buf[j] = to_fmi(T, values[positions[j]])
+    end
+    return buf
+end
+
+function _set_group!(wrapper, ::Val{2}, g::TypedValueGroup, values)
+    converted = _prepare_fmi_values(g, values)
+    vrs = g.vrs
+    checked_call!(wrapper, g.set, wrapper.instance, vrs, Csize_t(length(vrs)), converted)
     return nothing
 end
 
-function _set_group!(wrapper, ::Val{3}, g::TypedValueGroup{T}, values) where {T}
-    positions = g.positions
+function _set_group!(wrapper, ::Val{3}, g::TypedValueGroup, values)
+    converted = _prepare_fmi_values(g, values)
     vrs = g.vrs
-    converted = if values isa Vector{T} && length(positions) == length(values)
-        values
-    else
-        buf = g.buf
-        @inbounds for j in eachindex(positions)
-            buf[j] = to_fmi(T, values[positions[j]])
-        end
-        buf
-    end
     n = Csize_t(length(vrs))
     checked_call!(wrapper, g.set, wrapper.instance, vrs, n, converted, n)
     return nothing
@@ -1182,10 +1173,14 @@ function get_instance_common!(wrapper::FMI2InstanceWrapper, inputs, params, t, t
     set_values!(wrapper, wrapper.params, params)
     stop_time_defined = t_end === nothing ? FMI.fmi2False : FMI.fmi2True
     stop_time = something(t_end, t)
-    @statuscheck FMI.fmi2SetupExperiment(
-        wrapper.instance, FMI.fmi2True, wrapper.tolerance, t, stop_time_defined, stop_time
+    # FMI 2.0.4 §3.2.4 forbids fmi2Terminate before entering Initialization Mode.
+    checked_call!(
+        wrapper, FMI.fmi2SetupExperiment, wrapper.instance, FMI.fmi2True,
+        wrapper.tolerance, t, stop_time_defined, stop_time; terminate_on_error = false
     )
-    @statuscheck FMI.fmi2EnterInitializationMode(wrapper.instance)
+    checked_call!(
+        wrapper, FMI.fmi2EnterInitializationMode, wrapper.instance; terminate_on_error = false
+    )
     return wrapper.instance
 end
 
@@ -1660,17 +1655,19 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
     run_val = Float64(run_tok)
     epoch_val = Float64(epoch)
     phase_val = Float64(phase)
+    history = nothing
+    at_live_t = false
     if isnan(run_val) || isnan(epoch_val) || isnan(phase_val)
         history = !isnan(run_val) && run_val > 0 ?
             get(wrapper.archive.histories, round(Int, run_val), nothing) : nothing
-        if (history !== nothing && !history.active && has_me_output_history(history)) ||
+        if (history !== nothing && has_me_output_history(history)) ||
                 (history === nothing && has_untracked_eventful_history(wrapper.archive))
             throw(ArgumentError("FMI Model Exchange output replay after events requires saving the FMU's internal tracking states in save_idxs."))
         end
     else
         run_id = round(Int, run_val)
         history = run_id > 0 ? get(wrapper.archive.histories, run_id, nothing) : nothing
-        if history !== nothing && !history.active
+        if history !== nothing
             samples = history.samples
             if samples !== nothing
                 key = (epoch_val, Float64(time), phase_val)
@@ -1678,13 +1675,20 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
                 sample = get(samples, key, nothing)
                 sample === nothing || return sample
             end
-            if has_me_output_history(history)
+            if history.active
+                integ = wrapper.owner === nothing ? nothing : wrapper.owner.value
+                at_live_t = integ !== nothing && Float64(time) == Float64(integ.t)
+            end
+            if (!history.active || !at_live_t) && has_me_output_history(history)
                 throw(ArgumentError(lazy"FMI Model Exchange has no continuous-output snapshot at time $time. Query a saved point or include this time in saveat."))
             end
         end
     end
     states, inputs, params = as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params)
-    if wrapper.in_solve && (isnan(run_val) || round(Int, run_val) != wrapper.archive.active_run_id)
+    if wrapper.in_solve && (
+            isnan(run_val) || round(Int, run_val) != wrapper.archive.active_run_id ||
+                (history !== nothing && history.active && !at_live_t)
+        )
         tmp = clone_me_wrapper(wrapper)
         try
             get_instance_ME!(tmp, inputs, params, time)
@@ -1808,6 +1812,7 @@ function _sync_pending_params!(observed_at, set_phase!, history, integ, u, uw_p,
     history.pending_params === nothing && return false
     cur_params = MTKBase.observation_parameters(observed_at, u, uw_p, t)
     cur_params == history.pending_params && return false
+    cur_params = _copy_param_values(cur_params)
     sol = SciMLBase.get_sol(integ)
     flushed = false
     if !history.tracked && !saves_me_observations(observed_at, sol)
@@ -1869,15 +1874,26 @@ function _save_me_points_loop!(
             # Native inputs belong to one save slot. Another callback at the same time
             # can already have changed a clock read by these observations.
             inputs = boundary !== nothing && key == boundary.key ? boundary.inputs : as_fmi_vector(point.inputs)
-            if boundary !== nothing || (history.samples !== nothing && haskey(history.samples, key)) ||
+            same_epoch_prev = i > firstindex(sol.t) && sol.t[i - 1] == time && begin
+                prev_pt = direct_slot ? observed_at(sol.u[i - 1], uw_p, sol.t[i - 1]) :
+                    observed_at(sol, i - 1; live_parameters = uw_p)
+                Float64(prev_pt.run_id) == run_id && prev_pt.event_epoch == point.event_epoch
+            end
+            cached_sample = boundary === nothing && !same_epoch_prev && history.samples !== nothing ?
+                get(history.samples, key, nothing) : nothing
+            if boundary !== nothing || cached_sample !== nothing ||
                     (i > firstindex(sol.t) && sol.t[i - 1] == time)
                 # The saved slot disambiguates two solver saves at one event time.
                 set_phase! === nothing || set_saved_slot!(set_phase!, sol, i, -i)
                 key = (key[1], time, -Float64(i))
             end
-            sample = save_me_output!(
-                wrapper, history, time, key[1], key[3], states, inputs, params; synchronize = true
-            )
+            sample = if cached_sample !== nothing
+                history.samples[key] = cached_sample
+            else
+                save_me_output!(
+                    wrapper, history, time, key[1], key[3], states, inputs, params; synchronize = true
+                )
+            end
             # Dense output approaches the first save at this time with the preceding
             # slot's phase, whose derivative is zero. Both keys refer to the same sample.
             if i > firstindex(sol.t) && sol.t[i - 1] != time && (boundary === nothing || boundary === before)
@@ -1981,9 +1997,13 @@ function _run_me_native_affect!(f::MENativeAffect, integrator, uw_p, args...)
     )
     has_clocks = !isempty(observed_at.partitions)
     pre_u = has_clocks ? copy(integrator.u) : nothing
-    pre_deps = has_clocks ? MTKBase.observation_dependencies(observed_at, integrator.u, uw_p, integrator.t) : ()
+    pre_deps = has_clocks ?
+        _copy_param_values(MTKBase.observation_dependencies(observed_at, integrator.u, uw_p, integrator.t)) : ()
     before = MENativeBoundary(me_key(o, integrator.t), lastindex(times), pre_inputs)
-    if save_me_points!(observed_at, f.set_phase!, history, o, integrator, before)
+    flushed_params = _sync_pending_params!(
+        observed_at, f.set_phase!, history, integrator, integrator.u, uw_p, integrator.t
+    )
+    if save_me_points!(observed_at, f.set_phase!, history, o, integrator, before) || flushed_params
         # Saving older points can leave the FMU at a different time.
         sync_me_point!(o.wrapper, pre_states, pre_inputs, pre_params, integrator.t)
     end
@@ -2045,7 +2065,8 @@ function _run_me_init_hook!(h::MEInitHook, cb, u, t, integrator, uw_p)
             states = copy(as_fmi_vector(o.state_values)),
             ord_params = pre_ord_params,
             u_pre = has_clocks ? copy(u) : nothing,
-            deps = has_clocks ? MTKBase.observation_dependencies(observed_at, u, uw_p, t) : (),
+            deps = has_clocks ?
+                _copy_param_values(MTKBase.observation_dependencies(observed_at, u, uw_p, t)) : (),
             t = Float64(t),
         )
     end
@@ -2159,7 +2180,11 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!)
     states = haskey(m, :states) ? as_fmi_vector(m.states) : Float64[]
     history = active_me_history(wrapper)
     get_instance_ME!(wrapper, inputs, params, time)
-    history !== nothing && save_me_points!(observed_at, set_phase!, history, o, integrator)
+    if history !== nothing
+        uw_p = SciMLBase.unwrap_parameters(integrator.p)
+        _sync_pending_params!(observed_at, set_phase!, history, integrator, integrator.u, uw_p, integrator.t)
+        save_me_points!(observed_at, set_phase!, history, o, integrator)
+    end
     sync_me_point!(wrapper, states, inputs, params, time)
 
     step_event = false
@@ -2270,10 +2295,20 @@ function (fn::FMUInitialStates)(wrapper, inputs, params, t)
     inputs, params = as_fmi_vector(inputs), as_fmi_vector(params)
     out = zeros(length(wrapper.state_value_references))
     if fn.type == :ME
-        # a running solve owns the instance; between solves start from a fresh one
-        wrapper.in_solve || reset_instance!(wrapper)
-        get_instance_ME!(wrapper, inputs, params, Float64(t))
-        get_me_states!(wrapper, out)
+        # A running solve owns wrapper.instance; clone so mid-solve queries read initial states.
+        if wrapper.in_solve
+            tmp = clone_me_wrapper(wrapper)
+            try
+                get_instance_ME!(tmp, inputs, params, Float64(t))
+                get_me_states!(tmp, out)
+            finally
+                reset_instance!(tmp)
+            end
+        else
+            reset_instance!(wrapper)
+            get_instance_ME!(wrapper, inputs, params, Float64(t))
+            get_me_states!(wrapper, out)
+        end
     else
         # the CoSimulation instance is created again, with these values, when the solve
         # starts; this one only reports the initial states
@@ -2375,7 +2410,9 @@ function seal_retained_history!(existing, wrapper, observed_at, set_phase!, inte
     if saves_me_observations(observed_at, sol) && existing.next_saved <= length(sol.t) &&
             ((existing.active && wrapper.instance !== nothing) || !was_eventful)
         uw_p = SciMLBase.unwrap_parameters(integrator.p)
-        saved_params = MTKBase.observation_parameters(observed_at, integrator.u, uw_p, integrator.t)
+        saved_params = _copy_param_values(
+            MTKBase.observation_parameters(observed_at, integrator.u, uw_p, integrator.t)
+        )
         restore_params = existing.pending_params !== nothing && existing.pending_params != saved_params
         if restore_params
             MTKBase.set_observation_parameters!(observed_at, integrator, existing.pending_params)
@@ -2442,6 +2479,10 @@ function fmiMEInitialize!(
     if retained
         seal_retained_history!(existing, wrapper, observed_at, set_phase!, integrator)
     end
+    if haskey(m, :phase) && m.phase < 0.0
+        _set_integrator_state!(set_phase!, integrator, 0.0)
+    end
+    phase0 = (haskey(m, :phase) && m.phase < 0.0) ? 0.0 : Float64(o.observation_phase)
     reset_instance!(wrapper; keep_preinit = true)
     history = if haskey(m, :epoch)
         if retained
@@ -2452,7 +2493,7 @@ function fmiMEInitialize!(
             _set_integrator_state!(set_run!, integrator, run_val)
             _set_integrator_state!(set_epoch!, integrator, 0.0)
             fresh.native_boundary = MENativeBoundary(
-                (0.0, Float64(integrator.t), Float64(o.observation_phase)),
+                (0.0, Float64(integrator.t), phase0),
                 fresh.next_saved, copy(inputs)
             )
             wrapper.pending_preinit = nothing
@@ -2474,9 +2515,6 @@ function fmiMEInitialize!(
     else
         wrapper.pending_preinit = nothing
         nothing
-    end
-    if haskey(m, :phase) && m.phase < 0.0
-        _set_integrator_state!(set_phase!, integrator, 0.0)
     end
     wrapper.in_solve = true
     wrapper.owner = WeakRef(integrator)
@@ -2704,14 +2742,20 @@ function schedule_cs_step!(ctx, wrapper, integrator)
     to > from ||
         throw(ArgumentError("The FMU communication period must advance time at $from."))
     ctx.step_time[] = to
-    if to < last(integrator.sol.prob.tspan)
+    tstops = DiffEqBase.get_tstops(integrator)
+    solve_end = isempty(tstops) ? Float64(integrator.t) :
+        Float64(integrator.tdir * DiffEqBase.get_tstops_max(integrator))
+    if to < solve_end
         SciMLBase.add_tstop!(integrator, to)
     end
     return nothing
 end
 
 function initialize_cs_times!(ctx, o, integrator)
-    start, finish = integrator.sol.prob.tspan
+    start = Float64(integrator.t)
+    tstops = DiffEqBase.get_tstops(integrator)
+    finish = isempty(tstops) ? start :
+        Float64(integrator.tdir * DiffEqBase.get_tstops_max(integrator))
     finish >= start ||
         throw(ArgumentError("The solve endpoint must be at or after the start time for a Co-Simulation FMU."))
     stop_time = ctx.stop_time
@@ -2880,9 +2924,18 @@ function do_cs_step!(wrapper::FMI3InstanceWrapper, from, h)
         wrapper.instance, from, h, FMI.fmi3True, event_encountered,
         terminate_simulation, early_return, last_successful_time
     )
-    @assert event_encountered[] == FMI.fmi3False
-    @assert terminate_simulation[] == FMI.fmi3False
-    @assert early_return[] == FMI.fmi3False
+    if event_encountered[] != FMI.fmi3False
+        reset_instance!(wrapper)
+        error("FMI 3 Co-Simulation step reported event_encountered == true, which is not supported.")
+    end
+    if terminate_simulation[] != FMI.fmi3False
+        reset_instance!(wrapper)
+        error("FMI 3 Co-Simulation step requested terminate_simulation.")
+    end
+    if early_return[] != FMI.fmi3False
+        reset_instance!(wrapper)
+        error("FMI 3 Co-Simulation step returned early (early_return == true).")
+    end
     return nothing
 end
 

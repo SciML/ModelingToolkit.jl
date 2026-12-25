@@ -516,7 +516,7 @@ const set_scalar_metadata = setmetadata
 @public continuous_events_toplevel, discrete_events_toplevel, assertions, is_alg_equation
 @public is_diff_equation, Equality
 @public FunctionalAffect, without_parameter_hooks, functional_affect_parts, EMPTY_AFFECT
-@public saves_observations, notify_discrete_save!
+@public saves_observations, notify_discrete_save!, is_prepared_affect
 @public observation_dependencies, observation_parameters, set_observation_parameters!
 @public inputs, outputs, bound_inputs, unbound_inputs, bound_outputs
 @public unbound_outputs, is_bound

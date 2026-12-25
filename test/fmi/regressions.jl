@@ -1764,7 +1764,9 @@ end
     end
     _run_single_slot_erased()
 
-    # Single-slot erase_sol=true with copy(integ.u) (stale run_id in u0) must not mark retained
+    # Single-slot erase_sol=true with copy(integ.u) (stale run_id in u0) must not mark retained.
+    # Uses save_discretes = true because OrdinaryDiffEqCore skips record_discrete_state!
+    # when save_discretes = false (and non-OrdinaryDiffEqCore solvers like CVODE_BDF do not call it).
     function _run_single_slot_copy_erased()
         fmu_sc = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
         @named adder_sc = MTK.FMIComponent(Val(2); fmu = fmu_sc, type = :ME)
@@ -2231,4 +2233,85 @@ end
     @test sol_live(0.025; idxs = sys_s.adder_s.out) ≈ 1.0 + 5.0 * 0.025
     @test sol1(0.025; idxs = sys_s.adder_s.out) ≈ 1.0 + 0.025
     @test sol2(0.025; idxs = sys_s.adder_s.out) ≈ 1.0 + 9.0 * 0.025
+end
+
+@testset "Model Exchange mid-solve queries, bound/array params, and mixed VectorContinuousCallback" begin
+    # P1 #9: mid-solve integ.sol[out] and off-grid queries must not rewind or corrupt the live solve
+    fmu_mid = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder_mid = MTK.FMIComponent(Val(2); fmu = fmu_mid, type = :ME)
+    @variables x_mid(t) = 1.0
+    @mtkcompile sys_mid = System(
+        [adder_mid.a ~ x_mid, adder_mid.b ~ 0.0, D(x_mid) ~ 1.0], t; systems = [adder_mid]
+    )
+    prob_mid = ODEProblem(sys_mid, [sys_mid.adder_mid.c => 0.0, sys_mid.adder_mid.value => 0.0], (0.0, 0.04))
+    it_mid = init(prob_mid, Tsit5(); dt = 0.01, adaptive = false)
+    step!(it_mid, 0.02, true)
+    @test it_mid.sol[sys_mid.adder_mid.out][1] ≈ 1.0
+    @test it_mid.sol(0.015; idxs = sys_mid.adder_mid.out) ≈ 1.015
+    sol_mid = solve!(it_mid)
+    @test SciMLBase.successful_retcode(sol_mid)
+    @test sol_mid[sys_mid.adder_mid.out][end] ≈ 1.04
+    @test isempty(fmu_mid.components)
+
+    # P1 #7: bound parameter driving an FMU input is tracked across step! mutations
+    fmu_bp = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder_bp = MTK.FMIComponent(Val(2); fmu = fmu_bp, type = :ME)
+    @parameters p_base = 1.0 p_bound = 2.0 * p_base
+    @mtkcompile sys_bp = System(
+        [adder_bp.a ~ p_bound, adder_bp.b ~ 0.0], t; systems = [adder_bp]
+    )
+    prob_bp = ODEProblem(sys_bp, [sys_bp.adder_bp.c => 0.0, sys_bp.adder_bp.value => 0.0], (0.0, 0.04))
+    it_bp = init(prob_bp, Tsit5(); dt = 0.01, adaptive = false)
+    step!(it_bp, 0.02, true)
+    MTKBase.setp(sys_bp, p_base)(it_bp, 3.0)
+    sol_bp = solve!(it_bp)
+    @test SciMLBase.successful_retcode(sol_bp)
+    @test sol_bp[sys_bp.adder_bp.out][1] ≈ 2.0
+    @test sol_bp[sys_bp.adder_bp.out][end] ≈ 6.0
+    @test isempty(fmu_bp.components)
+
+    # P1 #4: in-place array parameter mutation between step! calls does not alias pending_params
+    fmu_ap = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder_ap = MTK.FMIComponent(Val(2); fmu = fmu_ap, type = :ME)
+    @parameters k_arr[1:2] = [1.0, 2.0]
+    @mtkcompile sys_ap = System(
+        [adder_ap.a ~ k_arr[1] + k_arr[2], adder_ap.b ~ 0.0], t; systems = [adder_ap]
+    )
+    prob_ap = ODEProblem(sys_ap, [sys_ap.adder_ap.c => 0.0, sys_ap.adder_ap.value => 0.0], (0.0, 0.04))
+    it_ap = init(prob_ap, Tsit5(); dt = 0.01, adaptive = false)
+    step!(it_ap, 0.02, true)
+    get_k = MTKBase.getp(sys_ap, k_arr)
+    get_k(it_ap)[1] = 5.0
+    sol_ap = solve!(it_ap)
+    @test SciMLBase.successful_retcode(sol_ap)
+    @test sol_ap[sys_ap.adder_ap.out][1] ≈ 3.0
+    @test sol_ap[sys_ap.adder_ap.out][end] ≈ 7.0
+    @test isempty(fmu_ap.components)
+
+    # P0 #2: FMU continuous event combined with a user RightRootFind continuous event
+    # compiles to VectorContinuousCallback; the FMU affect must not be wrapped in MENativeAffect.
+    fmu_vec = loadFMU("BouncingBall", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    @named ball_vec = MTK.FMIComponent(Val(2); fmu = fmu_vec, type = :ME)
+    @parameters gain_vec = 1.0
+    @variables u_vec(t) = 1.0
+    @mtkcompile sys_vec = System(
+        [D(u_vec) ~ -1.0], t;
+        systems = [ball_vec],
+        continuous_events = [
+            MTKBase.SymbolicContinuousCallback(
+                [u_vec ~ 0.6],
+                MTKBase.ImperativeAffect(; modified = (; gain_vec), observed = (; gain_vec)) do m, o, ctx, integ
+                    return (; gain_vec = 2.0)
+                end;
+                rootfind = SciMLBase.RightRootFind
+            ),
+        ]
+    )
+    prob_vec = ODEProblem(sys_vec, [], (0.0, 1.5))
+    sol_vec = solve(prob_vec, Tsit5())
+    @test SciMLBase.successful_retcode(sol_vec)
+    @test sol_vec[sys_vec.gain_vec][end] == 2.0
+    @test all(isfinite, sol_vec[sys_vec.ball_vec.h])
+    @test minimum(sol_vec[sys_vec.ball_vec.h]) >= -1.0e-3
+    @test isempty(fmu_vec.components)
 end
