@@ -447,6 +447,7 @@ end
 
 Base.IndexStyle(::Type{<:OptionalStateOverlay}) = IndexLinear()
 Base.size(o::OptionalStateOverlay) = size(o.u)
+Base.axes(o::OptionalStateOverlay) = axes(o.u)
 
 function Base.getindex(o::OptionalStateOverlay{T}, i::Int) where {T}
     for k in eachindex(o.missing_idxs)
@@ -455,18 +456,14 @@ function Base.getindex(o::OptionalStateOverlay{T}, i::Int) where {T}
     return o.u[i]
 end
 
-struct OptionalObservedFunction{F, S} <: Function
-    f::F
-    opt_idxs::Vector{Int}
-    opt_sentinels::Vector{S}
-end
+_is_unsaved_state_error(err) = err isa ArgumentError && occursin("was not saved", err.msg)
 
-function (oof::OptionalObservedFunction)(u, args...)
-    u isa Array && return oof.f(u, args...)
+function _call_with_optional_states(oof, u, call_with_u)
+    u isa DenseArray && return call_with_u(u)
     try
-        return oof.f(u, args...)
+        return call_with_u(u)
     catch err
-        err isa ArgumentError || rethrow()
+        _is_unsaved_state_error(err) || rethrow()
         missing_idxs = Int[]
         missing_sentinels = eltype(oof.opt_sentinels)[]
         for k in eachindex(oof.opt_idxs)
@@ -474,7 +471,7 @@ function (oof::OptionalObservedFunction)(u, args...)
             try
                 u[idx]
             catch probe_err
-                if probe_err isa ArgumentError
+                if _is_unsaved_state_error(probe_err)
                     push!(missing_idxs, idx)
                     push!(missing_sentinels, oof.opt_sentinels[k])
                 else
@@ -483,8 +480,32 @@ function (oof::OptionalObservedFunction)(u, args...)
             end
         end
         isempty(missing_idxs) && rethrow()
-        return oof.f(OptionalStateOverlay(u, missing_idxs, missing_sentinels), args...)
+        return call_with_u(OptionalStateOverlay(u, missing_idxs, missing_sentinels))
     end
+end
+
+struct OptionalObservedFunction{F, S} <: Function
+    f::F
+    opt_idxs::Vector{Int}
+    opt_sentinels::Vector{S}
+    n_oop::Int
+end
+
+Base.deepcopy_internal(oof::OptionalObservedFunction, ::IdDict) = oof
+SciMLBase.numargs(oof::OptionalObservedFunction) = SciMLBase.numargs(oof.f)
+
+function (oof::OptionalObservedFunction)(args::Vararg{Any, N}) where {N}
+    if N == oof.n_oop
+        u = args[1]
+        rest = Base.tail(args)
+        return _call_with_optional_states(oof, u, u_ov -> oof.f(u_ov, rest...))
+    elseif N == oof.n_oop + 1
+        out = args[1]
+        u = args[2]
+        rest = Base.tail(Base.tail(args))
+        return _call_with_optional_states(oof, u, u_ov -> oof.f(out, u_ov, rest...))
+    end
+    throw(MethodError(oof, args))
 end
 
 function wrap_optional_observed(sys::AbstractSystem, sym, f)
@@ -512,36 +533,17 @@ function wrap_optional_observed(sys::AbstractSystem, sym, f)
     end
     isempty(sym_list) && return f
 
-    ns_map = get_namespace_map(sys)
-    if !isempty(ns_map)
-        all_known = as_atomic_array_set(dvs)
-        foreach(Base.Fix1(push_as_atomic_array!, all_known), observables(sys))
-        foreach(
-            Base.Fix1(push_as_atomic_array!, all_known),
-            parameters(sys; initial_parameters = true)
-        )
-        foreach(Base.Fix1(push_as_atomic_array!, all_known), bound_parameters(sys))
-        has_iv(sys) && push!(all_known, unwrap(get_iv(sys)))
-        subs = Dict{SymbolicT, SymbolicT}()
-        pred = CheckInvalidAndTrackNamespaced(
-            all_known, Set{SymbolicT}(), ns_map, subs,
-            Set{SymbolicT}(), has_iv(sys) ? get_iv(sys) : nothing, false
-        )
-        for expr in sym_list
-            SU.query(pred, expr)
-        end
-        if !isempty(subs)
-            sym_list = SymbolicT[substitute(expr, subs) for expr in sym_list]
-        end
-    end
-
     is_atomic = OperatorIsAtomic{Union{Shift, Differential, Initial, Hold}}()
+    raw_explicit = Set{SymbolicT}()
+    SU.search_variables!(raw_explicit, sym_list; is_atomic)
+    ns_map = get_namespace_map(sys)
     explicit_vars = Set{SymbolicT}()
-    SU.search_variables!(explicit_vars, sym_list; is_atomic)
     explicit_expanded = Set{SymbolicT}()
-    for v in explicit_vars
-        push!(explicit_expanded, v)
-        parent, _ = split_indexed_var(v)
+    for v in raw_explicit
+        vn = isempty(ns_map) ? v : get(ns_map, v, v)
+        push!(explicit_vars, vn)
+        push!(explicit_expanded, vn)
+        parent, _ = split_indexed_var(vn)
         push!(explicit_expanded, parent)
     end
 
@@ -564,7 +566,10 @@ function wrap_optional_observed(sys::AbstractSystem, sym, f)
         push!(opt_sentinels, sent)
     end
     isempty(opt_idxs) && return f
-    return OptionalObservedFunction(f, opt_idxs, identity.(opt_sentinels))
+    S = mapreduce(typeof, promote_type, opt_sentinels)
+    typed_sentinels = S[convert(S, x) for x in opt_sentinels]
+    n_oop = first(SciMLBase.numargs(f))
+    return OptionalObservedFunction(f, opt_idxs, typed_sentinels, n_oop)
 end
 
 function SymbolicIndexingInterface.default_values(sys::AbstractSystem)

@@ -366,8 +366,9 @@ end
 """
     set_observation_parameters!(observe, ps, vals)
 
-Write `vals` (in the order returned by [`observation_parameters`](@ref)) back into
-the ordinary numeric parameters of value provider `ps`.
+Write `vals` (in the order returned by [`observation_parameters`](@ref)) directly into
+the unwrapped ordinary numeric parameters of value provider `ps`, without invoking
+integrator parameter hooks. Requires a mutable parameter buffer for `split = false`.
 """
 @inline function set_observation_parameters!(observed_at::AffectObservations, ps, vals)
     return observed_at.param_setter(SciMLBase.unwrap_parameters(parameter_values(ps)), vals)
@@ -456,6 +457,16 @@ function prepare_imperative_affect(build_observed_at, factory::AffectFactory, se
     return PreparedAffect(result[1], result[2], order === :after_callbacks, on_save)
 end
 
+function _enqueue_observed_symbol!(queue, obs_map, seen_obs, s)
+    parent, _ = split_indexed_var(s)
+    obs_sym = haskey(obs_map, s) ? s : (haskey(obs_map, parent) ? parent : nothing)
+    if obs_sym !== nothing && !(obs_sym in seen_obs)
+        push!(seen_obs, obs_sym)
+        _enqueue_obs!(queue, obs_map[obs_sym])
+    end
+    return nothing
+end
+
 function _enqueue_obs!(queue, item)
     if item isa AbstractArray
         for entry in item
@@ -467,8 +478,12 @@ function _enqueue_obs!(queue, item)
     return queue
 end
 
-function _is_numeric_param_index(pidx)
-    return pidx !== nothing && (!(pidx isa ParameterIndex) || pidx.portion !== NONNUMERIC_PORTION)
+function _is_numeric_param_index(pidx, sym = nothing)
+    pidx === nothing && return false
+    pidx isa ParameterIndex && return pidx.portion !== NONNUMERIC_PORTION
+    sym === nothing && return true
+    T = symtype(sym)
+    return T <: Number || T <: AbstractArray{<:Number}
 end
 
 function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
@@ -508,47 +523,32 @@ function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
                 end
             elseif is_timeseries_parameter(sys, s)
                 push!(partitions, Int(timeseries_parameter_index(sys, s).timeseries_idx))
-                if seen_sym_deps !== nothing && !(s in seen_sym_deps)
-                    pidx = parameter_index(sys, s)
-                    if _is_numeric_param_index(pidx)
-                        push!(seen_sym_deps, s)
-                        push!(sym_deps, s)
-                    end
+                if seen_sym_deps !== nothing && !(s in seen_sym_deps) &&
+                        _is_numeric_param_index(parameter_index(sys, s), s)
+                    push!(seen_sym_deps, s)
+                    push!(sym_deps, s)
                 end
             elseif ic !== nothing && (ts = get(ic.dependent_pars_to_timeseries, s, nothing)) !== nothing
                 union!(partitions, ts)
                 if seen_sym_deps !== nothing
-                    pidx = parameter_index(sys, s)
-                    if _is_numeric_param_index(pidx)
+                    if _is_numeric_param_index(parameter_index(sys, s), s)
                         if !(s in seen_sym_deps)
                             push!(seen_sym_deps, s)
                             push!(sym_deps, s)
                         end
                     else
-                        parent, _ = split_indexed_var(s)
-                        obs_sym = haskey(obs_map, s) ? s : (haskey(obs_map, parent) ? parent : nothing)
-                        if obs_sym !== nothing && !(obs_sym in seen_obs)
-                            push!(seen_obs, obs_sym)
-                            _enqueue_obs!(queue, obs_map[obs_sym])
-                        end
+                        _enqueue_observed_symbol!(queue, obs_map, seen_obs, s)
                     end
                 end
             else
-                if seen_sym_deps !== nothing && is_parameter(sys, s) && !(s in seen_sym_deps)
-                    pidx = parameter_index(sys, s)
-                    if _is_numeric_param_index(pidx)
-                        push!(seen_sym_deps, s)
-                        push!(sym_deps, s)
-                        push!(param_deps, s)
-                        continue
-                    end
+                if seen_sym_deps !== nothing && is_parameter(sys, s) && !(s in seen_sym_deps) &&
+                        _is_numeric_param_index(parameter_index(sys, s), s)
+                    push!(seen_sym_deps, s)
+                    push!(sym_deps, s)
+                    push!(param_deps, s)
+                    continue
                 end
-                parent, _ = split_indexed_var(s)
-                obs_sym = haskey(obs_map, s) ? s : (haskey(obs_map, parent) ? parent : nothing)
-                if obs_sym !== nothing && !(obs_sym in seen_obs)
-                    push!(seen_obs, obs_sym)
-                    _enqueue_obs!(queue, obs_map[obs_sym])
-                end
+                _enqueue_observed_symbol!(queue, obs_map, seen_obs, s)
             end
         end
     end

@@ -1448,6 +1448,43 @@ end
     @test sol_oop_proj[sys.adder.out] ≈ [1.0, 1.01, 1.02, 1.03, 1.04]
     @test sol_oop_proj(0.025; idxs = sys.adder.out) ≈ 1.025
 
+    # OOP partial projection retaining tracking states (immutable SVector set_saved_slot!)
+    sol_oop_track = solve(
+        prob_oop, Tsit5(); dt = 0.01, adaptive = false, save_idxs = sym_idxs
+    )
+    @test SciMLBase.successful_retcode(sol_oop_track)
+    @test sol_oop_track[sys.adder.out] ≈ [1.0, 1.01, 1.02, 1.03, 1.04]
+    @test sol_oop_track(0.025; idxs = sys.adder.out) ≈ 1.025
+
+    # Querying an old smooth solution while a live integrator with a different FMU parameter
+    # shares the wrapper must not corrupt the live instance or return its parameter value.
+    fmu_live = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder_live = MTK.FMIComponent(Val(2); fmu = fmu_live, type = :ME)
+    @variables x_live(t) = 1.0
+    @mtkcompile sys_live = System(
+        [adder_live.a ~ x_live, adder_live.b ~ 0.0, D(x_live) ~ 1.0], t; systems = [adder_live]
+    )
+    prob_old = ODEProblem(
+        sys_live, [sys_live.adder_live.c => 0.0, sys_live.adder_live.value => 1.0], (0.0, 0.04)
+    )
+    sol_old = solve(prob_old, Tsit5(); dt = 0.01, adaptive = false)
+    old_out2 = sol_old(0.025; idxs = sys_live.adder_live.out2)
+    prob_live = remake(prob_old; p = [sys_live.adder_live.value => 5.0])
+    integ_live = init(prob_live, Tsit5(); dt = 0.01, adaptive = false)
+    SciMLBase.step!(integ_live, 0.02, true)
+    @test sol_old(0.025; idxs = sys_live.adder_live.out2) ≈ old_out2
+    sol_live = solve!(integ_live)
+    @test SciMLBase.successful_retcode(sol_live)
+    @test sol_live[sys_live.adder_live.out2][end] ≈ sol_old[sys_live.adder_live.out2][end] + 8.0
+    @test isempty(fmu_live.components)
+
+    # Event-free finalize skips eager O(N) resampling of points 2:N
+    w_smooth = MTK.getp(sys, sys.adder.wrapper)(prob_iip)
+    sol_sm_cnt = solve(prob_iip, Tsit5(); dt = 0.01, adaptive = false)
+    @test SciMLBase.successful_retcode(sol_sm_cnt)
+    h_sm = only(filter(h -> h.sol_t.value === sol_sm_cnt.t, collect(values(w_smooth.archive.histories))))
+    @test h_sm.samples !== nothing && length(h_sm.samples) <= 1
+
     # Missing required physical state or explicit internal tracking query still throws
     sol_phys_missing = solve(
         prob_iip, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys.adder.c]
@@ -1722,6 +1759,27 @@ end
         return nothing
     end
     _run_single_slot_erased()
+
+    # Single-slot erase_sol=true with copy(integ.u) (stale run_id in u0) must not mark retained
+    function _run_single_slot_copy_erased()
+        fmu_sc = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+        @named adder_sc = MTK.FMIComponent(Val(2); fmu = fmu_sc, type = :ME)
+        @mtkcompile sys_sc = System([adder_sc.a ~ p * x, adder_sc.b ~ 0.0, D(x) ~ 0.0], t; systems = [adder_sc])
+        prob_sc = ODEProblem(sys_sc, [sys_sc.adder_sc.c => 0.0, sys_sc.adder_sc.value => 0.0], (0.0, 0.04))
+        wsc = MTK.getp(sys_sc, sys_sc.adder_sc.wrapper)(prob_sc)
+        it_sc = init(
+            prob_sc, Tsit5(); dt = 0.01, adaptive = false,
+            save_discretes = false, save_everystep = false, save_end = false
+        )
+        solve!(it_sc)
+        SciMLBase.reinit!(it_sc, copy(it_sc.u); erase_sol = true)
+        sol_sc = solve!(it_sc)
+        @test SciMLBase.successful_retcode(sol_sc)
+        @test length(wsc.archive.histories) == 1
+        @test !only(values(wsc.archive.histories)).eventful
+        return nothing
+    end
+    _run_single_slot_copy_erased()
 
     function _run_one_point_continuation(p_ref, sys_ref, param)
         it_one = init(

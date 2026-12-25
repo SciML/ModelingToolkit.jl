@@ -1800,7 +1800,7 @@ function adapt_if_unprepared(cb::SciMLBase.DiscreteCallback, adapters)
     return is_prepared_affect(cb.affect!) ? cb : apply_callback_adapters(cb, adapters)
 end
 function adapt_if_unprepared(cb::SciMLBase.ContinuousCallback, adapters)
-    (is_prepared_affect(cb.affect!) || is_prepared_affect(cb.affect_neg!)) && return cb
+    (is_prepared_affect(cb.affect!) && is_prepared_affect(cb.affect_neg!)) && return cb
     return apply_callback_adapters(cb, adapters)
 end
 function adapt_if_unprepared(cb::SciMLBase.VectorContinuousCallback, adapters)

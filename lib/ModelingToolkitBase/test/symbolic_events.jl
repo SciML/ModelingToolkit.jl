@@ -3029,4 +3029,33 @@ end
     prob_err = ODEProblem(sys, [sys.opt => 2.0], (0.0, 0.02))
     sol_err = solve(prob_err, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys.x, sys.opt])
     @test_throws ArgumentError("explicit inner error") sol_err[sys.y]
+
+    # In-place observed call and numargs forwarding
+    obs_y = SymbolicIndexingInterface.observed(sys, [sys.y])
+    @test SciMLBase.numargs(obs_y) == (3, 4)
+    out_buf = [0.0]
+    obs_y(out_buf, sol_proj.u[1] |> (u -> SciMLBase.state_values(sol_proj, 1)), SciMLBase.parameter_values(sol_proj), 0.0)
+    @test out_buf[1] ≈ 3.0
+
+    # Array variable with observed_sentinel metadata
+    @variables aopt(t)[1:2] = [1.0, 2.0] [irreducible = true, observed_sentinel = NaN]
+    @mtkcompile asys = System(
+        [D(x) ~ 1.0, D(aopt[1]) ~ 0.0, D(aopt[2]) ~ 0.0, y ~ _sentinel_obs(x, aopt[1]) + aopt[2]], t
+    )
+    aprob = ODEProblem(asys, [], (0.0, 0.01))
+    asol = solve(aprob, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [asys.x, asys.aopt[2]])
+    @test asol[asys.y] ≈ [14.0, 14.01]
+    @test_throws ArgumentError asol[asys.aopt[1]]
+
+    # Namespaced compound expression referencing both observed and optional state still throws
+    @variables sub_x(t) = 2.0 sub_opt(t) = 1.0 [irreducible = true, observed_sentinel = NaN] sub_y(t)
+    sub_sys = System(
+        [D(sub_x) ~ 1.0, D(sub_opt) ~ 0.0, sub_y ~ _sentinel_obs(sub_x, sub_opt)], t;
+        name = :sub
+    )
+    @mtkcompile nsys = System(Equation[], t; systems = [sub_sys])
+    nprob = ODEProblem(nsys, [], (0.0, 0.01))
+    nsol = solve(nprob, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [nsys.sub.sub_x])
+    @test nsol[nsys.sub.sub_y] ≈ [12.0, 12.01]
+    @test_throws ArgumentError nsol[nsys.sub.sub_y + nsys.sub.sub_opt]
 end

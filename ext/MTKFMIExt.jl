@@ -138,17 +138,40 @@ const FMIReference = Tuple{Symbol, UInt32}
 
 Value references grouped by FMI type, with each group's positions in the MTK buffer.
 """
-struct TypedValueReferences
-    groups::Vector{Tuple{Symbol, Vector{Int}, Vector{UInt32}}}
+struct TypedValueGroup{T, S, G}
+    kind::Symbol
+    positions::Vector{Int}
+    vrs::Vector{UInt32}
+    set::S
+    get!::G
+    buf::Vector{T}
 end
 
-function TypedValueReferences(keys::Vector{FMIReference})
+struct TypedValueReferences
+    groups::Vector{TypedValueGroup}
+end
+
+function TypedValueReferences(keys::Vector{FMIReference}, accessors = nothing)
     kinds = first.(keys)
     vrs = last.(keys)
-    groups = Tuple{Symbol, Vector{Int}, Vector{UInt32}}[]
+    groups = TypedValueGroup[]
     for kind in unique(kinds)
         positions = findall(==(kind), kinds)
-        push!(groups, (kind, positions, vrs[positions]))
+        group_vrs = vrs[positions]
+        if accessors === nothing
+            push!(groups, TypedValueGroup(kind, positions, group_vrs, nothing, nothing, Float64[]))
+        else
+            T, set, get! = accessors[kind]
+            push!(groups, TypedValueGroup(kind, positions, group_vrs, set, get!, zeros(T, length(group_vrs))))
+        end
+    end
+    return TypedValueReferences(groups)
+end
+
+function clone_refs(refs::TypedValueReferences)
+    groups = TypedValueGroup[]
+    for g in refs.groups
+        push!(groups, TypedValueGroup(g.kind, g.positions, g.vrs, g.set, g.get!, similar(g.buf)))
     end
     return TypedValueReferences(groups)
 end
@@ -191,10 +214,11 @@ struct ParameterSplit
     tunable::TypedValueReferences
 end
 
-function ParameterSplit(refs::Vector{FMIReference}, tunable::AbstractVector{Bool})
+function ParameterSplit(refs::Vector{FMIReference}, tunable::AbstractVector{Bool}, accessors = nothing)
     positions = findall(tunable)
-    return ParameterSplit(positions, TypedValueReferences(refs[positions]))
+    return ParameterSplit(positions, TypedValueReferences(refs[positions], accessors))
 end
+clone_parameter_split(ps::ParameterSplit) = ParameterSplit(ps.positions, clone_refs(ps.tunable))
 
 """
     $(TYPEDEF)
@@ -223,13 +247,18 @@ struct InputSplit
     last::Vector{Float64}
 end
 
-function InputSplit(refs, discrete)
+function InputSplit(refs, discrete, accessors = nothing)
     cpos, dpos = findall(!, discrete), findall(discrete)
     return InputSplit(
-        cpos, TypedValueReferences(refs[cpos]), dpos, TypedValueReferences(refs[dpos]),
+        cpos, TypedValueReferences(refs[cpos], accessors), dpos, TypedValueReferences(refs[dpos], accessors),
         fill(NaN, length(refs))
     )
 end
+clone_input_split(is::InputSplit) = InputSplit(
+    is.continuous_positions, clone_refs(is.continuous),
+    is.discrete_positions, clone_refs(is.discrete),
+    fill(NaN, length(is.last))
+)
 
 """
     $(TYPEDSIGNATURES)
@@ -245,21 +274,73 @@ number_of_events(fmu) = Int(something(FMI.getNumberOfEventIndicators(fmu), 0))
 
 Write `values` to `wrapper.instance` with one typed FMI call per group.
 """
+function _set_group!(wrapper, ::Val{2}, g::TypedValueGroup{T}, values) where {T}
+    positions = g.positions
+    vrs = g.vrs
+    converted = if values isa Vector{T} && length(positions) == length(values)
+        values
+    else
+        buf = g.buf
+        @inbounds for j in eachindex(positions)
+            buf[j] = to_fmi(T, values[positions[j]])
+        end
+        buf
+    end
+    n = Csize_t(length(vrs))
+    checked_call!(wrapper, g.set, wrapper.instance, vrs, n, converted)
+    return nothing
+end
+
+function _set_group!(wrapper, ::Val{3}, g::TypedValueGroup{T}, values) where {T}
+    positions = g.positions
+    vrs = g.vrs
+    converted = if values isa Vector{T} && length(positions) == length(values)
+        values
+    else
+        buf = g.buf
+        @inbounds for j in eachindex(positions)
+            buf[j] = to_fmi(T, values[positions[j]])
+        end
+        buf
+    end
+    n = Csize_t(length(vrs))
+    checked_call!(wrapper, g.set, wrapper.instance, vrs, n, converted, n)
+    return nothing
+end
+
 function set_values!(wrapper, refs::TypedValueReferences, values)
     version = fmi_version(wrapper)
-    accessors = accessor_table(wrapper.fmu)
-    for (kind, positions, vrs) in refs.groups
-        T, set, _ = accessors[kind]
-        converted = values isa Vector{T} && length(positions) == length(values) ?
-            values : T[to_fmi(T, values[i]) for i in positions]
-        n = Csize_t(length(vrs))
-        if version isa Val{2}
-            checked_call!(wrapper, set, wrapper.instance, vrs, n, converted)
-        else
-            checked_call!(wrapper, set, wrapper.instance, vrs, n, converted, n)
-        end
+    for g in refs.groups
+        _set_group!(wrapper, version, g, values)
     end
     return
+end
+
+function _get_group!(out, wrapper, version, g::TypedValueGroup{T}) where {T}
+    positions = g.positions
+    vrs = g.vrs
+    values = out isa Vector{T} && length(positions) == length(out) ? out : g.buf
+    n = Csize_t(length(vrs))
+    if version isa Val{2}
+        checked_call!(wrapper, g.get!, wrapper.instance, vrs, n, values)
+    else
+        checked_call!(wrapper, g.get!, wrapper.instance, vrs, n, values, n)
+    end
+    values === out && return nothing
+    kind = g.kind
+    wide = is_wide_integer(kind)
+    for (j, i) in enumerate(positions)
+        native = values[j]
+        if wide && !(-FMI_EXACT_INT_BOUND <= native <= FMI_EXACT_INT_BOUND)
+            key = (kind, vrs[j])
+            variable = first(mv.name for mv in wrapper.fmu.modelDescription.modelVariables if fmi_key(wrapper.fmu, mv) == key)
+            checked_fmi_integer(native, string(kind), variable)
+        end
+        value = Float64(native)
+        T !== Int64 || value == native || throw(ArgumentError(lazy"FMI value $native for $(kind) reference $(vrs[j]) cannot be represented exactly as Float64."))
+        out[i] = value
+    end
+    return nothing
 end
 
 """
@@ -269,29 +350,8 @@ Read the variables in `refs` from `wrapper.instance` into `out` with one typed F
 """
 function get_values!(out, wrapper, refs::TypedValueReferences)
     version = fmi_version(wrapper)
-    accessors = accessor_table(wrapper.fmu)
-    for (kind, positions, vrs) in refs.groups
-        T, _, get! = accessors[kind]
-        values = out isa Vector{T} && length(positions) == length(out) ? out : zeros(T, length(vrs))
-        n = Csize_t(length(vrs))
-        if version isa Val{2}
-            checked_call!(wrapper, get!, wrapper.instance, vrs, n, values)
-        else
-            checked_call!(wrapper, get!, wrapper.instance, vrs, n, values, n)
-        end
-        values === out && continue
-        for (j, i) in enumerate(positions)
-            native = values[j]
-            bound = FMI_EXACT_INT_BOUND
-            if is_wide_integer(kind) && !(-bound <= native <= bound)
-                key = (kind, vrs[j])
-                variable = first(mv.name for mv in wrapper.fmu.modelDescription.modelVariables if fmi_key(wrapper.fmu, mv) == key)
-                checked_fmi_integer(native, string(kind), variable)
-            end
-            value = Float64(native)
-            T !== Int64 || value == native || throw(ArgumentError(lazy"FMI value $native for $(kind) reference $(vrs[j]) cannot be represented exactly as Float64."))
-            out[i] = value
-        end
+    for g in refs.groups
+        _get_group!(out, wrapper, version, g)
     end
     return out
 end
@@ -876,13 +936,14 @@ mutable struct MEOutputHistory
     pending_params::Any
     flush_pending!::Any
     tracked::Bool
+    saw_save_hook::Bool
 end
 
 function MEOutputHistory(run_id::Int, sol_t)
     return MEOutputHistory(
         run_id, WeakRef(sol_t), Dict{NTuple{3, Float64}, Vector{Float64}}(), 1, false,
         false, false, false, 0, WeakRef(nothing), nothing, 0, Dict{Int, MENativeBoundary}(),
-        nothing, nothing, true
+        nothing, nothing, true, false
     )
 end
 
@@ -912,8 +973,10 @@ end
 MEOutputArchive() = MEOutputArchive(0, 0, Dict{Int, MEOutputHistory}(), MEOwnerBox[])
 
 function has_untracked_eventful_history(archive::MEOutputArchive)
-    prune_dead_owners!(archive)
-    return any(h -> !h.tracked && has_me_output_history(h), values(archive.histories))
+    return any(archive.owners) do box
+        !box.dead && box.sol_t.value !== nothing &&
+            any(h -> !h.tracked && has_me_output_history(h), box.histories)
+    end
 end
 
 function active_me_history(wrapper)
@@ -1073,10 +1136,10 @@ function FMI2InstanceWrapper(
         fmu, states, tolerance, nothing,
         zeros(FMI.fmi2Real, length(states)), zeros(FMI.fmi2Real, length(outputs)),
         zeros(FMI.fmi2Real, n),
-        TypedValueReferences(outputs), TypedValueReferences(params), ParameterSplit(params, tunable_params),
-        TypedValueReferences(inputs), InputSplit(inputs, discrete_inputs),
+        TypedValueReferences(outputs, FMI2_ACCESSORS), TypedValueReferences(params, FMI2_ACCESSORS), ParameterSplit(params, tunable_params, FMI2_ACCESSORS),
+        TypedValueReferences(inputs, FMI2_ACCESSORS), InputSplit(inputs, discrete_inputs, FMI2_ACCESSORS),
         zeros(FMI.fmi2Real, number_of_events(fmu)),
-        TypedValueReferences(discrete_outputs), zeros(length(discrete_outputs)), NaN,
+        TypedValueReferences(discrete_outputs, FMI2_ACCESSORS), zeros(length(discrete_outputs)), NaN,
         zeros(length(params)), false, nothing, Inf, needs_completed_step(fmu), NaN,
         NaN, (false, false), nothing, MEOutputArchive()
     )
@@ -1084,6 +1147,19 @@ end
 
 Base.nameof(::FMI2InstanceWrapper) = :FMI2InstanceWrapper
 fmi_version(::FMI2InstanceWrapper) = Val(2)
+
+function clone_me_wrapper(w::FMI2InstanceWrapper)
+    return FMI2InstanceWrapper(
+        w.fmu, w.state_value_references, w.tolerance, nothing,
+        similar(w.states_buffer), similar(w.outputs_buffer), similar(w.res_buffer),
+        clone_refs(w.outputs), clone_refs(w.params), clone_parameter_split(w.tunable_split),
+        clone_refs(w.inputs), clone_input_split(w.input_split),
+        similar(w.event_indicators),
+        clone_refs(w.discrete_outputs), similar(w.discrete_outputs_buffer), NaN,
+        similar(w.instance_params), false, nothing, Inf, w.needs_completed_step, NaN,
+        NaN, (false, false), nothing, MEOutputArchive()
+    )
+end
 
 """
     $(TYPEDSIGNATURES)
@@ -1094,7 +1170,12 @@ a new instance. `inputs` should be in the order used when the component was cons
 current time. Returns the created instance, which is also stored in `wrapper.instance`.
 """
 function get_instance_common!(wrapper::FMI2InstanceWrapper, inputs, params, t, t_end = nothing)
-    wrapper.instance = FMI.fmi2Instantiate!(wrapper.fmu)::FMI.FMU2Component
+    wrapper.instance = try
+        FMI.fmi2Instantiate!(wrapper.fmu)::FMI.FMU2Component
+    catch err
+        cleanup_failed_instance!(wrapper, err; terminate = false)
+        rethrow()
+    end
     wrapper.instance_params .= params
     set_values!(wrapper, wrapper.inputs, inputs)
     wrapper.input_split.last .= inputs
@@ -1278,10 +1359,10 @@ function FMI3InstanceWrapper(
         fmu, states, nothing,
         zeros(FMI.fmi3Float64, length(states)), zeros(FMI.fmi3Float64, length(outputs)),
         zeros(FMI.fmi3Float64, n),
-        TypedValueReferences(outputs), TypedValueReferences(params), ParameterSplit(params, tunable_params),
-        TypedValueReferences(inputs), InputSplit(inputs, discrete_inputs),
+        TypedValueReferences(outputs, FMI3_ACCESSORS), TypedValueReferences(params, FMI3_ACCESSORS), ParameterSplit(params, tunable_params, FMI3_ACCESSORS),
+        TypedValueReferences(inputs, FMI3_ACCESSORS), InputSplit(inputs, discrete_inputs, FMI3_ACCESSORS),
         zeros(FMI.fmi3Float64, number_of_events(fmu)),
-        TypedValueReferences(discrete_outputs), zeros(length(discrete_outputs)), NaN,
+        TypedValueReferences(discrete_outputs, FMI3_ACCESSORS), zeros(length(discrete_outputs)), NaN,
         zeros(length(params)), false, nothing, Inf, needs_completed_step(fmu), NaN,
         NaN, (false, false), nothing, MEOutputArchive()
     )
@@ -1289,6 +1370,19 @@ end
 
 Base.nameof(::FMI3InstanceWrapper) = :FMI3InstanceWrapper
 fmi_version(::FMI3InstanceWrapper) = Val(3)
+
+function clone_me_wrapper(w::FMI3InstanceWrapper)
+    return FMI3InstanceWrapper(
+        w.fmu, w.state_value_references, nothing,
+        similar(w.states_buffer), similar(w.outputs_buffer), similar(w.res_buffer),
+        clone_refs(w.outputs), clone_refs(w.params), clone_parameter_split(w.tunable_split),
+        clone_refs(w.inputs), clone_input_split(w.input_split),
+        similar(w.event_indicators),
+        clone_refs(w.discrete_outputs), similar(w.discrete_outputs_buffer), NaN,
+        similar(w.instance_params), false, nothing, Inf, w.needs_completed_step, NaN,
+        NaN, (false, false), nothing, MEOutputArchive()
+    )
+end
 
 """
     $(TYPEDSIGNATURES)
@@ -1524,17 +1618,17 @@ function (::MEStepDue)(wrapper, states, inputs, params, time)
     t = Float64(time)
     archive = wrapper.archive
     history = archive.active_run_id > 0 ? get(archive.histories, archive.active_run_id, nothing) : nothing
+    needs_step = wrapper.needs_completed_step && t != wrapper.last_completed_step
     if history !== nothing && history.pending_params !== nothing && history.flush_pending! !== nothing
         sol_t = history.sol_t.value
         if sol_t !== nothing && length(sol_t) >= history.next_saved &&
                 history.flush_pending!(wrapper, history) &&
-                !wrapper.needs_completed_step && wrapper.instance !== nothing
+                !needs_step && wrapper.instance !== nothing
             sync_me_point!(wrapper, as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params), t)
         end
     end
     t == wrapper.next_event_time && return 1.0
     has_disc = !isempty(wrapper.input_split.discrete_positions)
-    needs_step = wrapper.needs_completed_step && t != wrapper.last_completed_step
     if !has_disc && !needs_step
         return wrapper.pending_step_time == t &&
             (wrapper.pending_step_result[1] || wrapper.pending_step_result[2]) ? 1.0 : 0.0
@@ -1590,6 +1684,16 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
         end
     end
     states, inputs, params = as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params)
+    if wrapper.in_solve && (isnan(run_val) || round(Int, run_val) != wrapper.archive.active_run_id)
+        tmp = clone_me_wrapper(wrapper)
+        try
+            get_instance_ME!(tmp, inputs, params, time)
+            sync_me_point!(tmp, states, inputs, params, time)
+            return get_values!(tmp.outputs_buffer, tmp, tmp.outputs)
+        finally
+            reset_instance!(tmp)
+        end
+    end
     get_instance_ME!(wrapper, inputs, params, time)
     sync_me_point!(wrapper, states, inputs, params, time)
     return get_values!(wrapper.outputs_buffer, wrapper, wrapper.outputs)
@@ -1624,6 +1728,7 @@ function tracking_states_saved(sol, integrator, set_run!, set_epoch!, set_phase!
     subsystem = SciMLBase.get_saved_subsystem(sol)
     subsystem === nothing && return true
     (set_run! === nothing || set_epoch! === nothing || set_phase! === nothing) && return false
+    isempty(integrator.u) && return false
     saved = SciMLBase.get_saved_state_idxs(subsystem)
     probe = zeros(Float64, length(integrator.u))
     for setter! in (set_run!, set_epoch!, set_phase!)
@@ -1662,7 +1767,7 @@ function set_saved_slot!(setter!, sol, i, val)
         # The setter indexes the full system. A projection can put a different
         # state in the original slot or omit that slot entirely.
         full = state_values(sol, i)
-        setter!(full, val)
+        full = _set_state_vec!(setter!, full, val)
         saved_idxs = SciMLBase.get_saved_state_idxs(subsystem)
         if ismutable(sol.u[i])
             copyto!(sol.u[i], view(full, saved_idxs))
@@ -1817,6 +1922,7 @@ function record_me_native_save!(observed_at, integrator, i, finalizing)
     o = observed_at(integrator.u, integrator.p, integrator.t)
     history = active_me_history(o.wrapper)
     history === nothing && return nothing
+    history.saw_save_hook = true
     if i === nothing
         empty!(history.manual_boundaries)
         history.native_affect_depth = 0
@@ -1970,7 +2076,7 @@ end
 (h::MEFinalizeHook)(cb, u, t, integrator) = h.finalize(h.original_cb, u, t, integrator)
 
 wrap_me_affect(affect!, observed_at, set_phase!) =
-    isnothing(affect!) || affect! === MTKBase.EMPTY_AFFECT ? affect! :
+    isnothing(affect!) || affect! === MTKBase.EMPTY_AFFECT || MTKBase.is_prepared_affect(affect!) ? affect! :
     MENativeAffect(affect!, observed_at, set_phase!)
 
 const DEFAULT_CB_INITIALIZE = SciMLBase.DiscreteCallback(Returns(false), identity).initialize
@@ -2324,9 +2430,11 @@ function fmiMEInitialize!(
             existing.finalized_len == 1 && length(sol.t) == 1 && (
                 !isequal(first(sol.t), Float64(integrator.t)) ||
                     (
-                    has_saved_token ?
-                        Float64(observed_at(sol, firstindex(sol.t)).run_id) == Float64(existing.run_id) :
-                        existing.finalized_u1.value === sol.u[1]
+                    !existing.saw_save_hook && (
+                        has_saved_token ?
+                            Float64(observed_at(sol, firstindex(sol.t)).run_id) == Float64(existing.run_id) :
+                            ismutable(sol.u[1]) && existing.finalized_u1.value === sol.u[1]
+                    )
                 )
             )
         )
@@ -2452,16 +2560,16 @@ function fmiMEFinalize!(m, o, ctx, integrator, observed_at, set_phase!)
                 uw_p = SciMLBase.unwrap_parameters(integrator.p)
                 _sync_pending_params!(observed_at, set_phase!, history, integrator, integrator.u, uw_p, integrator.t)
             end
-            # Even an event-free first segment can be retained across a restart
-            # with different inputs. Only the current instance can sample it.
-            if saves_me_observations(observed_at, sol)
+            # Only eventful runs need eager snapshot capture at finalize;
+            # `seal_retained_history!` seals event-free segments lazily on restart.
+            if has_me_output_history(history) && saves_me_observations(observed_at, sol)
                 save_me_points!(observed_at, set_phase!, history, o, integrator)
                 point = if !isempty(sol.t) && sol.t[end] == integrator.t
                     observed_at(sol, lastindex(sol.t); live_parameters = integrator.p)
                 else
                     o
                 end
-                if point.observation_phase >= 0
+                if Float64(point.run_id) == Float64(o.run_id) && point.observation_phase >= 0
                     save_me_output!(
                         wrapper, history, integrator.t, point.event_epoch, point.observation_phase,
                         point.state_values, point.inputs, point.params; synchronize = true
