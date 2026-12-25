@@ -66,6 +66,7 @@ end
     for fn in (
             :saves_observations, :observation_dependencies,
             :observation_parameters, :set_observation_parameters!,
+            :VariableObservedSentinel,
         )
         @static if VERSION >= v"1.11"
             @test Base.ispublic(ModelingToolkitBase, fn)
@@ -184,7 +185,8 @@ const REEXPORTED_API = (
     :unbound_inputs,
     :unbound_outputs, :unknowns, :unknowns_toplevel, :variable_dependencies, :VariableBounds,
     :VariableConnectType, :VariableDescription, :VariableInput, :VariableIrreducible,
-    :VariableMisc, :VariableOutput, :VariableStatePriority, :VariableType, :VariableUnit,
+    :VariableMisc, :VariableObservedSentinel, :VariableOutput, :VariableStatePriority,
+    :VariableType, :VariableUnit,
     :varmap_to_vars, :varvar_dependencies, :without_parameter_hooks,
     # Symbolics: the symbolic algebra layer users write models in. Reached through
     # `@reexport using Symbolics` in ModelingToolkitBase.
