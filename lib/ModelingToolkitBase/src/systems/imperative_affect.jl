@@ -392,13 +392,17 @@ function _saves_clock_partitions(observe::AffectObservations, sol)
     SymbolicIndexingInterface.is_parameter_timeseries(sol) == SymbolicIndexingInterface.Timeseries() ||
         return false
     ss = SciMLBase.get_saved_subsystem(sol)
+    ss === nothing && return true
     # Numeric `save_idxs` constructs a SavedSubsystem with `identity_partitions === nothing`
     # (`SciMLBase.get_saveable_values` assumes an iterable collection), meaning no clock partition was saved.
-    ss !== nothing && isnothing(ss.identity_partitions) && return false
+    isnothing(ss.identity_partitions) && return false
     ps = parameter_values(sol)
     all(idx -> SciMLBase.get_saveable_values(sol, ps, idx) !== nothing, observe.partitions) ||
         return false
-    if ss !== nothing && !isempty(observe.clock_syms)
+    # Every observed partition in `identity_partitions` is saved in full (note SciMLBase's
+    # `timeseries_parameter_index` returns `nothing` when `timeseries_params_map === nothing`).
+    all(idx -> idx in ss.identity_partitions, observe.partitions) && return true
+    if !isempty(observe.clock_syms)
         return all(
             sym -> SymbolicIndexingInterface.timeseries_parameter_index(sol, sym) !== nothing,
             observe.clock_syms

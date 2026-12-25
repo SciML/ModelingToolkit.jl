@@ -3101,7 +3101,10 @@ end
         Returns(nothing),
         ModelingToolkitBase.VectorAffect(
             [1, 2],
-            [prep_cb_affect, prep_cb_affect],
+            [
+                ModelingToolkitBase.PreparedAffect(identity, nothing, false, nothing),
+                ModelingToolkitBase.PreparedAffect(identity, nothing, false, nothing),
+            ],
             [ModelingToolkitBase.EMPTY_AFFECT, ModelingToolkitBase.EMPTY_AFFECT]
         ),
         2
@@ -3110,6 +3113,7 @@ end
         all_prep_vec
 
     # Partial clock-partition save_idxs must report saves_observations == false
+    @variables y_part(t) = 0.0 [irreducible = true]
     @discretes p1(t) = 1.0 p2(t) = 2.0
     obs_part = Ref{Any}()
     tick_part = ModelingToolkitBase.ImperativeAffect(
@@ -3118,7 +3122,7 @@ end
         prepare = (f, o, s) -> (obs_part[] = o; (f, identity))
     )
     @mtkcompile sys_part = System(
-        [D(x) ~ p1 + p2], t, [x], [p1, p2];
+        [D(x) ~ p1 + p2, D(y_part) ~ 0.0], t, [x, y_part], [p1, p2];
         discrete_events = [SymbolicDiscreteCallback([0.5], tick_part)]
     )
     sol_part = solve(ODEProblem(sys_part, [], (0.0, 1.0)), Tsit5(); save_idxs = [sys_part.x, sys_part.p1])
@@ -3202,7 +3206,7 @@ Base.getindex(v::_UnsavedIdxView, i::Int) =
     # In-place observed call exercises OptionalStateOverlay, forwards numargs, and infers OOP
     obs_y = SymbolicIndexingInterface.observed(sys, [sys.y])
     @test SciMLBase.numargs(obs_y) == (3, 4)
-    @inferred obs_y(prob.u0, SciMLBase.parameter_values(sol_proj), 0.0)
+    @inferred obs_y(prob.u0, SciMLBase.unwrap_parameters(SciMLBase.parameter_values(sol_proj)), 0.0)
     opt_idx = SymbolicIndexingInterface.variable_index(sys, sys.opt)
     out_buf = [0.0]
     obs_y(out_buf, _UnsavedIdxView(prob.u0, opt_idx), SciMLBase.parameter_values(sol_proj), 0.0)
