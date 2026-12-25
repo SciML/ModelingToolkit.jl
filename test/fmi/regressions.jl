@@ -2458,6 +2458,7 @@ end
     step!(it_lt, 0.02, true)
     MTKBase.setp(sys_lt, p_lt)(it_lt, 9.0)
     @test it_lt.sol[sys_lt.add_lt.out][1] ≈ 1.0
+    @test_throws ArgumentError it_lt.sol(1.0e8 + 0.015; idxs = sys_lt.add_lt.out)
     sol_lt = solve!(it_lt)
     @test SciMLBase.successful_retcode(sol_lt)
     @test sol_lt[sys_lt.add_lt.out][1] ≈ 1.0
@@ -2522,4 +2523,65 @@ end
     @test sol_di1(0.025; idxs = sys_di.add_di.out) ≈ 1.0
     @test sol_di2(0.025; idxs = sys_di.add_di.out) ≈ 5.0
     @test sol_di1(0.025; idxs = sys_di.add_di.out) ≈ 1.0
+
+    # P1-2: reversed coupled [add, stair] with step! to t=1.0 then setp(p_ord) before solve!
+    fmu_st_e = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    fmu_ad_e = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named st_e = MTK.FMIComponent(Val(2); fmu = fmu_st_e, type = :ME)
+    @named add_e = MTK.FMIComponent(Val(2); fmu = fmu_ad_e, type = :ME)
+    @parameters p_ord_e = 1.0
+    @mtkcompile sys_e = System([add_e.a ~ st_e.counter + p_ord_e, add_e.b ~ 0.0], t; systems = [add_e, st_e])
+    prob_e = ODEProblem(sys_e, [sys_e.add_e.c => 0.0, sys_e.add_e.value => 0.0], (0.0, 2.5))
+    it_e = init(prob_e, Tsit5(); dt = 0.25, adaptive = false)
+    step!(it_e, 1.0, true)
+    MTKBase.setp(sys_e, p_ord_e)(it_e, 9.0)
+    sol_e = solve!(it_e)
+    @test SciMLBase.successful_retcode(sol_e)
+    @test sol_e(1.0; idxs = sys_e.add_e.out, continuity = :left) ≈ 2.0
+    @test sol_e(1.0; idxs = sys_e.add_e.out, continuity = :right) ≈ 3.0
+    @test sol_e[sys_e.add_e.out][end] ≈ 12.0
+    @test isempty(fmu_st_e.components)
+    @test isempty(fmu_ad_e.components)
+
+    # P1-3: reversed coupled [add, stair] with DISCRETE FMU input on retained reinit!(; t0 = 0.0)
+    fmu_st_di = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    fmu_ad_di = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    only(filter(v -> v.name == "a", fmu_ad_di.modelDescription.modelVariables)).variability = FMI.fmi2VariabilityDiscrete
+    @named st_di = MTK.FMIComponent(Val(2); fmu = fmu_st_di, type = :ME)
+    @named add_di_r = MTK.FMIComponent(Val(2); fmu = fmu_ad_di, type = :ME)
+    @mtkcompile sys_di_r = System([add_di_r.a ~ st_di.counter, add_di_r.b ~ 0.0], t; systems = [add_di_r, st_di])
+    prob_di_r = ODEProblem(sys_di_r, [sys_di_r.add_di_r.c => 0.0, sys_di_r.add_di_r.value => 0.0], (0.0, 2.5))
+    it_di_r = init(prob_di_r, Tsit5(); dt = 0.25, adaptive = false)
+    step!(it_di_r, 1.5, true)
+    n_pre_di = length(it_di_r.sol.t)
+    SciMLBase.reinit!(it_di_r, copy(it_di_r.u); t0 = 0.0, tf = 2.5, erase_sol = false)
+    sol_di_r = solve!(it_di_r)
+    @test SciMLBase.successful_retcode(sol_di_r)
+    early_di = filter(i -> 0.0 <= sol_di_r.t[i] < 1.0, (n_pre_di + 1):length(sol_di_r.t))
+    @test !isempty(early_di)
+    @test all(i -> isapprox(sol_di_r[sys_di_r.add_di_r.out][i], 1.0), early_di)
+    @test isempty(fmu_st_di.components)
+    @test isempty(fmu_ad_di.components)
+
+    # P0-1: FMI 2 & FMI 3 Co-Simulation with time-varying discrete input must not re-instantiate mid-solve
+    for ver in (2, 3)
+        fmu_cs = loadFMU("Feedthrough", "ModelicaReferenceFMUs", "0.0.39", "$ver.0"; type = :CS)
+        @named ft_cs = MTK.FMIComponent(Val(ver); fmu = fmu_cs, type = :CS, communication_step_size = 0.01)
+        @discretes b_cs(t) = 0.0
+        eqs_cs = [
+            getproperty(ft_cs, name) ~ (name === :Boolean_input ? b_cs : name === :Enumeration_input ? 1.0 : 0.0)
+                for name in (MTK.getname(v) for v in unknowns(ft_cs) if MTK.isinput(v))
+        ]
+        @mtkcompile sys_cs = System(
+            eqs_cs, t; systems = [ft_cs],
+            discrete_events = [
+                [0.02] => MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; b_cs = 1.0); modified = (; b_cs)),
+            ]
+        )
+        prob_cs = ODEProblem(sys_cs, [], (0.0, 0.05))
+        sol_cs = solve(prob_cs, Tsit5(); dt = 0.01, adaptive = false)
+        @test SciMLBase.successful_retcode(sol_cs)
+        @test sol_cs[sys_cs.ft_cs.Boolean_output][1] == 0.0
+        @test sol_cs[sys_cs.ft_cs.Boolean_output][end] == 1.0
+    end
 end
