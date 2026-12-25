@@ -293,6 +293,53 @@ end
     @test length(prob.p) == 5
 end
 
+@testset "Whole array parameters with `split = false` (#5395)" begin
+    @variables x(t) = 1.0
+    @parameters A[1:2] = [5.0, 7.0] c = 3.0
+    eqs = [D(x) ~ A[1] * t + A[2] - x]
+
+    sys = mtkcompile(System(eqs, t, [x], [A]; name = :sys); split = false)
+    @test isequal(parameters(sys), [A[1], A[2]])
+    prob = ODEProblem(sys, [], (0.0, 1.0))
+    @test prob.p isa Vector{Float64}
+    @test length(prob.p) == 4
+    @test prob.p[1:2] == [5.0, 7.0]
+    @test prob.f(prob.u0, prob.p, 0.4) == [8.0]
+    @test prob.ps[A] == [5.0, 7.0]
+    @test prob.ps[Initial(x)] == 1.0
+    @test prob.ps[Initial(D(x))] == 0.0
+
+    prob_ov = ODEProblem(sys, [A => [10.0, 20.0]], (0.0, 1.0))
+    @test prob_ov.p[1:2] == [10.0, 20.0]
+    @test prob_ov.f(prob_ov.u0, prob_ov.p, 0.4) == [23.0]
+
+    # Preserves first-occurrence order when whole array and elements are mixed.
+    sys_mix = mtkcompile(
+        System([D(x) ~ A[1] * t + A[2] + c - x], t, [x], [c, A[2], A]; name = :sys_mix);
+        split = false
+    )
+    @test isequal(parameters(sys_mix), [c, A[2], A[1]])
+    prob_mix = ODEProblem(sys_mix, [], (0.0, 1.0))
+    @test prob_mix.p[1:3] == [3.0, 7.0, 5.0]
+    @test prob_mix.f(prob_mix.u0, prob_mix.p, 0.4) == [11.0]
+
+    # `add_initial_parameters = false` still scalarizes array parameters.
+    sys_noinit = complete(
+        System(eqs, t, [x], [A]; name = :sys_noinit);
+        split = false, add_initial_parameters = false
+    )
+    @test isequal(parameters(sys_noinit), [A[1], A[2]])
+    prob_noinit = ODEProblem(sys_noinit, [], (0.0, 1.0); build_initializeprob = false)
+    @test prob_noinit.p == [5.0, 7.0]
+    @test prob_noinit.f(prob_noinit.u0, prob_noinit.p, 0.4) == [8.0]
+
+    # Nonlinear problems share the same parameter layout.
+    nlsys = complete(System([0 ~ A[1] * x + A[2]], [x], [A]; name = :nlsys); split = false)
+    nlprob = NonlinearProblem(nlsys, [x => 1.0])
+    @test nlprob.p[1:2] == [5.0, 7.0]
+    @test nlprob.f(nlprob.u0, nlprob.p) == [12.0]
+end
+
 @testset "Temporary values for solved variables are guesses" begin
     @parameters σ ρ β = missing [guess = 8 / 3]
     @variables x(t) y(t) z(t) w(t) w2(t)

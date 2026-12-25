@@ -696,6 +696,22 @@ function complete(
         if add_initial_parameters
             sys = add_initialization_parameters(sys; split, _unhack_sys)::T
         end
+        if !split && any(
+                p -> SU.is_array_shape(SU.shape(p)) && symbolic_has_known_size(p),
+                get_ps(sys)
+            )
+            ps = SymbolicT[]
+            for p in get_ps(sys)
+                if SU.is_array_shape(SU.shape(p)) && symbolic_has_known_size(p)
+                    for i in SU.stable_eachindex(p)
+                        push!(ps, p[i])
+                    end
+                else
+                    push!(ps, p)
+                end
+            end
+            @set! sys.ps = unique!(ps)
+        end
         cb_alg_eqs = Equation[alg_equations(_unhack_sys); observed(_unhack_sys)]
         if has_continuous_events(sys) && is_time_dependent(sys)
             cevts = SymbolicContinuousCallback[]
