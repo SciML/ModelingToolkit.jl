@@ -2993,23 +2993,38 @@ end
     @variables x(t) = 1.0
     adapted_cbs = Any[]
     marker_cb = SciMLBase.DiscreteCallback((u, t, integ) -> false, identity)
-    disc_cb_affect = ImperativeAffect(
+    disc_cb_affect = ModelingToolkitBase.ImperativeAffect(
         (m, o, ctx, integ) -> (;);
         prepare = (f, observe, setters) -> (
             f,
             cb -> begin
                 push!(adapted_cbs, cb)
-                SciMLBase.CallbackSet(cb, marker_cb)
+                wrapped_cb = if cb isa SciMLBase.VectorContinuousCallback &&
+                        cb.affect! === ModelingToolkitBase.EMPTY_AFFECT
+                    SciMLBase.VectorContinuousCallback(
+                        cb.condition, integ -> nothing, cb.len;
+                        initialize = cb.initialize, finalize = cb.finalize,
+                        cb.idxs, cb.rootfind, cb.interp_points,
+                        cb.save_positions, cb.dtrelax, cb.abstol, cb.reltol,
+                        cb.repeat_nudge, cb.initializealg,
+                        cb.saved_clock_partitions, cb.maybe_discontinuity,
+                        cb.initialize_save_discretes
+                    )
+                else
+                    cb
+                end
+                SciMLBase.CallbackSet(wrapped_cb, marker_cb)
             end,
         )
     )
-    prep_cb_affect = ImperativeAffect(
-        (m, o, ctx, integ) -> (; x = o.x + 0.5);
+    prep_hits = Ref(0)
+    prep_cb_affect = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (prep_hits[] += 1; (; x = o.x + 0.5));
         modified = (; x), observed = (; x),
         prepare = (f, observe, setters) -> (f, nothing)
     )
     plain_hits = Ref(0)
-    plain_cb_affect = ImperativeAffect(
+    plain_cb_affect = ModelingToolkitBase.ImperativeAffect(
         (m, o, ctx, integ) -> (plain_hits[] += 1; (;))
     )
     @named sys = System(
@@ -3032,8 +3047,8 @@ end
     end
     prob = ODEProblem(sys, [], (0.0, 1.0); affect_transform)
     cbs = prob.kwargs[:callback]
-    # Find the adapted VectorContinuousCallback inside CallbackSet
-    vec_cbs = filter(c -> c isa SciMLBase.VectorContinuousCallback, cbs.continuous_callbacks)
+    cbs_set = cbs isa ModelingToolkitBase.PreparedCallbacks ? cbs.callbacks : cbs
+    vec_cbs = filter(c -> c isa SciMLBase.VectorContinuousCallback, cbs_set.continuous_callbacks)
     @test length(vec_cbs) == 1
     va = only(vec_cbs).affect!
     @test ModelingToolkitBase.is_prepared_affect(va.affects[1])
@@ -3042,7 +3057,8 @@ end
     @test any(c -> c isa SciMLBase.DiscreteCallback && c.affect! === va.affects[2], adapted_cbs)
     sol = solve(prob, Tsit5())
     @test SciMLBase.successful_retcode(sol)
-    @test wrapped_calls[] >= 1
+    @test wrapped_calls[] >= 2
+    @test prep_hits[] >= 1
     @test plain_hits[] >= 1
 end
 

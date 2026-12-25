@@ -327,3 +327,7 @@ prob = ODEProblem(
 )
 solve(prob, Rodas5P())
 ```
+
+Each `FMIComponent` wrapper owns a single mutable native FMU instance and is not
+thread-safe for concurrent solves (for example `EnsembleThreads()`) or concurrent
+post-solve queries sharing the same problem.
