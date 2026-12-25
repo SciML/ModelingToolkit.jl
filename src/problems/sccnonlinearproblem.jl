@@ -97,29 +97,6 @@ function __explicitfun_copy_states(@nospecialize(p), sols)
     return nothing
 end
 
-function _index_limited_specs(sys::System)
-    specs = getmetadata(sys, MTKBase.LimitedCtx, nothing)
-    specs === nothing && return nothing
-    all_dvset = Set{SymbolicT}(unknowns(sys))
-    ir = get_irstructure(sys)
-    varbuffer = Set{SymbolicT}()
-    by_var = Dict{SymbolicT, Vector{Pair{SymbolicT, SymbolicT}}}()
-    for (var, lexpr) in specs
-        empty!(varbuffer)
-        SU.search_variables!(SU.IRStructureSearchBuffer(ir, varbuffer), unwrap(lexpr))
-        bad = filter(in(all_dvset), varbuffer)
-        if !isempty(bad)
-            throw(
-                ArgumentError(
-                    lazy"the limiter expression `$(lexpr)` for `$(var)` may only reference `limitnew`, `limitold`, and parameters; it references the unknowns $(collect(bad))."
-                )
-            )
-        end
-        push!(get!(Vector{Pair{SymbolicT, SymbolicT}}, by_var, var), var => lexpr)
-    end
-    return by_var
-end
-
 """
     $TYPEDSIGNATURES
 
@@ -168,7 +145,7 @@ function subset_system(
     end
     if limited_specs_by_var === nothing &&
             getmetadata(sys, MTKBase.LimitedCtx, nothing) !== nothing
-        limited_specs_by_var = _index_limited_specs(sys)
+        limited_specs_by_var = MTKBase.index_limited_specs(sys)
     end
     if limited_specs_by_var !== nothing
         subspecs = Pair{SymbolicT, SymbolicT}[]
@@ -216,7 +193,7 @@ function SCCDecomposition(
     active_decomposition = SCCDecomposition()
     final_decomposition = SCCDecomposition()
     available_vars = Set{SymbolicT}()
-    limited_specs_by_var = _index_limited_specs(sys)
+    limited_specs_by_var = MTKBase.index_limited_specs(sys)
     ts = get_tearing_state(sys)::TearingState
     icg = BipartiteGraphs.InducedCondensationGraph(ts.structure.graph, var_sccs)
     active = Set{Int}()

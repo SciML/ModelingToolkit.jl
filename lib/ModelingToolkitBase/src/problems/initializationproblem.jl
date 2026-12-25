@@ -126,10 +126,11 @@ function InitializationProblem{iip, specialize}(
         isys = compile_isys(isys)
     end
     if !haskey(kwargs, :postcondition)
-        square = length(equations(isys)) + length(pareqs) == length(unknowns(isys))
+        allow_augmentation = length(equations(isys)) + length(pareqs) ==
+            length(unknowns(isys)) && isempty(singular_check(get_tearing_state(isys)))
         isys = attach_initialization_limiters(
             sys, isys, isys_uncompiled; compile_fn = compile_isys,
-            allow_augmentation = square
+            allow_augmentation
         )
     end
     for i in eachindex(pareqs)
@@ -189,7 +190,9 @@ function InitializationProblem{iip, specialize}(
     # to work properly.
     add_observed!(sys, ModelingToolkitBase.initial_conditions(isys))
     filter!(!Base.Fix2(===, COMMON_MISSING) ∘ last, op)
-    TProb = get_initialization_problem_type(sys, isys; verbose = verbosity, use_scc)
+    TProb = get_initialization_problem_type(
+        sys, isys; verbose = verbosity, use_scc = use_scc && !haskey(kwargs, :postcondition)
+    )
     # Only forward `check_length` when the caller explicitly set it; otherwise let the
     # underlying problem type apply its own default (see the keyword's definition above).
     check_length_kw = check_length === nothing ? (;) : (; check_length)

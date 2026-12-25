@@ -3,6 +3,7 @@ using ModelingToolkitBase: limited, limitnew, limitold, has_limited, has_any_lim
     lower_limited, strip_limited_system, LimitedCtx, StageLimitedCtx,
     attach_stage_limiters, bounds_limiter_specs, LIMIT_NEW, LIMIT_OLD,
     t_nounits as t, D_nounits as D
+using ForwardDiff
 using NonlinearSolve
 import NonlinearSolveBase
 using OrdinaryDiffEqSDIRK
@@ -213,6 +214,14 @@ end
     unchanged = [3.0]
     zero_gain.kwargs[:postcondition](unchanged, [0.0], zero_gain.p, nothing)
     @test unchanged == [3.0]
+
+    zero_gain_dual = NonlinearProblem(
+        stage, [v => 0.0, g2 => ForwardDiff.Dual(0.0, -1.0), tmp => 0.1]
+    )
+    unchanged_dual = [ForwardDiff.Dual(3.0, 0.0)]
+    zero_gain_dual.kwargs[:postcondition](unchanged_dual, [0.0], zero_gain_dual.p, nothing)
+    @test SciMLBase.value(unchanged_dual[1]) == 3.0
+    @test !isnan(ForwardDiff.partials(unchanged_dual[1], 1))
 end
 
 # The single-state stage system for a bounded transient model, built the way
@@ -839,6 +848,30 @@ end
             end
             @test values[1] ≈ values[2] atol = 1.0e-12
         end
+        if @isdefined(ModelingToolkit)
+            @variables w(t) z(t)
+            sol_vs = Float64[]
+            for use_limiter in (false, true)
+                q = use_limiter ? limited(v^2, L) : v^2
+                @mtkcompile sys_s = System(
+                    [D(v) ~ sin(q), D(w) ~ -w, D(z) ~ -z], t;
+                    initialization_eqs = [exp(v^2) ~ exp(1.0), v^3 ~ 1.01, w^2 + z^2 ~ 5.0],
+                    guesses = [v => 1.0, w => 1.0, z => 2.0]
+                )
+                prob_s = ModelingToolkitBase.InitializationProblem(
+                    sys_s, 0.0, []; fully_determined = false
+                )
+                @test prob_s isa SciMLBase.NonlinearLeastSquaresProblem
+                @test !any(u -> occursin("limited_", string(u)), string.(unknowns(prob_s.f.sys)))
+                sol_s = solve(prob_s, GaussNewton(); abstol = 1.0e-12, reltol = 1.0e-12)
+                @test SciMLBase.successful_retcode(sol_s)
+                x = sol_s[v]
+                gradient = 4x * exp(x^2) * (exp(x^2) - exp(1.0)) + 6x^2 * (x^3 - 1.01)
+                @test abs(gradient) < 1.0e-8
+                push!(sol_vs, x)
+            end
+            @test sol_vs[1] ≈ sol_vs[2] atol = 1.0e-10
+        end
     end
     @testset "explicit corrector retains state layout" begin
         @mtkcompile sys = System(
@@ -881,6 +914,33 @@ end
             osol = solve(prob, ImplicitEuler(); dt = 0.01, adaptive = false)
             @test SciMLBase.successful_retcode(osol)
             @test osol[v, 1] ≈ sol[v] rtol = 1.0e-6
+        end
+        for iip in (true, false)
+            f_init = a -> begin
+                ip_ad = ModelingToolkitBase.InitializationProblem{iip}(
+                    sys, 0.0, [k => a]; use_scc = false
+                )
+                sol_ad = solve(ip_ad, NewtonRaphson(); abstol = 1.0e-12, reltol = 1.0e-12)
+                @test SciMLBase.successful_retcode(sol_ad)
+                sol_ad[v]
+            end
+            @test f_init(1.0) ≈ 2.0 rtol = 1.0e-8
+            @test ForwardDiff.derivative(f_init, 1.0) ≈ 0.5 rtol = 1.0e-5
+            @test isfinite(ForwardDiff.derivative(f_init, 0.5))
+        end
+        for use_remake in (false, true)
+            f_ode = a -> begin
+                op_ad = use_remake ? remake(control; p = [k => a]) :
+                    ODEProblem(sys, [k => a], (0.0, 0.1))
+                sol_ad = solve(
+                    op_ad, ImplicitEuler(); dt = 0.01, adaptive = false,
+                    abstol = 1.0e-12, reltol = 1.0e-12
+                )
+                @test SciMLBase.successful_retcode(sol_ad)
+                @test SciMLBase.value(sol_ad[v, 1]) ≈ 2.0 rtol = 1.0e-6
+                sol_ad[v, 1]
+            end
+            @test ForwardDiff.derivative(f_ode, 1.0) ≈ 0.5 rtol = 1.0e-4
         end
     end
     @testset "bound parameter in non-affine limited quantity" begin
@@ -991,6 +1051,70 @@ end
             @test err isa ArgumentError
             @test occursin("unknowns", sprint(showerror, err))
             @test occursin("y", sprint(showerror, err))
+        end
+        @testset "explicit postcondition overrides SCC splitting in multi-block initialization" begin
+            @variables x(t) a(t) b(t)
+            @mtkcompile sys_scc = System(
+                [D(x) ~ -x, 0 ~ limited(a, L)^2 - 2, 0 ~ b^2 - a], t;
+                guesses = [a => 1.5, b => 1.2]
+            )
+            for use_scc in (true, false)
+                calls = Ref(0)
+                widths = Int[]
+                function correct!(up, old, p, cache)
+                    calls[] += 1
+                    push!(widths, length(up))
+                    for i in eachindex(up, old)
+                        up[i] = max(old[i] - 0.25, min(old[i] + 0.25, up[i]))
+                    end
+                    return nothing
+                end
+                prob = ModelingToolkit.InitializationProblem(
+                    sys_scc, 0.0, [x => 1.0]; use_scc, postcondition = correct!
+                )
+                @test !(prob isa SciMLBase.SCCNonlinearProblem)
+                @test prob.kwargs[:postcondition] === correct!
+                sol = solve(prob, NewtonRaphson(); abstol = 1.0e-12, reltol = 1.0e-12)
+                @test SciMLBase.successful_retcode(sol)
+                @test calls[] > 0
+                @test all(==(2), widths)
+                @test sol[a] ≈ sqrt(2) atol = 1.0e-8
+                @test sol[b] ≈ sqrt(sqrt(2)) atol = 1.0e-8
+            end
+        end
+        @testset "SCCNonlinearProblem preserves repeated limiter composition order" begin
+            @variables a b
+            @parameters c = 1.0
+            L1 = limitold + (limitnew - limitold) / 2
+            L2 = max(0.0, min(c, limitnew))
+            @mtkcompile s_comp = System([0 ~ a^2 - 0.5, 0 ~ b^2 - a], [a, b], [c])
+            ua = ModelingToolkitBase.unwrap(a)
+            s_comp = ModelingToolkitBase.setmetadata(
+                s_comp, LimitedCtx,
+                Pair{ModelingToolkitBase.SymbolicT, ModelingToolkitBase.SymbolicT}[
+                    ua => ModelingToolkitBase.unwrap(L1),
+                    ua => ModelingToolkitBase.unwrap(L2),
+                ]
+            )
+            prob = SCCNonlinearProblem(s_comp, [a => 0.5, b => 0.5])
+            @test prob isa SciMLBase.SCCNonlinearProblem
+            @test length(prob.probs) == 2
+            post = prob.probs[1].kwargs[:postcondition]
+            # Proposing 1.6 from 0.0: L1 halves to 0.8 then L2 clamps to [0, 1] -> 0.8.
+            # Applying L2 then L1 would yield 0.5, pinning the composition order.
+            up = [1.6]
+            post(up, [0.0], prob.probs[1].p, nothing)
+            @test up[1] ≈ 0.8
+            up = [6.0]
+            post(up, [0.0], prob.probs[1].p, nothing)
+            @test up[1] ≈ 1.0
+            sol = solve(prob; abstol = 1.0e-10, reltol = 1.0e-10)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[a] ≈ sqrt(0.5) atol = 1.0e-8
+            prob2 = remake(prob; p = [c => 2.0])
+            sol2 = solve(prob2; abstol = 1.0e-10, reltol = 1.0e-10)
+            @test SciMLBase.successful_retcode(sol2)
+            @test sol2[a] ≈ sqrt(0.5) atol = 1.0e-8
         end
     end
 end

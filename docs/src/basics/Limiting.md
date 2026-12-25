@@ -115,13 +115,19 @@ initialization system and compiled into its `postcondition` hook:
     recompiling the initialization system.
   - Otherwise (for example, a floating diode `limited(v1 - v2, ...)` or a nonlinear
     expression `limited(v^2, ...)`), the uncompiled initialization system is augmented in
-    PCNR form with an irreducible auxiliary unknown and recompiled for square systems.
-    For least-squares initialization, affine single-unknown limiters still apply while
-    non-affine limiters are omitted to preserve the objective.
+    PCNR form with an irreducible auxiliary unknown and recompiled for square,
+    non-singular systems. Because `limited` is stripped during time-dependent compilation,
+    a non-affine limited quantity that algebraically folds into an enclosing expression
+    (for example, `limited(v^2, L)^2` simplifying to `v^4`) may not be re-matched during
+    initialization augmentation. For least-squares initialization (both non-square and
+    square structurally singular systems), affine single-unknown limiters still apply while
+    non-affine limiters are omitted to preserve the original objective.
   - Multi-block initialization problems (`SCCNonlinearProblem`) attach the `postcondition`
     only to the SCC blocks that contain limited unknowns, and underdetermined or
     overdetermined initialization problems (`NonlinearLeastSquaresProblem`) receive the
-    hook as well.
+    hook as well. Passing an explicit `postcondition` to `InitializationProblem` overrides
+    generated limiters and bypasses SCC splitting so the callback sees the full
+    initialization state vector.
   - When explicit initial conditions eliminate a limited quantity from the initialization
     unknowns, or when the initialization system is linear, no `postcondition` is attached.
 

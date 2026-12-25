@@ -37,10 +37,12 @@ though and re-attached in two places:
     the generated initialization system (conjugating onto the initialization unknown when
     the limited quantity is affine in a single unknown, or applying PCNR augmentation
     otherwise) and attaches the resulting `postcondition` hook to the initialization
-    problem (including per-block for `SCCNonlinearProblem` and for
-    `NonlinearLeastSquaresProblem`). Explicit initial conditions that eliminate a limited
-    quantity from the initialization unknowns, and linear initialization systems, are left
-    untouched.
+    problem (including per-block for `SCCNonlinearProblem`). Least-squares initialization
+    (non-square or structurally singular) applies affine single-unknown limiters and omits
+    non-affine PCNR augmentation to preserve its objective. Passing an explicit
+    `postcondition` overrides generated limiters and uses unsplit initialization. Explicit
+    initial conditions that eliminate a limited quantity from the initialization unknowns,
+    and linear initialization systems, are left untouched.
   - **Implicit transient stages:** an `ODEProblem` built with `nlstep = true` re-attaches
     the limiters to the nonlinear system of implicit stage equations, so an implicit solver
     limits its stage Newton iterates. There `limitold` is the previous *Newton iterate of
@@ -289,6 +291,64 @@ outer problem state.
 """
 struct LimitedAuxCtx end
 
+function _rebuild_limited_system(
+        sys::AbstractSystem;
+        eqs, unknowns, ps = get_ps(sys), guesses, initial_conditions,
+        new_vars, existing, new_specs, aux_map
+    )
+    # Keep the constructor-built caches coherent for the injected auxiliary variables:
+    # `var_to_name` resolves names to the metadata-carrying instances, and structural
+    # simplification reads irreducibility from the `irreducibles` field (which the
+    # `System` constructor collects from variable metadata), not from per-variable
+    # metadata alone.
+    new_var_to_name = copy(get_var_to_name(sys))
+    new_irreducibles = copy(get_irreducibles(sys))
+    for var in new_vars
+        new_var_to_name[getname(var)] = var
+        push!(new_irreducibles, var)
+    end
+    newsys = ConstructionBase.setproperties(
+        sys;
+        eqs, unknowns, ps, guesses, initial_conditions,
+        var_to_name = new_var_to_name,
+        irreducibles = new_irreducibles,
+    )
+    all_specs = existing === nothing ? new_specs : [existing; new_specs]
+    newsys = setmetadata(newsys, LimitedAuxCtx, aux_map)
+    return setmetadata(newsys, LimitedCtx, all_specs)
+end
+
+function _validate_limited_expr(
+        ir::IRStructure{VartypeT}, var::SymbolicT, lexpr::SymbolicT,
+        dvset::AbstractSet{SymbolicT}, varbuffer::Set{SymbolicT}
+    )
+    empty!(varbuffer)
+    SU.search_variables!(varbuffer, ir, unwrap(lexpr))
+    bad = filter(in(dvset), varbuffer)
+    if !isempty(bad)
+        throw(
+            ArgumentError(
+                lazy"the limiter expression `$(lexpr)` for `$(var)` may only reference `limitnew`, `limitold`, and parameters; it references the unknowns $(collect(bad))."
+            )
+        )
+    end
+    return nothing
+end
+
+function index_limited_specs(sys::AbstractSystem)
+    specs = getmetadata(sys, LimitedCtx, nothing)
+    specs === nothing && return nothing
+    dvset = Set{SymbolicT}(unwrap.(unknowns(sys)))
+    ir = get_irstructure(sys)
+    varbuffer = Set{SymbolicT}()
+    by_var = Dict{SymbolicT, Vector{Pair{SymbolicT, SymbolicT}}}()
+    for (var, lexpr) in specs
+        _validate_limited_expr(ir, unwrap(var), unwrap(lexpr), dvset, varbuffer)
+        push!(get!(Vector{Pair{SymbolicT, SymbolicT}}, by_var, var), var => lexpr)
+    end
+    return by_var
+end
+
 """
     lower_limited(sys::AbstractSystem)
 
@@ -356,30 +416,15 @@ function lower_limited(sys::AbstractSystem)
         newguesses[var] = guess
         newics[var] = guess
     end
-    # Keep the constructor-built caches coherent for the injected auxiliary variables:
-    # `var_to_name` resolves names to the metadata-carrying instances, and structural
-    # simplification reads irreducibility from the `irreducibles` field (which the
-    # `System` constructor collects from variable metadata), not from per-variable
-    # metadata alone.
-    new_var_to_name = copy(get_var_to_name(sys))
-    new_irreducibles = copy(get_irreducibles(sys))
-    for var in new_vars
-        new_var_to_name[getname(var)] = var
-        push!(new_irreducibles, var)
-    end
-    newsys = ConstructionBase.setproperties(
+    return _rebuild_limited_system(
         sys;
         eqs = [lowered_eqs; new_eqs],
         unknowns = [_remove_sentinels(unknowns(sys)); new_vars],
         ps = _remove_sentinels(get_ps(sys)),
         guesses = newguesses,
         initial_conditions = newics,
-        var_to_name = new_var_to_name,
-        irreducibles = new_irreducibles,
+        new_vars, existing, new_specs = specs, aux_map,
     )
-    all_specs = existing === nothing ? specs : [existing; specs]
-    newsys = setmetadata(newsys, LimitedAuxCtx, aux_map)
-    return setmetadata(newsys, LimitedCtx, all_specs)
 end
 
 """
@@ -581,7 +626,7 @@ function _limiter_origin(actual, origin::Symbol)
     return "the `limited` quantity `$(actual)`"
 end
 
-_limiter_iszero(x) = iszero(x)
+_limiter_iszero(x) = iszero(SciMLBase.value(x))
 @register_symbolic _limiter_iszero(x)::Bool
 
 # `L` limits the physical quantity `a * z + b`; the solver only ever sees `z`, so the
@@ -655,28 +700,18 @@ function _augment_init_limiters(
             newics[var] = q0
         end
     end
-    new_var_to_name = copy(get_var_to_name(isys0))
-    new_irreducibles = copy(get_irreducibles(isys0))
-    for var in new_vars
-        new_var_to_name[getname(var)] = var
-        push!(new_irreducibles, var)
-    end
-    newsys = ConstructionBase.setproperties(
+    return _rebuild_limited_system(
         isys0;
         eqs = [lowered_eqs; new_eqs],
         unknowns = [unknowns(isys0); new_vars],
         guesses = newguesses,
         initial_conditions = newics,
-        var_to_name = new_var_to_name,
-        irreducibles = new_irreducibles,
+        new_vars, existing, new_specs, aux_map,
     )
-    all_specs = existing === nothing ? new_specs : [existing; new_specs]
-    newsys = setmetadata(newsys, LimitedAuxCtx, aux_map)
-    return setmetadata(newsys, LimitedCtx, all_specs)
 end
 
 """
-    attach_initialization_limiters(sys::AbstractSystem, isys::AbstractSystem, isys_uncompiled = nothing; compile_fn = nothing)
+    attach_initialization_limiters(sys::AbstractSystem, isys::AbstractSystem, isys_uncompiled = nothing; compile_fn = nothing, allow_augmentation = true)
 
 Re-attach the limiters that [`strip_limited_system`](@ref) recorded for the time-dependent
 system `sys` to its compiled initialization system `isys`.
@@ -684,8 +719,12 @@ system `sys` to its compiled initialization system `isys`.
 When every active limited quantity resolves to an affine function `a * z + b` of a single
 initialization unknown `z`, the limiter is conjugated onto `z` via
 [`_conjugate_limiter`](@ref) and recorded in [`LimitedCtx`](@ref) without recompiling
-`isys`. Otherwise, if `isys_uncompiled` and `compile_fn` are provided, `isys_uncompiled` is
-PCNR-augmented with irreducible auxiliary unknowns and recompiled via `compile_fn`.
+`isys`. Otherwise, if `allow_augmentation` is `true` and `isys_uncompiled` and `compile_fn`
+are provided, `isys_uncompiled` is PCNR-augmented with irreducible auxiliary unknowns and
+recompiled via `compile_fn`. When `allow_augmentation` is `false` (used for least-squares
+initialization, whether non-square or square structurally singular), affine single-unknown
+limiters are still attached while non-affine PCNR augmentation is skipped to preserve the
+original objective.
 
 Returns `isys` unchanged when `sys` has no recorded limiters, when `isys` has no unknowns,
 when `isys` is linear (solved directly without Newton iterations), or when no limited
@@ -838,16 +877,7 @@ function generate_limited_postcondition(
         # Limiters are functions of the proposed/previous value and (possibly bound)
         # parameters only; referencing other unknowns is not supported since the hook
         # sees the limited entries, not the whole state.
-        empty!(varbuffer)
-        SU.search_variables!(SU.IRStructureSearchBuffer(ir, varbuffer), unwrap(lexpr))
-        bad = filter(in(dvset), varbuffer)
-        if !isempty(bad)
-            throw(
-                ArgumentError(
-                    lazy"the limiter expression `$(lexpr)` for `$(var)` may only reference `limitnew`, `limitold`, and parameters; it references the unknowns $(collect(bad))."
-                )
-            )
-        end
+        _validate_limited_expr(ir, unwrap(var), unwrap(lexpr), dvset, varbuffer)
         k = get(slots, idx, 0)
         if iszero(k)
             push!(idxs, idx)
