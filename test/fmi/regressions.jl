@@ -1436,8 +1436,94 @@ end
             sol_proj = solve(prob_iip, Tsit5(); dt = 0.01, adaptive = false, save_idxs = idxs)
             @test SciMLBase.successful_retcode(sol_proj)
             @test sol_proj[sys.adder.out] ≈ [1.0, 1.01, 1.02, 1.03, 1.04]
+            @test sol_proj(0.025; idxs = sys.adder.out) ≈ 1.025
         end
     end
+
+    # OOP physical-only projection and dense query
+    sol_oop_proj = solve(
+        prob_oop, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys.adder.c, sys.x]
+    )
+    @test SciMLBase.successful_retcode(sol_oop_proj)
+    @test sol_oop_proj[sys.adder.out] ≈ [1.0, 1.01, 1.02, 1.03, 1.04]
+    @test sol_oop_proj(0.025; idxs = sys.adder.out) ≈ 1.025
+
+    # Missing required physical state or explicit internal tracking query still throws
+    sol_phys_missing = solve(
+        prob_iip, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys.adder.c]
+    )
+    @test_throws r"was not saved" sol_phys_missing[sys.adder.out]
+    sol_phys_only = solve(
+        prob_iip, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys.adder.c, sys.x]
+    )
+    @test_throws r"was not saved" sol_phys_only[sys.adder.out + sys.z]
+    @test_throws r"was not saved" sol_phys_only[sys.adder.__mtk_internal_run]
+    @test_throws r"was not saved" sol_phys_only[sys.adder.__mtk_internal_run + 1.0]
+
+    # Partial tracking projection (run saved, epoch/phase omitted) stays valid when smooth
+    sol_partial_track = solve(
+        prob_iip, Tsit5(); dt = 0.01, adaptive = false,
+        save_idxs = [sys.adder.c, sys.x, sys.adder.__mtk_internal_run]
+    )
+    @test SciMLBase.successful_retcode(sol_partial_track)
+    @test sol_partial_track[sys.adder.out] ≈ [1.0, 1.01, 1.02, 1.03, 1.04]
+
+    # Full eventful solve keeps its snapshots isolated from a smooth physical-only solve
+    fmu_iso = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder_iso = MTK.FMIComponent(Val(2); fmu = fmu_iso, type = :ME)
+    @parameters p_iso = 1.0
+    @variables x_iso(t) = 1.0 z_iso(t) = 2.0 [irreducible = true]
+    @mtkcompile sys_iso = System(
+        [adder_iso.a ~ p_iso * x_iso, adder_iso.b ~ 0.0, D(x_iso) ~ 1.0, D(z_iso) ~ 0.0],
+        t; systems = [adder_iso]
+    )
+    prob_iso = ODEProblem(
+        sys_iso, [sys_iso.adder_iso.c => 0.0, sys_iso.adder_iso.value => 0.0], (0.0, 0.04)
+    )
+    set_p_iso! = MTKBase.setp(sys_iso, p_iso)
+    cb_iso = DiscreteCallback(
+        (u, t, integ) -> t == 0.02, integ -> set_p_iso!(integ, 3.0); save_positions = (true, true)
+    )
+    sol_full_evt = solve(
+        prob_iso, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], callback = cb_iso
+    )
+    sol_smooth_phys = solve(
+        prob_iso, Tsit5(); dt = 0.01, adaptive = false,
+        save_idxs = [sys_iso.adder_iso.c, sys_iso.x_iso]
+    )
+    @test sol_smooth_phys[sys_iso.adder_iso.out] ≈ [1.0, 1.01, 1.02, 1.03, 1.04]
+    @test sol_full_evt(0.02; idxs = sys_iso.adder_iso.out, continuity = :left) ≈ 1.02
+    @test sol_full_evt(0.02; idxs = sys_iso.adder_iso.out, continuity = :right) ≈ 3.06
+
+    # Eventful solve without full internal tracking states rejects output replay
+    fmu_evt = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder_evt = MTK.FMIComponent(Val(2); fmu = fmu_evt, type = :ME)
+    @parameters p_evt = 1.0
+    @variables x_evt(t) = 1.0
+    @mtkcompile sys_evt = System(
+        [adder_evt.a ~ p_evt * x_evt, adder_evt.b ~ 0.0, D(x_evt) ~ 1.0],
+        t; systems = [adder_evt]
+    )
+    prob_evt = ODEProblem(
+        sys_evt, [sys_evt.adder_evt.c => 0.0, sys_evt.adder_evt.value => 0.0], (0.0, 0.04)
+    )
+    set_p_evt! = MTKBase.setp(sys_evt, p_evt)
+    cb_evt = DiscreteCallback(
+        (u, t, integ) -> t == 0.02, integ -> set_p_evt!(integ, 3.0); save_positions = (true, true)
+    )
+    sol_evt_proj = solve(
+        prob_evt, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], callback = cb_evt,
+        save_idxs = [sys_evt.adder_evt.c, sys_evt.x_evt]
+    )
+    @test SciMLBase.successful_retcode(sol_evt_proj)
+    @test_throws r"tracking states" sol_evt_proj[sys_evt.adder_evt.out]
+
+    sol_evt_partial = solve(
+        prob_evt, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02], callback = cb_evt,
+        save_idxs = [sys_evt.adder_evt.c, sys_evt.x_evt, sys_evt.adder_evt.__mtk_internal_run]
+    )
+    @test SciMLBase.successful_retcode(sol_evt_partial)
+    @test_throws r"tracking states" sol_evt_partial[sys_evt.adder_evt.out]
 
     # Repeated solves on the same problem keep archives isolated
     @test sol_iip(0.025; idxs = sys.adder.out) ≈ 1.025

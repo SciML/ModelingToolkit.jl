@@ -2986,3 +2986,47 @@ end
     SciMLBase.reinit!(it, copy(it.u); t0 = 0.04, tf = 0.2, erase_sol = false)
     @test (nothing, false) in slots
 end
+
+
+function _sentinel_obs(x, opt)
+    isnan(opt) && return x + 10.0
+    opt == 2.0 && throw(ArgumentError("explicit inner error"))
+    return x + opt
+end
+@register_symbolic _sentinel_obs(x, opt)
+
+@testset "VariableObservedSentinel metadata and indirect observed reads" begin
+    @variables opt(t) = 1.0 [irreducible = true, observed_sentinel = NaN]
+    @test ModelingToolkitBase.observed_sentinel(opt) === NaN
+    @test isnan(ModelingToolkitBase.observed_sentinel(ModelingToolkitBase.renamespace(:sub, opt)))
+
+    @variables x(t) = 2.0 y(t) z(t) = 3.0 [irreducible = true]
+    @mtkcompile sys = System(
+        [D(x) ~ 1.0, D(opt) ~ 0.0, D(z) ~ 0.0, y ~ _sentinel_obs(x, opt)], t
+    )
+    opt_idx = findfirst(isequal(sys.opt), unknowns(sys))
+    @test ModelingToolkitBase.observed_sentinel(unknowns(sys)[opt_idx]) === NaN
+
+    prob = ODEProblem(sys, [], (0.0, 0.02))
+    sol_full = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+    @test sol_full[sys.y] ≈ [3.0, 3.01, 3.02]
+
+    # Indirect observed read uses sentinel when optional state is omitted.
+    sol_proj = solve(prob, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys.x])
+    @test sol_proj[sys.y] ≈ [12.0, 12.01, 12.02]
+    @test sol_proj(0.01; idxs = sys.y) ≈ 12.01
+
+    # Direct queries of the optional state still reject missing saves.
+    @test_throws ArgumentError sol_proj[sys.opt]
+    @test_throws ArgumentError sol_proj[sys.opt + 1.0]
+    @test_throws ArgumentError sol_proj[sys.y + sys.opt]
+
+    # Omitting a required physical state still throws even when optional state is omitted.
+    sol_z = solve(prob, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys.z])
+    @test_throws ArgumentError sol_z[sys.y]
+
+    # Inner ArgumentError when optional state IS saved is rethrown unchanged.
+    prob_err = ODEProblem(sys, [sys.opt => 2.0], (0.0, 0.02))
+    sol_err = solve(prob_err, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys.x, sys.opt])
+    @test_throws ArgumentError("explicit inner error") sol_err[sys.y]
+end

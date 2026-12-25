@@ -524,7 +524,8 @@ const set_scalar_metadata = setmetadata
 @public t, D, t_nounits, D_nounits
 @public SymbolicContinuousCallback, SymbolicDiscreteCallback, ImperativeAffect
 @public VariableType, MTKVariableTypeCtx, VariableBounds, VariableConnectType
-@public VariableDescription, VariableInput, VariableIrreducible, VariableMisc
+@public VariableDescription, VariableInput, VariableIrreducible, VariableMisc,
+    VariableObservedSentinel
 @public VariableOutput, VariableStatePriority, VariableUnit, collect_scoped_vars!
 @public collect_var_to_name!, collect_vars!, eqtype_supports_collect_vars, hasdefault
 @public getdefault, setdefault, setguess, iscomplete, isparameter, modified_unknowns!

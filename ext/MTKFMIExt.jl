@@ -608,9 +608,9 @@ function MTK.FMIComponent(
             # Each run gets its own `__mtk_internal_run`, independent of the Event Mode
             # epoch counter `__mtk_internal_epoch`, so arbitrarily many events cannot alias
             # another solve's samples. A saved phase distinguishes coincident saves within one epoch.
-            @variables __mtk_internal_run(t) = 0.0 [irreducible = true]
-            @variables __mtk_internal_epoch(t) = 0.0 [irreducible = true]
-            @variables __mtk_internal_phase(t) = 0.0 [irreducible = true]
+            @variables __mtk_internal_run(t) = 0.0 [irreducible = true, observed_sentinel = NaN]
+            @variables __mtk_internal_epoch(t) = 0.0 [irreducible = true, observed_sentinel = NaN]
+            @variables __mtk_internal_phase(t) = 0.0 [irreducible = true, observed_sentinel = NaN]
             @parameters (me_outputs::MEOutputs)(..)[1:length(outputs)] = MEOutputs(length(outputs))
             push!(states, __mtk_internal_run, __mtk_internal_epoch, __mtk_internal_phase)
             push!(
@@ -875,13 +875,14 @@ mutable struct MEOutputHistory
     manual_boundaries::Dict{Int, MENativeBoundary}
     pending_params::Any
     flush_pending!::Any
+    tracked::Bool
 end
 
 function MEOutputHistory(run_id::Int, sol_t)
     return MEOutputHistory(
         run_id, WeakRef(sol_t), Dict{NTuple{3, Float64}, Vector{Float64}}(), 1, false,
         false, false, false, 0, WeakRef(nothing), nothing, 0, Dict{Int, MENativeBoundary}(),
-        nothing, nothing
+        nothing, nothing, true
     )
 end
 
@@ -909,6 +910,11 @@ mutable struct MEOutputArchive
 end
 
 MEOutputArchive() = MEOutputArchive(0, 0, Dict{Int, MEOutputHistory}(), MEOwnerBox[])
+
+function has_untracked_eventful_history(archive::MEOutputArchive)
+    prune_dead_owners!(archive)
+    return any(h -> !h.tracked && has_me_output_history(h), values(archive.histories))
+end
 
 function active_me_history(wrapper)
     id = wrapper.archive.active_run_id
@@ -1557,18 +1563,30 @@ struct MEOutputs
 end
 
 function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, phase)
-    run_id = round(Int, Float64(run_tok))
-    history = run_id > 0 ? get(wrapper.archive.histories, run_id, nothing) : nothing
-    if history !== nothing && !history.active
-        samples = history.samples
-        if samples !== nothing
-            key = (Float64(epoch), Float64(time), Float64(phase))
-            # The saved state already identifies the sample through its run id, epoch and phase.
-            sample = get(samples, key, nothing)
-            sample === nothing || return sample
+    run_val = Float64(run_tok)
+    epoch_val = Float64(epoch)
+    phase_val = Float64(phase)
+    if isnan(run_val) || isnan(epoch_val) || isnan(phase_val)
+        history = !isnan(run_val) && run_val > 0 ?
+            get(wrapper.archive.histories, round(Int, run_val), nothing) : nothing
+        if (history !== nothing && !history.active && has_me_output_history(history)) ||
+                (history === nothing && has_untracked_eventful_history(wrapper.archive))
+            throw(ArgumentError("FMI Model Exchange output replay after events requires saving the FMU's internal tracking states in save_idxs."))
         end
-        if has_me_output_history(history)
-            throw(ArgumentError(lazy"FMI Model Exchange has no continuous-output snapshot at time $time. Query a saved point or include this time in saveat."))
+    else
+        run_id = round(Int, run_val)
+        history = run_id > 0 ? get(wrapper.archive.histories, run_id, nothing) : nothing
+        if history !== nothing && !history.active
+            samples = history.samples
+            if samples !== nothing
+                key = (epoch_val, Float64(time), phase_val)
+                # The saved state already identifies the sample through its run id, epoch and phase.
+                sample = get(samples, key, nothing)
+                sample === nothing || return sample
+            end
+            if has_me_output_history(history)
+                throw(ArgumentError(lazy"FMI Model Exchange has no continuous-output snapshot at time $time. Query a saved point or include this time in saveat."))
+            end
         end
     end
     states, inputs, params = as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params)
@@ -1600,6 +1618,21 @@ me_key(point, time) = (Float64(point.event_epoch), Float64(time), Float64(point.
 
 function saves_me_observations(observed_at, sol)
     return SciMLBase.get_saved_subsystem(sol) === nothing || MTKBase.saves_observations(observed_at, sol)
+end
+
+function tracking_states_saved(sol, integrator, set_run!, set_epoch!, set_phase!)
+    subsystem = SciMLBase.get_saved_subsystem(sol)
+    subsystem === nothing && return true
+    (set_run! === nothing || set_epoch! === nothing || set_phase! === nothing) && return false
+    saved = SciMLBase.get_saved_state_idxs(subsystem)
+    probe = zeros(Float64, length(integrator.u))
+    for setter! in (set_run!, set_epoch!, set_phase!)
+        fill!(probe, 0.0)
+        setter!(probe, 1.0)
+        idx = findfirst(!iszero, probe)
+        (idx === nothing || !(idx in saved)) && return false
+    end
+    return true
 end
 
 function _set_state_vec!(setter!, u, val)
@@ -1672,7 +1705,9 @@ function _sync_pending_params!(observed_at, set_phase!, history, integ, u, uw_p,
     cur_params == history.pending_params && return false
     sol = SciMLBase.get_sol(integ)
     flushed = false
-    if length(sol.t) >= history.next_saved && saves_me_observations(observed_at, sol)
+    if !history.tracked && !saves_me_observations(observed_at, sol)
+        history.eventful = true
+    elseif length(sol.t) >= history.next_saved && saves_me_observations(observed_at, sol)
         o = observed_at(u, uw_p, t)
         MTKBase.set_observation_parameters!(observed_at, integ, history.pending_params)
         try
@@ -2389,8 +2424,13 @@ function fmiMEInitialize!(
         pre_init_changed || haskey(updates, :discrete_outputs)
     had_startup_change || SciMLBase.derivative_discontinuity!(integrator, false)
     history === nothing && return updates
+    history.tracked = tracking_states_saved(sol, integrator, set_run!, set_epoch!, set_phase!)
+    if pre_init_changed && !saves_me_observations(observed_at, sol)
+        history.eventful = true
+    end
     history.pending_params = _snapshot_pending_params(observed_at, integrator)
-    if set_phase! !== nothing && history.pending_params !== nothing && saves_me_observations(observed_at, sol)
+    if set_phase! !== nothing && history.pending_params !== nothing &&
+            (saves_me_observations(observed_at, sol) || !history.tracked)
         history.flush_pending! = MEFlushPending(observed_at, set_phase!)
     end
     history.active = true
