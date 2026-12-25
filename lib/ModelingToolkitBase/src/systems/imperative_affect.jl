@@ -309,15 +309,6 @@ struct AffectObservations{
     clock_syms::ClockSyms
 end
 
-function AffectObservations(
-        f, names, partitions, states, mod_partitions, deps_reader = Returns(())
-    )
-    return AffectObservations(
-        f, names, partitions, states, mod_partitions, deps_reader,
-        Returns(()), Returns(nothing), SymbolicT[]
-    )
-end
-
 """
     observation_dependencies(observe, ps)
     observation_dependencies(observe, u, p, t)
@@ -369,8 +360,7 @@ end
 
 Write `vals` (in the order returned by [`observation_parameters`](@ref)) directly into
 the unwrapped ordinary and discrete/timeseries numeric parameters of value provider `ps`,
-without invoking
-integrator parameter hooks. Requires a mutable parameter buffer for `split = false`.
+without invoking integrator parameter hooks. Requires a mutable parameter buffer for `split = false`.
 """
 @inline function set_observation_parameters!(observed_at::AffectObservations, ps, vals)
     return observed_at.param_setter(SciMLBase.unwrap_parameters(parameter_values(ps)), vals)
@@ -402,13 +392,15 @@ function _saves_clock_partitions(observe::AffectObservations, sol)
     # Every observed partition in `identity_partitions` is saved in full (note SciMLBase's
     # `timeseries_parameter_index` returns `nothing` when `timeseries_params_map === nothing`).
     all(idx -> idx in ss.identity_partitions, observe.partitions) && return true
-    if !isempty(observe.clock_syms)
-        return all(
-            sym -> SymbolicIndexingInterface.timeseries_parameter_index(sol, sym) !== nothing,
-            observe.clock_syms
-        )
+    isempty(observe.clock_syms) && return false
+    all(
+        idx -> idx in ss.identity_partitions || any(p -> p[2] == idx, observe.clock_syms),
+        observe.partitions
+    ) || return false
+    return all(observe.clock_syms) do (sym, part_idx)
+        part_idx in ss.identity_partitions ||
+            SymbolicIndexingInterface.timeseries_parameter_index(sol, sym) !== nothing
     end
-    return true
 end
 
 """
@@ -494,7 +486,8 @@ end
 
 function _is_numeric_param_index(pidx, sym = nothing)
     pidx === nothing && return false
-    pidx isa ParameterIndex && return pidx.portion !== NONNUMERIC_PORTION
+    pidx isa ParameterIndex &&
+        return pidx.portion !== NONNUMERIC_PORTION && !(pidx.portion isa SciMLStructures.Caches)
     sym === nothing && return true
     T = symtype(sym)
     return T <: Number || T <: AbstractArray{<:Number}
@@ -515,7 +508,7 @@ function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
     partitions = Int[]
     sym_deps = SymbolicT[]
     param_deps = SymbolicT[]
-    clock_syms = SymbolicT[]
+    clock_syms = Tuple{SymbolicT, Int}[]
     seen_clock_syms = collect_symbols ? Set{SymbolicT}() : nothing
     seen_sym_deps = collect_symbols ? Set{SymbolicT}() : nothing
     queue = Any[]
@@ -551,10 +544,11 @@ function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
                     push!(sym_deps, s)
                 end
             elseif is_timeseries_parameter(sys, s)
-                push!(partitions, Int(timeseries_parameter_index(sys, s).timeseries_idx))
+                part_idx = Int(timeseries_parameter_index(sys, s).timeseries_idx)
+                push!(partitions, part_idx)
                 if seen_clock_syms !== nothing && !(s in seen_clock_syms)
                     push!(seen_clock_syms, s)
-                    push!(clock_syms, s)
+                    push!(clock_syms, (s, part_idx))
                 end
                 _record_numeric_param!(sys, s, seen_sym_deps, sym_deps, param_deps)
             elseif ic !== nothing && (ts = get(ic.dependent_pars_to_timeseries, s, nothing)) !== nothing
