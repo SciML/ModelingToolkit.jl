@@ -530,6 +530,7 @@ function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
                         _is_numeric_param_index(parameter_index(sys, s), s)
                     push!(seen_sym_deps, s)
                     push!(sym_deps, s)
+                    push!(param_deps, s)
                 end
             elseif ic !== nothing && (ts = get(ic.dependent_pars_to_timeseries, s, nothing)) !== nothing
                 union!(partitions, ts)
@@ -549,7 +550,6 @@ function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
                     push!(seen_sym_deps, s)
                     push!(sym_deps, s)
                     push!(param_deps, s)
-                    haskey(obs_map, s) || continue
                 end
                 _enqueue_observed_symbol!(queue, obs_map, seen_obs, s)
             end
