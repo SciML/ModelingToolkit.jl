@@ -286,7 +286,12 @@ function _prepare_fmi_values(g::TypedValueGroup{T}, values) where {T}
 end
 
 function _set_group!(wrapper, ::Val{2}, g::TypedValueGroup, values; terminate_on_error::Bool = true)
-    converted = _prepare_fmi_values(g, values)
+    converted = try
+        _prepare_fmi_values(g, values)
+    catch err
+        cleanup_failed_instance!(wrapper, err; terminate = terminate_on_error)
+        rethrow()
+    end
     vrs = g.vrs
     checked_call!(
         wrapper, g.set, wrapper.instance, vrs, Csize_t(length(vrs)), converted; terminate_on_error
@@ -295,7 +300,12 @@ function _set_group!(wrapper, ::Val{2}, g::TypedValueGroup, values; terminate_on
 end
 
 function _set_group!(wrapper, ::Val{3}, g::TypedValueGroup, values; terminate_on_error::Bool = true)
-    converted = _prepare_fmi_values(g, values)
+    converted = try
+        _prepare_fmi_values(g, values)
+    catch err
+        cleanup_failed_instance!(wrapper, err; terminate = terminate_on_error)
+        rethrow()
+    end
     vrs = g.vrs
     n = Csize_t(length(vrs))
     checked_call!(
@@ -325,16 +335,21 @@ function _get_group!(out, wrapper, version, g::TypedValueGroup{T}) where {T}
     values === out && return nothing
     kind = g.kind
     wide = is_wide_integer(kind)
-    for (j, i) in enumerate(positions)
-        native = values[j]
-        if wide && !(-FMI_EXACT_INT_BOUND <= native <= FMI_EXACT_INT_BOUND)
-            key = (kind, vrs[j])
-            variable = first(mv.name for mv in wrapper.fmu.modelDescription.modelVariables if fmi_key(wrapper.fmu, mv) == key)
-            checked_fmi_integer(native, string(kind), variable)
+    try
+        for (j, i) in enumerate(positions)
+            native = values[j]
+            if wide && !(-FMI_EXACT_INT_BOUND <= native <= FMI_EXACT_INT_BOUND)
+                key = (kind, vrs[j])
+                variable = first(mv.name for mv in wrapper.fmu.modelDescription.modelVariables if fmi_key(wrapper.fmu, mv) == key)
+                checked_fmi_integer(native, string(kind), variable)
+            end
+            value = Float64(native)
+            T !== Int64 || value == native || throw(ArgumentError(lazy"FMI value $native for $(kind) reference $(vrs[j]) cannot be represented exactly as Float64."))
+            out[i] = value
         end
-        value = Float64(native)
-        T !== Int64 || value == native || throw(ArgumentError(lazy"FMI value $native for $(kind) reference $(vrs[j]) cannot be represented exactly as Float64."))
-        out[i] = value
+    catch err
+        cleanup_failed_instance!(wrapper, err; terminate = true)
+        rethrow()
     end
     return nothing
 end
@@ -398,7 +413,7 @@ unsupported.
   For example, `OrdinaryDiffEqCore.BrownFullBasicInit()`.
 - `stop_time`: An optional hard limit passed to the Co-Simulation FMU at initialization.
   The native experiment stop time is undefined when `stop_time` is omitted or `NaN`.
-  Up to v11.48.0 it defaulted to `tspan[2]`. Communication ends at the solve endpoint or
+  Communication ends at the solve endpoint or
   an earlier explicit limit. The host solve continues to its endpoint using the last FMU
   sample.
 - `fmu_initial_states`: If `true`, the FMU's computed initial states are used as default
@@ -1550,7 +1565,7 @@ function _active_solve_end(integrator)
 end
 
 function _root_system(x)
-    while x !== nothing
+    while x !== nothing && hasmethod(symbolic_container, Tuple{typeof(x)})
         next = symbolic_container(x)
         (next === nothing || next === x) && return x
         x = next
@@ -1777,7 +1792,17 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
                     active_ts = history.start_slot <= length(ts) ?
                         view(ts, history.start_slot:lastindex(ts)) : view(ts, 1:0)
                     t_f = Float64(time)
-                    strictly_past = integ.tdir * (t_f - cur_t) < 0
+                    step_floor = !isempty(active_ts) ? Float64(last(active_ts)) : (integ.tdir > 0 ? -Inf : Inf)
+                    if isdefined(integ, :tprev)
+                        tprev_f = Float64(integ.tprev)
+                        if integ.tdir * (tprev_f - step_floor) > 0
+                            step_floor = tprev_f
+                        end
+                    end
+                    in_unsaved_step = !isempty(active_ts) &&
+                        integ.tdir * (t_f - step_floor) > 0 &&
+                        integ.tdir * (cur_t - Float64(last(active_ts))) > 0
+                    strictly_past = !in_unsaved_step && integ.tdir * (t_f - cur_t) < 0
                     # Exempt only narrow bands around actual forward/central FD tgrad steps
                     # (including large-|dt| stiff probes) while catching off-grid past queries.
                     abs_dt = abs(t_f - cur_t)
@@ -1785,8 +1810,7 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
                     is_fd_probe = abs_dt <= 1.0e-10 ||
                         _in_fd_band(abs_dt, max(1.0, abs(cur_t))) ||
                         _in_fd_band(abs_dt, abs(cur_t)) ||
-                        _in_fd_band(abs_dt, integ_dt) ||
-                        _in_fd_band(abs_dt, max(abs(cur_t), integ_dt))
+                        _in_fd_band(abs_dt, integ_dt)
                     is_past = phase_val <= -0.5 || (
                         strictly_past && (!is_fd_probe || _has_saved_time(active_ts, t_f, integ.tdir))
                     )
@@ -1812,7 +1836,6 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
             history = get(wrapper.archive.histories, run_id, nothing)
         end
         if history !== nothing && (!history.active || is_past)
-            prev_next = history.next_saved
             if history.active && wrapper.instance !== nothing && history.flush_pending! !== nothing
                 history.pending_params !== nothing && history.flush_pending!(wrapper, history)
                 sol_t = history.sol_t.value
@@ -1822,18 +1845,7 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
             end
             samples = history.samples
             if samples !== nothing
-                t_f = Float64(time)
-                key = (epoch_val, t_f, phase_val)
-                if phase_val == 0.0 && prev_next < history.next_saved &&
-                        history.flush_pending! !== nothing
-                    sample = history.flush_pending!(
-                        wrapper, history, Val(:lookup_flushed),
-                        prev_next, epoch_val, t_f,
-                        as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params),
-                        haskey(samples, key)
-                    )
-                    sample === nothing || return sample
-                end
+                key = (epoch_val, Float64(time), phase_val)
                 # The saved state already identifies the sample through its run id, epoch and phase.
                 sample = get(samples, key, nothing)
                 sample === nothing || return sample
@@ -1997,36 +2009,6 @@ function (fp::MEFlushPending)(wrapper, history, ::Val{:pre_sibling_event}, src_p
     return true
 end
 
-function (fp::MEFlushPending)(
-        wrapper, history, ::Val{:lookup_flushed}, prev_next::Int, epoch_val::Float64,
-        t_f::Float64, states_v, inputs_v, params_v, require_match::Bool
-    )
-    integ = wrapper.owner === nothing ? nothing : wrapper.owner.value
-    integ === nothing && return nothing
-    samples = history.samples
-    samples === nothing && return nothing
-    sol = SciMLBase.get_sol(integ)
-    MTKBase.saves_observations(fp.observed_at, sol) || return nothing
-    stop_slot = min(history.next_saved - 1, length(sol.t))
-    candidates = Int[]
-    for i in prev_next:stop_slot
-        Float64(sol.t[i]) == t_f && haskey(samples, (epoch_val, t_f, -Float64(i))) &&
-            push!(candidates, i)
-    end
-    isempty(candidates) && return nothing
-    !require_match && length(candidates) == 1 &&
-        return samples[(epoch_val, t_f, -Float64(only(candidates)))]
-    uw_p = SciMLBase.unwrap_parameters(integ.p)
-    for i in candidates
-        pt = fp.observed_at(sol, i; live_parameters = uw_p)
-        if isequal(as_fmi_vector(pt.state_values), states_v) &&
-                isequal(as_fmi_vector(pt.inputs), inputs_v) &&
-                isequal(as_fmi_vector(pt.params), params_v)
-            return samples[(epoch_val, t_f, -Float64(i))]
-        end
-    end
-    return require_match ? nothing : samples[(epoch_val, t_f, -Float64(first(candidates)))]
-end
 
 function (fp::MEFlushPending)(wrapper, history, ::Val{:post_sibling_event}, src_parts)
     src_parts !== nothing && !any(p -> p in src_parts, fp.observed_at.partitions) && return false
@@ -2307,10 +2289,11 @@ function prepare_me_affect(f, observed_at, setters)
     return MEAffect(f, observed_at, set_run!, set_epoch!, set_phase!, set_discrete_outputs!), adapt
 end
 
-function record_me_native_save!(observed_at, integrator, i, finalizing)
+function record_me_native_save!(observed_at, set_phase!, integrator, i, finalizing)
     uw_p = SciMLBase.unwrap_parameters(integrator.p)
     o = observed_at(integrator.u, uw_p, integrator.t)
-    history = active_me_history(o.wrapper)
+    wrapper = o.wrapper
+    history = active_me_history(wrapper)
     history === nothing && return nothing
     history.saw_save_hook = true
     if i === nothing
@@ -2319,23 +2302,35 @@ function record_me_native_save!(observed_at, integrator, i, finalizing)
         history.retained_restart = true
         return nothing
     end
-    !finalizing && history.active && history.native_affect_depth > 0 || return nothing
+    (!finalizing && history.active) || return nothing
     sol = SciMLBase.get_sol(integrator)
     MTKBase.saves_observations(observed_at, sol) || return nothing
     saved_time = Float64(sol.t[i])
     saved_time == Float64(integrator.t) || return nothing
-    point = observed_at(sol, i; live_parameters = uw_p)
-    point.run_id == o.run_id && point.event_epoch == o.event_epoch || return nothing
-    history.manual_boundaries[i] = MENativeBoundary(
-        me_key(point, saved_time), i, copy(as_fmi_vector(point.inputs))
-    )
+    if history.native_affect_depth > 0
+        point = observed_at(sol, i; live_parameters = uw_p)
+        point.run_id == o.run_id && point.event_epoch == o.event_epoch || return nothing
+        history.manual_boundaries[i] = MENativeBoundary(
+            me_key(point, saved_time), i, copy(as_fmi_vector(point.inputs))
+        )
+        if wrapper.in_solve && wrapper.instance !== nothing && history.next_saved <= i
+            save_me_points!(observed_at, set_phase!, history, o, integrator)
+        end
+    elseif history.native_boundary !== nothing && i == history.native_boundary.slot &&
+            saved_time == history.native_boundary.key[2] &&
+            wrapper.in_solve && wrapper.instance !== nothing && history.next_saved <= i
+        if save_me_points!(observed_at, set_phase!, history, o, integrator)
+            history.native_boundary = nothing
+        end
+    end
     return nothing
 end
 
 function prepare_me_step(f, observed_at, setters)
     affect, adapt = prepare_me_affect(f, observed_at, setters)
+    set_phase! = get(setters, :phase, nothing)
     on_save = adapt === nothing ? nothing :
-        (integrator, i, finalizing) -> record_me_native_save!(observed_at, integrator, i, finalizing)
+        (integrator, i, finalizing) -> record_me_native_save!(observed_at, set_phase!, integrator, i, finalizing)
     return affect, adapt, :after_callbacks, on_save
 end
 
@@ -2862,7 +2857,13 @@ function fmiMEInitialize!(
             existing.finalized_len == 1 && length(sol.t) == 1 && (
                 !isequal(first(sol.t), Float64(integrator.t)) ||
                     (
-                    !existing.saw_save_hook && (
+                    !(
+                        existing.saw_save_hook || (
+                            isdefined(integrator, :opts) &&
+                                hasfield(typeof(integrator.opts), :save_discretes) &&
+                                integrator.opts.save_discretes
+                        )
+                    ) && (
                         has_saved_token ?
                             Float64(observed_at(sol, firstindex(sol.t)).run_id) == Float64(existing.run_id) :
                             ismutable(sol.u[1]) && existing.finalized_u1.value === sol.u[1]
