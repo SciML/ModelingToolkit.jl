@@ -1715,8 +1715,15 @@ function (::MEStepDue)(wrapper, states, inputs, params, time)
         needs_sample_flush = sol_t !== nothing && history.next_saved <= length(sol_t) && (
             history.native_boundary !== nothing ||
                 (
-                has_me_output_history(history) && history.next_saved > firstindex(sol_t) &&
-                    Float64(sol_t[history.next_saved]) == Float64(sol_t[history.next_saved - 1])
+                has_me_output_history(history) && (
+                    (
+                        history.next_saved > firstindex(sol_t) &&
+                            Float64(sol_t[history.next_saved]) == Float64(sol_t[history.next_saved - 1])
+                    ) || (
+                        length(sol_t) > firstindex(sol_t) &&
+                            Float64(sol_t[end]) == Float64(sol_t[end - 1])
+                    )
+                )
             ) || (
                 history.next_saved == history.start_slot && history.start_slot > firstindex(sol_t)
             )
@@ -2321,6 +2328,7 @@ function record_me_native_save!(observed_at, set_phase!, integrator, i, finalizi
     MTKBase.saves_observations(observed_at, sol) || return nothing
     saved_time = Float64(sol.t[i])
     saved_time == Float64(integrator.t) || return nothing
+    flushed = false
     if history.native_affect_depth > 0
         point = observed_at(sol, i; live_parameters = uw_p)
         point.run_id == o.run_id && point.event_epoch == o.event_epoch || return nothing
@@ -2328,7 +2336,7 @@ function record_me_native_save!(observed_at, set_phase!, integrator, i, finalizi
             me_key(point, saved_time), i, copy(as_fmi_vector(point.inputs))
         )
         if wrapper.in_solve && wrapper.instance !== nothing && history.next_saved <= i
-            save_me_points!(observed_at, set_phase!, history, o, integrator)
+            flushed = save_me_points!(observed_at, set_phase!, history, o, integrator)
         end
     elseif wrapper.in_solve && wrapper.instance !== nothing && history.next_saved <= i && (
             (
@@ -2339,7 +2347,13 @@ function record_me_native_save!(observed_at, set_phase!, integrator, i, finalizi
                     Float64(sol.t[i - 1]) == saved_time
             )
         )
-        save_me_points!(observed_at, set_phase!, history, o, integrator)
+        flushed = save_me_points!(observed_at, set_phase!, history, o, integrator)
+    end
+    if flushed && wrapper.instance !== nothing
+        sync_me_point!(
+            wrapper, as_fmi_vector(o.state_values), as_fmi_vector(o.inputs),
+            as_fmi_vector(o.params), saved_time
+        )
     end
     return nothing
 end
@@ -2979,7 +2993,7 @@ function fmiMEInitialize!(
     had_startup_change || SciMLBase.derivative_discontinuity!(integrator, false)
     history === nothing && return updates
     history.tracked = tracking_states_saved(sol, integrator, set_run!, set_epoch!, set_phase!)
-    if pre_init_changed && !MTKBase.saves_observations(observed_at, sol)
+    if pre_init_changed
         history.eventful = true
     end
     history.pending_params = _snapshot_pending_params(observed_at, integrator)
