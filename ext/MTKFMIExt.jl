@@ -75,7 +75,8 @@ function checked_call!(wrapper, f::F, args...; terminate_on_error::Bool = true) 
     status = result isa Tuple ? first(result) : result
     if fmu_status_is_error(version, status, nameof(f))
         terminate = terminate_on_error && (
-            version isa Val{2} ? status != FMI.fmi2StatusFatal :
+            version isa Val{2} ?
+                status != FMI.fmi2StatusFatal && status != FMI.fmi2StatusError :
                 status != FMI.fmi3StatusFatal && status != FMI.fmi3StatusError
         )
         err = ErrorException("FMU Error in $(nameof(f)): status $status")
@@ -1580,40 +1581,45 @@ function _foreach_sibling_wrapper(f, wrapper, integrator; include_all::Bool = fa
     return nothing
 end
 
+function _cleanup_integrator_siblings!(wrapper, integrator, failures)
+    sol_t = SciMLBase.get_sol(integrator).t
+    try
+        _foreach_sibling_wrapper(wrapper, integrator; include_all = true) do other
+            hist = find_sol_history(other, sol_t)
+            hist !== nothing && (hist.retained_restart = false)
+            if other.owner !== nothing && other.owner.value === integrator
+                try
+                    deactivate_me_history!(other)
+                    reset_instance!(other; terminate = true)
+                catch err
+                    push!(failures, err)
+                end
+            elseif other.pending_preinit !== nothing &&
+                    other.pending_preinit.owner.value === integrator
+                other.pending_preinit = nothing
+            end
+        end
+    catch err
+        push!(failures, err)
+    end
+    return nothing
+end
+
 function cleanup_failed_instance!(wrapper, cause; terminate)
     failures = Any[cause]
-    function release!(instance, terminate)
-        return try
-            deactivate_me_history!(instance)
-            reset_instance!(instance; terminate)
-        catch err
-            push!(failures, err)
-        end
-    end
     integrator = isnothing(wrapper.owner) ? nothing : wrapper.owner.value
-    sol_t = integrator !== nothing ? SciMLBase.get_sol(integrator).t : nothing
-    if sol_t !== nothing
-        h = find_sol_history(wrapper, sol_t)
-        h !== nothing && (h.retained_restart = false)
-    end
-    release!(wrapper, terminate)
     if integrator !== nothing
-        # A failed callback can exit before the solver invokes sibling finalizers.
-        try
-            _foreach_sibling_wrapper(wrapper, integrator; include_all = true) do other
-                h = find_sol_history(other, sol_t)
-                h !== nothing && (h.retained_restart = false)
-                if other.owner !== nothing && other.owner.value === integrator
-                    release!(other, true)
-                elseif other.pending_preinit !== nothing &&
-                        other.pending_preinit.owner.value === integrator
-                    other.pending_preinit = nothing
-                end
-            end
-        catch err
-            push!(failures, err)
-        end
+        hist = find_sol_history(wrapper, SciMLBase.get_sol(integrator).t)
+        hist !== nothing && (hist.retained_restart = false)
     end
+    try
+        deactivate_me_history!(wrapper)
+        reset_instance!(wrapper; terminate)
+    catch err
+        push!(failures, err)
+    end
+    # A failed callback can exit before the solver invokes sibling finalizers.
+    integrator !== nothing && _cleanup_integrator_siblings!(wrapper, integrator, failures)
     length(failures) == 1 || throw(CompositeException(failures))
     return nothing
 end
@@ -2511,11 +2517,13 @@ function _run_me_init_hook!(h::MEInitHook, cb, u, t, integrator, uw_p)
     end
     res = try
         h.init(h.original_cb, u, t, integrator)
-    catch
+    catch err
+        failures = Any[err]
         wrapper.pending_preinit = nothing
-        h = find_sol_history(wrapper, SciMLBase.get_sol(integrator).t)
-        h !== nothing && (h.retained_restart = false)
-        rethrow()
+        hist = find_sol_history(wrapper, SciMLBase.get_sol(integrator).t)
+        hist !== nothing && (hist.retained_restart = false)
+        _cleanup_integrator_siblings!(wrapper, integrator, failures)
+        length(failures) == 1 ? rethrow() : throw(CompositeException(failures))
     end
     if wrapper.pending_preinit !== nothing &&
             wrapper.pending_preinit.owner.value === integrator &&
@@ -2982,7 +2990,6 @@ function fmiMEInitialize!(
                 (0.0, Float64(integrator.t), phase0),
                 fresh.next_saved, copy(inputs)
             )
-            wrapper.pending_preinit = nothing
             fresh
         else
             fresh = allocate_me_history!(wrapper, sol.t; erase_prior = true)
@@ -2999,7 +3006,6 @@ function fmiMEInitialize!(
             fresh
         end
     else
-        wrapper.pending_preinit = nothing
         nothing
     end
     wrapper.in_solve = true

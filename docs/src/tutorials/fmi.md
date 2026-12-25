@@ -131,7 +131,11 @@ keep all FMU component states (including internal tracking states) along with ev
 discrete clock partition its inputs read; otherwise reading outputs raises an
 `ArgumentError`. If a live eventful solve without tracking states shares the same FMU
 wrapper as a separate smooth untracked solve, querying either rejects output replay until
-the eventful solution is garbage-collected.
+the eventful solution is garbage-collected. After mutating an observed ordinary
+parameter directly on a live integrator with `setp`, advance the integrator or call
+`savevalues!(integrator, true)` before reading the current slot directly via
+`integrator.sol[output, end]`, since an un-disambiguated read at `integrator.t`
+evaluates the live integrator state.
 
 ```@repl fmi
 sol(0.0:0.1:1.0; idxs = sys.mass__a)

@@ -3556,9 +3556,9 @@ end
             sol_t2 = solve(prob_t2, Tsit5(); dt = 0.01, adaptive = false)
             @test sol_t2.retcode == SciMLBase.ReturnCode.Terminated
             @test sol_t2.t[end] ≈ 0.02
-            @test sol_t2(0.01; idxs = sys_t2.add_t2.out2, continuity = :left) ≈ 0.08
-            @test sol_t2(0.02; idxs = sys_t2.add_t2.out2) ≈ 0.16
-            @test sol_t2[sys_t2.add_t2.out2][end] ≈ 0.16
+            @test sol_t2(0.01; idxs = sys_t2.add_t2.out2, continuity = :left) ≈ 0.02
+            @test sol_t2(0.02; idxs = sys_t2.add_t2.out2) ≈ 0.06
+            @test sol_t2[sys_t2.add_t2.out2][end] ≈ 0.06
             @test_throws r"FMI.*snapshot" sol_t2(0.015; idxs = sys_t2.add_t2.out2)
             @test isempty(fmu_t2.components)
         finally
@@ -3705,4 +3705,70 @@ end
     @test sol_r2(0.015; idxs = sys_r.add_r2.out) ≈ 5.0
     @test isempty(fmu_r1.components)
     @test isempty(fmu_r2.components)
+
+    # FMI 2 fmi2StatusError outside Initialization Mode skips fmi2Terminate and frees the instance
+    fmu_e2 = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    failed_e2 = Ref{Ptr{Cvoid}}(C_NULL)
+    orig_comp_e2 = fmu_e2.cCompletedIntegratorStep
+    orig_term_e2 = fmu_e2.cTerminate
+    orig_free_e2 = fmu_e2.cFreeInstance
+    freed_e2 = Ref(0)
+    terminated_e2 = Ref(0)
+    function completed_e2(instance, no_reset, event, terminate)
+        failed_e2[] = instance
+        return Cuint(FMI.fmi2StatusError)
+    end
+    function terminate_e2(instance)
+        instance == failed_e2[] && (terminated_e2[] += 1)
+        return ccall(orig_term_e2, Cuint, (Ptr{Cvoid},), instance)
+    end
+    function free_e2(instance)
+        instance == failed_e2[] && (freed_e2[] += 1)
+        return ccall(orig_free_e2, Cvoid, (Ptr{Cvoid},), instance)
+    end
+    comp_hook_e2 = @cfunction($completed_e2, Cuint, (Ptr{Cvoid}, Cint, Ptr{Cint}, Ptr{Cint}))
+    term_hook_e2 = @cfunction($terminate_e2, Cuint, (Ptr{Cvoid},))
+    free_hook_e2 = @cfunction($free_e2, Cvoid, (Ptr{Cvoid},))
+    fmu_e2.cCompletedIntegratorStep = Base.unsafe_convert(Ptr{Cvoid}, comp_hook_e2)
+    fmu_e2.cTerminate = Base.unsafe_convert(Ptr{Cvoid}, term_hook_e2)
+    fmu_e2.cFreeInstance = Base.unsafe_convert(Ptr{Cvoid}, free_hook_e2)
+    GC.@preserve comp_hook_e2 term_hook_e2 free_hook_e2 begin
+        try
+            sys_e2 = adder_system(fmu_e2, :ME)
+            prob_e2 = ODEProblem(sys_e2, [sys_e2.adder.c => 0.0], (0.0, 0.02))
+            @test_throws r"fmi2StatusError" solve(prob_e2, Tsit5(); dt = 0.01, adaptive = false)
+            @test failed_e2[] != C_NULL
+            @test terminated_e2[] == 0
+            @test freed_e2[] == 1
+            @test isempty(fmu_e2.components)
+        finally
+            fmu_e2.cCompletedIntegratorStep = orig_comp_e2
+            fmu_e2.cTerminate = orig_term_e2
+            fmu_e2.cFreeInstance = orig_free_e2
+        end
+    end
+
+    # Mixed CS + ME: throwing callback initialize hook releases already-initialized CS sibling
+    fmu_cs_ih = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :CS)
+    fmu_me_ih = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named cs_ih = MTK.FMIComponent(Val(2); fmu = fmu_cs_ih, type = :CS, communication_step_size = 0.01)
+    @named me_ih = MTK.FMIComponent(Val(2); fmu = fmu_me_ih, type = :ME)
+    @mtkcompile sys_mix_ih = System(
+        [cs_ih.a ~ 1.0, cs_ih.b ~ 0.0, me_ih.a ~ 1.0, me_ih.b ~ 0.0], t;
+        systems = [cs_ih, me_ih]
+    )
+    prob_mix_ih = ODEProblem(
+        sys_mix_ih,
+        [sys_mix_ih.cs_ih.c => 0.0, sys_mix_ih.cs_ih.value => 0.0, sys_mix_ih.me_ih.c => 0.0, sys_mix_ih.me_ih.value => 0.0],
+        (0.0, 0.04)
+    )
+    cb_mix_ih = DiscreteCallback(
+        (u, tv, integ) -> false, integ -> nothing;
+        initialize = (cb, u, tv, integ) -> error("boom mixed init")
+    )
+    @test_throws ErrorException("boom mixed init") solve(
+        prob_mix_ih, Tsit5(); dt = 0.01, adaptive = false, callback = cb_mix_ih
+    )
+    @test isempty(fmu_cs_ih.components)
+    @test isempty(fmu_me_ih.components)
 end
