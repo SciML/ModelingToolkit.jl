@@ -1405,17 +1405,22 @@ Dispatches on the affect type:
 - `AffectSystem` → delegates to [`compile_equational_affect`](@ref)
 - `ImperativeAffect` → delegates to [`compile_functional_affect`](@ref)
 """
+function _preserve_prepared_affect(compiled, transformed, role::Symbol)
+    if role in (:affect, :affect_neg) && transformed !== compiled &&
+            compiled isa FunctionalAffect{<:PreparedAffect}
+        prepared = compiled.user_affect
+        return PreparedAffect(transformed, prepared.adapt, prepared.after_callbacks, prepared.on_save)
+    end
+    return transformed
+end
+
 function compile_affect(
         aff::Union{Nothing, Affect}, cb::AbstractCallback, sys::AbstractSystem;
         default = nothing, affect_transform = nothing, role::Symbol = :affect, kwargs...
     )
     compiled = _compile_affect(aff, cb, sys; default, kwargs...)
     transformed = transform_affect(compiled, aff, cb, sys, affect_transform, role)
-    if role === :affect && transformed !== compiled && compiled isa FunctionalAffect{<:PreparedAffect}
-        prepared = compiled.user_affect
-        return PreparedAffect(transformed, prepared.adapt, prepared.after_callbacks, prepared.on_save)
-    end
-    return transformed
+    return _preserve_prepared_affect(compiled, transformed, role)
 end
 
 """
@@ -1444,9 +1449,13 @@ function compile_affect_pair(cb, sys; affect_transform = nothing, kwargs...)
     compiled = _compile_affect(cb.affect, cb, sys; default = EMPTY_AFFECT, kwargs...)
     compiled_neg = cb.affect_neg === cb.affect ? compiled :
         _compile_affect(cb.affect_neg, cb, sys; default = EMPTY_AFFECT, kwargs...)
+    transformed = transform_affect(compiled, cb.affect, cb, sys, affect_transform, :affect)
+    transformed_neg = transform_affect(
+        compiled_neg, cb.affect_neg, cb, sys, affect_transform, :affect_neg
+    )
     return (
-        transform_affect(compiled, cb.affect, cb, sys, affect_transform, :affect),
-        transform_affect(compiled_neg, cb.affect_neg, cb, sys, affect_transform, :affect_neg),
+        _preserve_prepared_affect(compiled, transformed, :affect),
+        _preserve_prepared_affect(compiled_neg, transformed_neg, :affect_neg),
     )
 end
 
@@ -1750,6 +1759,13 @@ function SciMLBase.split_callbacks(cs, ds, prepared::PreparedCallbacks, supplied
     return SciMLBase.split_callbacks(cs, ds, prepared.after_callbacks...)
 end
 
+"""
+    is_prepared_affect(f) -> Bool
+
+Return `true` when `f` is a compiled affect carrying `ImperativeAffect(...; prepare)`
+metadata (either directly or wrapped in a [`FunctionalAffect`](@ref)). Callback adapters
+use this predicate to avoid double-wrapping prepared affects inside mixed callbacks.
+"""
 is_prepared_affect(f) = false
 is_prepared_affect(f::FunctionalAffect) = f.user_affect isa PreparedAffect
 is_prepared_affect(f::PreparedAffect) = true
@@ -1803,8 +1819,64 @@ function adapt_if_unprepared(cb::SciMLBase.ContinuousCallback, adapters)
     (is_prepared_affect(cb.affect!) && is_prepared_affect(cb.affect_neg!)) && return cb
     return apply_callback_adapters(cb, adapters)
 end
+function _adapt_vector_affect_entries(entries, adapters)
+    return map(entries) do f
+        if f === nothing || f === EMPTY_AFFECT || is_prepared_affect(f)
+            f
+        else
+            apply_callback_adapters(SciMLBase.DiscreteCallback(Returns(false), f), adapters).affect!
+        end
+    end
+end
+
+function _rebuild_vector_callback(cb::SciMLBase.VectorContinuousCallback, affect!, affect_neg!)
+    @static if pkgversion(SciMLBase) < v"3"
+        return SciMLBase.VectorContinuousCallback(
+            cb.condition, affect!, affect_neg!, cb.len;
+            initialize = cb.initialize, finalize = cb.finalize,
+            cb.idxs, cb.rootfind, cb.interp_points,
+            cb.save_positions, cb.dtrelax, cb.abstol, cb.reltol, cb.repeat_nudge,
+            cb.initializealg, cb.saved_clock_partitions, cb.maybe_discontinuity,
+            cb.initialize_save_discretes
+        )
+    else
+        return SciMLBase.VectorContinuousCallback(
+            cb.condition, affect!, cb.len;
+            initialize = cb.initialize, finalize = cb.finalize,
+            cb.idxs, cb.rootfind, cb.interp_points,
+            cb.save_positions, cb.dtrelax, cb.abstol, cb.reltol, cb.repeat_nudge,
+            cb.initializealg, cb.saved_clock_partitions, cb.maybe_discontinuity,
+            cb.initialize_save_discretes
+        )
+    end
+end
+
 function adapt_if_unprepared(cb::SciMLBase.VectorContinuousCallback, adapters)
-    return is_prepared_affect(cb.affect!) ? cb : apply_callback_adapters(cb, adapters)
+    va = cb.affect!
+    if va isa VectorAffect
+        @static if pkgversion(SciMLBase) < v"3"
+            new_va = VectorAffect(va.eq2affect, _adapt_vector_affect_entries(va.affects, adapters))
+            new_va_neg = cb.affect_neg! isa VectorAffect ?
+                VectorAffect(
+                    cb.affect_neg!.eq2affect,
+                    _adapt_vector_affect_entries(cb.affect_neg!.affects, adapters)
+                ) : cb.affect_neg!
+        else
+            new_va = VectorAffect(
+                va.eq2affect,
+                _adapt_vector_affect_entries(va.affects, adapters),
+                _adapt_vector_affect_entries(va.affect_negs, adapters)
+            )
+            new_va_neg = nothing
+        end
+        # Run adapters on a placeholder affect so initialize/finalize hooks are still adapted
+        # without wrapping prepared FMU affects inside the VectorAffect.
+        adapted_shell = apply_callback_adapters(
+            _rebuild_vector_callback(cb, EMPTY_AFFECT, EMPTY_AFFECT), adapters
+        )
+        return _rebuild_vector_callback(adapted_shell, new_va, new_va_neg)
+    end
+    return is_prepared_affect(va) ? cb : apply_callback_adapters(cb, adapters)
 end
 function adapt_if_unprepared(cb::SciMLBase.CallbackSet, adapters)
     return SciMLBase.CallbackSet(

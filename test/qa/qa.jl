@@ -64,7 +64,8 @@ end
         ModelingToolkit.saves_observations, Tuple{ModelingToolkitBase.AffectObservations, Any}
     )
     for fn in (
-            :saves_observations, :notify_discrete_save!, :observation_dependencies,
+            :saves_observations, :notify_discrete_save!, :is_prepared_affect,
+            :observation_dependencies,
             :observation_parameters, :set_observation_parameters!,
             :VariableObservedSentinel,
         )
@@ -161,7 +162,7 @@ const REEXPORTED_API = (
     :independent_variable, :independent_variables, :InfiniteOptCollocation,
     :InfiniteOptDynamicOptProblem, :Initial, :initial_conditions, :initialization_equations,
     :InitializationProblem, :inputs, :instream, :irreducibles, :is_alg_equation, :is_bound,
-    :is_diff_equation, :iscomplete, :isdisturbance, :isinitial, :isinput, :isirreducible,
+    :is_diff_equation, :is_prepared_affect, :iscomplete, :isdisturbance, :isinitial, :isinput, :isirreducible,
     :isoutput, :isparameter, :istunable, :JuMPCollocation, :JuMPDynamicOptProblem, :jumps,
     :JumpSystem, :limited, :limitnew, :limitold, :linear_fractional_to_ordinary,
     :liouville_transform, :LocalScope,

@@ -2987,6 +2987,37 @@ end
     @test (nothing, false) in slots
 end
 
+@testset "affect_transform preserves PreparedAffect on continuous events" begin
+    @independent_variables t
+    D = Differential(t)
+    @variables x(t) = 1.0
+    prep_calls = Ref(0)
+    prep_cb_affect = ImperativeAffect(
+        (m, o, ctx, integ) -> (; x = o.x + 1.0);
+        modified = (; x), observed = (; x),
+        prepare = (f, observe, setters) -> (f, cb -> (prep_calls[] += 1; cb))
+    )
+    @named sys = System(
+        [D(x) ~ -1.0], t;
+        continuous_events = [
+            SymbolicContinuousCallback(
+                [x ~ 0.5], prep_cb_affect; rootfind = SciMLBase.RightRootFind
+            ),
+        ]
+    )
+    sys = mtkcompile(sys)
+    wrapped_calls = Ref(0)
+    affect_transform = (compiled, cb, s; role) -> function (integ, args...)
+        wrapped_calls[] += 1
+        return compiled(integ, args...)
+    end
+    prob = ODEProblem(sys, [], (0.0, 1.0); affect_transform)
+    @test prep_calls[] == 1
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test wrapped_calls[] >= 1
+end
+
 
 function _sentinel_obs(x, opt)
     isnan(opt) && return x + 10.0
@@ -3030,14 +3061,22 @@ end
     sol_err = solve(prob_err, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys.x, sys.opt])
     @test_throws ArgumentError("explicit inner error") sol_err[sys.y]
 
-    # In-place observed call and numargs forwarding
+    # In-place observed call exercises OptionalStateOverlay and forwards numargs
     obs_y = SymbolicIndexingInterface.observed(sys, [sys.y])
     @test SciMLBase.numargs(obs_y) == (3, 4)
+    struct _UnsavedIdxView <: AbstractVector{Float64}
+        u::Vector{Float64}
+        missing_idx::Int
+    end
+    Base.size(v::_UnsavedIdxView) = size(v.u)
+    Base.getindex(v::_UnsavedIdxView, i::Int) =
+        i == v.missing_idx ? throw(ArgumentError("State $i was not saved.")) : v.u[i]
+    opt_idx = SymbolicIndexingInterface.variable_index(sys, sys.opt)
     out_buf = [0.0]
-    obs_y(out_buf, sol_proj.u[1] |> (u -> SciMLBase.state_values(sol_proj, 1)), SciMLBase.parameter_values(sol_proj), 0.0)
-    @test out_buf[1] ≈ 3.0
+    obs_y(out_buf, _UnsavedIdxView(prob.u0, opt_idx), SciMLBase.parameter_values(sol_proj), 0.0)
+    @test out_buf[1] ≈ 12.0
 
-    # Array variable with observed_sentinel metadata
+    # Array variable with observed_sentinel metadata (explicit sibling does not poison unsaved sibling)
     @variables aopt(t)[1:2] = [1.0, 2.0] [irreducible = true, observed_sentinel = NaN]
     @mtkcompile asys = System(
         [D(x) ~ 1.0, D(aopt[1]) ~ 0.0, D(aopt[2]) ~ 0.0, y ~ _sentinel_obs(x, aopt[1]) + aopt[2]], t
@@ -3045,6 +3084,7 @@ end
     aprob = ODEProblem(asys, [], (0.0, 0.01))
     asol = solve(aprob, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [asys.x, asys.aopt[2]])
     @test asol[asys.y] ≈ [14.0, 14.01]
+    @test asol[asys.y + asys.aopt[2]] ≈ [16.0, 16.01]
     @test_throws ArgumentError asol[asys.aopt[1]]
 
     # Namespaced compound expression referencing both observed and optional state still throws

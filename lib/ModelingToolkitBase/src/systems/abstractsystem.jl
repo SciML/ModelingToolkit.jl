@@ -538,13 +538,9 @@ function wrap_optional_observed(sys::AbstractSystem, sym, f)
     SU.search_variables!(raw_explicit, sym_list; is_atomic)
     ns_map = get_namespace_map(sys)
     explicit_vars = Set{SymbolicT}()
-    explicit_expanded = Set{SymbolicT}()
     for v in raw_explicit
         vn = isempty(ns_map) ? v : get(ns_map, v, v)
         push!(explicit_vars, vn)
-        push!(explicit_expanded, vn)
-        parent, _ = split_indexed_var(vn)
-        push!(explicit_expanded, parent)
     end
 
     obs = observed(sys)
@@ -560,7 +556,7 @@ function wrap_optional_observed(sys::AbstractSystem, sym, f)
     for (idx, var) in enumerate(dvs)
         sent = observed_sentinel(var)
         sent === nothing && continue
-        (var in explicit_expanded || split_indexed_var(var)[1] in explicit_expanded) && continue
+        (var in explicit_vars || split_indexed_var(var)[1] in explicit_vars) && continue
         (var in indirect_vars || split_indexed_var(var)[1] in indirect_vars) || continue
         push!(opt_idxs, idx)
         push!(opt_sentinels, sent)
@@ -568,7 +564,7 @@ function wrap_optional_observed(sys::AbstractSystem, sym, f)
     isempty(opt_idxs) && return f
     S = mapreduce(typeof, promote_type, opt_sentinels)
     typed_sentinels = S[convert(S, x) for x in opt_sentinels]
-    n_oop = first(SciMLBase.numargs(f))
+    n_oop = minimum(SciMLBase.numargs(f))
     return OptionalObservedFunction(f, opt_idxs, typed_sentinels, n_oop)
 end
 
