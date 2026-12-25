@@ -1127,6 +1127,7 @@ mutable struct FMI2InstanceWrapper
     solve_end::Float64
     const needs_completed_step::Bool
     last_completed_step::Float64
+    last_step_time::Float64
     pending_step_time::Float64
     pending_step_result::Tuple{Bool, Bool}
     pending_preinit::Any
@@ -1151,7 +1152,7 @@ function FMI2InstanceWrapper(
         TypedValueReferences(inputs, FMI2_ACCESSORS), InputSplit(inputs, discrete_inputs, FMI2_ACCESSORS),
         zeros(FMI.fmi2Real, number_of_events(fmu)),
         TypedValueReferences(discrete_outputs, FMI2_ACCESSORS), zeros(length(discrete_outputs)), NaN,
-        zeros(length(params)), false, nothing, Inf, needs_completed_step(fmu), NaN,
+        zeros(length(params)), false, nothing, Inf, needs_completed_step(fmu), NaN, NaN,
         NaN, (false, false), nothing, MEOutputArchive(), nothing
     )
 end
@@ -1167,7 +1168,7 @@ function clone_me_wrapper(w::FMI2InstanceWrapper)
         clone_refs(w.inputs), clone_input_split(w.input_split),
         similar(w.event_indicators),
         clone_refs(w.discrete_outputs), similar(w.discrete_outputs_buffer), NaN,
-        similar(w.instance_params), false, nothing, Inf, w.needs_completed_step, NaN,
+        similar(w.instance_params), false, nothing, Inf, w.needs_completed_step, NaN, NaN,
         NaN, (false, false), nothing, MEOutputArchive(), nothing
     )
 end
@@ -1218,7 +1219,7 @@ function get_instance_ME!(wrapper::FMI2InstanceWrapper, inputs, params, t, state
     if wrapper.instance === nothing
         get_instance_common!(wrapper, inputs, params, t)
         states === nothing || set_initial_states!(wrapper, states)
-        @statuscheck FMI.fmi2ExitInitializationMode(wrapper.instance)
+        checked_call!(wrapper, FMI.fmi2ExitInitializationMode, wrapper.instance; terminate_on_error = false)
         # the instance is now in Event Mode
         leave_event_mode!(wrapper)
     end
@@ -1239,7 +1240,7 @@ function get_instance_CS!(wrapper::FMI2InstanceWrapper, states, inputs, params, 
     if wrapper.instance === nothing
         get_instance_common!(wrapper, inputs, params, t, t_end)
         set_initial_states!(wrapper, states)
-        @statuscheck FMI.fmi2ExitInitializationMode(wrapper.instance)
+        checked_call!(wrapper, FMI.fmi2ExitInitializationMode, wrapper.instance; terminate_on_error = false)
     else
         # A Co-Simulation FMU integrates its own states: they are written only to start it.
         # Between steps the FMI standard lets the caller write inputs (and tunable
@@ -1264,6 +1265,7 @@ function reset_instance!(wrapper; terminate = true, keep_preinit = false)
     wrapper.in_solve = false
     wrapper.owner = nothing
     wrapper.solve_end = Inf
+    wrapper.last_step_time = NaN
     wrapper.pending_step_time = NaN
     wrapper.pending_step_result = (false, false)
     wrapper.init_resync! = nothing
@@ -1359,6 +1361,7 @@ mutable struct FMI3InstanceWrapper
     solve_end::Float64
     const needs_completed_step::Bool
     last_completed_step::Float64
+    last_step_time::Float64
     pending_step_time::Float64
     pending_step_result::Tuple{Bool, Bool}
     pending_preinit::Any
@@ -1383,7 +1386,7 @@ function FMI3InstanceWrapper(
         TypedValueReferences(inputs, FMI3_ACCESSORS), InputSplit(inputs, discrete_inputs, FMI3_ACCESSORS),
         zeros(FMI.fmi3Float64, number_of_events(fmu)),
         TypedValueReferences(discrete_outputs, FMI3_ACCESSORS), zeros(length(discrete_outputs)), NaN,
-        zeros(length(params)), false, nothing, Inf, needs_completed_step(fmu), NaN,
+        zeros(length(params)), false, nothing, Inf, needs_completed_step(fmu), NaN, NaN,
         NaN, (false, false), nothing, MEOutputArchive(), nothing
     )
 end
@@ -1399,7 +1402,7 @@ function clone_me_wrapper(w::FMI3InstanceWrapper)
         clone_refs(w.inputs), clone_input_split(w.input_split),
         similar(w.event_indicators),
         clone_refs(w.discrete_outputs), similar(w.discrete_outputs_buffer), NaN,
-        similar(w.instance_params), false, nothing, Inf, w.needs_completed_step, NaN,
+        similar(w.instance_params), false, nothing, Inf, w.needs_completed_step, NaN, NaN,
         NaN, (false, false), nothing, MEOutputArchive(), nothing
     )
 end
@@ -1422,7 +1425,7 @@ function get_instance_common!(wrapper::FMI3InstanceWrapper, inputs, params, t, t
         wrapper, FMI.fmi3EnterInitializationMode, wrapper.instance, FMI.fmi3False,
         zero(FMI.fmi3Float64), t, stop_time_defined, stop_time; terminate_on_error = false
     )
-    set_values!(wrapper, wrapper.inputs, inputs)
+    set_values!(wrapper, wrapper.inputs, inputs; terminate_on_error = false)
     wrapper.input_split.last .= inputs
 
     return wrapper.instance
@@ -1447,7 +1450,7 @@ function get_instance_ME!(wrapper::FMI3InstanceWrapper, inputs, params, t, state
         end
         get_instance_common!(wrapper, inputs, params, t)
         states === nothing || set_initial_states!(wrapper, states)
-        @statuscheck FMI.fmi3ExitInitializationMode(wrapper.instance)
+        checked_call!(wrapper, FMI.fmi3ExitInitializationMode, wrapper.instance; terminate_on_error = false)
         # the instance is now in Event Mode
         leave_event_mode!(wrapper)
     end
@@ -1476,7 +1479,7 @@ function get_instance_CS!(wrapper::FMI3InstanceWrapper, states, inputs, params, 
         end
         get_instance_common!(wrapper, inputs, params, t, t_end)
         set_initial_states!(wrapper, states)
-        @statuscheck FMI.fmi3ExitInitializationMode(wrapper.instance)
+        checked_call!(wrapper, FMI.fmi3ExitInitializationMode, wrapper.instance; terminate_on_error = false)
     else
         # see the FMI 2 method: states are written only to start the FMU
         set_values!(wrapper, wrapper.inputs, inputs)
@@ -1708,15 +1711,23 @@ function (::MEStepDue)(wrapper, states, inputs, params, time)
     history = active_me_history(wrapper)
     needs_step = wrapper.needs_completed_step && t != wrapper.last_completed_step
     if history !== nothing && history.flush_pending! !== nothing && history.native_affect_depth == 0
-        history.pending_params !== nothing && history.flush_pending!(wrapper, history)
         sol_t = wrapper.instance !== nothing ? history.sol_t.value : nothing
-        if sol_t !== nothing && history.next_saved <= length(sol_t) && (
-                has_me_output_history(history) ||
-                    (history.next_saved == history.start_slot && history.start_slot > firstindex(sol_t))
+        needs_sample_flush = sol_t !== nothing && history.next_saved <= length(sol_t) && (
+            history.native_boundary !== nothing ||
+                (
+                has_me_output_history(history) && history.next_saved > firstindex(sol_t) &&
+                    Float64(sol_t[history.next_saved]) == Float64(sol_t[history.next_saved - 1])
+            ) || (
+                history.next_saved == history.start_slot && history.start_slot > firstindex(sol_t)
             )
+        )
+        if needs_sample_flush
             history.flush_pending!(wrapper, history, Val(:flush_samples))
+        elseif history.pending_params !== nothing
+            history.flush_pending!(wrapper, history)
         end
     end
+    wrapper.last_step_time = t
     t == wrapper.next_event_time && return 1.0
     has_disc = !isempty(wrapper.input_split.discrete_positions)
     if !has_disc && !needs_step
@@ -1789,16 +1800,16 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
                     t_f = Float64(time)
                     has_unsaved_cur = isempty(active_ts) ||
                         integ.tdir * (cur_t - Float64(last(active_ts))) > 0
-                    step_floor = !isempty(active_ts) ? Float64(last(active_ts)) : (
-                            isdefined(integ, :tprev) ? Float64(integ.tprev) : (integ.tdir > 0 ? -Inf : Inf)
-                        )
+                    step_floor = isempty(active_ts) ? (integ.tdir > 0 ? -Inf : Inf) : Float64(last(active_ts))
                     if isdefined(integ, :tprev)
                         tprev_f = Float64(integ.tprev)
                         if integ.tdir * (tprev_f - step_floor) > 0
                             step_floor = tprev_f
                         end
                     end
-                    in_unsaved_step = has_unsaved_cur && phase_val > -0.5 &&
+                    in_unsaved_step = cur_t != wrapper.last_step_time &&
+                        history.native_affect_depth == 0 &&
+                        has_unsaved_cur && phase_val > -0.5 &&
                         isfinite(step_floor) && integ.tdir * (t_f - step_floor) >= 0
                     strictly_past = !in_unsaved_step && integ.tdir * (t_f - cur_t) < 0
                     # Exempt only narrow bands around actual forward/central FD tgrad steps
@@ -1835,10 +1846,11 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
         end
         if history !== nothing && (!history.active || is_past)
             if history.active && wrapper.instance !== nothing && history.flush_pending! !== nothing
-                history.pending_params !== nothing && history.flush_pending!(wrapper, history)
                 sol_t = history.sol_t.value
                 if sol_t !== nothing && history.next_saved <= length(sol_t)
                     history.flush_pending!(wrapper, history, Val(:flush_samples))
+                elseif history.pending_params !== nothing
+                    history.flush_pending!(wrapper, history)
                 end
             end
             samples = history.samples
@@ -2095,6 +2107,7 @@ function (r::MEInitResync)(wrapper, integ, src_parts, visited)
         wrapper.owner = WeakRef(integ)
         wrapper.solve_end = _active_solve_end(integ)
         wrapper.last_completed_step = t0
+        wrapper.last_step_time = t0
         get_instance_ME!(wrapper, inputs, params, t0, as_fmi_vector(o.state_values))
         schedule_me_time_event!(wrapper, integ)
         if r.set_discrete_outputs! !== nothing && !isempty(wrapper.discrete_outputs.groups)
@@ -2673,14 +2686,14 @@ function set_initial_states!(wrapper, states)
     values = try
         collect(Float64, states[settable])
     catch err
-        cleanup_failed_instance!(wrapper, err; terminate = true)
+        cleanup_failed_instance!(wrapper, err; terminate = false)
         rethrow()
     end
     n = Csize_t(length(references))
     if wrapper isa FMI2InstanceWrapper
-        @statuscheck FMI.fmi2SetReal(wrapper.instance, references, n, values)
+        checked_call!(wrapper, FMI.fmi2SetReal, wrapper.instance, references, n, values; terminate_on_error = false)
     else
-        @statuscheck FMI.fmi3SetFloat64(wrapper.instance, references, n, values, n)
+        checked_call!(wrapper, FMI.fmi3SetFloat64, wrapper.instance, references, n, values, n; terminate_on_error = false)
     end
     return nothing
 end
@@ -2927,6 +2940,7 @@ function fmiMEInitialize!(
     wrapper.owner = WeakRef(integrator)
     wrapper.solve_end = _active_solve_end(integrator)
     wrapper.last_completed_step = Float64(integrator.t)
+    wrapper.last_step_time = wrapper.last_completed_step
     get_instance_ME!(
         wrapper, inputs, params, wrapper.last_completed_step,
         as_fmi_vector(o.state_values)

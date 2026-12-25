@@ -2474,7 +2474,7 @@ end
     MTKBase.setp(sys_lt, p_lt)(it_lt, 9.0)
     @test it_lt.sol[sys_lt.add_lt.out][1] ≈ 1.0
     @test it_lt.sol[sys_lt.add_lt.out][end] ≈ 1.0
-    @test_throws ArgumentError it_lt.sol(1.0e8 + 0.015; idxs = sys_lt.add_lt.out)
+    @test_throws r"FMI.*snapshot" it_lt.sol(1.0e8 + 0.015; idxs = sys_lt.add_lt.out)
     sol_lt = solve!(it_lt)
     @test SciMLBase.successful_retcode(sol_lt)
     @test sol_lt[sys_lt.add_lt.out][1] ≈ 1.0
@@ -2493,7 +2493,7 @@ end
     MTKBase.setp(sys_sd, p_sd)(it_sd, 9.0)
     sol_sd = solve!(it_sd)
     @test SciMLBase.successful_retcode(sol_sd)
-    @test_throws ArgumentError sol_sd[sys_sd.add_sd.out][1]
+    @test_throws r"FMI.*snapshot" sol_sd[sys_sd.add_sd.out][1]
     @test isempty(fmu_sd.components)
 
     # coupled ME FMUs with split = false
@@ -2624,7 +2624,7 @@ end
     @test SciMLBase.successful_retcode(sol_se)
     @test sol_se[sys_se.add_se.out][1] ≈ 1.0
     @test sol_se[sys_se.add_se.out][end] ≈ 9.0
-    @test_throws ArgumentError sol_se(0.015; idxs = sys_se.add_se.out)
+    @test_throws r"FMI.*snapshot" sol_se(0.015; idxs = sys_se.add_se.out)
     @test isempty(fmu_se.components)
 
     # sparse saveat + setp right after init updates pending_params before saveat slot
@@ -2639,7 +2639,7 @@ end
     @test SciMLBase.successful_retcode(sol_sa)
     @test sol_sa(0.02; idxs = sys_sa.add_sa.out) ≈ 9.0
     @test sol_sa(0.04; idxs = sys_sa.add_sa.out) ≈ 9.0
-    @test_throws ArgumentError sol_sa(0.03; idxs = sys_sa.add_sa.out)
+    @test_throws r"FMI.*snapshot" sol_sa(0.03; idxs = sys_sa.add_sa.out)
     @test isempty(fmu_sa.components)
 
     # NaN observed parameter on a smooth solve stays smooth (isequal comparison)
@@ -2705,7 +2705,7 @@ end
     it_pre = init(prob_pre, Tsit5(); dt = 0.25, adaptive = false)
     step!(it_pre, 0.5, true)
     MTKBase.setp(sys_pre, p_pre)(it_pre, 4.0)
-    @test_throws ArgumentError it_pre.sol(0.5; idxs = sys_pre.add_pre.out)
+    @test_throws r"FMI.*snapshot" it_pre.sol(0.5; idxs = sys_pre.add_pre.out)
     sol_pre = solve!(it_pre)
     @test SciMLBase.successful_retcode(sol_pre)
     @test sol_pre[sys_pre.add_pre.out][end] ≈ 4.0
@@ -2739,7 +2739,7 @@ end
     @named st_sib = MTK.FMIComponent(Val(2); fmu = fmu_sib, type = :ME)
     @mtkcompile sys_cs_err = System([add_cs_err.a ~ 1.0, add_cs_err.b ~ 0.0], t; systems = [st_sib, add_cs_err])
     prob_bad = ODEProblem(sys_cs_err, [sys_cs_err.add_cs_err.c => 0.0, sys_cs_err.add_cs_err.value => 0.0], (1.0, 0.0))
-    @test_throws ArgumentError solve(prob_bad, Tsit5())
+    @test_throws r"solve endpoint must be at or after the start time" solve(prob_bad, Tsit5())
     @test !MTK.getp(sys_cs_err, sys_cs_err.add_cs_err.wrapper)(prob_bad).in_solve
     @test isempty(fmu_cs_err.components)
     @test isempty(fmu_sib.components)
@@ -2950,7 +2950,7 @@ end
     @test dn_cnt[] == 1
     @test sol_vc[sys_vc.add_vc.out][1] ≈ 1.0
     @test sol_vc[sys_vc.add_vc.out][end] ≈ 4.0
-    @test_throws ArgumentError sol_vc(0.35; idxs = sys_vc.add_vc.out)
+    @test_throws r"FMI.*snapshot" sol_vc(0.35; idxs = sys_vc.add_vc.out)
     @test isempty(fmu_vc.components)
 
     # central FD Jacobian works on eventful ME solve when active_run_id >= 166
@@ -3194,8 +3194,27 @@ end
     prob_so = ODEProblem(sys_so, [sys_so.add_so.c => 0.0, sys_so.add_so.value => 0.0], (0.0, 0.05))
     set_c_so! = MTKBase.setu(sys_so, sys_so.add_so.c)
     cb_so = PresetTimeCallback([0.02], integ -> set_c_so!(integ, 5.0))
-    it_so = init(prob_so, Tsit5(); dt = 0.01, adaptive = false, callback = cb_so)
+    flushed_before_step_due = Ref(false)
+    cb_check_so = DiscreteCallback(
+        (u, tv, integ) -> begin
+            if tv == 0.02
+                i_pre = findfirst(==(0.02), integ.sol.t)
+                i_post = findlast(==(0.02), integ.sol.t)
+                w = MTK.getp(sys_so, sys_so.add_so.wrapper)(integ)
+                h = w.archive.histories[w.archive.active_run_id]
+                flushed_before_step_due[] = i_pre !== nothing && i_post !== nothing &&
+                    i_pre < i_post && h.next_saved > i_post
+            end
+            false
+        end,
+        integ -> nothing
+    )
+    it_so = init(
+        prob_so, Tsit5(); dt = 0.01, adaptive = false,
+        callback = SciMLBase.CallbackSet(cb_so, cb_check_so)
+    )
     step!(it_so, 0.03, true)
+    @test flushed_before_step_due[]
     i_pre_so = findfirst(==(0.02), it_so.sol.t)
     i_post_so = findlast(==(0.02), it_so.sol.t)
     @test i_pre_so !== nothing && i_post_so !== nothing && i_pre_so < i_post_so
@@ -3215,15 +3234,69 @@ end
     @mtkcompile sys_ms = System([add_ms.a ~ st_ms.counter, add_ms.b ~ 0.0], t; systems = [add_ms, st_ms])
     prob_ms = ODEProblem(sys_ms, [sys_ms.add_ms.c => 0.0, sys_ms.add_ms.value => 0.0], (0.0, 1.5))
     it_ms = init(prob_ms, Tsit5(); dt = 0.25, adaptive = false)
-    step!(it_ms, 1.25, true)
+    step!(it_ms, 1.0, true)
     i_pre_ms = findfirst(==(1.0), it_ms.sol.t)
     i_post_ms = findlast(==(1.0), it_ms.sol.t)
     @test i_pre_ms !== nothing && i_post_ms !== nothing && i_pre_ms < i_post_ms
+    w_ms = MTK.getp(sys_ms, sys_ms.add_ms.wrapper)(it_ms)
+    h_ms = w_ms.archive.histories[w_ms.archive.active_run_id]
+    @test h_ms.next_saved > i_post_ms
     @test it_ms.sol[sys_ms.add_ms.out, i_pre_ms] ≈ 1.0
     @test it_ms.sol[sys_ms.add_ms.out, i_post_ms] ≈ 2.0
     @test it_ms.sol(1.0; idxs = sys_ms.add_ms.out, continuity = :left) ≈ 1.0
     @test it_ms.sol(1.0; idxs = sys_ms.add_ms.out, continuity = :right) ≈ 2.0
+    step!(it_ms, 0.25, true)
     @test SciMLBase.successful_retcode(solve!(it_ms))
     @test isempty(fmu_st_ms.components)
     @test isempty(fmu_ad_ms.components)
+
+    # Post-step mid-solve read under save_everystep = false / sparse saveat uses cached snapshot without rewinding
+    fmu_ns = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    orig_set_time_ns = fmu_ns.cSetTime
+    spy_ns = Ref(false)
+    spy_inst_ns = Ref(Ptr{Cvoid}(C_NULL))
+    rewound_ns = Ref(false)
+    function spy_set_time_ns(instance, tv)
+        if spy_ns[] && instance == spy_inst_ns[] && tv == 0.0
+            rewound_ns[] = true
+        end
+        return ccall(orig_set_time_ns, Cuint, (Ptr{Cvoid}, Cdouble), instance, tv)
+    end
+    spy_hook_ns = @cfunction($spy_set_time_ns, Cuint, (Ptr{Cvoid}, Cdouble))
+    fmu_ns.cSetTime = Base.unsafe_convert(Ptr{Cvoid}, spy_hook_ns)
+    GC.@preserve spy_hook_ns begin
+        @named add_ns = MTK.FMIComponent(Val(2); fmu = fmu_ns, type = :ME)
+        @parameters p_ns = 1.0
+        @mtkcompile sys_ns = System([add_ns.a ~ p_ns, add_ns.b ~ 0.0], t; systems = [add_ns])
+        prob_ns = ODEProblem(sys_ns, [sys_ns.add_ns.c => 0.0, sys_ns.add_ns.value => 0.0], (0.0, 0.04))
+        it_ns1 = init(prob_ns, Tsit5(); dt = 0.01, adaptive = false, save_everystep = false)
+        step!(it_ns1)
+        spy_inst_ns[] = MTK.getp(sys_ns, sys_ns.add_ns.wrapper)(it_ns1).instance.addr
+        spy_ns[] = true
+        @test it_ns1.sol[sys_ns.add_ns.out, 1] ≈ 1.0
+        spy_ns[] = false
+        @test !rewound_ns[]
+        @test SciMLBase.successful_retcode(solve!(it_ns1))
+        @test isempty(fmu_ns.components)
+
+        it_ns2 = init(prob_ns, Tsit5(); dt = 0.01, adaptive = false, save_everystep = false)
+        step!(it_ns2)
+        MTKBase.setp(sys_ns, p_ns)(it_ns2, 9.0)
+        @test it_ns2.sol[sys_ns.add_ns.out, 1] ≈ 1.0
+        sol_ns2 = solve!(it_ns2)
+        @test SciMLBase.successful_retcode(sol_ns2)
+        @test sol_ns2[sys_ns.add_ns.out, 1] ≈ 1.0
+        @test sol_ns2[sys_ns.add_ns.out, end] ≈ 9.0
+        @test isempty(fmu_ns.components)
+
+        it_ns3 = init(prob_ns, Tsit5(); dt = 0.01, adaptive = false, saveat = [0.0, 0.01, 0.03])
+        step!(it_ns3, 0.02, true)
+        MTKBase.setp(sys_ns, p_ns)(it_ns3, 9.0)
+        @test it_ns3.sol[sys_ns.add_ns.out, 2] ≈ 1.0
+        sol_ns3 = solve!(it_ns3)
+        @test SciMLBase.successful_retcode(sol_ns3)
+        @test sol_ns3[sys_ns.add_ns.out, 2] ≈ 1.0
+        @test sol_ns3[sys_ns.add_ns.out, end] ≈ 9.0
+        @test isempty(fmu_ns.components)
+    end
 end
