@@ -467,8 +467,20 @@ end
             ]
             @mtkcompile sys_nan = System([eqs_nan; D(z_nan) ~ 1.0], t; systems = [ports_nan])
             prob_nan = ODEProblem(sys_nan, [], (0.0, 0.2))
-            @test_throws InexactError solve(prob_nan, Tsit5())
-            @test isempty(fmu_nan.instances)
+            orig_term_nan = fmu_nan.cTerminate
+            terminated_nan = Ref(0)
+            function term_nan(instance)
+                terminated_nan[] += 1
+                return ccall(orig_term_nan, Cuint, (Ptr{Cvoid},), instance)
+            end
+            term_hook_nan = @cfunction($term_nan, Cuint, (Ptr{Cvoid},))
+            fmu_nan.cTerminate = Base.unsafe_convert(Ptr{Cvoid}, term_hook_nan)
+            GC.@preserve term_hook_nan begin
+                @test_throws InexactError solve(prob_nan, Tsit5())
+                @test terminated_nan[] == 0
+                @test isempty(fmu_nan.instances)
+            end
+            fmu_nan.cTerminate = orig_term_nan
         end
     end
 end
@@ -3299,4 +3311,32 @@ end
         @test sol_ns3[sys_ns.add_ns.out, end] ≈ 9.0
         @test isempty(fmu_ns.components)
     end
+
+    # Startup initialize parameter mutation with saveat excluding t0 / save_start = false and alias_p = false
+    fmu_pi = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_pi = MTK.FMIComponent(Val(2); fmu = fmu_pi, type = :ME)
+    @parameters p_pi = 1.0
+    @mtkcompile sys_pi = System([add_pi.a ~ p_pi, add_pi.b ~ 0.0], t; systems = [add_pi])
+    set_p_pi! = MTKBase.setp(sys_pi, p_pi)
+    cb_pi = PresetTimeCallback([0.0], integ -> set_p_pi!(integ, 5.0))
+    prob_pi = ODEProblem(sys_pi, [sys_pi.add_pi.c => 0.0, sys_pi.add_pi.value => 0.0], (0.0, 0.04))
+    sol_pi = solve(
+        prob_pi, Tsit5(); dt = 0.01, adaptive = false, callback = cb_pi,
+        saveat = [0.02, 0.04], alias = SciMLBase.ODEAliasSpecifier(; alias_p = false)
+    )
+    @test SciMLBase.successful_retcode(sol_pi)
+    @test sol_pi(0.02; idxs = sys_pi.add_pi.out) ≈ 5.0
+    @test sol_pi(0.04; idxs = sys_pi.add_pi.out) ≈ 5.0
+    @test_throws r"FMI.*snapshot" sol_pi(0.03; idxs = sys_pi.add_pi.out)
+    @test isempty(fmu_pi.components)
+
+    sol_pi2 = solve(
+        prob_pi, Tsit5(); dt = 0.01, adaptive = false, callback = cb_pi,
+        save_start = false, save_everystep = false,
+        alias = SciMLBase.ODEAliasSpecifier(; alias_p = false)
+    )
+    @test SciMLBase.successful_retcode(sol_pi2)
+    @test sol_pi2[sys_pi.add_pi.out][end] ≈ 5.0
+    @test_throws r"FMI.*snapshot" sol_pi2(0.02; idxs = sys_pi.add_pi.out)
+    @test isempty(fmu_pi.components)
 end
