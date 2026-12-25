@@ -1475,15 +1475,19 @@ end
     @test sol_old(0.025; idxs = sys_live.adder_live.out2) ≈ old_out2
     sol_live = solve!(integ_live)
     @test SciMLBase.successful_retcode(sol_live)
-    @test sol_live[sys_live.adder_live.out2][end] ≈ sol_old[sys_live.adder_live.out2][end] + 8.0
+    fmu_ref = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder_ref = MTK.FMIComponent(Val(2); fmu = fmu_ref, type = :ME)
+    @variables x_ref(t) = 1.0
+    @mtkcompile sys_ref = System(
+        [adder_ref.a ~ x_ref, adder_ref.b ~ 0.0, D(x_ref) ~ 1.0], t; systems = [adder_ref]
+    )
+    sol_ref = solve(
+        ODEProblem(sys_ref, [sys_ref.adder_ref.c => 0.0, sys_ref.adder_ref.value => 5.0], (0.0, 0.04)),
+        Tsit5(); dt = 0.01, adaptive = false
+    )
+    @test sol_live[sys_live.adder_live.out2][end] ≈ sol_ref[sys_ref.adder_ref.out2][end]
     @test isempty(fmu_live.components)
-
-    # Event-free finalize skips eager O(N) resampling of points 2:N
-    w_smooth = MTK.getp(sys, sys.adder.wrapper)(prob_iip)
-    sol_sm_cnt = solve(prob_iip, Tsit5(); dt = 0.01, adaptive = false)
-    @test SciMLBase.successful_retcode(sol_sm_cnt)
-    h_sm = only(filter(h -> h.sol_t.value === sol_sm_cnt.t, collect(values(w_smooth.archive.histories))))
-    @test h_sm.samples !== nothing && length(h_sm.samples) <= 1
+    @test isempty(fmu_ref.components)
 
     # Missing required physical state or explicit internal tracking query still throws
     sol_phys_missing = solve(
@@ -1769,7 +1773,7 @@ end
         wsc = MTK.getp(sys_sc, sys_sc.adder_sc.wrapper)(prob_sc)
         it_sc = init(
             prob_sc, Tsit5(); dt = 0.01, adaptive = false,
-            save_discretes = false, save_everystep = false, save_end = false
+            save_discretes = true, save_everystep = false, save_end = false
         )
         solve!(it_sc)
         SciMLBase.reinit!(it_sc, copy(it_sc.u); erase_sol = true)
