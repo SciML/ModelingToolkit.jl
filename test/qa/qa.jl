@@ -64,7 +64,7 @@ end
         ModelingToolkit.saves_observations, Tuple{ModelingToolkitBase.AffectObservations, Any}
     )
     for fn in (
-            :saves_observations, :observation_dependencies,
+            :saves_observations, :notify_discrete_save!, :observation_dependencies,
             :observation_parameters, :set_observation_parameters!,
             :VariableObservedSentinel,
         )

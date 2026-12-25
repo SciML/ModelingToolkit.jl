@@ -124,11 +124,14 @@ queries across a restart, as for other events.
 Smooth event-free output queries and indexed reads work without saving discrete clocks
 (`save_discretes = false`), during reverse-time integration, and under ordered, reordered,
 or numeric state projections that keep the FMU component's states and physical dependencies
-(only omitting unrelated host states from `unknowns(sys)`). For time queries such as
-`sol(t; idxs = output)`, save the full state: a time query on a solution with only some
-states saved can use the wrong state, even at a saved time. Under replay after an event or
-parameter mutation, read outputs by saved index and keep all FMU component states (only
-omitting unrelated states) along with every discrete clock partition its inputs read.
+(only omitting unrelated host states from `unknowns(sys)`), and under physical-only
+`save_idxs` projections for smooth solves. Time queries such as `sol(t; idxs = output)`
+work under these projections as well. Under replay after an event or parameter mutation,
+keep all FMU component states (including internal tracking states) along with every
+discrete clock partition its inputs read; otherwise reading outputs raises an
+`ArgumentError`. If a live eventful solve without tracking states shares the same FMU
+wrapper as a separate smooth untracked solve, querying either rejects output replay until
+the eventful solution is garbage-collected.
 
 ```@repl fmi
 sol(0.0:0.1:1.0; idxs = sys.mass__a)

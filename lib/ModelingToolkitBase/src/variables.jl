@@ -255,7 +255,7 @@ observed variable in `mtkcompile`.
 """
 isirreducible(x) = isvarkind(VariableIrreducible, x)::Bool
 setirreducible(x, v::Bool) = setmetadata(x, VariableIrreducible, v)
-observed_sentinel(x) = getmetadata(unwrap(x), VariableObservedSentinel, nothing)
+observed_sentinel(x) = safe_getmetadata(VariableObservedSentinel, x, nothing)
 state_priority(x::Union{Num, Symbolics.Arr}) = state_priority(unwrap(x))
 """
     $(TYPEDSIGNATURES)
