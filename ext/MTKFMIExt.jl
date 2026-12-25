@@ -2518,8 +2518,12 @@ function _run_me_init_hook!(h::MEInitHook, cb, u, t, integrator, uw_p)
     res = try
         h.init(h.original_cb, u, t, integrator)
     catch err
-        failures = Any[err]
         wrapper.pending_preinit = nothing
+        if wrapper.owner !== nothing && wrapper.owner.value === integrator
+            cleanup_failed_instance!(wrapper, err; terminate = true)
+            rethrow()
+        end
+        failures = Any[err]
         hist = find_sol_history(wrapper, SciMLBase.get_sol(integrator).t)
         hist !== nothing && (hist.retained_restart = false)
         _cleanup_integrator_siblings!(wrapper, integrator, failures)
@@ -2665,7 +2669,6 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
                 states, inputs, params; synchronize = true
             )
         end
-        wrapper.in_solve = false
         SciMLBase.terminate!(integrator)
         return (;)
     end
@@ -2675,12 +2678,22 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
         return (;)
     end
 
+    pre_event_sample = nothing
     if history !== nothing
         history.eventful = true
         if save_me_points!(observed_at, set_phase!, history, o, integrator; disambiguate_current = true)
             sync_me_point!(wrapper, states, inputs, params, time)
         end
         save_me_output!(wrapper, history, time, o.event_epoch, o.observation_phase, states, inputs, params)
+        if history.samples !== nothing
+            pre_event_sample = get(
+                history.samples,
+                (Float64(o.event_epoch), time, -Float64(length(SciMLBase.get_sol(integrator).t))),
+                nothing
+            )
+            pre_event_sample === nothing &&
+                (pre_event_sample = get_values!(zeros(length(wrapper.outputs_buffer)), wrapper, wrapper.outputs))
+        end
     end
     enter_event_mode!(wrapper)
     if input_event
@@ -2689,7 +2702,16 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
         split.last .= inputs
     end
     changed = leave_event_mode!(wrapper, integrator)
-    wrapper.in_solve || return (;)
+    if !wrapper.in_solve
+        if history !== nothing && haskey(m, :epoch)
+            term_epoch = o.event_epoch + 1
+            if history.samples !== nothing && pre_event_sample !== nothing
+                history.samples[(Float64(term_epoch), time, Float64(o.observation_phase))] = pre_event_sample
+            end
+            return (; epoch = term_epoch)
+        end
+        return (;)
+    end
     schedule_me_time_event!(wrapper, integrator)
     do_vals = haskey(m, :discrete_outputs) ?
         get_values!(zeros(length(m.discrete_outputs)), wrapper, wrapper.discrete_outputs) : nothing
