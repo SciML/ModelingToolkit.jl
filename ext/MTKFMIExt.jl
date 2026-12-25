@@ -932,13 +932,17 @@ mutable struct MEOutputHistory
     flush_pending!::Any
     tracked::Bool
     saw_save_hook::Bool
+    start_slot::Int
+    t0::Float64
+    last_epoch::Float64
+    last_neg_phase::Float64
 end
 
 function MEOutputHistory(run_id::Int, sol_t)
     return MEOutputHistory(
         run_id, WeakRef(sol_t), Dict{NTuple{3, Float64}, Vector{Float64}}(), 1, false,
         false, false, false, 0, WeakRef(nothing), nothing, 0, Dict{Int, MENativeBoundary}(),
-        nothing, nothing, true, false
+        nothing, nothing, true, false, 1, NaN, NaN, 0.0
     )
 end
 
@@ -1229,6 +1233,7 @@ function get_instance_CS!(wrapper::FMI2InstanceWrapper, states, inputs, params, 
         # Between steps the FMI standard lets the caller write inputs (and tunable
         # parameters), not states, and FMUs such as BouncingBall reject the write.
         set_values!(wrapper, wrapper.inputs, inputs)
+        wrapper.input_split.last .= inputs
     end
     return wrapper.instance
 end
@@ -1461,6 +1466,7 @@ function get_instance_CS!(wrapper::FMI3InstanceWrapper, states, inputs, params, 
     else
         # see the FMI 2 method: states are written only to start the FMU
         set_values!(wrapper, wrapper.inputs, inputs)
+        wrapper.input_split.last .= inputs
     end
     return wrapper.instance
 end
@@ -1504,6 +1510,8 @@ function deactivate_me_history!(wrapper, history = active_me_history(wrapper))
     wrapper.archive.active_run_id = 0
     return nothing
 end
+
+_is_split_system(sys) = MTKBase.has_index_cache(sys) && MTKBase.get_index_cache(sys) !== nothing
 
 function _active_solve_end(integrator)
     tstops = DiffEqBase.get_tstops(integrator)
@@ -1700,11 +1708,12 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
         throw(ArgumentError(lazy"FMI Model Exchange has no continuous-output snapshot at time $time. Query a saved point or include this time in saveat."))
     end
     history = nothing
+    max_run = Float64(wrapper.archive.next_run_id)
     is_past = false
     is_active_run = !isnan(run_val) && wrapper.in_solve &&
         abs(run_val - wrapper.archive.active_run_id) < 0.25
     if isnan(run_val) || isnan(epoch_val) || isnan(phase_val)
-        history = !isnan(run_val) && isinteger(run_val) && run_val > 0 ?
+        history = !isnan(run_val) && isinteger(run_val) && 0.0 < run_val <= max_run ?
             get(wrapper.archive.histories, round(Int, run_val), nothing) : nothing
         if (history !== nothing && has_me_output_history(history)) ||
                 (history === nothing && has_untracked_eventful_history(wrapper.archive))
@@ -1719,18 +1728,24 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
                 if integ !== nothing
                     cur_t = Float64(integ.t)
                     ts = SciMLBase.get_sol(integ).t
-                    sol_t0 = isempty(ts) ? (integ.tdir > 0 ? -Inf : Inf) : Float64(first(ts))
-                    # Tolerate central-FD time perturbations (cbrt(eps) * max(1, |cur_t|)) while
-                    # still treating exact hits on strictly earlier saved timestamps as past queries.
-                    dt_tol = max(1.0e-10, 2.0 * cbrt(eps(Float64)) * max(1.0, abs(cur_t)))
+                    active_ts = history.start_slot <= length(ts) ?
+                        view(ts, history.start_slot:lastindex(ts)) : view(ts, 1:0)
+                    sol_t0 = isfinite(history.t0) ? history.t0 :
+                        (isempty(active_ts) ? (integ.tdir > 0 ? -Inf : Inf) : Float64(first(active_ts)))
                     t_f = Float64(time)
                     strictly_past = integ.tdir * (t_f - cur_t) < 0 &&
                         integ.tdir * (t_f - sol_t0) >= 0
+                    # Exempt only narrow bands around actual forward/central FD tgrad steps
+                    # while catching off-grid past queries even at large |cur_t|.
+                    abs_dt = abs(t_f - cur_t)
+                    scale = max(1.0, abs(cur_t))
+                    fwd_step = sqrt(eps(Float64)) * scale
+                    cen_step = cbrt(eps(Float64)) * scale
+                    is_fd_probe = abs_dt <= 1.0e-10 ||
+                        (0.5 * fwd_step <= abs_dt <= 2.0 * fwd_step) ||
+                        (0.5 * cen_step <= abs_dt <= 2.0 * cen_step)
                     is_past = phase_val <= -0.5 || (
-                        strictly_past && (
-                            integ.tdir * (t_f - cur_t) < -dt_tol ||
-                                _has_saved_time(ts, t_f, integ.tdir)
-                        )
+                        strictly_past && (!is_fd_probe || _has_saved_time(active_ts, t_f, integ.tdir))
                     )
                 else
                     is_past = phase_val <= -0.5
@@ -1739,7 +1754,7 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
         elseif !isinteger(run_val)
             # Only treat run_val >= 0.5 as inter-run interpolation; forward FD perturbations
             # of uninitialized run_tok == 0.0 lie near 0.0 and must not hit eventful run 1.
-            if run_val >= 0.5 && run_val < Float64(typemax(Int))
+            if 0.5 <= run_val <= max_run
                 floor_id = floor(Int, run_val)
                 ceil_id = ceil(Int, run_val)
                 floor_h = floor_id > 0 ? get(wrapper.archive.histories, floor_id, nothing) : nothing
@@ -1749,9 +1764,9 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
                     throw(ArgumentError(lazy"FMI Model Exchange has no continuous-output snapshot at time $time. Query a saved point or include this time in saveat."))
                 end
             end
-        else
+        elseif 0.0 < run_val <= max_run
             run_id = round(Int, run_val)
-            history = run_id > 0 ? get(wrapper.archive.histories, run_id, nothing) : nothing
+            history = get(wrapper.archive.histories, run_id, nothing)
         end
         if history !== nothing && (!history.active || is_past)
             samples = history.samples
@@ -1893,9 +1908,6 @@ function _snapshot_pending_params(observed_at, integrator)
     return _snapshot_pending_params(observed_at, integrator.u, uw_p, integrator.t)
 end
 
-struct _PendingResync end
-const PENDING_RESYNC = _PendingResync()
-
 struct MEFlushPending{O, S}
     observed_at::O
     set_phase!::S
@@ -1939,7 +1951,15 @@ function (fp::MEFlushPending)(wrapper, history, ::Val{:pre_sibling_event}, src_p
         )
     end
     history.eventful = true
-    history.pending_params === nothing || (history.pending_params = PENDING_RESYNC)
+    return true
+end
+
+function (fp::MEFlushPending)(wrapper, history, ::Val{:post_sibling_event}, src_parts)
+    src_parts !== nothing && !any(p -> p in src_parts, fp.observed_at.partitions) && return false
+    integ = wrapper.owner === nothing ? nothing : wrapper.owner.value
+    integ === nothing && return false
+    uw_p = SciMLBase.unwrap_parameters(integ.p)
+    history.pending_params = _snapshot_pending_params(fp.observed_at, integ.u, uw_p, integ.t)
     return true
 end
 
@@ -1953,6 +1973,15 @@ function (fp::MEFlushPending)(wrapper, history, ::Val{:post_sibling_init}, src_p
     inputs = as_fmi_vector(o.inputs)
     params = as_fmi_vector(o.params)
     history.pending_params = _snapshot_pending_params(fp.observed_at, integ.u, uw_p, integ.t)
+    if wrapper.instance !== nothing && discrete_inputs_changed(wrapper, inputs)
+        reset_instance!(wrapper)
+        wrapper.in_solve = true
+        wrapper.owner = WeakRef(integ)
+        wrapper.solve_end = _active_solve_end(integ)
+        wrapper.last_completed_step = t0
+        get_instance_ME!(wrapper, inputs, params, t0, as_fmi_vector(o.state_values))
+        schedule_me_time_event!(wrapper, integ)
+    end
     if history.native_boundary !== nothing && history.native_boundary.key[2] == t0
         history.native_boundary = MENativeBoundary(
             history.native_boundary.key, history.native_boundary.slot, copy(inputs)
@@ -1974,10 +2003,6 @@ end
 
 function _sync_pending_params!(observed_at, set_phase!, history, integ, u, uw_p, t)
     history.pending_params === nothing && return false
-    if history.pending_params === PENDING_RESYNC
-        history.pending_params = _snapshot_pending_params(observed_at, u, uw_p, t)
-        return false
-    end
     cur_params = MTKBase.observation_parameters(observed_at, u, uw_p, t)
     cur_params == history.pending_params && return false
     cur_params = _copy_param_values(cur_params)
@@ -2024,8 +2049,8 @@ function _save_me_points_loop!(
         match_epoch::Bool, run_id::Float64, direct_slot::Bool, stop_slot::Int
     )
     after = history.native_boundary
-    last_epoch = NaN
-    last_neg_phase = 0.0
+    last_epoch = history.last_epoch
+    last_neg_phase = history.last_neg_phase
     for i in history.next_saved:stop_slot
         time = Float64(sol.t[i])
         manual = isempty(history.manual_boundaries) ? nothing : pop!(history.manual_boundaries, i, nothing)
@@ -2085,6 +2110,8 @@ function _save_me_points_loop!(
             end
         end
     end
+    history.last_epoch = last_epoch
+    history.last_neg_phase = last_neg_phase
     history.next_saved = stop_slot + 1
     return true
 end
@@ -2101,6 +2128,8 @@ end
 function (a::MEAffect)(m, o, ctx, integrator)
     return if a.f === fmiMEInitialize!
         a.f(m, o, ctx, integrator, a.observed_at, a.set_run!, a.set_epoch!, a.set_phase!, a.set_discrete_outputs!)
+    elseif a.f === fmiMEEvent!
+        a.f(m, o, ctx, integrator, a.observed_at, a.set_phase!, a.set_discrete_outputs!)
     else
         a.f(m, o, ctx, integrator, a.observed_at, a.set_phase!)
     end
@@ -2360,7 +2389,7 @@ Synchronize a Model Exchange FMU with the solver at an accepted step or a locali
 event. Notify the FMU of the completed step if required, then handle any event and
 write back the FMU's state resets and discrete outputs.
 """
-function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!)
+function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discrete_outputs! = nothing)
     wrapper = o.wrapper
     time = Float64(integrator.t)
     inputs = as_fmi_vector(o.inputs)
@@ -2427,13 +2456,25 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!)
         save_me_output!(wrapper, history, time, epoch, o.observation_phase, event_states, inputs, params)
         updates = (; updates..., epoch)
     end
-    # Flush siblings before ImperativeAffect writes new discrete_outputs into integrator.p.
+    # Flush siblings before writing new discrete_outputs, then resync them immediately
+    # so pending_params never goes stale if step! returns before the next MEStepDue.
     if !isempty(wrapper.discrete_outputs.groups)
         src_parts = get(observed_at.mod_partitions, :discrete_outputs, Int[])
-        if !isempty(src_parts)
-            _notify_sibling_me_wrappers!(wrapper, integrator, Val(:pre_sibling_event), src_parts)
-        elseif !MTKBase.is_split(SciMLBase.get_root_indp(SciMLBase.get_sol(integrator).prob))
-            _notify_sibling_me_wrappers!(wrapper, integrator, Val(:pre_sibling_event), nothing)
+        notify_parts = if !isempty(src_parts)
+            src_parts
+        elseif !_is_split_system(SciMLBase.get_root_indp(SciMLBase.get_sol(integrator).prob))
+            nothing
+        else
+            Int[]
+        end
+        should_notify = notify_parts === nothing || !isempty(notify_parts)
+        should_notify &&
+            _notify_sibling_me_wrappers!(wrapper, integrator, Val(:pre_sibling_event), notify_parts)
+        if set_discrete_outputs! !== nothing && haskey(updates, :discrete_outputs)
+            set_discrete_outputs!(integrator, updates.discrete_outputs)
+            updates = Base.structdiff(updates, NamedTuple{(:discrete_outputs,)})
+            should_notify &&
+                _notify_sibling_me_wrappers!(wrapper, integrator, Val(:post_sibling_event), notify_parts)
         end
     end
     return updates
@@ -2528,14 +2569,23 @@ function (fn::FMUInitialStates)(wrapper, inputs, params, t)
             end
         end
     else
-        # the CoSimulation instance is created again, with these values, when the solve
-        # starts; this one only reports the initial states
-        reset_instance!(wrapper)
-        try
-            get_instance_CS!(wrapper, Float64[], inputs, params, Float64(t), nothing)
-            get_cs_states!(wrapper, out)
-        finally
+        # A running solve owns wrapper.instance; clone so mid-solve queries read initial states.
+        if wrapper.in_solve
+            tmp = clone_me_wrapper(wrapper)
+            try
+                get_instance_CS!(tmp, Float64[], inputs, params, Float64(t), nothing)
+                get_cs_states!(tmp, out)
+            finally
+                reset_instance!(tmp)
+            end
+        else
             reset_instance!(wrapper)
+            try
+                get_instance_CS!(wrapper, Float64[], inputs, params, Float64(t), nothing)
+                get_cs_states!(wrapper, out)
+            finally
+                reset_instance!(wrapper)
+            end
         end
     end
     return out
@@ -2584,7 +2634,7 @@ function save_initial_me_output!(history, wrapper, inputs, params, epoch, integr
     MTKBase.saves_observations(observed_at, sol) || return false
     before = nothing
     before_params = params
-    before_states = as_fmi_vector(observed_at(integrator.u, integrator.p, integrator.t).state_values)
+    before_states = nothing
     if pre !== nothing && pre.t == Float64(integrator.t)
         before = pre.inputs
         before_params = pre.params
@@ -2637,7 +2687,6 @@ function seal_retained_history!(existing, wrapper, observed_at, set_phase!, inte
             MTKBase.observation_parameters(observed_at, integrator.u, uw_p, integrator.t)
         )
         restore_params = existing.pending_params !== nothing &&
-            existing.pending_params !== PENDING_RESYNC &&
             existing.pending_params != saved_params
         if restore_params
             MTKBase.set_observation_parameters!(observed_at, integrator, existing.pending_params)
@@ -2712,6 +2761,8 @@ function fmiMEInitialize!(
             neg_phase && _set_integrator_state!(set_phase!, integrator, 0.0)
             fresh = allocate_me_history!(wrapper, sol.t)
             fresh.eventful = true
+            fresh.start_slot = length(sol.t) + 1
+            fresh.t0 = Float64(integrator.t)
             fresh.next_saved = length(sol.t) + 1
             run_val = Float64(fresh.run_id)
             _set_integrator_state!(set_run!, integrator, run_val)
@@ -2724,6 +2775,8 @@ function fmiMEInitialize!(
             fresh
         else
             fresh = allocate_me_history!(wrapper, sol.t; erase_prior = true)
+            fresh.start_slot = 1
+            fresh.t0 = Float64(integrator.t)
             run_val = Float64(fresh.run_id)
             for (setter!, val) in ((set_run!, run_val), (set_epoch!, 0.0), (set_phase!, 0.0))
                 setter! === nothing && continue
@@ -2749,9 +2802,11 @@ function fmiMEInitialize!(
     )
     schedule_me_time_event!(wrapper, integrator)
     updates = with_discrete_outputs(m, wrapper)
-    if set_discrete_outputs! !== nothing && haskey(updates, :discrete_outputs)
+    has_do = haskey(updates, :discrete_outputs)
+    if set_discrete_outputs! !== nothing && has_do
         do_partitions = get(observed_at.mod_partitions, :discrete_outputs, Int[])
         set_discrete_outputs!(integrator, updates.discrete_outputs)
+        updates = Base.structdiff(updates, NamedTuple{(:discrete_outputs,)})
         if is_parameter_timeseries(sol) == Timeseries()
             disc = get_parameter_timeseries_collection(sol)
             time = integrator.t
@@ -2773,7 +2828,7 @@ function fmiMEInitialize!(
         end
         resync_parts = if !isempty(do_partitions)
             do_partitions
-        elseif !MTKBase.is_split(SciMLBase.get_root_indp(sol.prob))
+        elseif !_is_split_system(SciMLBase.get_root_indp(sol.prob))
             nothing
         else
             Int[]
@@ -2797,7 +2852,7 @@ function fmiMEInitialize!(
         end
     end
     had_startup_change = (!retained && history !== nothing && history.eventful) ||
-        pre_init_changed || haskey(updates, :discrete_outputs)
+        pre_init_changed || has_do
     had_startup_change || SciMLBase.derivative_discontinuity!(integrator, false)
     history === nothing && return updates
     history.tracked = tracking_states_saved(sol, integrator, set_run!, set_epoch!, set_phase!)
@@ -3079,6 +3134,7 @@ function fmiCSInitialize!(m, o, _, integrator)
     ctx = o.functor
     wrapper = o.wrapper
     reset_instance!(wrapper)
+    wrapper.in_solve = true
     wrapper.owner = WeakRef(integrator)
     initialize_cs_times!(ctx, o, integrator)
     states = haskey(m, :states) ? m.states : ()
@@ -3116,8 +3172,9 @@ function fmiCSStep!(m, o, _, integrator)
     if requested != to
         grid_tol = 4 * max(eps(to), eps(requested), eps(from), variable_step ? 0.0 : eps(ctx.grid_start[]))
         if abs(requested - to) > grid_tol
-            reset_instance!(wrapper)
-            error("FMI Co-Simulation step endpoint $requested diverged from scheduled grid time $to.")
+            err = ErrorException("FMI Co-Simulation step endpoint $requested diverged from scheduled grid time $to.")
+            cleanup_failed_instance!(wrapper, err; terminate = true)
+            throw(err)
         end
     end
     states = haskey(m, :states) ? m.states : ()
@@ -3145,16 +3202,19 @@ function do_cs_step!(wrapper::FMI3InstanceWrapper, from, h)
         terminate_simulation, early_return, last_successful_time
     )
     if event_encountered[] != FMI.fmi3False
-        reset_instance!(wrapper)
-        error("FMI 3 Co-Simulation step reported event_encountered == true, which is not supported.")
+        err = ErrorException("FMI 3 Co-Simulation step reported event_encountered == true, which is not supported.")
+        cleanup_failed_instance!(wrapper, err; terminate = true)
+        throw(err)
     end
     if terminate_simulation[] != FMI.fmi3False
-        reset_instance!(wrapper)
-        error("FMI 3 Co-Simulation step requested terminate_simulation.")
+        err = ErrorException("FMI 3 Co-Simulation step requested terminate_simulation.")
+        cleanup_failed_instance!(wrapper, err; terminate = true)
+        throw(err)
     end
     if early_return[] != FMI.fmi3False
-        reset_instance!(wrapper)
-        error("FMI 3 Co-Simulation step returned early (early_return == true).")
+        err = ErrorException("FMI 3 Co-Simulation step returned early (early_return == true).")
+        cleanup_failed_instance!(wrapper, err; terminate = true)
+        throw(err)
     end
     return nothing
 end
