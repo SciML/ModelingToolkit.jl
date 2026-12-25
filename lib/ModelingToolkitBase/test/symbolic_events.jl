@@ -3129,6 +3129,34 @@ end
     @test !ModelingToolkitBase.saves_observations(obs_part[], sol_part)
     @test_throws ArgumentError obs_part[](sol_part, 1)
 
+    # Mixed full (identity) + partial clock partitions in save_idxs
+    @variables y_mix(t) = 0.0 [irreducible = true]
+    @discretes q_mix(t) = 3.0
+    obs_mix = Ref{Any}()
+    tick_p12 = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; p1 = o.p1 + 1.0, p2 = o.p2 + 1.0);
+        modified = (; p1, p2), observed = (; p1, p2)
+    )
+    tick_q = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; q_mix = o.q_mix + 1.0);
+        modified = (; q_mix), observed = (; p1, q_mix),
+        prepare = (f, o, s) -> (obs_mix[] = o; (f, identity))
+    )
+    @mtkcompile sys_mix = System(
+        [D(x) ~ p1 + p2 + q_mix, D(y_mix) ~ 0.0], t, [x, y_mix], [p1, p2, q_mix];
+        discrete_events = [
+            SymbolicDiscreteCallback([0.5], tick_p12),
+            SymbolicDiscreteCallback([0.25], tick_q),
+        ]
+    )
+    prob_mix = ODEProblem(sys_mix, [], (0.0, 1.0))
+    sol_mix_ok = solve(prob_mix, Tsit5(); save_idxs = [sys_mix.x, sys_mix.p1, sys_mix.q_mix])
+    @test ModelingToolkitBase.saves_observations(obs_mix[], sol_mix_ok)
+    @test obs_mix[](sol_mix_ok, firstindex(sol_mix_ok.t)).p1 == 1.0
+    sol_mix_bad = solve(prob_mix, Tsit5(); save_idxs = [sys_mix.x, sys_mix.p2, sys_mix.q_mix])
+    @test !ModelingToolkitBase.saves_observations(obs_mix[], sol_mix_bad)
+    @test_throws ArgumentError obs_mix[](sol_mix_bad, 1)
+
     # EMPTY_AFFECT ContinuousCallback with custom initialize hook must still be adapted
     init_adapted = Ref(false)
     disc_init = ModelingToolkitBase.ImperativeAffect(

@@ -933,7 +933,6 @@ mutable struct MEOutputHistory
     tracked::Bool
     saw_save_hook::Bool
     start_slot::Int
-    t0::Float64
     last_epoch::Float64
     last_neg_phase::Float64
 end
@@ -942,7 +941,7 @@ function MEOutputHistory(run_id::Int, sol_t)
     return MEOutputHistory(
         run_id, WeakRef(sol_t), Dict{NTuple{3, Float64}, Vector{Float64}}(), 1, false,
         false, false, false, 0, WeakRef(nothing), nothing, 0, Dict{Int, MENativeBoundary}(),
-        nothing, nothing, true, false, 1, NaN, NaN, 0.0
+        nothing, nothing, true, false, 1, NaN, 0.0
     )
 end
 
@@ -1549,6 +1548,21 @@ function _active_solve_end(integrator)
         Float64(integrator.tdir * DiffEqBase.get_tstops_max(integrator))
 end
 
+function _foreach_sibling_wrapper(f, wrapper, integrator; include_self::Bool = false)
+    sys = SciMLBase.get_root_indp(SciMLBase.get_sol(integrator).prob)
+    buffer = SciMLBase.unwrap_parameters(integrator.p)
+    for param in MTK.parameters(sys)
+        idx = parameter_index(sys, param)
+        idx === nothing && continue
+        other = parameter_values(buffer, idx)
+        other isa Union{FMI2InstanceWrapper, FMI3InstanceWrapper} || continue
+        !include_self && other === wrapper && continue
+        other.owner !== nothing && other.owner.value === integrator || continue
+        f(other)
+    end
+    return nothing
+end
+
 function cleanup_failed_instance!(wrapper, cause; terminate)
     failures = Any[cause]
     function release!(instance, terminate)
@@ -1564,14 +1578,8 @@ function cleanup_failed_instance!(wrapper, cause; terminate)
     if integrator !== nothing
         # A failed callback can exit before the solver invokes sibling finalizers.
         try
-            sys = SciMLBase.get_root_indp(SciMLBase.get_sol(integrator).prob)
-            buffer = SciMLBase.unwrap_parameters(integrator.p)
-            for param in MTK.parameters(sys)
-                idx = parameter_index(sys, param)
-                idx === nothing && continue
-                other = parameter_values(buffer, idx)
-                other isa Union{FMI2InstanceWrapper, FMI3InstanceWrapper} || continue
-                other.owner !== nothing && other.owner.value === integrator && release!(other, true)
+            _foreach_sibling_wrapper(wrapper, integrator; include_self = true) do other
+                release!(other, true)
             end
         catch err
             push!(failures, err)
@@ -1688,10 +1696,7 @@ function (::MEStepDue)(wrapper, states, inputs, params, time)
     history = archive.active_run_id > 0 ? get(archive.histories, archive.active_run_id, nothing) : nothing
     needs_step = wrapper.needs_completed_step && t != wrapper.last_completed_step
     if history !== nothing && history.pending_params !== nothing && history.flush_pending! !== nothing
-        sol_t = history.sol_t.value
-        if sol_t !== nothing && length(sol_t) >= history.next_saved &&
-                history.flush_pending!(wrapper, history) &&
-                !needs_step && wrapper.instance !== nothing
+        if history.flush_pending!(wrapper, history) && !needs_step && wrapper.instance !== nothing
             sync_me_point!(wrapper, as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params), t)
         end
     end
@@ -1740,8 +1745,12 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
     history = nothing
     max_run = Float64(wrapper.archive.next_run_id)
     is_past = false
-    is_active_run = !isnan(run_val) && wrapper.in_solve &&
-        abs(run_val - wrapper.archive.active_run_id) < 1.0e-3
+    run_id_f = Float64(wrapper.archive.active_run_id)
+    run_diff = abs(run_val - run_id_f)
+    is_active_run = !isnan(run_val) && wrapper.in_solve && (
+        run_diff == 0.0 ||
+            (run_diff < 0.5 && (run_diff <= 1.0e-10 || _in_fd_band(run_diff, max(1.0, run_id_f))))
+    )
     if isnan(run_val) || isnan(epoch_val) || isnan(phase_val)
         history = !isnan(run_val) && isinteger(run_val) && 0.0 < run_val <= max_run ?
             get(wrapper.archive.histories, round(Int, run_val), nothing) : nothing
@@ -2011,8 +2020,12 @@ function _write_init_discrete_outputs!(
         if save_enabled
             for idx in do_partitions
                 idx in eachindex(disc) || continue
-                # Solvers without save_initial_discretes! (e.g. Sundials) start empty.
-                SciMLBase.save_discretes!(integrator, idx; skip_duplicates = isempty(disc[idx].t))
+                d = disc[idx]
+                if !isempty(d.t) && isequal(last(d.t), integrator.t)
+                    cur = SciMLBase.get_saveable_values(sol, parameter_values(integrator), idx)
+                    cur !== nothing && isequal(last(d.u), cur) && continue
+                end
+                SciMLBase.save_discretes!(integrator, idx; skip_duplicates = false)
             end
         end
     end
@@ -2029,17 +2042,9 @@ function _write_init_discrete_outputs!(
 end
 
 function _notify_sibling_me_init!(wrapper, integrator, src_parts, visited)
-    sys = SciMLBase.get_root_indp(SciMLBase.get_sol(integrator).prob)
-    buffer = SciMLBase.unwrap_parameters(integrator.p)
-    for param in MTK.parameters(sys)
-        idx = parameter_index(sys, param)
-        idx === nothing && continue
-        other = parameter_values(buffer, idx)
-        other isa Union{FMI2InstanceWrapper, FMI3InstanceWrapper} || continue
-        other === wrapper && continue
-        other.owner !== nothing && other.owner.value === integrator || continue
+    _foreach_sibling_wrapper(wrapper, integrator) do other
         resync! = other.init_resync!
-        resync! === nothing && continue
+        resync! === nothing && return nothing
         resync!(other, integrator, src_parts, visited)
     end
     return nothing
@@ -2058,7 +2063,7 @@ function (r::MEInitResync)(wrapper, integ, src_parts, visited)
     if history !== nothing && history.active
         history.pending_params = _snapshot_pending_params(r.observed_at, integ.u, uw_p, integ.t)
     end
-    if wrapper.instance !== nothing && discrete_inputs_changed(wrapper, inputs)
+    if wrapper.instance !== nothing && !isequal(inputs, wrapper.input_split.last)
         saved_resync = wrapper.init_resync!
         reset_instance!(wrapper)
         wrapper.init_resync! = saved_resync
@@ -2469,8 +2474,11 @@ function adapt_me_callback(cb::SciMLBase.ContinuousCallback, observed_at, set_ph
     )
 end
 function adapt_me_callback(cb::SciMLBase.VectorContinuousCallback, observed_at, set_phase!)
+    affect! = wrap_me_affect(cb.affect!, observed_at, set_phase!)
+    affect_neg! = cb.affect_neg! === cb.affect! ? affect! :
+        wrap_me_affect(cb.affect_neg!, observed_at, set_phase!)
     return SciMLBase.VectorContinuousCallback(
-        cb.condition, wrap_me_affect(cb.affect!, observed_at, set_phase!), cb.len;
+        cb.condition, affect!, affect_neg!, cb.len;
         initialize = wrap_me_initialize(cb.initialize, cb, observed_at),
         finalize = wrap_me_finalize(cb.finalize, cb),
         cb.idxs, cb.rootfind, cb.interp_points,
@@ -2523,7 +2531,7 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
         wrapper.pending_step_time = NaN
         wrapper.pending_step_result = (false, false)
         if terminate
-            history !== nothing && has_me_output_history(history) &&
+            history !== nothing &&
                 save_me_output!(wrapper, history, time, o.event_epoch, o.observation_phase, states, inputs, params)
             wrapper.in_solve = false
             SciMLBase.terminate!(integrator)
@@ -2534,7 +2542,7 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
         if wrapper.needs_completed_step
             step_event, terminate = completed_step!(wrapper)
             if terminate
-                history !== nothing && has_me_output_history(history) &&
+                history !== nothing &&
                     save_me_output!(wrapper, history, time, o.event_epoch, o.observation_phase, states, inputs, params)
                 wrapper.in_solve = false
                 SciMLBase.terminate!(integrator)
@@ -2603,17 +2611,9 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
 end
 
 function _notify_sibling_me_wrappers!(wrapper, integrator, event_tag, src_parts)
-    sys = SciMLBase.get_root_indp(SciMLBase.get_sol(integrator).prob)
-    buffer = SciMLBase.unwrap_parameters(integrator.p)
-    for param in MTK.parameters(sys)
-        idx = parameter_index(sys, param)
-        idx === nothing && continue
-        other = parameter_values(buffer, idx)
-        other isa Union{FMI2InstanceWrapper, FMI3InstanceWrapper} || continue
-        other === wrapper && continue
-        other.owner !== nothing && other.owner.value === integrator || continue
+    _foreach_sibling_wrapper(wrapper, integrator) do other
         other_hist = active_me_history(other)
-        (other_hist === nothing || !other_hist.active || other_hist.flush_pending! === nothing) && continue
+        (other_hist === nothing || !other_hist.active || other_hist.flush_pending! === nothing) && return nothing
         other_hist.flush_pending!(other, other_hist, event_tag, src_parts)
     end
     return nothing
@@ -2851,7 +2851,6 @@ function fmiMEInitialize!(
             fresh = allocate_me_history!(wrapper, sol.t)
             fresh.eventful = true
             fresh.start_slot = length(sol.t) + 1
-            fresh.t0 = Float64(integrator.t)
             fresh.next_saved = length(sol.t) + 1
             run_val = Float64(fresh.run_id)
             _set_integrator_state!(set_run!, integrator, run_val)
@@ -2865,7 +2864,6 @@ function fmiMEInitialize!(
         else
             fresh = allocate_me_history!(wrapper, sol.t; erase_prior = true)
             fresh.start_slot = 1
-            fresh.t0 = Float64(integrator.t)
             run_val = Float64(fresh.run_id)
             for (setter!, val) in ((set_run!, run_val), (set_epoch!, 0.0), (set_phase!, 0.0))
                 setter! === nothing && continue
@@ -3208,11 +3206,16 @@ function fmiCSInitialize!(m, o, _, integrator)
     ctx = o.functor
     wrapper = o.wrapper
     reset_instance!(wrapper)
-    initialize_cs_times!(ctx, o, integrator)
-    wrapper.in_solve = true
     wrapper.owner = WeakRef(integrator)
+    try
+        initialize_cs_times!(ctx, o, integrator)
+    catch err
+        cleanup_failed_instance!(wrapper, err; terminate = false)
+        rethrow()
+    end
+    wrapper.in_solve = true
     states = haskey(m, :states) ? m.states : ()
-    get_instance_CS!(wrapper, states, o.inputs, o.params, o.t, ctx.stop_time)
+    get_instance_CS!(wrapper, states, o.inputs, o.params, Float64(o.t), ctx.stop_time)
     return read_cs_values!(m, wrapper)
 end
 

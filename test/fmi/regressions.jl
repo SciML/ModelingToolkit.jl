@@ -2607,8 +2607,25 @@ end
     MTKBase.setp(sys_se, p_se)(it_se, 9.0)
     sol_se = solve!(it_se)
     @test SciMLBase.successful_retcode(sol_se)
+    @test sol_se[sys_se.add_se.out][1] ≈ 1.0
+    @test sol_se[sys_se.add_se.out][end] ≈ 9.0
     @test_throws ArgumentError sol_se(0.015; idxs = sys_se.add_se.out)
     @test isempty(fmu_se.components)
+
+    # P0-1: sparse saveat + setp right after init updates pending_params before saveat slot
+    fmu_sa = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_sa = MTK.FMIComponent(Val(2); fmu = fmu_sa, type = :ME)
+    @parameters p_sa = 1.0
+    @mtkcompile sys_sa = System([add_sa.a ~ p_sa, add_sa.b ~ 0.0], t; systems = [add_sa])
+    prob_sa = ODEProblem(sys_sa, [sys_sa.add_sa.c => 0.0, sys_sa.add_sa.value => 0.0], (0.0, 0.04))
+    it_sa = init(prob_sa, Tsit5(); dt = 0.01, adaptive = false, saveat = [0.02, 0.04])
+    MTKBase.setp(sys_sa, p_sa)(it_sa, 9.0)
+    sol_sa = solve!(it_sa)
+    @test SciMLBase.successful_retcode(sol_sa)
+    @test sol_sa(0.02; idxs = sys_sa.add_sa.out) ≈ 9.0
+    @test sol_sa(0.04; idxs = sys_sa.add_sa.out) ≈ 9.0
+    @test_throws ArgumentError sol_sa(0.03; idxs = sys_sa.add_sa.out)
+    @test isempty(fmu_sa.components)
 
     # P1-1: NaN observed parameter on a smooth solve stays smooth (isequal comparison)
     fmu_nan = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
@@ -2700,18 +2717,23 @@ end
     @test sol_stiff[sys_stiff.add_stiff.out][end] ≈ 3.0
     @test isempty(fmu_stiff.components)
 
-    # P1-5: backward tspan error in fmiCSInitialize! does not leave wrapper.in_solve stuck
+    # P1-3 / P1-5: backward tspan error in fmiCSInitialize! clears in_solve and cleans up siblings
     fmu_cs_err = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :CS)
+    fmu_sib = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
     @named add_cs_err = MTK.FMIComponent(Val(2); fmu = fmu_cs_err, type = :CS, communication_step_size = 0.01)
-    @mtkcompile sys_cs_err = System([add_cs_err.a ~ 1.0, add_cs_err.b ~ 0.0], t; systems = [add_cs_err])
+    @named st_sib = MTK.FMIComponent(Val(2); fmu = fmu_sib, type = :ME)
+    @mtkcompile sys_cs_err = System([add_cs_err.a ~ 1.0, add_cs_err.b ~ 0.0], t; systems = [st_sib, add_cs_err])
     prob_bad = ODEProblem(sys_cs_err, [sys_cs_err.add_cs_err.c => 0.0, sys_cs_err.add_cs_err.value => 0.0], (1.0, 0.0))
     @test_throws ArgumentError solve(prob_bad, Tsit5())
+    @test !MTK.getp(sys_cs_err, sys_cs_err.add_cs_err.wrapper)(prob_bad).in_solve
     @test isempty(fmu_cs_err.components)
+    @test isempty(fmu_sib.components)
     sol_ok = solve(remake(prob_bad; tspan = (0.0, 0.05)), Tsit5())
     @test SciMLBase.successful_retcode(sol_ok)
     @test isempty(fmu_cs_err.components)
+    @test isempty(fmu_sib.components)
 
-    # P1-6: sibling discrete_outputs resync (with and without continuous outputs) on FMI 3
+    # P1-5 / P1-6: sibling discrete_outputs resync exercised via retained restart (with and without continuous outputs) on FMI 3
     fmu_st3 = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "3.0"; type = :ME)
     fmu_ft3 = loadFMU("Feedthrough", "ModelicaReferenceFMUs", "0.0.39", "3.0"; type = :ME)
     @named st3 = MTK.FMIComponent(Val(3); fmu = fmu_st3, type = :ME)
@@ -2721,9 +2743,12 @@ end
             for name in (MTK.getname(v) for v in unknowns(ft3) if MTK.isinput(v))
     ]
     @mtkcompile sys_ft3 = System(eqs_ft3, t; systems = [ft3, st3])
-    sol_ft3 = solve(ODEProblem(sys_ft3, [], (0.0, 1.5)), Tsit5(); dt = 0.25, adaptive = false)
+    it_ft3 = init(ODEProblem(sys_ft3, [], (0.0, 1.5)), Tsit5(); dt = 0.25, adaptive = false)
+    step!(it_ft3, 1.5, true)
+    SciMLBase.reinit!(it_ft3, copy(it_ft3.u); t0 = 0.0, tf = 1.5, erase_sol = false)
+    sol_ft3 = solve!(it_ft3)
     @test SciMLBase.successful_retcode(sol_ft3)
-    @test sol_ft3[sys_ft3.ft3.Int32_output][1] == 1.0
+    @test sol_ft3(0.5; idxs = sys_ft3.ft3.Int32_output) == 1.0
     @test isempty(fmu_st3.instances)
     @test isempty(fmu_ft3.instances)
 
@@ -2740,11 +2765,77 @@ end
             for name in (MTK.getname(v) for v in unknowns(ft3_nc) if MTK.isinput(v))
     ]
     @mtkcompile sys_ft3_nc = System(eqs_ft3_nc, t; systems = [ft3_nc, st3_nc])
-    sol_ft3_nc = solve(ODEProblem(sys_ft3_nc, [], (0.0, 1.5)), Tsit5(); dt = 0.25, adaptive = false)
+    it_ft3_nc = init(ODEProblem(sys_ft3_nc, [], (0.0, 1.5)), Tsit5(); dt = 0.25, adaptive = false)
+    step!(it_ft3_nc, 1.5, true)
+    SciMLBase.reinit!(it_ft3_nc, copy(it_ft3_nc.u); t0 = 0.0, tf = 1.5, erase_sol = false)
+    sol_ft3_nc = solve!(it_ft3_nc)
     @test SciMLBase.successful_retcode(sol_ft3_nc)
-    @test sol_ft3_nc[sys_ft3_nc.ft3_nc.Int32_output][1] == 1.0
+    @test sol_ft3_nc(0.5; idxs = sys_ft3_nc.ft3_nc.Int32_output) == 1.0
     @test isempty(fmu_st3_nc.instances)
     @test isempty(fmu_ft3_nc.instances)
+
+    # P1-2: continuous-input coupled sibling resyncs under NoInit()
+    fmu_st_ci = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    fmu_ad_ci = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named st_ci = MTK.FMIComponent(Val(2); fmu = fmu_st_ci, type = :ME)
+    @named add_ci = MTK.FMIComponent(Val(2); fmu = fmu_ad_ci, type = :ME)
+    @mtkcompile sys_ci = System([add_ci.a ~ st_ci.counter, add_ci.b ~ 0.0], t; systems = [add_ci, st_ci])
+    prob_ci = ODEProblem(sys_ci, [sys_ci.add_ci.c => 0.0, sys_ci.add_ci.value => 0.0], (0.0, 1.5))
+    sol_ci = solve(prob_ci, Tsit5(); dt = 0.25, adaptive = false, initializealg = SciMLBase.NoInit())
+    @test SciMLBase.successful_retcode(sol_ci)
+    @test sol_ci[sys_ci.add_ci.out][1] ≈ 1.0
+    @test isempty(fmu_st_ci.components)
+    @test isempty(fmu_ad_ci.components)
+
+    # P0-2: user-supplied VectorContinuousCallback preserves affect_neg! on ME problems
+    fmu_vc = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_vc = MTK.FMIComponent(Val(2); fmu = fmu_vc, type = :ME)
+    @variables y_vc(t) = 0.0
+    @mtkcompile sys_vc = System(
+        [add_vc.a ~ 1.0, add_vc.b ~ 0.0, D(y_vc) ~ 1.0], t; systems = [add_vc]
+    )
+    prob_vc = ODEProblem(sys_vc, [sys_vc.add_vc.c => 0.0, sys_vc.add_vc.value => 0.0], (0.0, 1.4))
+    up_only = Ref(0)
+    up_cnt = Ref(0)
+    dn_cnt = Ref(0)
+    vcond(out, u, tv, integ) = (out[1] = sin(2π * (tv - 0.1)); nothing)
+    vcb_one = SciMLBase.VectorContinuousCallback(
+        vcond, (integ, idx) -> (up_only[] += 1), nothing, 1
+    )
+    vcb_two = SciMLBase.VectorContinuousCallback(
+        vcond, (integ, idx) -> (up_cnt[] += 1), (integ, idx) -> (dn_cnt[] += 1), 1
+    )
+    sol_vc = solve(
+        prob_vc, Tsit5(); dt = 0.05, adaptive = false,
+        callback = SciMLBase.CallbackSet(vcb_one, vcb_two)
+    )
+    @test SciMLBase.successful_retcode(sol_vc)
+    @test up_only[] == 2
+    @test up_cnt[] == 2
+    @test dn_cnt[] == 1
+    @test isempty(fmu_vc.components)
+
+    # P1-1: central FD Jacobian works on eventful ME solve when active_run_id >= 166
+    fmu_hi = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_hi = MTK.FMIComponent(Val(2); fmu = fmu_hi, type = :ME)
+    @variables y_hi(t) = 0.0
+    @discretes p_hi(t) = 1.0
+    @mtkcompile sys_hi = System(
+        [add_hi.a ~ p_hi, add_hi.b ~ 0.0, D(y_hi) ~ add_hi.out - y_hi], t;
+        systems = [add_hi],
+        discrete_events = [
+            [0.5] => MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; p_hi = 3.0); modified = (; p_hi)),
+        ]
+    )
+    prob_hi = ODEProblem(sys_hi, [sys_hi.add_hi.c => 0.0, sys_hi.add_hi.value => 0.0], (0.0, 1.0))
+    MTK.getp(sys_hi, sys_hi.add_hi.wrapper)(prob_hi).archive.next_run_id = 200
+    sol_hi = solve(
+        prob_hi, Rodas5P(autodiff = AutoFiniteDiff(; fdtype = Val(:central)));
+        abstol = 1.0e-6, reltol = 1.0e-6
+    )
+    @test SciMLBase.successful_retcode(sol_hi)
+    @test sol_hi[sys_hi.add_hi.out][end] ≈ 3.0
+    @test isempty(fmu_hi.components)
 
     # P1-6: time-0 user callback alongside [adder, stair] does not overwrite slot-1 snapshot
     fmu_st_t0 = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
