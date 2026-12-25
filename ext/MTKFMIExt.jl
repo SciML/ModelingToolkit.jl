@@ -262,9 +262,8 @@ clone_input_split(is::InputSplit) = InputSplit(
 """
     $(TYPEDSIGNATURES)
 
-How many event functions a Model Exchange wrapper returns after the derivatives and
-outputs: one per event indicator of the FMU, then one whose zero is the FMU's next time
-event.
+How many continuous event indicators a Model Exchange wrapper returns after the
+derivatives and outputs.
 """
 number_of_events(fmu) = Int(something(FMI.getNumberOfEventIndicators(fmu), 0))
 
@@ -2157,7 +2156,10 @@ function (r::MEInitResync)(wrapper, integ, src_parts, visited)
     return true
 end
 
-function _sync_pending_params!(observed_at, set_phase!, history, integ, u, uw_p, t)
+function _sync_pending_params!(
+        observed_at, set_phase!, history, integ, u, uw_p, t;
+        stop_slot::Int = length(SciMLBase.get_sol(integ).t)
+    )
     old_pending = history.pending_params
     old_pending === nothing && return false
     cur_params = MTKBase.observation_parameters(observed_at, u, uw_p, t)
@@ -2167,12 +2169,12 @@ function _sync_pending_params!(observed_at, set_phase!, history, integ, u, uw_p,
     history.eventful = true
     sol = SciMLBase.get_sol(integ)
     flushed = false
-    if length(sol.t) >= history.next_saved && MTKBase.saves_observations(observed_at, sol)
+    if stop_slot >= history.next_saved && MTKBase.saves_observations(observed_at, sol)
         o = observed_at(u, uw_p, t)
         MTKBase.set_observation_parameters!(observed_at, integ, old_pending)
         try
             flushed = save_me_points!(
-                observed_at, set_phase!, history, o, integ; disambiguate_current = true
+                observed_at, set_phase!, history, o, integ; disambiguate_current = true, stop_slot
             )
         finally
             MTKBase.set_observation_parameters!(observed_at, integ, cur_params)
@@ -2189,14 +2191,15 @@ end
 
 function save_me_points!(
         observed_at, set_phase!, history, o, integrator, before = nothing;
-        match_epoch::Bool = true, run_id = o.run_id, disambiguate_current::Bool = false
+        match_epoch::Bool = true, run_id = o.run_id, disambiguate_current::Bool = false,
+        stop_slot::Int = length(SciMLBase.get_sol(integrator).t)
     )
     sol = SciMLBase.get_sol(integrator)
-    history.next_saved > length(sol.t) && return false
+    history.next_saved > stop_slot && return false
     MTKBase.saves_observations(observed_at, sol) || return false
     samples = history.samples
     if samples !== nothing
-        sizehint!(samples, length(samples) + length(sol.t) - history.next_saved + 1)
+        sizehint!(samples, length(samples) + stop_slot - history.next_saved + 1)
     end
     uw_p = SciMLBase.unwrap_parameters(integrator.p)
     disambiguate_time = disambiguate_current ? Float64(integrator.t) : NaN
@@ -2204,7 +2207,7 @@ function save_me_points!(
         observed_at, set_phase!, history, o.wrapper, sol, uw_p, o.event_epoch, before,
         match_epoch, Float64(run_id),
         SciMLBase.get_saved_subsystem(sol) === nothing && isempty(observed_at.partitions),
-        length(sol.t), disambiguate_time, integrator.u
+        stop_slot, disambiguate_time, integrator.u
     )
 end
 
@@ -2323,10 +2326,8 @@ function record_me_native_save!(observed_at, set_phase!, integrator, i, finalizi
     uw_p = SciMLBase.unwrap_parameters(integrator.p)
     o = observed_at(integrator.u, uw_p, integrator.t)
     wrapper = o.wrapper
-    history = active_me_history(wrapper)
-    if history === nothing && i === nothing
-        history = find_sol_history(wrapper, SciMLBase.get_sol(integrator).t)
-    end
+    sol = SciMLBase.get_sol(integrator)
+    history = i === nothing ? find_sol_history(wrapper, sol.t) : active_me_history(wrapper)
     history === nothing && return nothing
     history.saw_save_hook = true
     if i === nothing
@@ -2336,7 +2337,6 @@ function record_me_native_save!(observed_at, set_phase!, integrator, i, finalizi
         return nothing
     end
     (!finalizing && history.active) || return nothing
-    sol = SciMLBase.get_sol(integrator)
     MTKBase.saves_observations(observed_at, sol) || return nothing
     saved_time = Float64(sol.t[i])
     saved_time == Float64(integrator.t) || return nothing
@@ -2348,18 +2348,32 @@ function record_me_native_save!(observed_at, set_phase!, integrator, i, finalizi
             me_key(point, saved_time), i, copy(as_fmi_vector(point.inputs))
         )
         if wrapper.in_solve && wrapper.instance !== nothing && history.next_saved <= i
-            flushed = save_me_points!(observed_at, set_phase!, history, o, integrator)
+            flushed = save_me_points!(observed_at, set_phase!, history, o, integrator; stop_slot = i)
         end
-    elseif wrapper.in_solve && wrapper.instance !== nothing && history.next_saved <= i && (
-            (
-                history.native_boundary !== nothing && i == history.native_boundary.slot &&
-                    saved_time == history.native_boundary.key[2]
-            ) || (
-                has_me_output_history(history) && i > firstindex(sol.t) &&
-                    Float64(sol.t[i - 1]) == saved_time
-            )
+    elseif wrapper.in_solve && wrapper.instance !== nothing
+        pending_changed = history.pending_params !== nothing &&
+            !isequal(
+            MTKBase.observation_parameters(observed_at, integrator.u, uw_p, integrator.t),
+            history.pending_params
         )
-        flushed = save_me_points!(observed_at, set_phase!, history, o, integrator)
+        if pending_changed
+            flushed = _sync_pending_params!(
+                observed_at, set_phase!, history, integrator, integrator.u, uw_p, integrator.t;
+                stop_slot = i - 1
+            )
+        end
+        if history.next_saved <= i && (
+                pending_changed ||
+                    (
+                    history.native_boundary !== nothing && i == history.native_boundary.slot &&
+                        saved_time == history.native_boundary.key[2]
+                ) || (
+                    has_me_output_history(history) && i > firstindex(sol.t) &&
+                        Float64(sol.t[i - 1]) == saved_time
+                )
+            )
+            flushed = save_me_points!(observed_at, set_phase!, history, o, integrator; stop_slot = i) || flushed
+        end
     end
     if flushed && wrapper.instance !== nothing
         sync_me_point!(
@@ -2627,7 +2641,9 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
     end
     if terminate
         if history !== nothing
-            save_me_points!(observed_at, set_phase!, history, o, integrator)
+            if save_me_points!(observed_at, set_phase!, history, o, integrator)
+                sync_me_point!(wrapper, states, inputs, params, time)
+            end
             save_me_output!(wrapper, history, time, o.event_epoch, o.observation_phase, states, inputs, params)
         end
         wrapper.in_solve = false
@@ -3150,9 +3166,7 @@ end
     $(TYPEDSIGNATURES)
 
 An affect function for use inside an `ImperativeAffect`. This should be triggered at the
-end of the solve, regardless of whether it succeeded or failed. Expects `p` to be a
-1-length array containing the index of the instance wrapper (`FMI2InstanceWrapper` or
-`FMI3InstanceWrapper`) in the parameter object.
+end of the solve, regardless of whether it succeeded or failed, to reset `o.wrapper`.
 """
 function fmiFinalize!(m, o, ctx, integrator)
     wrapper = o.wrapper
