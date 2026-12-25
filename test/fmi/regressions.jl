@@ -3762,13 +3762,125 @@ end
         [sys_mix_ih.cs_ih.c => 0.0, sys_mix_ih.cs_ih.value => 0.0, sys_mix_ih.me_ih.c => 0.0, sys_mix_ih.me_ih.value => 0.0],
         (0.0, 0.04)
     )
+    cs_was_live = Ref(false)
     cb_mix_ih = DiscreteCallback(
         (u, tv, integ) -> false, integ -> nothing;
-        initialize = (cb, u, tv, integ) -> error("boom mixed init")
+        initialize = (cb, u, tv, integ) -> begin
+            cs_was_live[] = !isempty(fmu_cs_ih.components)
+            error("boom mixed init")
+        end
     )
     @test_throws ErrorException("boom mixed init") solve(
         prob_mix_ih, Tsit5(); dt = 0.01, adaptive = false, callback = cb_mix_ih
     )
+    @test cs_was_live[]
     @test isempty(fmu_cs_ih.components)
     @test isempty(fmu_me_ih.components)
+
+    # Stepped single-ME-FMU integrator throwing during reinit! releases instance and clears in_solve
+    fmu_sr = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_sr = MTK.FMIComponent(Val(2); fmu = fmu_sr, type = :ME)
+    @parameters p_sr = 1.0
+    @mtkcompile sys_sr = System([add_sr.a ~ p_sr, add_sr.b ~ 0.0], t; systems = [add_sr])
+    fail_sr = Ref(false)
+    cb_sr = DiscreteCallback(
+        (u, tv, integ) -> false, integ -> nothing;
+        initialize = (cb, u, tv, integ) -> (fail_sr[] && error("boom stepped reinit"); nothing)
+    )
+    prob_sr = ODEProblem(sys_sr, [sys_sr.add_sr.c => 0.0, sys_sr.add_sr.value => 0.0], (0.0, 0.04))
+    it_sr = init(prob_sr, Tsit5(); dt = 0.01, adaptive = false, callback = cb_sr)
+    step!(it_sr, 0.01, true)
+    @test !isempty(fmu_sr.components)
+    fail_sr[] = true
+    @test_throws ErrorException("boom stepped reinit") SciMLBase.reinit!(
+        it_sr, copy(it_sr.u); t0 = 0.0, tf = 0.04, erase_sol = true
+    )
+    @test isempty(fmu_sr.components)
+    @test !MTK.getp(sys_sr, sys_sr.add_sr.wrapper)(it_sr).in_solve
+
+    # Coincident host callback + completed_step! termination at t = 0.02 preserves left/right/end values
+    for save_discretes in (true, false)
+        fmu_tc = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+        completed_tc = Ref(0)
+        orig_comp_tc = fmu_tc.cCompletedIntegratorStep
+        function complete_tc(instance, no_reset, event, terminate)
+            completed_tc[] += 1
+            unsafe_store!(event, Cint(0))
+            unsafe_store!(terminate, Cint(completed_tc[] == 2))
+            return zero(Cuint)
+        end
+        comp_hook_tc = @cfunction($complete_tc, Cuint, (Ptr{Cvoid}, Cint, Ptr{Cint}, Ptr{Cint}))
+        fmu_tc.cCompletedIntegratorStep = Base.unsafe_convert(Ptr{Cvoid}, comp_hook_tc)
+        GC.@preserve comp_hook_tc begin
+            try
+                @named add_tc = MTK.FMIComponent(Val(2); fmu = fmu_tc, type = :ME)
+                @discretes d_tc(t) = 1.0
+                @mtkcompile sys_tc = System(
+                    [add_tc.a ~ d_tc, add_tc.b ~ 0.0], t; systems = [add_tc],
+                    discrete_events = [
+                        [0.02] => MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; d_tc = 5.0); modified = (; d_tc)),
+                    ]
+                )
+                prob_tc = ODEProblem(sys_tc, [sys_tc.add_tc.c => 0.0, sys_tc.add_tc.value => 0.0], (0.0, 0.05))
+                sol_tc = solve(prob_tc, Tsit5(); dt = 0.01, adaptive = false, save_discretes)
+                @test sol_tc.retcode == SciMLBase.ReturnCode.Terminated
+                @test sol_tc(0.02; idxs = sys_tc.add_tc.out, continuity = :left) ≈ 1.0
+                @test sol_tc(0.02; idxs = sys_tc.add_tc.out, continuity = :right) ≈ 5.0
+                @test sol_tc[sys_tc.add_tc.out][end] ≈ 5.0
+                @test isempty(fmu_tc.components)
+            finally
+                fmu_tc.cCompletedIntegratorStep = orig_comp_tc
+            end
+        end
+    end
+
+    # Coincident host callback + leave_event_mode! termination at t = 0.02 preserves left/right/end values
+    fmu_te = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    completed_te = Ref(0)
+    term_pending_te = Ref(false)
+    orig_comp_te = fmu_te.cCompletedIntegratorStep
+    orig_update_te = fmu_te.cNewDiscreteStates
+    function complete_te(instance, no_reset, event, terminate)
+        completed_te[] += 1
+        should_enter = completed_te[] == 2
+        should_enter && (term_pending_te[] = true)
+        unsafe_store!(event, Cint(should_enter))
+        unsafe_store!(terminate, Cint(0))
+        return zero(Cuint)
+    end
+    function update_te(instance, info)
+        status = ccall(orig_update_te, Cuint, (Ptr{Cvoid}, Ptr{Cvoid}), instance, info)
+        if term_pending_te[]
+            # terminateSimulation is the second fmi2Boolean in fmi2EventInfo.
+            unsafe_store!(Ptr{Cint}(info), 1, 2)
+            term_pending_te[] = false
+        end
+        return status
+    end
+    comp_hook_te = @cfunction($complete_te, Cuint, (Ptr{Cvoid}, Cint, Ptr{Cint}, Ptr{Cint}))
+    update_hook_te = @cfunction($update_te, Cuint, (Ptr{Cvoid}, Ptr{Cvoid}))
+    fmu_te.cCompletedIntegratorStep = Base.unsafe_convert(Ptr{Cvoid}, comp_hook_te)
+    fmu_te.cNewDiscreteStates = Base.unsafe_convert(Ptr{Cvoid}, update_hook_te)
+    GC.@preserve comp_hook_te update_hook_te begin
+        try
+            @named add_te = MTK.FMIComponent(Val(2); fmu = fmu_te, type = :ME)
+            @discretes d_te(t) = 1.0
+            @mtkcompile sys_te = System(
+                [add_te.a ~ d_te, add_te.b ~ 0.0], t; systems = [add_te],
+                discrete_events = [
+                    [0.02] => MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; d_te = 5.0); modified = (; d_te)),
+                ]
+            )
+            prob_te = ODEProblem(sys_te, [sys_te.add_te.c => 0.0, sys_te.add_te.value => 0.0], (0.0, 0.05))
+            sol_te = solve(prob_te, Tsit5(); dt = 0.01, adaptive = false)
+            @test sol_te.retcode == SciMLBase.ReturnCode.Terminated
+            @test sol_te(0.02; idxs = sys_te.add_te.out, continuity = :left) ≈ 1.0
+            @test sol_te(0.02; idxs = sys_te.add_te.out, continuity = :right) ≈ 5.0
+            @test sol_te[sys_te.add_te.out][end] ≈ 5.0
+            @test isempty(fmu_te.components)
+        finally
+            fmu_te.cCompletedIntegratorStep = orig_comp_te
+            fmu_te.cNewDiscreteStates = orig_update_te
+        end
+    end
 end
