@@ -1,4 +1,4 @@
-using ModelingToolkitBase, Test
+using ModelingToolkitBase, SparseArrays, Test
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 import ModelingToolkitBase as MTKB
 
@@ -195,4 +195,25 @@ end
     @test du == reference
     # an explicit plain Array type is still `vcat`ed
     @test count_helpers(build_rhs(sys, rhss; chunk_size = 1, output_type = Array)[1]) > 1
+end
+
+@testset "sparse Jacobians are chunked over their stored values" begin
+    jac = MTKB.calculate_jacobian(sys; sparse = true)
+    oop, iip = build_rhs(sys, jac; chunk_size = 300)
+    @test expect_chunked(iip)
+    @test count_helpers(oop) == 0
+    J = SparseMatrixCSC(size(jac)..., copy(jac.colptr), copy(jac.rowval), zeros(nnz(jac)))
+    @test run_expr(iip, J, u, p, 0.0) === J
+    # reference: the dense Jacobian, built by a separate code path
+    dense = zeros(n, n)
+    run_expr(build_rhs(sys, MTKB.calculate_jacobian(sys; sparse = false))[2], dense, u, p, 0.0)
+    @test Matrix(J) == dense
+    @test Matrix(run_expr(oop, u, p, 0.0)) == dense
+    # the generated Jacobian of an ODEProblem, with chunking decided by `generate_jacobian`
+    @test MTKB.SPARSE_JACOBIAN_CHUNK_SIZE > 0
+    J2 = copy(J)
+    fill!(J2.nzval, 0.0)
+    prob = ODEProblem(sys, [sys.x => u, only(parameters(sys)) => 0.7], (0.0, 1.0); jac = true, sparse = true)
+    prob.f.jac(J2, u, prob.p, 0.0)
+    @test Matrix(J2) == dense
 end

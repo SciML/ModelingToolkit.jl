@@ -787,7 +787,8 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   $DEFAULT_CHUNK_SIZE statements each, unless the helpers would recompute too many shared
   subexpressions; `0` (the default) never splits; a positive value splits any function with more
   reachable statements than `chunk_size` into helpers of about `chunk_size` statements. The
-  statements of each slice are counted by a traversal of the IR from its elements.
+  statements of each slice are counted by a traversal of the IR from its elements. A sparse
+  matrix is split over its stored values, which the in-place function writes to `out.nzval`.
   A chunked in-place function writes each helper's slice directly into `out`, so enabling this
   requires that `out` does not alias any input (an unchunked function happens to tolerate this
   only incidentally).
@@ -893,7 +894,6 @@ _is_plain_array_type(T) = T isa Type && T <: Array
 # statements, which are exactly what its helper has to compile, reach `target`.
 function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
     chunk_size == 0 && return nothing
-    expr isa AbstractVector{SymbolicT} || return nothing
     auto = chunk_size < 0
     target = auto ? DEFAULT_CHUNK_SIZE : chunk_size
     idxs = map(Base.Fix1(getindex, ir), expr)
@@ -934,10 +934,15 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
     return ranges
 end
 
+# The stored values of the sparse matrix `expr` as unwrapped symbolics.
+_sparse_nzvals(expr::SparseMatrixCSC) = SymbolicT[unwrap(v) for v in nonzeros(expr)]
+
 # Combine the helper functions `helpers` (generated anonymous `:function` expressions with the
 # same signature) into one function with that signature. The in-place version calls each
 # helper in turn and returns `out`, the out-of-place version `vcat`s the results of the helpers.
-function _call_chunks(helpers::Vector{Expr}, iip::Bool)
+# With `sparse_out`, the helpers fill slices of the stored values of a sparse `out`, so they are
+# passed `out.nzval`.
+function _call_chunks(helpers::Vector{Expr}, iip::Bool; sparse_out::Bool = false)
     signature = helpers[1].args[1]
     all(arg -> arg isa Symbol, signature.args) || return nothing
     body = Expr(:block)
@@ -945,6 +950,7 @@ function _call_chunks(helpers::Vector{Expr}, iip::Bool)
     for helper in helpers
         call = Expr(:call, helper)
         append!(call.args, signature.args)
+        sparse_out && (call.args[2] = Expr(:., signature.args[1], QuoteNode(:nzval)))
         push!(iip ? body.args : results.args, call)
     end
     push!(body.args, iip ? signature.args[1] : results)
@@ -957,8 +963,14 @@ end
 # slices only if the container type is given explicitly as a plain `Array`; otherwise it is the
 # ordinary whole-function one, since its container is decided by the runtime arguments and
 # `vcat` of the slices would not preserve it (it is only compiled if called).
-function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chunk_ranges)
-    vcat_oop = opts.output_type !== nothing || opts.codegen.similarto !== nothing
+function _build_chunked(
+        sys, expr, args, opts::BuildFunctionWrapperOptions, chunk_ranges;
+        sparse_out::Bool = false
+    )
+    # A sparse matrix is chunked over its stored values, which the in-place function writes to
+    # `out.nzval`; its out-of-place function is always the whole-function one.
+    vcat_oop = !sparse_out && (opts.output_type !== nothing || opts.codegen.similarto !== nothing)
+    chunk_expr = sparse_out ? _sparse_nzvals(expr) : expr
     helper_iip_config = (vcat_oop, true)
     oop_helpers = Expr[]
     iip_helpers = Expr[]
@@ -971,11 +983,11 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
                 ),
             )
         )
-        oop, iip = build_function_wrapper(sys, expr[range], args, helper_opts)
+        oop, iip = build_function_wrapper(sys, chunk_expr[range], args, helper_opts)
         vcat_oop && push!(oop_helpers, oop)
         push!(iip_helpers, iip)
     end
-    iip = _call_chunks(iip_helpers, true)
+    iip = _call_chunks(iip_helpers, true; sparse_out)
     iip === nothing && return nothing
     if vcat_oop
         oop = _call_chunks(oop_helpers, false)
@@ -1085,9 +1097,12 @@ Base.@nospecializeinfer function build_function_wrapper(
             all(==(identity), opts.codegen.wrap_code) && opts.codegen.outputidxs === nothing &&
             mkarray === nothing && _is_plain_array_type(output_type) &&
             _is_plain_array_type(opts.codegen.similarto)
-        chunk_ranges = _chunk_ranges(ir, expr, chunk_size)
+        sparse_out = expr isa SparseMatrixCSC{<:Union{SymbolicT, Num}}
+        chunk_expr = sparse_out ? _sparse_nzvals(expr) : expr
+        chunk_ranges = chunk_expr isa AbstractVector{SymbolicT} ?
+            _chunk_ranges(ir, chunk_expr, chunk_size) : nothing
         if chunk_ranges !== nothing
-            chunked = _build_chunked(sys, expr, orig_args, opts, chunk_ranges)
+            chunked = _build_chunked(sys, expr, orig_args, opts, chunk_ranges; sparse_out)
             chunked === nothing || return chunked
         end
     end

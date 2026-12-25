@@ -535,6 +535,12 @@ function calculate_jacobian(
     return jac
 end
 
+# A sparse Jacobian with more reachable statements than this is split into helper functions
+# that each fill a slice of its stored values. The automatic `chunk_size = -1` does not apply:
+# neighbouring Jacobian entries share most of their subexpressions, so the helpers always
+# recompute more than it allows, but compiling one huge function costs far more.
+const SPARSE_JACOBIAN_CHUNK_SIZE = 2000
+
 """
     $(TYPEDSIGNATURES)
 
@@ -577,7 +583,7 @@ function generate_jacobian(
     end
     res = build_function_wrapper(
         sys, jac, collect(Any, args), BuildFunctionWrapperOptions(;
-            u_arg = 1,
+            u_arg = 1, chunk_size = SPARSE_JACOBIAN_CHUNK_SIZE,
             codegen_function_options = setproperties(opts.codegen, (; wrap_code))
         )
     )
