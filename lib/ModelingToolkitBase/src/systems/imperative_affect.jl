@@ -344,8 +344,8 @@ end
     observation_parameters(observe, ps)
     observation_parameters(observe, u, p, t)
 
-Return a tuple of the current values of ordinary numeric parameters referenced by
-the expressions passed to `ImperativeAffect` via `observed`.
+Return a tuple of the current values of ordinary and discrete/timeseries numeric
+parameters referenced by the expressions passed to `ImperativeAffect` via `observed`.
 """
 function observation_parameters end
 
@@ -367,7 +367,8 @@ end
     set_observation_parameters!(observe, ps, vals)
 
 Write `vals` (in the order returned by [`observation_parameters`](@ref)) directly into
-the unwrapped ordinary numeric parameters of value provider `ps`, without invoking
+the unwrapped ordinary and discrete/timeseries numeric parameters of value provider `ps`,
+without invoking
 integrator parameter hooks. Requires a mutable parameter buffer for `split = false`.
 """
 @inline function set_observation_parameters!(observed_at::AffectObservations, ps, vals)
@@ -486,6 +487,16 @@ function _is_numeric_param_index(pidx, sym = nothing)
     return T <: Number || T <: AbstractArray{<:Number}
 end
 
+function _record_numeric_param!(sys, s, seen_sym_deps, sym_deps, param_deps)
+    seen_sym_deps === nothing && return nothing
+    if !(s in seen_sym_deps) && _is_numeric_param_index(parameter_index(sys, s), s)
+        push!(seen_sym_deps, s)
+        push!(sym_deps, s)
+        push!(param_deps, s)
+    end
+    return nothing
+end
+
 function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
     states = Int[]
     partitions = Int[]
@@ -526,31 +537,14 @@ function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
                 end
             elseif is_timeseries_parameter(sys, s)
                 push!(partitions, Int(timeseries_parameter_index(sys, s).timeseries_idx))
-                if seen_sym_deps !== nothing && !(s in seen_sym_deps) &&
-                        _is_numeric_param_index(parameter_index(sys, s), s)
-                    push!(seen_sym_deps, s)
-                    push!(sym_deps, s)
-                    push!(param_deps, s)
-                end
+                _record_numeric_param!(sys, s, seen_sym_deps, sym_deps, param_deps)
             elseif ic !== nothing && (ts = get(ic.dependent_pars_to_timeseries, s, nothing)) !== nothing
                 union!(partitions, ts)
-                if seen_sym_deps !== nothing
-                    if _is_numeric_param_index(parameter_index(sys, s), s)
-                        if !(s in seen_sym_deps)
-                            push!(seen_sym_deps, s)
-                            push!(sym_deps, s)
-                        end
-                    else
-                        _enqueue_observed_symbol!(queue, obs_map, seen_obs, s)
-                    end
-                end
+                _record_numeric_param!(sys, s, seen_sym_deps, sym_deps, param_deps)
+                _enqueue_observed_symbol!(queue, obs_map, seen_obs, s)
             else
-                if seen_sym_deps !== nothing && is_parameter(sys, s) && !(s in seen_sym_deps) &&
-                        _is_numeric_param_index(parameter_index(sys, s), s)
-                    push!(seen_sym_deps, s)
-                    push!(sym_deps, s)
-                    push!(param_deps, s)
-                end
+                is_parameter(sys, s) &&
+                    _record_numeric_param!(sys, s, seen_sym_deps, sym_deps, param_deps)
                 _enqueue_observed_symbol!(queue, obs_map, seen_obs, s)
             end
         end

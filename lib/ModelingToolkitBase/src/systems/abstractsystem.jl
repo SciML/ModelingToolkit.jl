@@ -458,8 +458,8 @@ end
 
 _is_unsaved_state_error(err) = err isa ArgumentError && occursin("was not saved", err.msg)
 
-function _call_with_optional_states(oof, u, call_with_u)
-    u isa DenseArray && return call_with_u(u)
+@inline function _call_with_optional_states(oof, u, call_with_u::C) where {C}
+    u isa Union{DenseArray, StaticArray} && return call_with_u(u)
     try
         return call_with_u(u)
     catch err
@@ -493,18 +493,16 @@ end
 Base.deepcopy_internal(oof::OptionalObservedFunction, ::IdDict) = oof
 SciMLBase.numargs(oof::OptionalObservedFunction) = SciMLBase.numargs(oof.f)
 
-function (oof::OptionalObservedFunction{F, S, NOOP})(args::Vararg{Any, N}) where {F, S, NOOP, N}
+@inline function (oof::OptionalObservedFunction{F, S, NOOP})(a1, args...) where {F, S, NOOP}
+    N = length(args) + 1
     if N == NOOP
-        u = args[1]
-        rest = Base.tail(args)
-        return _call_with_optional_states(oof, u, u_ov -> oof.f(u_ov, rest...))
+        return _call_with_optional_states(oof, a1, u_ov -> oof.f(u_ov, args...))
     elseif N == NOOP + 1
-        out = args[1]
-        u = args[2]
-        rest = Base.tail(Base.tail(args))
-        return _call_with_optional_states(oof, u, u_ov -> oof.f(out, u_ov, rest...))
+        u = first(args)
+        rest = Base.tail(args)
+        return _call_with_optional_states(oof, u, u_ov -> oof.f(a1, u_ov, rest...))
     end
-    throw(MethodError(oof, args))
+    throw(MethodError(oof, (a1, args...)))
 end
 
 function wrap_optional_observed(sys::AbstractSystem, sym, f)

@@ -2312,9 +2312,9 @@ end
     )
     prob_vec = ODEProblem(sys_vec, [sys_vec.add_vec.c => 0.0, sys_vec.add_vec.value => 0.0], (0.0, 1.5))
     ext = Base.get_extension(MTK, :MTKFMIExt)
-    vec_cbs = filter(
-        c -> c isa SciMLBase.VectorContinuousCallback, prob_vec.kwargs[:callback].continuous_callbacks
-    )
+    cbs_vec = prob_vec.kwargs[:callback]
+    cbs_vec_set = cbs_vec isa MTKBase.PreparedCallbacks ? cbs_vec.callbacks : cbs_vec
+    vec_cbs = filter(c -> c isa SciMLBase.VectorContinuousCallback, cbs_vec_set.continuous_callbacks)
     @test length(vec_cbs) == 1
     va = only(vec_cbs).affect!
     @test count(f -> f isa ext.MENativeAffect, va.affects) == 1
@@ -2346,6 +2346,14 @@ end
     sol_rhs_fd = solve(prob_rhs, Rodas5P(autodiff = AutoFiniteDiff()); abstol = 1.0e-8, reltol = 1.0e-8)
     @test SciMLBase.successful_retcode(sol_rhs_fd)
     @test sol_rhs_fd[y_rhs][end] ≈ 0.22 + 0.38 atol = 1.0e-3
+    sol_rhs_cfd = solve(
+        prob_rhs, Rodas5P(autodiff = AutoFiniteDiff(; fdtype = Val(:central)));
+        abstol = 1.0e-8, reltol = 1.0e-8
+    )
+    @test SciMLBase.successful_retcode(sol_rhs_cfd)
+    @test sol_rhs_cfd[y_rhs][end] ≈ 0.22 + 0.38 atol = 1.0e-3
+    J_rhs = FiniteDiff.finite_difference_jacobian(u -> prob_rhs.f(u, prob_rhs.p, 0.0), prob_rhs.u0)
+    @test all(isfinite, J_rhs)
     @test isempty(fmu_rhs.components)
 
     # P1-3: ordinary parameter mutation right before finalize on an already-eventful solve
@@ -2366,21 +2374,69 @@ end
     sol_fin = solve!(it_fin)
     @test SciMLBase.successful_retcode(sol_fin)
     @test sol_fin[sys_fin.adder_fin.out][1] ≈ 1.0
-    @test sol_fin[sys_fin.adder_fin.out][3:4] ≈ [2.0, 2.0]
+    @test sol_fin[sys_fin.adder_fin.out][3:end] ≈ fill(2.0, length(sol_fin.t) - 2)
     @test isempty(fmu_fin.components)
 
-    # P1-1: coupled ME FMUs (Stair discrete output driving SimpleAdder continuous input)
-    fmu_st = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
-    fmu_cp = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
-    @named st_cp = MTK.FMIComponent(Val(2); fmu = fmu_st, type = :ME)
-    @named add_cp = MTK.FMIComponent(Val(2); fmu = fmu_cp, type = :ME)
-    @mtkcompile sys_cp = System(
-        [add_cp.a ~ st_cp.counter, add_cp.b ~ 0.0], t; systems = [st_cp, add_cp]
+    # P1-1: coupled ME FMUs in BOTH subsystem orders (Stair discrete output driving SimpleAdder)
+    for reversed in (false, true)
+        fmu_st = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+        fmu_cp = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+        @named st_cp = MTK.FMIComponent(Val(2); fmu = fmu_st, type = :ME)
+        @named add_cp = MTK.FMIComponent(Val(2); fmu = fmu_cp, type = :ME)
+        sub_sys = reversed ? [add_cp, st_cp] : [st_cp, add_cp]
+        @mtkcompile sys_cp = System(
+            [add_cp.a ~ st_cp.counter, add_cp.b ~ 0.0], t; systems = sub_sys
+        )
+        prob_cp = ODEProblem(sys_cp, [sys_cp.add_cp.c => 0.0, sys_cp.add_cp.value => 0.0], (0.0, 2.5))
+        sol_cp = solve(prob_cp, Tsit5(); saveat = [0.5, 1.5, 2.5])
+        @test SciMLBase.successful_retcode(sol_cp)
+        @test sol_cp[sys_cp.add_cp.out] ≈ [1.0, 2.0, 3.0]
+        if reversed
+            sol_ev = solve(prob_cp, Tsit5())
+            @test SciMLBase.successful_retcode(sol_ev)
+            @test sol_ev(1.0; idxs = sys_cp.add_cp.out, continuity = :left) ≈ 1.0
+            @test sol_ev(1.0; idxs = sys_cp.add_cp.out, continuity = :right) ≈ 2.0
+        end
+        @test isempty(fmu_st.components)
+        @test isempty(fmu_cp.components)
+    end
+
+    # P1-2: dependent parameter bound to a timeseries parameter + ordinary parameter
+    fmu_dp = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_dp = MTK.FMIComponent(Val(2); fmu = fmu_dp, type = :ME)
+    @discretes q_dp(t) = 1.0
+    @parameters p_ord_dp = 1.0 p_dep_dp = 2.0 * q_dp + p_ord_dp
+    @mtkcompile sys_dp = System(
+        [add_dp.a ~ p_dep_dp, add_dp.b ~ 0.0], t;
+        systems = [add_dp],
+        discrete_events = [
+            [0.02] => MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; q_dp = 3.0); modified = (; q_dp)),
+        ]
     )
-    prob_cp = ODEProblem(sys_cp, [sys_cp.add_cp.c => 0.0, sys_cp.add_cp.value => 0.0], (0.0, 2.5))
-    sol_cp = solve(prob_cp, Tsit5(); saveat = [0.5, 1.5, 2.5])
-    @test SciMLBase.successful_retcode(sol_cp)
-    @test sol_cp[sys_cp.add_cp.out] ≈ [1.0, 2.0, 3.0]
-    @test isempty(fmu_st.components)
-    @test isempty(fmu_cp.components)
+    prob_dp = ODEProblem(sys_dp, [sys_dp.add_dp.c => 0.0, sys_dp.add_dp.value => 0.0], (0.0, 0.04))
+    it_dp = init(prob_dp, Tsit5(); dt = 0.01, adaptive = false)
+    step!(it_dp, 0.02, true)
+    MTKBase.setp(sys_dp, p_ord_dp)(it_dp, 5.0)
+    sol_dp = solve!(it_dp)
+    @test SciMLBase.successful_retcode(sol_dp)
+    @test sol_dp[sys_dp.add_dp.out][1:2] ≈ [3.0, 3.0]
+    @test sol_dp[sys_dp.add_dp.out][end] ≈ 11.0
+    @test isempty(fmu_dp.components)
+
+    # P1-3: post-solve smooth queries with identical parameters and differing discrete inputs
+    fmu_di = loadFMU("Feedthrough", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    @named ft_di = MTK.FMIComponent(Val(2); fmu = fmu_di, type = :ME)
+    @parameters d_in = 0.0
+    eqs_di = [
+        getproperty(ft_di, name) ~ (name === :Boolean_input ? d_in : name === :Enumeration_input ? 1.0 : 0.0)
+            for name in (MTK.getname(v) for v in unknowns(ft_di) if MTK.isinput(v))
+    ]
+    @mtkcompile sys_di = System(eqs_di, t; systems = [ft_di])
+    prob_di1 = ODEProblem(sys_di, [d_in => 0.0], (0.0, 0.04))
+    prob_di2 = remake(prob_di1; p = [d_in => 1.0])
+    sol_di1 = solve(prob_di1, Tsit5(); dt = 0.01, adaptive = false)
+    sol_di2 = solve(prob_di2, Tsit5(); dt = 0.01, adaptive = false)
+    @test sol_di1(0.025; idxs = sys_di.ft_di.Boolean_output) ≈ 0.0
+    @test sol_di2(0.025; idxs = sys_di.ft_di.Boolean_output) ≈ 1.0
+    @test sol_di1(0.025; idxs = sys_di.ft_di.Boolean_output) ≈ 0.0
 end
