@@ -2,7 +2,8 @@ module MTKFMIExt
 
 using ModelingToolkit
 using SymbolicIndexingInterface: NotSymbolic, symbolic_type, parameter_index, parameter_values,
-    is_parameter_timeseries, Timeseries, get_parameter_timeseries_collection, state_values
+    is_parameter_timeseries, Timeseries, get_parameter_timeseries_collection, state_values,
+    symbolic_container
 using ModelingToolkitBase: t_nounits, D_nounits
 using DocStringExtensions: TYPEDEF, TYPEDFIELDS, TYPEDSIGNATURES
 import ModelingToolkit as MTK
@@ -1548,10 +1549,19 @@ function _active_solve_end(integrator)
         Float64(integrator.tdir * DiffEqBase.get_tstops_max(integrator))
 end
 
+function _root_system(x)
+    while x !== nothing
+        next = symbolic_container(x)
+        (next === nothing || next === x) && return x
+        x = next
+    end
+    return x
+end
+
 function _foreach_sibling_wrapper(f, wrapper, integrator)
-    sys = SciMLBase.get_root_indp(SciMLBase.get_sol(integrator).prob)
+    sys = _root_system(SciMLBase.get_sol(integrator).prob)
     buffer = SciMLBase.unwrap_parameters(integrator.p)
-    for param in MTK.parameters(sys)
+    for param in MTKBase.parameters(sys)
         idx = parameter_index(sys, param)
         idx === nothing && continue
         other = parameter_values(buffer, idx)
@@ -1692,8 +1702,7 @@ struct MEStepDue end
 function (::MEStepDue)(wrapper, states, inputs, params, time)
     wrapper.in_solve || return 0.0
     t = Float64(time)
-    archive = wrapper.archive
-    history = archive.active_run_id > 0 ? get(archive.histories, archive.active_run_id, nothing) : nothing
+    history = active_me_history(wrapper)
     needs_step = wrapper.needs_completed_step && t != wrapper.last_completed_step
     if history !== nothing && history.pending_params !== nothing && history.flush_pending! !== nothing
         history.flush_pending!(wrapper, history)
@@ -1803,32 +1812,31 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
             history = get(wrapper.archive.histories, run_id, nothing)
         end
         if history !== nothing && (!history.active || is_past)
-            if history.active && wrapper.instance !== nothing &&
-                    history.flush_pending! !== nothing && history.pending_params !== nothing
-                history.flush_pending!(wrapper, history)
+            prev_next = history.next_saved
+            if history.active && wrapper.instance !== nothing && history.flush_pending! !== nothing
+                history.pending_params !== nothing && history.flush_pending!(wrapper, history)
+                sol_t = history.sol_t.value
+                if sol_t !== nothing && history.next_saved <= length(sol_t)
+                    history.flush_pending!(wrapper, history, Val(:flush_samples))
+                end
             end
             samples = history.samples
             if samples !== nothing
-                key = (epoch_val, Float64(time), phase_val)
+                t_f = Float64(time)
+                key = (epoch_val, t_f, phase_val)
+                if phase_val == 0.0 && prev_next < history.next_saved &&
+                        history.flush_pending! !== nothing
+                    sample = history.flush_pending!(
+                        wrapper, history, Val(:lookup_flushed),
+                        prev_next, epoch_val, t_f,
+                        as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params),
+                        haskey(samples, key)
+                    )
+                    sample === nothing || return sample
+                end
                 # The saved state already identifies the sample through its run id, epoch and phase.
                 sample = get(samples, key, nothing)
                 sample === nothing || return sample
-                if history.active && wrapper.instance !== nothing && history.flush_pending! !== nothing
-                    sol_t = history.sol_t.value
-                    if sol_t !== nothing && history.next_saved <= length(sol_t)
-                        prev_next = history.next_saved
-                        history.flush_pending!(wrapper, history, Val(:flush_samples))
-                        sample = get(samples, key, nothing)
-                        if sample === nothing && phase_val == 0.0 && prev_next < history.next_saved
-                            sample = history.flush_pending!(
-                                wrapper, history, Val(:lookup_flushed),
-                                prev_next, epoch_val, Float64(time),
-                                as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params)
-                            )
-                        end
-                        sample === nothing || return sample
-                    end
-                end
             end
             if has_me_output_history(history)
                 throw(ArgumentError(lazy"FMI Model Exchange has no continuous-output snapshot at time $time. Query a saved point or include this time in saveat."))
@@ -1991,7 +1999,7 @@ end
 
 function (fp::MEFlushPending)(
         wrapper, history, ::Val{:lookup_flushed}, prev_next::Int, epoch_val::Float64,
-        t_f::Float64, states_v, inputs_v, params_v
+        t_f::Float64, states_v, inputs_v, params_v, require_match::Bool
     )
     integ = wrapper.owner === nothing ? nothing : wrapper.owner.value
     integ === nothing && return nothing
@@ -2006,7 +2014,8 @@ function (fp::MEFlushPending)(
             push!(candidates, i)
     end
     isempty(candidates) && return nothing
-    length(candidates) == 1 && return samples[(epoch_val, t_f, -Float64(only(candidates)))]
+    !require_match && length(candidates) == 1 &&
+        return samples[(epoch_val, t_f, -Float64(only(candidates)))]
     uw_p = SciMLBase.unwrap_parameters(integ.p)
     for i in candidates
         pt = fp.observed_at(sol, i; live_parameters = uw_p)
@@ -2016,7 +2025,7 @@ function (fp::MEFlushPending)(
             return samples[(epoch_val, t_f, -Float64(i))]
         end
     end
-    return samples[(epoch_val, t_f, -Float64(first(candidates)))]
+    return require_match ? nothing : samples[(epoch_val, t_f, -Float64(first(candidates)))]
 end
 
 function (fp::MEFlushPending)(wrapper, history, ::Val{:post_sibling_event}, src_parts)
@@ -2037,7 +2046,7 @@ function _discrete_output_notify_parts(observed_at, sol)
     src_parts = get(observed_at.mod_partitions, :discrete_outputs, Int[])
     if !isempty(src_parts)
         return src_parts
-    elseif !_is_split_system(SciMLBase.get_root_indp(sol.prob))
+    elseif !_is_split_system(_root_system(sol.prob))
         return nothing
     else
         return Int[]
@@ -2257,9 +2266,10 @@ function _save_me_points_loop!(
             end
             # Dense output approaches the first save at this time with the preceding
             # slot's phase (including across multiple saveat points in one step).
-            if i > firstindex(sol.t) && sol.t[i - 1] != time && (boundary === nothing || boundary === before)
-                left_phase = prev_neg_phase < 0.0 ? prev_neg_phase : Float64(point.observation_phase)
-                history.samples !== nothing && get!(history.samples, (key[1], time, left_phase), sample)
+            if i > firstindex(sol.t) && sol.t[i - 1] != time &&
+                    (boundary === nothing || boundary === before) && history.samples !== nothing
+                get!(history.samples, (key[1], time, Float64(point.observation_phase)), sample)
+                prev_neg_phase < 0.0 && get!(history.samples, (key[1], time, prev_neg_phase), sample)
             end
         end
     end
@@ -2627,8 +2637,6 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
         elseif do_vals !== nothing
             updates = (; updates..., discrete_outputs = do_vals)
         end
-    elseif do_vals !== nothing
-        updates = (; updates..., discrete_outputs = do_vals)
     end
     return updates
 end
