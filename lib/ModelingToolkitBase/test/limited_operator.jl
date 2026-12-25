@@ -1117,4 +1117,84 @@ end
             @test sol2[a] ≈ sqrt(0.5) atol = 1.0e-8
         end
     end
+    @testset "first-pass limiter regressions" begin
+        if @isdefined(ModelingToolkit)
+            @testset "guess propagation follows eliminated variables" begin
+                @variables x(t) v1(t) v2(t)
+                @mtkcompile s_gp = System(
+                    [D(x) ~ -x, 0 ~ 5 - limited(v1^2 + v2^2, L), 0 ~ v1 - 2 * v2], t;
+                    guesses = [v1 => 2.0]
+                )
+                prob = ODEProblem(
+                    s_gp, [x => 1.0], (0.0, 0.1);
+                    missing_guess_value = ModelingToolkitBase.MissingGuessValue.Error()
+                )
+                ip = prob.f.initialization_data.initializeprob
+                sol = solve(ip, NewtonRaphson())
+                @test SciMLBase.successful_retcode(sol)
+                @test sol[v1] ≈ 2.0 rtol = 1.0e-8
+                aux = only(filter(u -> occursin("limited_1", string(u)), unknowns(ip.f.sys)))
+                @test sol[aux] ≈ 5.0 rtol = 1.0e-8
+            end
+        end
+        @testset "uninitialized state is not pulled into PCNR augmentation" begin
+            @variables y(t) v(t)
+            @mtkcompile s_uninit = System(
+                [D(y) ~ limited(v^2 + y, L) - y, D(v) ~ -v], t;
+                initialization_eqs = [v^2 ~ 1.0],
+                guesses = [v => 1.0]
+            )
+            @test_throws ModelingToolkitBase.IncompleteInitializationError ODEProblem(
+                s_uninit, [], (0.0, 0.1); allow_incomplete = false
+            )
+            ip_inc = ModelingToolkitBase.InitializationProblem(
+                s_uninit, 0.0, [y => 0.0]; allow_incomplete = true, algebraic_only = true
+            )
+            @test SciMLBase.successful_retcode(solve(ip_inc, NewtonRaphson()))
+        end
+        @testset "eval_expression and eval_module are honored for limited problems" begin
+            @variables x
+            @parameters p = 0.5
+            @mtkcompile s_nl = System([0 ~ limited(x^2, max(limitold - p, min(limitold + p, limitnew))) - 1])
+            @named raw_ls = System([0 ~ limited(x^2, max(limitold - p, min(limitold + p, limitnew))) - 1, 0 ~ x - 1])
+            s_ls = mtkcompile(raw_ls; fully_determined = false)
+            mod = @eval module $(gensym(:TestLimitedEvalMod))
+            using ModelingToolkitBase
+            end
+            pnl = NonlinearProblem(s_nl, [x => 0.5]; eval_expression = true, eval_module = mod)
+            pls = NonlinearLeastSquaresProblem(s_ls, [x => 0.5]; eval_expression = true, eval_module = mod)
+            @test !(pnl.kwargs[:postcondition].fn isa ModelingToolkitBase.RuntimeGeneratedFunctions.RuntimeGeneratedFunction)
+            @test !(pls.kwargs[:postcondition].fn isa ModelingToolkitBase.RuntimeGeneratedFunctions.RuntimeGeneratedFunction)
+            @test Base.parentmodule(pnl.kwargs[:postcondition].fn) === mod
+            @test Base.parentmodule(pls.kwargs[:postcondition].fn) === mod
+        end
+        @testset "ReconstructInitializeprob honors missing_guess_value for auxiliaries" begin
+            @variables x(t) v1(t) v2(t)
+            @parameters Vs = 5.0
+            @mtkcompile s_mg = System(
+                [D(x) ~ -x, 0 ~ Vs - limited(v1^2 + v2^2, L), 0 ~ v2 - 0.5 * v1], t
+            )
+            mg = ModelingToolkitBase.MissingGuessValue.Constant(0.0)
+            oprob = ODEProblem(s_mg, [x => 1.0], (0.0, 0.1); missing_guess_value = mg)
+            ip = oprob.f.initialization_data.initializeprob
+            aux = only(filter(u -> occursin("limited_1", string(u)), unknowns(ip.f.sys)))
+            aux_idx = findfirst(isequal(aux), unknowns(ip.f.sys))
+            @test ip.u0[aux_idx] == 0.0
+            oprob2 = remake(oprob; p = [Vs => 6.0])
+            @test oprob2.f.initialization_data.initializeprob.u0[aux_idx] == 0.0
+        end
+        @testset "generate_limited_postcondition uses flat_unknowns indices" begin
+            @variables w[1:2] v
+            @named raw_flat = System([0 ~ w[1] - 1, 0 ~ w[2] - 2, 0 ~ v - 3], [w, v], [])
+            s_flat = complete(raw_flat)
+            s_flat = ModelingToolkitBase.setmetadata(
+                s_flat, LimitedCtx,
+                Pair{ModelingToolkitBase.SymbolicT, ModelingToolkitBase.SymbolicT}[
+                    ModelingToolkitBase.unwrap(v) => ModelingToolkitBase.unwrap(limitnew),
+                ]
+            )
+            post = ModelingToolkitBase.generate_limited_postcondition(s_flat, true)
+            @test post.idxs == [3]
+        end
+    end
 end

@@ -338,7 +338,7 @@ end
 function index_limited_specs(sys::AbstractSystem)
     specs = getmetadata(sys, LimitedCtx, nothing)
     specs === nothing && return nothing
-    dvset = Set{SymbolicT}(unwrap.(unknowns(sys)))
+    dvset = Set{SymbolicT}(unwrap.(flat_unknowns(sys)))
     ir = get_irstructure(sys)
     varbuffer = Set{SymbolicT}()
     by_var = Dict{SymbolicT, Vector{Pair{SymbolicT, SymbolicT}}}()
@@ -655,7 +655,7 @@ end
 
 function _augment_init_limiters(
         isys0::AbstractSystem,
-        specs::Vector{Tuple{SymbolicT, SymbolicT, SymbolicT}}
+        specs::Vector{Tuple{SymbolicT, SymbolicT, SymbolicT, SymbolicT}}
     )
     ir = get_irstructure(isys0)
     existing = getmetadata(isys0, LimitedCtx, nothing)
@@ -668,8 +668,8 @@ function _augment_init_limiters(
     new_specs = Pair{SymbolicT, SymbolicT}[]
     new_vars = SymbolicT[]
     new_eqs = Equation[]
-    guessmap = Pair{SymbolicT, SymbolicT}[]
-    for (q_src, q0, limiter_u) in specs
+    guessmap = Tuple{SymbolicT, SymbolicT, SymbolicT}[]
+    for (q_src, q0, limiter_u, q_resolved) in specs
         var = get!(q_to_var, q0) do
             name = Symbol("#limited_", offset + length(new_vars) + 1)
             v = unwrap(only(@variables $name [irreducible = true]))
@@ -678,7 +678,7 @@ function _augment_init_limiters(
             neg_q0 = unwrap(-wrap(q0))
             haskey(rules, neg_q0) || (rules[neg_q0] = unwrap(-wrap(v)))
             push!(new_eqs, wrap(v) ~ wrap(q0))
-            push!(guessmap, v => q0)
+            push!(guessmap, (v, q0, q_resolved))
             aux_map[v] = q_src
             v
         end
@@ -688,16 +688,16 @@ function _augment_init_limiters(
     lowered_eqs = _substitute_equations(ir, rules, equations(isys0))
     newguesses = copy(get_guesses(isys0))
     newics = copy(get_initial_conditions(isys0))
-    isys0_dvs = Set{SymbolicT}(unwrap.(unknowns(isys0)))
-    for (var, q0) in guessmap
-        qvars = filter(in(isys0_dvs), unwrap.(get_variables(q0)))
+    isys0_dvs = Set{SymbolicT}(unwrap.(flat_unknowns(isys0)))
+    for (var, q0, q_resolved) in guessmap
+        qvars = filter(in(isys0_dvs), unwrap.(get_variables(q_resolved)))
         if all(
                 v -> has_possibly_indexed_value(newics, v) ||
                     has_possibly_indexed_value(newguesses, v),
                 qvars
             )
-            newguesses[var] = q0
-            newics[var] = q0
+            newguesses[var] = q_resolved
+            newics[var] = q_resolved
         end
     end
     return _rebuild_limited_system(
@@ -745,7 +745,7 @@ function attach_initialization_limiters(
             )
         end
     end
-    dvs = unknowns(isys)
+    dvs = flat_unknowns(isys)
     isempty(dvs) && return isys
     if isys isa System && length(dvs) <= length(equations(isys)) &&
             calculate_A_b(isys; throw = false) !== nothing
@@ -755,17 +755,26 @@ function attach_initialization_limiters(
     obs_subber = get_ir_info(_sys).obs_subber
     ir_sys = get_irstructure(_sys)
     dvset = Set{SymbolicT}(unwrap.(dvs))
-    active_specs = Tuple{SymbolicT, SymbolicT, SymbolicT}[]
+    isys_obs = Set{SymbolicT}(unwrap.(observables(isys)))
+    sys_dvs = Set{SymbolicT}(unwrap.(flat_unknowns(_sys)))
+    active_specs = Tuple{SymbolicT, SymbolicT, SymbolicT, SymbolicT}[]
     init_specs = Pair{SymbolicT, SymbolicT}[]
     needs_pcnr = false
     for (actual, limiter) in specs
         q_src = unwrap(obs_subber(unwrap(actual)))
         q0 = _replace_differentials(ir_sys, q_src)
         q = unwrap(substitute_observed(isys, q0))
-        zs = unique(filter(in(dvset), unwrap.(get_variables(q))))
+        qvars = unwrap.(get_variables(q))
+        # Skip quantities referencing uninitialized states of `sys` that are neither
+        # unknowns nor observables of `isys`, so PCNR augmentation does not pull them
+        # back into `isys_uncompiled` before `uninit` handling runs.
+        if any(v -> v in sys_dvs && !(v in dvset) && !(v in isys_obs), qvars)
+            continue
+        end
+        zs = unique(filter(in(dvset), qvars))
         isempty(zs) && continue
         limiter_u = unwrap(obs_subber(unwrap(limiter)))
-        push!(active_specs, (q_src, q0, limiter_u))
+        push!(active_specs, (q_src, q0, limiter_u, q))
         (needs_pcnr && allow_augmentation) && continue
         if length(zs) == 1
             z = only(zs)
@@ -855,7 +864,7 @@ function generate_limited_postcondition(
     )
     specs = getmetadata(sys, LimitedCtx, nothing)
     specs === nothing && return nothing
-    dvs = unknowns(sys)
+    dvs = flat_unknowns(sys)
     dvset = Set{SymbolicT}(unwrap.(dvs))
     ps = parameters(sys)
     ir = get_irstructure(sys)
