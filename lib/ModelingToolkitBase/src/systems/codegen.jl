@@ -643,7 +643,12 @@ function chunked_sparse_jacobian(
     # stored values must not be written while an argument that shares memory with them is
     # still to be read.
     nzval = Expr(:., out, QuoteNode(:nzval))
-    dest = gensym(:nzval)
+    dest = CHUNKED_JACOBIAN_NZVAL
+    expr_uses_symbol(fill_vals, dest) && throw(
+        ArgumentError(
+            "the chunked sparse Jacobian sentinel `$dest` collides with a generated symbol; this name is reserved for internal use."
+        )
+    )
     dest_call = Expr(:call, chunked_jacobian_destination, nzval)
     append!(dest_call.args, @view signature.args[2:end])
     call = Expr(:call, fill_vals, dest)
@@ -660,6 +665,19 @@ function chunked_sparse_jacobian(
         )
     )[1]
     return oop, iip
+end
+
+const CHUNKED_JACOBIAN_NZVAL = :__mtk_chunked_jacobian_nzval
+
+function expr_uses_symbol(x, sym::Symbol)
+    x === sym && return true
+    x isa GlobalRef && return x.name === sym
+    x isa QuoteNode && return expr_uses_symbol(x.value, sym)
+    x isa Expr || return false
+    for arg in x.args
+        expr_uses_symbol(arg, sym) && return true
+    end
+    return false
 end
 
 """

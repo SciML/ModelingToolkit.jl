@@ -212,6 +212,11 @@ count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(co
 
     oop, iip = jac_exprs(; chunk_size = 300)
     @test count_helpers_nested(iip) > 1
+    repeated_oop, repeated_iip = jac_exprs(; chunk_size = 300)
+    @test (oop, iip) == (repeated_oop, repeated_iip)
+    compiled = MTKB.generate_jacobian(sys; sparse = true, expression = Val{false}, chunk_size = 300)
+    repeated_compiled = MTKB.generate_jacobian(sys; sparse = true, expression = Val{false}, chunk_size = 300)
+    @test typeof(compiled[2]) === typeof(repeated_compiled[2])
     J = copy(pattern)
     fill!(nonzeros(J), NaN)
     @test run_expr(iip, J, u, p, 0.0) === J
