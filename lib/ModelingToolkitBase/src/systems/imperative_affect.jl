@@ -296,7 +296,7 @@ end
 end
 
 struct AffectObservations{
-        F, Names, Partitions, States, ModPartitions, DepsReader, ParamReader, ParamSetter,
+        F, Names, Partitions, States, ModPartitions, DepsReader, ParamReader, ParamSetter, ClockSyms,
     } <: Function
     f::F
     names::Names
@@ -306,6 +306,7 @@ struct AffectObservations{
     deps_reader::DepsReader
     param_reader::ParamReader
     param_setter::ParamSetter
+    clock_syms::ClockSyms
 end
 
 function AffectObservations(
@@ -313,7 +314,7 @@ function AffectObservations(
     )
     return AffectObservations(
         f, names, partitions, states, mod_partitions, deps_reader,
-        Returns(()), Returns(nothing)
+        Returns(()), Returns(nothing), SymbolicT[]
     )
 end
 
@@ -395,7 +396,15 @@ function _saves_clock_partitions(observe::AffectObservations, sol)
     # (`SciMLBase.get_saveable_values` assumes an iterable collection), meaning no clock partition was saved.
     ss !== nothing && isnothing(ss.identity_partitions) && return false
     ps = parameter_values(sol)
-    return all(idx -> SciMLBase.get_saveable_values(sol, ps, idx) !== nothing, observe.partitions)
+    all(idx -> SciMLBase.get_saveable_values(sol, ps, idx) !== nothing, observe.partitions) ||
+        return false
+    if ss !== nothing && !isempty(observe.clock_syms)
+        return all(
+            sym -> SymbolicIndexingInterface.timeseries_parameter_index(sol, sym) !== nothing,
+            observe.clock_syms
+        )
+    end
+    return true
 end
 
 """
@@ -427,7 +436,7 @@ function (observed_at::AffectObservations)(
             )
         )
     end
-    p = isnothing(live_parameters) ? parameter_values(sol) : SciMLBase.unwrap_parameters(live_parameters)
+    p = SciMLBase.unwrap_parameters(isnothing(live_parameters) ? parameter_values(sol) : live_parameters)
     return observed_at(state_values(sol, i), p, current_time(sol)[i])
 end
 
@@ -502,6 +511,8 @@ function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
     partitions = Int[]
     sym_deps = SymbolicT[]
     param_deps = SymbolicT[]
+    clock_syms = SymbolicT[]
+    seen_clock_syms = collect_symbols ? Set{SymbolicT}() : nothing
     seen_sym_deps = collect_symbols ? Set{SymbolicT}() : nothing
     queue = Any[]
     for item in obs_exprs
@@ -537,6 +548,10 @@ function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
                 end
             elseif is_timeseries_parameter(sys, s)
                 push!(partitions, Int(timeseries_parameter_index(sys, s).timeseries_idx))
+                if seen_clock_syms !== nothing && !(s in seen_clock_syms)
+                    push!(seen_clock_syms, s)
+                    push!(clock_syms, s)
+                end
                 _record_numeric_param!(sys, s, seen_sym_deps, sym_deps, param_deps)
             elseif ic !== nothing && (ts = get(ic.dependent_pars_to_timeseries, s, nothing)) !== nothing
                 union!(partitions, ts)
@@ -549,11 +564,11 @@ function _walk_observation_dependencies(sys, obs_exprs; collect_symbols = false)
             end
         end
     end
-    return sort!(unique!(states)), sort!(unique!(partitions)), sym_deps, param_deps
+    return sort!(unique!(states)), sort!(unique!(partitions)), sym_deps, param_deps, clock_syms
 end
 
 function collect_observation_dependencies(sys, obs_exprs)
-    states, partitions, _, _ = _walk_observation_dependencies(sys, obs_exprs)
+    states, partitions, _, _, _ = _walk_observation_dependencies(sys, obs_exprs)
     return states, partitions
 end
 
@@ -759,7 +774,7 @@ function compile_functional_affect(
 
     upd_funs = NamedTuple{mod_names}(Tuple(setu(sys, sym) for sym in mod_exprs))
     user_affect = prepare_imperative_affect(func(affect), upd_funs) do
-        states, partitions, sym_deps, param_deps = _walk_observation_dependencies(
+        states, partitions, sym_deps, param_deps, clock_syms = _walk_observation_dependencies(
             sys, obs_exprs; collect_symbols = true
         )
         mod_partitions = NamedTuple{mod_names}(
@@ -770,7 +785,7 @@ function compile_functional_affect(
         param_setter = isempty(param_deps) ? Returns(nothing) : setu(sys, Tuple(param_deps))
         return AffectObservations(
             obs_fun, Val(obs_sym_tuple), partitions, states, mod_partitions,
-            deps_reader, param_reader, param_setter
+            deps_reader, param_reader, param_setter, clock_syms
         )
     end
     hook_free_upd_funs = NamedTuple{mod_names}(

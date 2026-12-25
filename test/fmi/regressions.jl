@@ -2427,7 +2427,7 @@ end
     @test sol_dp[sys_dp.add_dp.out][end] ≈ 11.0
     @test isempty(fmu_dp.components)
 
-    # P0-2: coupled [add_cp, st_cp] stepped to t=1.0 then retained reinit!(; erase_sol = false)
+    # P0-2 & P1-1: coupled [add_cp, st_cp] stepped past t=1.0 then retained reinit!(; t0 = 0.0)
     fmu_st_r = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
     fmu_cp_r = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named st_r = MTK.FMIComponent(Val(2); fmu = fmu_st_r, type = :ME)
@@ -2435,13 +2435,63 @@ end
     @mtkcompile sys_r = System([add_r.a ~ st_r.counter, add_r.b ~ 0.0], t; systems = [add_r, st_r])
     prob_r = ODEProblem(sys_r, [sys_r.add_r.c => 0.0, sys_r.add_r.value => 0.0], (0.0, 2.5))
     it_r = init(prob_r, Tsit5(); dt = 0.25, adaptive = false)
-    step!(it_r, 1.0, true)
-    SciMLBase.reinit!(it_r, copy(it_r.u); t0 = 1.0, tf = 2.5, erase_sol = false)
+    step!(it_r, 1.5, true)
+    n_pre = length(it_r.sol.t)
+    SciMLBase.reinit!(it_r, copy(it_r.u); t0 = 0.0, tf = 2.5, erase_sol = false)
     sol_r = solve!(it_r)
     @test SciMLBase.successful_retcode(sol_r)
+    post_idxs = (n_pre + 1):length(sol_r.t)
+    early_post = filter(i -> 0.0 <= sol_r.t[i] < 1.0, post_idxs)
+    @test !isempty(early_post)
+    @test all(i -> isapprox(sol_r[sys_r.add_r.out][i], 1.0), early_post)
     @test sol_r[sys_r.add_r.out][end] ≈ 3.0
     @test isempty(fmu_st_r.components)
     @test isempty(fmu_cp_r.components)
+
+    # P0-1: large-t0 mid-solve past query (t0 = 1e8) must still replay and not rewind live FMU
+    fmu_lt = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_lt = MTK.FMIComponent(Val(2); fmu = fmu_lt, type = :ME)
+    @parameters p_lt = 1.0
+    @mtkcompile sys_lt = System([add_lt.a ~ p_lt, add_lt.b ~ 0.0], t; systems = [add_lt])
+    prob_lt = ODEProblem(sys_lt, [sys_lt.add_lt.c => 0.0, sys_lt.add_lt.value => 0.0], (1.0e8, 1.0e8 + 0.04))
+    it_lt = init(prob_lt, Tsit5(); dt = 0.01, adaptive = false)
+    step!(it_lt, 0.02, true)
+    MTKBase.setp(sys_lt, p_lt)(it_lt, 9.0)
+    @test it_lt.sol[sys_lt.add_lt.out][1] ≈ 1.0
+    sol_lt = solve!(it_lt)
+    @test SciMLBase.successful_retcode(sol_lt)
+    @test sol_lt[sys_lt.add_lt.out][1] ≈ 1.0
+    @test sol_lt[sys_lt.add_lt.out][end] ≈ 9.0
+    @test isempty(fmu_lt.components)
+
+    # P1-2: save_discretes = false with saved tracking states still marks eventful on param mutation
+    fmu_sd = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_sd = MTK.FMIComponent(Val(2); fmu = fmu_sd, type = :ME)
+    @discretes q_sd(t) = 0.0
+    @parameters p_sd = 1.0
+    @mtkcompile sys_sd = System([add_sd.a ~ p_sd + q_sd, add_sd.b ~ 0.0], t; systems = [add_sd])
+    prob_sd = ODEProblem(sys_sd, [sys_sd.add_sd.c => 0.0, sys_sd.add_sd.value => 0.0], (0.0, 0.04))
+    it_sd = init(prob_sd, Tsit5(); dt = 0.01, adaptive = false, save_discretes = false)
+    step!(it_sd, 0.02, true)
+    MTKBase.setp(sys_sd, p_sd)(it_sd, 9.0)
+    sol_sd = solve!(it_sd)
+    @test SciMLBase.successful_retcode(sol_sd)
+    @test_throws ArgumentError sol_sd[sys_sd.add_sd.out][1]
+    @test isempty(fmu_sd.components)
+
+    # P1-3: coupled ME FMUs with split = false
+    fmu_st_us = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    fmu_cp_us = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named st_us = MTK.FMIComponent(Val(2); fmu = fmu_st_us, type = :ME)
+    @named add_us = MTK.FMIComponent(Val(2); fmu = fmu_cp_us, type = :ME)
+    @named raw_us = System([add_us.a ~ st_us.counter, add_us.b ~ 0.0], t; systems = [add_us, st_us])
+    sys_us = mtkcompile(raw_us; split = false)
+    prob_us = ODEProblem(sys_us, [sys_us.add_us.c => 0.0, sys_us.add_us.value => 0.0], (0.0, 2.5))
+    sol_us = solve(prob_us, Tsit5(); saveat = [0.5, 1.5, 2.5])
+    @test SciMLBase.successful_retcode(sol_us)
+    @test sol_us[sys_us.add_us.out] ≈ [1.0, 2.0, 3.0]
+    @test isempty(fmu_st_us.components)
+    @test isempty(fmu_cp_us.components)
 
     # P1-3: unrelated sibling ME FMU alongside Stair keeps dense output
     fmu_st_ind = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
