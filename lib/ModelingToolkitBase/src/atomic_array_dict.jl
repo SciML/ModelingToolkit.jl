@@ -199,7 +199,9 @@ function as_atomic_dict_with_defaults(dict::AbstractDict{SymbolicT, SymbolicT}, 
     # `write_possibly_indexed_array!`, which seeds from the existing entry.
     for (root, writes) in indexed_array_writes
         buffer::Array{SymbolicT} = if haskey(dd, root)
-            collect(dd[root])
+            stored = dd[root]
+            # A scalar entry for the whole array (such as `nothing`) applies to every element.
+            SU.is_array_shape(SU.shape(stored)) ? collect(stored) : fill(stored, size(root))
         else
             fill(default, size(root))
         end
