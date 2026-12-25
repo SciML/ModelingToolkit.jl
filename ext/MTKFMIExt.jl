@@ -1566,7 +1566,7 @@ function _root_system(x)
     return x
 end
 
-function _foreach_sibling_wrapper(f, wrapper, integrator)
+function _foreach_sibling_wrapper(f, wrapper, integrator; include_preinit::Bool = false)
     sys = _root_system(SciMLBase.get_sol(integrator).prob)
     buffer = SciMLBase.unwrap_parameters(integrator.p)
     for param in MTKBase.parameters(sys)
@@ -1575,7 +1575,10 @@ function _foreach_sibling_wrapper(f, wrapper, integrator)
         other = parameter_values(buffer, idx)
         other isa Union{FMI2InstanceWrapper, FMI3InstanceWrapper} || continue
         other === wrapper && continue
-        other.owner !== nothing && other.owner.value === integrator || continue
+        owned = other.owner !== nothing && other.owner.value === integrator
+        preinit_owned = include_preinit && other.pending_preinit !== nothing &&
+            other.pending_preinit.owner.value === integrator
+        (owned || preinit_owned) || continue
         f(other)
     end
     return nothing
@@ -1596,8 +1599,12 @@ function cleanup_failed_instance!(wrapper, cause; terminate)
     if integrator !== nothing
         # A failed callback can exit before the solver invokes sibling finalizers.
         try
-            _foreach_sibling_wrapper(wrapper, integrator) do other
-                release!(other, true)
+            _foreach_sibling_wrapper(wrapper, integrator; include_preinit = true) do other
+                if other.owner !== nothing && other.owner.value === integrator
+                    release!(other, true)
+                else
+                    other.pending_preinit = nothing
+                end
             end
         catch err
             push!(failures, err)
@@ -2317,6 +2324,9 @@ function record_me_native_save!(observed_at, set_phase!, integrator, i, finalizi
     o = observed_at(integrator.u, uw_p, integrator.t)
     wrapper = o.wrapper
     history = active_me_history(wrapper)
+    if history === nothing && i === nothing
+        history = find_sol_history(wrapper, SciMLBase.get_sol(integrator).t)
+    end
     history === nothing && return nothing
     history.saw_save_hook = true
     if i === nothing
@@ -2458,6 +2468,9 @@ function _run_me_init_hook!(h::MEInitHook, cb, u, t, integrator, uw_p)
     o = observed_at(u, uw_p, t)
     wrapper = o.wrapper
     has_clocks = !isempty(observed_at.partitions)
+    if wrapper.pending_preinit !== nothing && wrapper.pending_preinit.owner.value !== integrator
+        wrapper.pending_preinit = nothing
+    end
     if wrapper.pending_preinit === nothing && haskey(o, :state_values)
         pre_ord_params = _copy_param_values(
             MTKBase.observation_parameters(observed_at, u, uw_p, t)
@@ -2471,6 +2484,7 @@ function _run_me_init_hook!(h::MEInitHook, cb, u, t, integrator, uw_p)
             deps = has_clocks ?
                 _copy_param_values(MTKBase.observation_dependencies(observed_at, u, uw_p, t)) : (),
             t = Float64(t),
+            owner = WeakRef(integrator),
         )
     end
     res = try
@@ -2479,7 +2493,9 @@ function _run_me_init_hook!(h::MEInitHook, cb, u, t, integrator, uw_p)
         wrapper.pending_preinit = nothing
         rethrow()
     end
-    if wrapper.pending_preinit !== nothing && Float64(t) == wrapper.pending_preinit.t
+    if wrapper.pending_preinit !== nothing &&
+            wrapper.pending_preinit.owner.value === integrator &&
+            Float64(t) == wrapper.pending_preinit.t
         post_uw_p = SciMLBase.unwrap_parameters(integrator.p)
         post = observed_at(integrator.u, post_uw_p, t)
         post_inputs = as_fmi_vector(post.inputs)
@@ -2792,7 +2808,7 @@ function save_initial_me_output!(history, wrapper, inputs, params, epoch, integr
     before = nothing
     before_params = params
     before_states = nothing
-    if pre !== nothing && pre.t == Float64(integrator.t)
+    if pre !== nothing && pre.owner.value === integrator && pre.t == Float64(integrator.t)
         before = pre.inputs
         before_params = pre.params
         before_states = pre.states
@@ -2883,14 +2899,18 @@ function fmiMEInitialize!(
         m, o, ctx, integrator, observed_at, set_run!, set_epoch!, set_phase!, set_discrete_outputs! = nothing
     )
     wrapper = o.wrapper
-    pre_init_changed = wrapper.pending_preinit !== nothing
+    pre_init = wrapper.pending_preinit
+    if pre_init !== nothing && pre_init.owner.value !== integrator
+        wrapper.pending_preinit = nothing
+        pre_init = nothing
+    end
+    pre_init_changed = pre_init !== nothing
     inputs = as_fmi_vector(o.inputs)
     params = as_fmi_vector(o.params)
     sol = SciMLBase.get_sol(integrator)
     existing = haskey(m, :epoch) ? find_sol_history(wrapper, sol.t) : nothing
     # A retained restart keeps the non-empty time vector. Its old saves belong to the
     # previous run and must never be overwritten or sent to the new FMU.
-    has_saved_token = !isempty(sol.t) && MTKBase.saves_observations(observed_at, sol)
     retained = existing !== nothing && !isempty(sol.t) && (
         existing.retained_restart ||
             (existing.active && (length(sol.t) > 1 || !isequal(first(sol.t), Float64(integrator.t)))) ||
@@ -2906,7 +2926,7 @@ function fmiMEInitialize!(
                                 integrator.opts.save_discretes
                         )
                     ) && (
-                        has_saved_token ?
+                        MTKBase.saves_observations(observed_at, sol) ?
                             Float64(observed_at(sol, firstindex(sol.t)).run_id) == Float64(existing.run_id) :
                             ismutable(sol.u[1]) && existing.finalized_u1.value === sol.u[1]
                     )
@@ -2995,6 +3015,7 @@ function fmiMEInitialize!(
     had_startup_change = (!retained && history !== nothing && history.eventful) ||
         pre_init_changed || has_do
     had_startup_change || SciMLBase.derivative_discontinuity!(integrator, false)
+    wrapper.pending_preinit = nothing
     history === nothing && return updates
     history.tracked = tracking_states_saved(sol, integrator, set_run!, set_epoch!, set_phase!)
     if pre_init_changed
