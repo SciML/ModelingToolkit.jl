@@ -2991,17 +2991,36 @@ end
     @independent_variables t
     D = Differential(t)
     @variables x(t) = 1.0
-    prep_calls = Ref(0)
+    adapted_cbs = Any[]
+    marker_cb = SciMLBase.DiscreteCallback((u, t, integ) -> false, identity)
+    disc_cb_affect = ImperativeAffect(
+        (m, o, ctx, integ) -> (;);
+        prepare = (f, observe, setters) -> (
+            f,
+            cb -> begin
+                push!(adapted_cbs, cb)
+                SciMLBase.CallbackSet(cb, marker_cb)
+            end,
+        )
+    )
     prep_cb_affect = ImperativeAffect(
-        (m, o, ctx, integ) -> (; x = o.x + 1.0);
+        (m, o, ctx, integ) -> (; x = o.x + 0.5);
         modified = (; x), observed = (; x),
-        prepare = (f, observe, setters) -> (f, cb -> (prep_calls[] += 1; cb))
+        prepare = (f, observe, setters) -> (f, nothing)
+    )
+    plain_hits = Ref(0)
+    plain_cb_affect = ImperativeAffect(
+        (m, o, ctx, integ) -> (plain_hits[] += 1; (;))
     )
     @named sys = System(
         [D(x) ~ -1.0], t;
+        discrete_events = [SymbolicDiscreteCallback([0.2], disc_cb_affect)],
         continuous_events = [
             SymbolicContinuousCallback(
                 [x ~ 0.5], prep_cb_affect; rootfind = SciMLBase.RightRootFind
+            ),
+            SymbolicContinuousCallback(
+                [x ~ 0.7], plain_cb_affect; rootfind = SciMLBase.RightRootFind
             ),
         ]
     )
@@ -3012,10 +3031,19 @@ end
         return compiled(integ, args...)
     end
     prob = ODEProblem(sys, [], (0.0, 1.0); affect_transform)
-    @test prep_calls[] == 1
+    cbs = prob.kwargs[:callback]
+    # Find the adapted VectorContinuousCallback inside CallbackSet
+    vec_cbs = filter(c -> c isa SciMLBase.VectorContinuousCallback, cbs.continuous_callbacks)
+    @test length(vec_cbs) == 1
+    va = only(vec_cbs).affect!
+    @test ModelingToolkitBase.is_prepared_affect(va.affects[1])
+    @test ModelingToolkitBase.is_prepared_affect(va.affect_negs[1])
+    @test !any(c -> c isa SciMLBase.DiscreteCallback && c.affect! === va.affects[1], adapted_cbs)
+    @test any(c -> c isa SciMLBase.DiscreteCallback && c.affect! === va.affects[2], adapted_cbs)
     sol = solve(prob, Tsit5())
     @test SciMLBase.successful_retcode(sol)
     @test wrapped_calls[] >= 1
+    @test plain_hits[] >= 1
 end
 
 
@@ -3025,6 +3053,14 @@ function _sentinel_obs(x, opt)
     return x + opt
 end
 @register_symbolic _sentinel_obs(x, opt)
+
+struct _UnsavedIdxView <: AbstractVector{Float64}
+    u::Vector{Float64}
+    missing_idx::Int
+end
+Base.size(v::_UnsavedIdxView) = size(v.u)
+Base.getindex(v::_UnsavedIdxView, i::Int) =
+    i == v.missing_idx ? throw(ArgumentError("State $i was not saved.")) : v.u[i]
 
 @testset "VariableObservedSentinel metadata and indirect observed reads" begin
     @variables opt(t) = 1.0 [irreducible = true, observed_sentinel = NaN]
@@ -3061,16 +3097,10 @@ end
     sol_err = solve(prob_err, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys.x, sys.opt])
     @test_throws ArgumentError("explicit inner error") sol_err[sys.y]
 
-    # In-place observed call exercises OptionalStateOverlay and forwards numargs
+    # In-place observed call exercises OptionalStateOverlay, forwards numargs, and infers OOP
     obs_y = SymbolicIndexingInterface.observed(sys, [sys.y])
     @test SciMLBase.numargs(obs_y) == (3, 4)
-    struct _UnsavedIdxView <: AbstractVector{Float64}
-        u::Vector{Float64}
-        missing_idx::Int
-    end
-    Base.size(v::_UnsavedIdxView) = size(v.u)
-    Base.getindex(v::_UnsavedIdxView, i::Int) =
-        i == v.missing_idx ? throw(ArgumentError("State $i was not saved.")) : v.u[i]
+    @inferred obs_y(prob.u0, SciMLBase.parameter_values(sol_proj), 0.0)
     opt_idx = SymbolicIndexingInterface.variable_index(sys, sys.opt)
     out_buf = [0.0]
     obs_y(out_buf, _UnsavedIdxView(prob.u0, opt_idx), SciMLBase.parameter_values(sol_proj), 0.0)

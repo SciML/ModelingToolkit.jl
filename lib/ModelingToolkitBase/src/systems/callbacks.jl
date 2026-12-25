@@ -1819,62 +1819,67 @@ function adapt_if_unprepared(cb::SciMLBase.ContinuousCallback, adapters)
     (is_prepared_affect(cb.affect!) && is_prepared_affect(cb.affect_neg!)) && return cb
     return apply_callback_adapters(cb, adapters)
 end
+function _extract_adapted_discrete_affect(cb::SciMLBase.DiscreteCallback)
+    return cb.affect!
+end
+function _extract_adapted_discrete_affect(cs::SciMLBase.CallbackSet)
+    for cb in cs.discrete_callbacks
+        cb.condition === Returns(false) && return cb.affect!
+    end
+    return first(cs.discrete_callbacks).affect!
+end
+
 function _adapt_vector_affect_entries(entries, adapters)
     return map(entries) do f
         if f === nothing || f === EMPTY_AFFECT || is_prepared_affect(f)
             f
         else
-            apply_callback_adapters(SciMLBase.DiscreteCallback(Returns(false), f), adapters).affect!
+            _extract_adapted_discrete_affect(
+                apply_callback_adapters(SciMLBase.DiscreteCallback(Returns(false), f), adapters)
+            )
         end
     end
 end
 
-function _rebuild_vector_callback(cb::SciMLBase.VectorContinuousCallback, affect!, affect_neg!)
-    @static if pkgversion(SciMLBase) < v"3"
-        return SciMLBase.VectorContinuousCallback(
-            cb.condition, affect!, affect_neg!, cb.len;
-            initialize = cb.initialize, finalize = cb.finalize,
-            cb.idxs, cb.rootfind, cb.interp_points,
-            cb.save_positions, cb.dtrelax, cb.abstol, cb.reltol, cb.repeat_nudge,
-            cb.initializealg, cb.saved_clock_partitions, cb.maybe_discontinuity,
-            cb.initialize_save_discretes
-        )
-    else
-        return SciMLBase.VectorContinuousCallback(
-            cb.condition, affect!, cb.len;
-            initialize = cb.initialize, finalize = cb.finalize,
-            cb.idxs, cb.rootfind, cb.interp_points,
-            cb.save_positions, cb.dtrelax, cb.abstol, cb.reltol, cb.repeat_nudge,
-            cb.initializealg, cb.saved_clock_partitions, cb.maybe_discontinuity,
-            cb.initialize_save_discretes
-        )
+function _rebuild_vector_callback(cb::SciMLBase.VectorContinuousCallback, affect!)
+    return SciMLBase.VectorContinuousCallback(
+        cb.condition, affect!, cb.len;
+        initialize = cb.initialize, finalize = cb.finalize,
+        cb.idxs, cb.rootfind, cb.interp_points,
+        cb.save_positions, cb.dtrelax, cb.abstol, cb.reltol, cb.repeat_nudge,
+        cb.initializealg, cb.saved_clock_partitions, cb.maybe_discontinuity,
+        cb.initialize_save_discretes
+    )
+end
+
+function _replace_vector_callback(cb::SciMLBase.VectorContinuousCallback, new_va)
+    return _rebuild_vector_callback(cb, new_va)
+end
+function _replace_vector_callback(cs::SciMLBase.CallbackSet, new_va)
+    replaced = false
+    new_cont = map(cs.continuous_callbacks) do c
+        if !replaced && c isa SciMLBase.VectorContinuousCallback && c.affect! === EMPTY_AFFECT
+            replaced = true
+            _rebuild_vector_callback(c, new_va)
+        else
+            c
+        end
     end
+    return SciMLBase.CallbackSet(new_cont, cs.discrete_callbacks)
 end
 
 function adapt_if_unprepared(cb::SciMLBase.VectorContinuousCallback, adapters)
     va = cb.affect!
     if va isa VectorAffect
-        @static if pkgversion(SciMLBase) < v"3"
-            new_va = VectorAffect(va.eq2affect, _adapt_vector_affect_entries(va.affects, adapters))
-            new_va_neg = cb.affect_neg! isa VectorAffect ?
-                VectorAffect(
-                    cb.affect_neg!.eq2affect,
-                    _adapt_vector_affect_entries(cb.affect_neg!.affects, adapters)
-                ) : cb.affect_neg!
-        else
-            new_va = VectorAffect(
-                va.eq2affect,
-                _adapt_vector_affect_entries(va.affects, adapters),
-                _adapt_vector_affect_entries(va.affect_negs, adapters)
-            )
-            new_va_neg = nothing
-        end
+        new_va = VectorAffect(
+            va.eq2affect,
+            _adapt_vector_affect_entries(va.affects, adapters),
+            _adapt_vector_affect_entries(va.affect_negs, adapters)
+        )
         # Run adapters on a placeholder affect so initialize/finalize hooks are still adapted
         # without wrapping prepared FMU affects inside the VectorAffect.
-        adapted_shell = apply_callback_adapters(
-            _rebuild_vector_callback(cb, EMPTY_AFFECT, EMPTY_AFFECT), adapters
-        )
-        return _rebuild_vector_callback(adapted_shell, new_va, new_va_neg)
+        adapted_shell = apply_callback_adapters(_rebuild_vector_callback(cb, EMPTY_AFFECT), adapters)
+        return _replace_vector_callback(adapted_shell, new_va)
     end
     return is_prepared_affect(va) ? cb : apply_callback_adapters(cb, adapters)
 end

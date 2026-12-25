@@ -2266,8 +2266,8 @@ end
     MTKBase.setp(sys_bp, p_base)(it_bp, 3.0)
     sol_bp = solve!(it_bp)
     @test SciMLBase.successful_retcode(sol_bp)
-    @test sol_bp[sys_bp.adder_bp.out][1] ≈ 2.0
-    @test sol_bp[sys_bp.adder_bp.out][end] ≈ 6.0
+    @test sol_bp[sys_bp.adder_bp.out][1:3] ≈ [2.0, 2.0, 2.0]
+    @test sol_bp[sys_bp.adder_bp.out][4:5] ≈ [6.0, 6.0]
     @test isempty(fmu_bp.components)
 
     # P1 #4: in-place array parameter mutation between step! calls does not alias pending_params
@@ -2284,19 +2284,22 @@ end
     get_k(it_ap)[1] = 5.0
     sol_ap = solve!(it_ap)
     @test SciMLBase.successful_retcode(sol_ap)
-    @test sol_ap[sys_ap.adder_ap.out][1] ≈ 3.0
-    @test sol_ap[sys_ap.adder_ap.out][end] ≈ 7.0
+    @test sol_ap[sys_ap.adder_ap.out][1:3] ≈ [3.0, 3.0, 3.0]
+    @test sol_ap[sys_ap.adder_ap.out][4:5] ≈ [7.0, 7.0]
     @test isempty(fmu_ap.components)
 
-    # P0 #2: FMU continuous event combined with a user RightRootFind continuous event
-    # compiles to VectorContinuousCallback; the FMU affect must not be wrapped in MENativeAffect.
+    # P0 #2: FMU continuous event paired with a non-state-output ME FMU (so adapters is non-empty)
+    # and a user RightRootFind continuous event compiles to VectorContinuousCallback;
+    # the FMU affect must NOT be wrapped in MENativeAffect while the user affect IS wrapped.
     fmu_vec = loadFMU("BouncingBall", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    fmu_vec_add = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named ball_vec = MTK.FMIComponent(Val(2); fmu = fmu_vec, type = :ME)
+    @named add_vec = MTK.FMIComponent(Val(2); fmu = fmu_vec_add, type = :ME)
     @parameters gain_vec = 1.0
     @variables u_vec(t) = 1.0
     @mtkcompile sys_vec = System(
-        [D(u_vec) ~ -1.0], t;
-        systems = [ball_vec],
+        [D(u_vec) ~ -1.0, add_vec.a ~ gain_vec * ball_vec.h, add_vec.b ~ 0.0], t;
+        systems = [ball_vec, add_vec],
         continuous_events = [
             MTKBase.SymbolicContinuousCallback(
                 [u_vec ~ 0.6],
@@ -2307,11 +2310,77 @@ end
             ),
         ]
     )
-    prob_vec = ODEProblem(sys_vec, [], (0.0, 1.5))
+    prob_vec = ODEProblem(sys_vec, [sys_vec.add_vec.c => 0.0, sys_vec.add_vec.value => 0.0], (0.0, 1.5))
+    ext = Base.get_extension(MTK, :MTKFMIExt)
+    vec_cbs = filter(
+        c -> c isa SciMLBase.VectorContinuousCallback, prob_vec.kwargs[:callback].continuous_callbacks
+    )
+    @test length(vec_cbs) == 1
+    va = only(vec_cbs).affect!
+    @test count(f -> f isa ext.MENativeAffect, va.affects) == 1
+    @test count(f -> !(f isa ext.MENativeAffect), va.affects) == 1
     sol_vec = solve(prob_vec, Tsit5())
     @test SciMLBase.successful_retcode(sol_vec)
     @test sol_vec[sys_vec.gain_vec][end] == 2.0
     @test all(isfinite, sol_vec[sys_vec.ball_vec.h])
     @test minimum(sol_vec[sys_vec.ball_vec.h]) >= -1.0e-3
     @test isempty(fmu_vec.components)
+    @test isempty(fmu_vec_add.components)
+
+    # P0-1: host ODE reading an ME continuous output works with events and AutoFiniteDiff Jacobians
+    fmu_rhs = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder_rhs = MTK.FMIComponent(Val(2); fmu = fmu_rhs, type = :ME)
+    @parameters p_rhs = 1.0
+    @variables y_rhs(t) = 0.0
+    @mtkcompile sys_rhs = System(
+        [adder_rhs.a ~ p_rhs * t, adder_rhs.b ~ 1.0, D(y_rhs) ~ adder_rhs.out], t;
+        systems = [adder_rhs],
+        discrete_events = [
+            [0.2] => MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; p_rhs = 3.0); modified = (; p_rhs)),
+        ]
+    )
+    prob_rhs = ODEProblem(sys_rhs, [sys_rhs.adder_rhs.c => 0.0, sys_rhs.adder_rhs.value => 0.0], (0.0, 0.4))
+    sol_rhs = solve(prob_rhs, Tsit5(); dt = 0.05, adaptive = false)
+    @test SciMLBase.successful_retcode(sol_rhs)
+    @test sol_rhs[y_rhs][end] ≈ 0.22 + 0.38 atol = 1.0e-3
+    sol_rhs_fd = solve(prob_rhs, Rodas5P(autodiff = AutoFiniteDiff()); abstol = 1.0e-8, reltol = 1.0e-8)
+    @test SciMLBase.successful_retcode(sol_rhs_fd)
+    @test sol_rhs_fd[y_rhs][end] ≈ 0.22 + 0.38 atol = 1.0e-3
+    @test isempty(fmu_rhs.components)
+
+    # P1-3: ordinary parameter mutation right before finalize on an already-eventful solve
+    fmu_fin = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder_fin = MTK.FMIComponent(Val(2); fmu = fmu_fin, type = :ME)
+    @parameters p_fin = 1.0
+    @mtkcompile sys_fin = System(
+        [adder_fin.a ~ p_fin, adder_fin.b ~ 0.0], t;
+        systems = [adder_fin],
+        discrete_events = [
+            [0.01] => MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; p_fin = 2.0); modified = (; p_fin)),
+        ]
+    )
+    prob_fin = ODEProblem(sys_fin, [sys_fin.adder_fin.c => 0.0, sys_fin.adder_fin.value => 0.0], (0.0, 0.04))
+    it_fin = init(prob_fin, Tsit5(); dt = 0.01, adaptive = false)
+    step!(it_fin, 0.04, true)
+    MTKBase.setp(sys_fin, p_fin)(it_fin, 9.0)
+    sol_fin = solve!(it_fin)
+    @test SciMLBase.successful_retcode(sol_fin)
+    @test sol_fin[sys_fin.adder_fin.out][1] ≈ 1.0
+    @test sol_fin[sys_fin.adder_fin.out][3:4] ≈ [2.0, 2.0]
+    @test isempty(fmu_fin.components)
+
+    # P1-1: coupled ME FMUs (Stair discrete output driving SimpleAdder continuous input)
+    fmu_st = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    fmu_cp = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named st_cp = MTK.FMIComponent(Val(2); fmu = fmu_st, type = :ME)
+    @named add_cp = MTK.FMIComponent(Val(2); fmu = fmu_cp, type = :ME)
+    @mtkcompile sys_cp = System(
+        [add_cp.a ~ st_cp.counter, add_cp.b ~ 0.0], t; systems = [st_cp, add_cp]
+    )
+    prob_cp = ODEProblem(sys_cp, [sys_cp.add_cp.c => 0.0, sys_cp.add_cp.value => 0.0], (0.0, 2.5))
+    sol_cp = solve(prob_cp, Tsit5(); saveat = [0.5, 1.5, 2.5])
+    @test SciMLBase.successful_retcode(sol_cp)
+    @test sol_cp[sys_cp.add_cp.out] ≈ [1.0, 2.0, 3.0]
+    @test isempty(fmu_st.components)
+    @test isempty(fmu_cp.components)
 end

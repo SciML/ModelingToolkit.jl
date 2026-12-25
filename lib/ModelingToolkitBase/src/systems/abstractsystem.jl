@@ -484,22 +484,21 @@ function _call_with_optional_states(oof, u, call_with_u)
     end
 end
 
-struct OptionalObservedFunction{F, S} <: Function
+struct OptionalObservedFunction{F, S, NOOP} <: Function
     f::F
     opt_idxs::Vector{Int}
     opt_sentinels::Vector{S}
-    n_oop::Int
 end
 
 Base.deepcopy_internal(oof::OptionalObservedFunction, ::IdDict) = oof
 SciMLBase.numargs(oof::OptionalObservedFunction) = SciMLBase.numargs(oof.f)
 
-function (oof::OptionalObservedFunction)(args::Vararg{Any, N}) where {N}
-    if N == oof.n_oop
+function (oof::OptionalObservedFunction{F, S, NOOP})(args::Vararg{Any, N}) where {F, S, NOOP, N}
+    if N == NOOP
         u = args[1]
         rest = Base.tail(args)
         return _call_with_optional_states(oof, u, u_ov -> oof.f(u_ov, rest...))
-    elseif N == oof.n_oop + 1
+    elseif N == NOOP + 1
         out = args[1]
         u = args[2]
         rest = Base.tail(Base.tail(args))
@@ -565,7 +564,7 @@ function wrap_optional_observed(sys::AbstractSystem, sym, f)
     S = mapreduce(typeof, promote_type, opt_sentinels)
     typed_sentinels = S[convert(S, x) for x in opt_sentinels]
     n_oop = minimum(SciMLBase.numargs(f))
-    return OptionalObservedFunction(f, opt_idxs, typed_sentinels, n_oop)
+    return OptionalObservedFunction{typeof(f), S, n_oop}(f, opt_idxs, typed_sentinels)
 end
 
 function SymbolicIndexingInterface.default_values(sys::AbstractSystem)
