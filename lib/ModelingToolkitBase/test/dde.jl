@@ -313,11 +313,14 @@ end
     sys = mtkcompile(sys)
     tspan = (0.0, 1.0)
     alg = MethodOfSteps(Tsit5(); constrained = true)
+    # `constrained = true` needs lags to constrain the step to; without them it fails
+    # in the oldest supported DelayDiffEq
+    alg_unconstrained = MethodOfSteps(Tsit5())
 
     @testset "nothing means no lags" begin
         prob = DDEProblem(sys, [y(t) => 1.0], tspan; constant_lags = nothing)
         @test isempty(prob.constant_lags)
-        @test SciMLBase.successful_retcode(solve(prob, alg))
+        @test SciMLBase.successful_retcode(solve(prob, alg_unconstrained))
     end
 
     @testset "numeric lags are forwarded" begin
@@ -335,7 +338,7 @@ end
         fresh = DDEProblem(sys, [y(t) => 1.0, τ => 0.5], tspan; constant_lags = [0.5])
         @test remade.constant_lags == ()
         @test fresh.constant_lags == [0.5]
-        sol_remade = solve(remade, alg; maxiters = 1000, reltol = 1.0e-10, abstol = 1.0e-10)
+        sol_remade = solve(remade, alg_unconstrained; maxiters = 1000, reltol = 1.0e-10, abstol = 1.0e-10)
         sol_fresh = solve(fresh, alg; maxiters = 1000, reltol = 1.0e-10, abstol = 1.0e-10)
         @test SciMLBase.successful_retcode(sol_remade)
         @test SciMLBase.successful_retcode(sol_fresh)
