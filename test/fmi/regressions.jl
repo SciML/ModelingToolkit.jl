@@ -2352,9 +2352,12 @@ end
     )
     @test SciMLBase.successful_retcode(sol_rhs_cfd)
     @test sol_rhs_cfd[y_rhs][end] ≈ 0.22 + 0.38 atol = 1.0e-3
+    @test isempty(fmu_rhs.components)
     J_rhs = FiniteDiff.finite_difference_jacobian(u -> prob_rhs.f(u, prob_rhs.p, 0.0), prob_rhs.u0)
     @test all(isfinite, J_rhs)
-    @test isempty(fmu_rhs.components)
+    w_rhs = MTK.getp(sys_rhs, sys_rhs.adder_rhs.wrapper)(prob_rhs)
+    ext_rhs = Base.get_extension(MTK, :MTKFMIExt)
+    ext_rhs.reset_instance!(w_rhs)
 
     # P1-3: ordinary parameter mutation right before finalize on an already-eventful solve
     fmu_fin = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
@@ -2420,23 +2423,53 @@ end
     sol_dp = solve!(it_dp)
     @test SciMLBase.successful_retcode(sol_dp)
     @test sol_dp[sys_dp.add_dp.out][1:2] ≈ [3.0, 3.0]
+    @test sol_dp(0.02; idxs = sys_dp.add_dp.out, continuity = :right) ≈ 7.0
     @test sol_dp[sys_dp.add_dp.out][end] ≈ 11.0
     @test isempty(fmu_dp.components)
 
-    # P1-3: post-solve smooth queries with identical parameters and differing discrete inputs
-    fmu_di = loadFMU("Feedthrough", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
-    @named ft_di = MTK.FMIComponent(Val(2); fmu = fmu_di, type = :ME)
-    @parameters d_in = 0.0
-    eqs_di = [
-        getproperty(ft_di, name) ~ (name === :Boolean_input ? d_in : name === :Enumeration_input ? 1.0 : 0.0)
-            for name in (MTK.getname(v) for v in unknowns(ft_di) if MTK.isinput(v))
-    ]
-    @mtkcompile sys_di = System(eqs_di, t; systems = [ft_di])
-    prob_di1 = ODEProblem(sys_di, [d_in => 0.0], (0.0, 0.04))
-    prob_di2 = remake(prob_di1; p = [d_in => 1.0])
+    # P0-2: coupled [add_cp, st_cp] stepped to t=1.0 then retained reinit!(; erase_sol = false)
+    fmu_st_r = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    fmu_cp_r = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named st_r = MTK.FMIComponent(Val(2); fmu = fmu_st_r, type = :ME)
+    @named add_r = MTK.FMIComponent(Val(2); fmu = fmu_cp_r, type = :ME)
+    @mtkcompile sys_r = System([add_r.a ~ st_r.counter, add_r.b ~ 0.0], t; systems = [add_r, st_r])
+    prob_r = ODEProblem(sys_r, [sys_r.add_r.c => 0.0, sys_r.add_r.value => 0.0], (0.0, 2.5))
+    it_r = init(prob_r, Tsit5(); dt = 0.25, adaptive = false)
+    step!(it_r, 1.0, true)
+    SciMLBase.reinit!(it_r, copy(it_r.u); t0 = 1.0, tf = 2.5, erase_sol = false)
+    sol_r = solve!(it_r)
+    @test SciMLBase.successful_retcode(sol_r)
+    @test sol_r[sys_r.add_r.out][end] ≈ 3.0
+    @test isempty(fmu_st_r.components)
+    @test isempty(fmu_cp_r.components)
+
+    # P1-3: unrelated sibling ME FMU alongside Stair keeps dense output
+    fmu_st_ind = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    fmu_add_ind = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named st_ind = MTK.FMIComponent(Val(2); fmu = fmu_st_ind, type = :ME)
+    @named add_ind = MTK.FMIComponent(Val(2); fmu = fmu_add_ind, type = :ME)
+    @variables x_ind(t) = 1.0
+    @mtkcompile sys_ind = System(
+        [add_ind.a ~ x_ind, add_ind.b ~ 0.0, D(x_ind) ~ 1.0], t; systems = [add_ind, st_ind]
+    )
+    prob_ind = ODEProblem(sys_ind, [sys_ind.add_ind.c => 0.0, sys_ind.add_ind.value => 0.0], (0.0, 2.2))
+    sol_ind = solve(prob_ind, Tsit5(); dt = 0.2, adaptive = false)
+    @test SciMLBase.successful_retcode(sol_ind)
+    @test sol_ind(0.5; idxs = sys_ind.add_ind.out) ≈ 1.5
+    @test sol_ind(1.5; idxs = sys_ind.add_ind.out) ≈ 2.5
+    @test isempty(fmu_st_ind.components)
+
+    # P2-5: post-solve smooth queries on a CONTINUOUS output driven by a discrete input
+    fmu_di = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    only(filter(v -> v.name == "a", fmu_di.modelDescription.modelVariables)).variability = FMI.fmi2VariabilityDiscrete
+    @named add_di = MTK.FMIComponent(Val(2); fmu = fmu_di, type = :ME)
+    @parameters d_in = 1.0
+    @mtkcompile sys_di = System([add_di.a ~ d_in, add_di.b ~ 0.0], t; systems = [add_di])
+    prob_di1 = ODEProblem(sys_di, [sys_di.add_di.c => 0.0, sys_di.add_di.value => 0.0, d_in => 1.0], (0.0, 0.04))
+    prob_di2 = remake(prob_di1; p = [d_in => 5.0])
     sol_di1 = solve(prob_di1, Tsit5(); dt = 0.01, adaptive = false)
     sol_di2 = solve(prob_di2, Tsit5(); dt = 0.01, adaptive = false)
-    @test sol_di1(0.025; idxs = sys_di.ft_di.Boolean_output) ≈ 0.0
-    @test sol_di2(0.025; idxs = sys_di.ft_di.Boolean_output) ≈ 1.0
-    @test sol_di1(0.025; idxs = sys_di.ft_di.Boolean_output) ≈ 0.0
+    @test sol_di1(0.025; idxs = sys_di.add_di.out) ≈ 1.0
+    @test sol_di2(0.025; idxs = sys_di.add_di.out) ≈ 5.0
+    @test sol_di1(0.025; idxs = sys_di.add_di.out) ≈ 1.0
 end
