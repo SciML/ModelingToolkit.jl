@@ -392,7 +392,6 @@ function _saves_clock_partitions(observe::AffectObservations, sol)
     # Every observed partition in `identity_partitions` is saved in full (note SciMLBase's
     # `timeseries_parameter_index` returns `nothing` when `timeseries_params_map === nothing`).
     all(idx -> idx in ss.identity_partitions, observe.partitions) && return true
-    isempty(observe.clock_syms) && return false
     all(
         idx -> idx in ss.identity_partitions || any(p -> p[2] == idx, observe.clock_syms),
         observe.partitions
@@ -407,7 +406,9 @@ end
     saves_observations(observe, sol)
 
 Return whether the solution's save settings include the states and discrete clock
-partitions needed by the reader passed to `ImperativeAffect` via `prepare`.
+partitions needed by the reader passed to `ImperativeAffect` via `prepare`. Note that
+`observe(sol, i; live_parameters)` evaluates `state_values(sol, i)` with
+`live_parameters` (defaulting to `parameter_values(sol)`).
 """
 function saves_observations(observe::AffectObservations, sol)
     saves_states(sol, observe.states) || return false

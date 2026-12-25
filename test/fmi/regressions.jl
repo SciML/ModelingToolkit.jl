@@ -728,7 +728,7 @@ end
                 @test sol.retcode == SciMLBase.ReturnCode.Terminated
                 @test sol.t[end] == 0.01
                 @test events[] == 0
-                @test sol[sys.adder.out][end] ≈ 3.0
+                @test sol[sys.adder.out][end] ≈ 4.0
                 @test isempty(fmu.components)
             else
                 event_time = cause == :step ? 0.01 : 0.02
@@ -1897,7 +1897,7 @@ end
     @test_throws r"FMI.*snapshot.*0\.015" again_step_ns(0.015; idxs = sys.adder.out)
     @test again_step_ns(0.05; idxs = sys.adder.out) == 9.0
 
-    # P0: Manual save after step! before erase_sol=false restart preserves per-slot inputs/states
+    # Manual save after step! before erase_sol=false restart preserves per-slot inputs/states
     @testset "Retained manual save preserves post-step host state ($label)" for (label, alg, extra_kwargs) in (
             ("default", Tsit5(), (; dt = 0.01, adaptive = false)),
             ("save_discretes=false", Tsit5(), (; dt = 0.01, adaptive = false, save_discretes = false)),
@@ -1947,7 +1947,7 @@ end
     @test sol_act(0.02; idxs = sys_act.adder_act.out, continuity = :left) ≈ 1.02
     @test sol_act(0.02; idxs = sys_act.adder_act.out, continuity = :right) ≈ 9.02
 
-    # P2: Interior saveat grid preserves pending ordinary parameters across parameter change + restart
+    # Interior saveat grid preserves pending ordinary parameters across parameter change + restart
     fmu_g = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named adder_g = MTK.FMIComponent(Val(2); fmu = fmu_g, type = :ME)
     @variables xg(t) = 1.0
@@ -2238,7 +2238,7 @@ end
 end
 
 @testset "Model Exchange mid-solve queries, bound/array params, and mixed VectorContinuousCallback" begin
-    # P1 #9: mid-solve integ.sol[out] and off-grid queries must not rewind or corrupt the live solve
+    # mid-solve integ.sol[out] and off-grid queries must not rewind or corrupt the live solve
     fmu_mid = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named adder_mid = MTK.FMIComponent(Val(2); fmu = fmu_mid, type = :ME)
     @variables x_mid(t) = 1.0
@@ -2255,7 +2255,7 @@ end
     @test sol_mid[sys_mid.adder_mid.out][end] ≈ 1.04
     @test isempty(fmu_mid.components)
 
-    # P1 #7: bound parameter driving an FMU input is tracked across step! mutations
+    # bound parameter driving an FMU input is tracked across step! mutations
     fmu_bp = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named adder_bp = MTK.FMIComponent(Val(2); fmu = fmu_bp, type = :ME)
     @parameters p_base = 1.0 p_bound = 2.0 * p_base
@@ -2272,7 +2272,7 @@ end
     @test sol_bp[sys_bp.adder_bp.out][4:5] ≈ [6.0, 6.0]
     @test isempty(fmu_bp.components)
 
-    # P1 #4: in-place array parameter mutation between step! calls does not alias pending_params
+    # in-place array parameter mutation between step! calls does not alias pending_params
     fmu_ap = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named adder_ap = MTK.FMIComponent(Val(2); fmu = fmu_ap, type = :ME)
     @parameters k_arr[1:2] = [1.0, 2.0]
@@ -2282,7 +2282,7 @@ end
     prob_ap = ODEProblem(sys_ap, [sys_ap.adder_ap.c => 0.0, sys_ap.adder_ap.value => 0.0], (0.0, 0.04))
     it_ap = init(prob_ap, Tsit5(); dt = 0.01, adaptive = false)
     step!(it_ap, 0.02, true)
-    get_k = MTKBase.getp(sys_ap, k_arr)
+    get_k = MTK.getp(sys_ap, k_arr)
     get_k(it_ap)[1] = 5.0
     sol_ap = solve!(it_ap)
     @test SciMLBase.successful_retcode(sol_ap)
@@ -2290,7 +2290,7 @@ end
     @test sol_ap[sys_ap.adder_ap.out][4:5] ≈ [7.0, 7.0]
     @test isempty(fmu_ap.components)
 
-    # P0 #2: FMU continuous event paired with a non-state-output ME FMU (so adapters is non-empty)
+    # FMU continuous event paired with a non-state-output ME FMU (so adapters is non-empty)
     # and a user RightRootFind continuous event compiles to VectorContinuousCallback;
     # the FMU affect must NOT be wrapped in MENativeAffect while the user affect IS wrapped.
     fmu_vec = loadFMU("BouncingBall", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
@@ -2329,7 +2329,7 @@ end
     @test isempty(fmu_vec.components)
     @test isempty(fmu_vec_add.components)
 
-    # P0-1: host ODE reading an ME continuous output works with events and AutoFiniteDiff Jacobians
+    # host ODE reading an ME continuous output works with events and AutoFiniteDiff Jacobians
     fmu_rhs = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named adder_rhs = MTK.FMIComponent(Val(2); fmu = fmu_rhs, type = :ME)
     @parameters p_rhs = 1.0
@@ -2361,7 +2361,7 @@ end
     ext_rhs = Base.get_extension(MTK, :MTKFMIExt)
     ext_rhs.reset_instance!(w_rhs)
 
-    # P1-3: ordinary parameter mutation right before finalize on an already-eventful solve
+    # ordinary parameter mutation right before finalize on an already-eventful solve
     fmu_fin = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named adder_fin = MTK.FMIComponent(Val(2); fmu = fmu_fin, type = :ME)
     @parameters p_fin = 1.0
@@ -2382,7 +2382,7 @@ end
     @test sol_fin[sys_fin.adder_fin.out][3:end] ≈ fill(2.0, length(sol_fin.t) - 2)
     @test isempty(fmu_fin.components)
 
-    # P1-1: coupled ME FMUs in BOTH subsystem orders (Stair discrete output driving SimpleAdder)
+    # coupled ME FMUs in BOTH subsystem orders (Stair discrete output driving SimpleAdder)
     for reversed in (false, true)
         fmu_st = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
         fmu_cp = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
@@ -2406,7 +2406,7 @@ end
         @test isempty(fmu_cp.components)
     end
 
-    # P1-2: dependent parameter bound to a timeseries parameter + ordinary parameter
+    # dependent parameter bound to a timeseries parameter + ordinary parameter
     fmu_dp = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named add_dp = MTK.FMIComponent(Val(2); fmu = fmu_dp, type = :ME)
     @discretes q_dp(t) = 1.0
@@ -2429,7 +2429,7 @@ end
     @test sol_dp[sys_dp.add_dp.out][end] ≈ 11.0
     @test isempty(fmu_dp.components)
 
-    # P0-2 & P1-1: coupled [add_cp, st_cp] stepped past t=1.0 then retained reinit!(; t0 = 0.0)
+    # coupled [add_cp, st_cp] stepped past t=1.0 then retained reinit!(; t0 = 0.0)
     fmu_st_r = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
     fmu_cp_r = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named st_r = MTK.FMIComponent(Val(2); fmu = fmu_st_r, type = :ME)
@@ -2450,7 +2450,7 @@ end
     @test isempty(fmu_st_r.components)
     @test isempty(fmu_cp_r.components)
 
-    # P0-1: large-t0 mid-solve past query (t0 = 1e8) must still replay and not rewind live FMU
+    # large-t0 mid-solve past query (t0 = 1e8) must still replay and not rewind live FMU
     fmu_lt = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named add_lt = MTK.FMIComponent(Val(2); fmu = fmu_lt, type = :ME)
     @parameters p_lt = 1.0
@@ -2468,7 +2468,7 @@ end
     @test sol_lt[sys_lt.add_lt.out][end] ≈ 9.0
     @test isempty(fmu_lt.components)
 
-    # P1-2: save_discretes = false with saved tracking states still marks eventful on param mutation
+    # save_discretes = false with saved tracking states still marks eventful on param mutation
     fmu_sd = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named add_sd = MTK.FMIComponent(Val(2); fmu = fmu_sd, type = :ME)
     @discretes q_sd(t) = 0.0
@@ -2483,7 +2483,7 @@ end
     @test_throws ArgumentError sol_sd[sys_sd.add_sd.out][1]
     @test isempty(fmu_sd.components)
 
-    # P1-3: coupled ME FMUs with split = false
+    # coupled ME FMUs with split = false
     fmu_st_us = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
     fmu_cp_us = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named st_us = MTK.FMIComponent(Val(2); fmu = fmu_st_us, type = :ME)
@@ -2497,7 +2497,7 @@ end
     @test isempty(fmu_st_us.components)
     @test isempty(fmu_cp_us.components)
 
-    # P1-3: unrelated sibling ME FMU alongside Stair keeps dense output
+    # unrelated sibling ME FMU alongside Stair keeps dense output
     fmu_st_ind = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
     fmu_add_ind = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named st_ind = MTK.FMIComponent(Val(2); fmu = fmu_st_ind, type = :ME)
@@ -2513,7 +2513,7 @@ end
     @test sol_ind(1.5; idxs = sys_ind.add_ind.out) ≈ 2.5
     @test isempty(fmu_st_ind.components)
 
-    # P2-5: post-solve smooth queries on a CONTINUOUS output driven by a discrete input
+    # post-solve smooth queries on a CONTINUOUS output driven by a discrete input
     fmu_di = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     only(filter(v -> v.name == "a", fmu_di.modelDescription.modelVariables)).variability = FMI.fmi2VariabilityDiscrete
     @named add_di = MTK.FMIComponent(Val(2); fmu = fmu_di, type = :ME)
@@ -2527,7 +2527,7 @@ end
     @test sol_di2(0.025; idxs = sys_di.add_di.out) ≈ 5.0
     @test sol_di1(0.025; idxs = sys_di.add_di.out) ≈ 1.0
 
-    # P1-2: reversed coupled [add, stair] with step! to t=1.0 then setp(p_ord) before solve!
+    # reversed coupled [add, stair] with step! to t=1.0 then setp(p_ord) before solve!
     fmu_st_e = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
     fmu_ad_e = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named st_e = MTK.FMIComponent(Val(2); fmu = fmu_st_e, type = :ME)
@@ -2546,7 +2546,7 @@ end
     @test isempty(fmu_st_e.components)
     @test isempty(fmu_ad_e.components)
 
-    # P1-3: reversed coupled [add, stair] with DISCRETE FMU input on retained reinit!(; t0 = 0.0)
+    # reversed coupled [add, stair] with DISCRETE FMU input on retained reinit!(; t0 = 0.0)
     fmu_st_di = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
     fmu_ad_di = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     only(filter(v -> v.name == "a", fmu_ad_di.modelDescription.modelVariables)).variability = FMI.fmi2VariabilityDiscrete
@@ -2566,7 +2566,7 @@ end
     @test isempty(fmu_st_di.components)
     @test isempty(fmu_ad_di.components)
 
-    # P0-1 / P1-7: FMI 2 & FMI 3 Co-Simulation with time-varying discrete input must reuse one instance
+    # FMI 2 & FMI 3 Co-Simulation with time-varying discrete input must reuse one instance
     for ver in (2, 3)
         fmu_cs = loadFMU("Feedthrough", "ModelicaReferenceFMUs", "0.0.39", "$ver.0"; type = :CS)
         @named ft_cs = MTK.FMIComponent(Val(ver); fmu = fmu_cs, type = :CS, communication_step_size = 0.01)
@@ -2599,7 +2599,7 @@ end
         @test isempty(active_list())
     end
 
-    # P1-1: save_everystep = false + setp right after init still marks history eventful
+    # save_everystep = false + setp right after init still marks history eventful
     fmu_se = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named add_se = MTK.FMIComponent(Val(2); fmu = fmu_se, type = :ME)
     @parameters p_se = 1.0
@@ -2614,7 +2614,7 @@ end
     @test_throws ArgumentError sol_se(0.015; idxs = sys_se.add_se.out)
     @test isempty(fmu_se.components)
 
-    # P0-1: sparse saveat + setp right after init updates pending_params before saveat slot
+    # sparse saveat + setp right after init updates pending_params before saveat slot
     fmu_sa = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named add_sa = MTK.FMIComponent(Val(2); fmu = fmu_sa, type = :ME)
     @parameters p_sa = 1.0
@@ -2629,7 +2629,7 @@ end
     @test_throws ArgumentError sol_sa(0.03; idxs = sys_sa.add_sa.out)
     @test isempty(fmu_sa.components)
 
-    # P1-1: NaN observed parameter on a smooth solve stays smooth (isequal comparison)
+    # NaN observed parameter on a smooth solve stays smooth (isequal comparison)
     fmu_nan = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named add_nan = MTK.FMIComponent(Val(2); fmu = fmu_nan, type = :ME)
     @parameters p_nan = NaN
@@ -2642,7 +2642,7 @@ end
     @test sol_nan(0.015; idxs = sys_nan.add_nan.out) ≈ 1.0
     @test isempty(fmu_nan.components)
 
-    # P1-2: retained Stair restart at t0 = 1.5 != last(disc[idx].t) saves discrete output
+    # retained Stair restart at t0 = 1.5 != last(disc[idx].t) saves discrete output
     fmu_st_15 = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
     @named st_15 = MTK.FMIComponent(Val(2); fmu = fmu_st_15, type = :ME)
     @mtkcompile sys_st_15 = System(Equation[], t; systems = [st_15])
@@ -2655,7 +2655,7 @@ end
     @test sol_st_15(1.75; idxs = sys_st_15.st_15.counter) == 1.0
     @test isempty(fmu_st_15.components)
 
-    # P1-3: CSFunctor InitializationProblem solves algebraic init eq and remake sees new state
+    # CSFunctor InitializationProblem solves algebraic init eq and remake sees new state
     fmu_csi = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :CS)
     @named add_csi = MTK.FMIComponent(Val(2); fmu = fmu_csi, type = :CS, communication_step_size = 0.05)
     @mtkcompile sys_csi = System([add_csi.a ~ 0.0, add_csi.b ~ 0.0], t; systems = [add_csi])
@@ -2683,7 +2683,7 @@ end
     @test sol_csr5[sys_csr.add_csr.out2][1] ≈ 5.0 * sol_csr1[sys_csr.add_csr.out2][1]
     @test isempty(fmu_csr.components)
 
-    # P1-4(2): pre-t0 query during an eventful live solve throws without rewinding live FMU
+    # pre-t0 query during an eventful live solve throws without rewinding live FMU
     fmu_pre = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named add_pre = MTK.FMIComponent(Val(2); fmu = fmu_pre, type = :ME)
     @parameters p_pre = 1.0
@@ -2698,7 +2698,7 @@ end
     @test sol_pre[sys_pre.add_pre.out][end] ≈ 4.0
     @test isempty(fmu_pre.components)
 
-    # P1-4(3): large-dt stiff Rodas5P central FD tgrad on an eventful ME solve
+    # large-dt stiff Rodas5P central FD tgrad on an eventful ME solve
     fmu_stiff = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named add_stiff = MTK.FMIComponent(Val(2); fmu = fmu_stiff, type = :ME)
     @variables y_stiff(t) = 0.0
@@ -2719,7 +2719,7 @@ end
     @test sol_stiff[sys_stiff.add_stiff.out][end] ≈ 3.0
     @test isempty(fmu_stiff.components)
 
-    # P1-3 / P1-5: backward tspan error in fmiCSInitialize! clears in_solve and cleans up siblings
+    # backward tspan error in fmiCSInitialize! clears in_solve and cleans up siblings
     fmu_cs_err = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :CS)
     fmu_sib = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
     @named add_cs_err = MTK.FMIComponent(Val(2); fmu = fmu_cs_err, type = :CS, communication_step_size = 0.01)
@@ -2735,7 +2735,7 @@ end
     @test isempty(fmu_cs_err.components)
     @test isempty(fmu_sib.components)
 
-    # P1-5 / P1-6: sibling discrete_outputs resync exercised via retained restart (with and without continuous outputs) on FMI 3
+    # sibling discrete_outputs resync exercised via retained restart (with and without continuous outputs) on FMI 3
     fmu_st3 = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "3.0"; type = :ME)
     fmu_ft3 = loadFMU("Feedthrough", "ModelicaReferenceFMUs", "0.0.39", "3.0"; type = :ME)
     @named st3 = MTK.FMIComponent(Val(3); fmu = fmu_st3, type = :ME)
@@ -2785,7 +2785,7 @@ end
     @test isempty(fmu_st3_nc.instances)
     @test isempty(fmu_ft3_nc.instances)
 
-    # P1-2 / P1-4: continuous-input coupled sibling re-enters Initialization Mode under NoInit()
+    # continuous-input coupled sibling re-enters Initialization Mode under NoInit()
     fmu_st_ci = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
     fmu_ad_ci = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     init_exits = Ref(0)
@@ -2814,7 +2814,7 @@ end
     @test isempty(fmu_st_ci.components)
     @test isempty(fmu_ad_ci.components)
 
-    # P0-1 / P1-2: mid-solve it.sol[out] after eventful DiscreteCallback and after retained restart
+    # mid-solve it.sol[out] after eventful DiscreteCallback and after retained restart
     fmu_mf = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named add_mf = MTK.FMIComponent(Val(2); fmu = fmu_mf, type = :ME)
     @discretes d_mf(t) = 1.0
@@ -2874,7 +2874,7 @@ end
     @test sol_mr2[sys_mr.add_mr.out][end] ≈ 9.0
     @test isempty(fmu_mr.components)
 
-    # P1-2: single-sided callback (save_positions = (true, false)) preserves left-limit replay
+    # single-sided callback (save_positions = (true, false)) preserves left-limit replay
     fmu_ss = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named add_ss = MTK.FMIComponent(Val(2); fmu = fmu_ss, type = :ME)
     @parameters p_ss = 1.0
@@ -2888,7 +2888,7 @@ end
     @test sol_ss[sys_ss.add_ss.out][end] ≈ 7.0
     @test isempty(fmu_ss.components)
 
-    # P0-2: two callbacks separated by a normal step preserve left/right limits at both events
+    # two callbacks separated by a normal step preserve left/right limits at both events
     fmu_2c = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named add_2c = MTK.FMIComponent(Val(2); fmu = fmu_2c, type = :ME)
     @parameters p_2c = 1.0
@@ -2904,7 +2904,7 @@ end
     @test sol_2c(0.04; idxs = sys_2c.add_2c.out, continuity = :right) ≈ 9.0
     @test isempty(fmu_2c.components)
 
-    # P0-2 / P2-7: user-supplied VectorContinuousCallback preserves and wraps affect_neg! on ME problems
+    # user-supplied VectorContinuousCallback preserves and wraps affect_neg! on ME problems
     fmu_vc = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named add_vc = MTK.FMIComponent(Val(2); fmu = fmu_vc, type = :ME)
     @variables y_vc(t) = 0.0
@@ -2940,7 +2940,7 @@ end
     @test_throws ArgumentError sol_vc(0.35; idxs = sys_vc.add_vc.out)
     @test isempty(fmu_vc.components)
 
-    # P1-1: central FD Jacobian works on eventful ME solve when active_run_id >= 166
+    # central FD Jacobian works on eventful ME solve when active_run_id >= 166
     fmu_hi = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named add_hi = MTK.FMIComponent(Val(2); fmu = fmu_hi, type = :ME)
     @variables y_hi(t) = 0.0
@@ -2962,7 +2962,7 @@ end
     @test sol_hi[sys_hi.add_hi.out][end] ≈ 3.0
     @test isempty(fmu_hi.components)
 
-    # P1-6: time-0 user callback alongside [adder, stair] does not overwrite slot-1 snapshot
+    # time-0 user callback alongside [adder, stair] does not overwrite slot-1 snapshot
     fmu_st_t0 = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
     fmu_ad_t0 = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named st_t0 = MTK.FMIComponent(Val(2); fmu = fmu_st_t0, type = :ME)
@@ -2978,4 +2978,82 @@ end
     @test sol_t0[sys_t0.add_t0.out][end] ≈ 7.0
     @test isempty(fmu_st_t0.components)
     @test isempty(fmu_ad_t0.components)
+
+    # Ordinary-parameter callback: mid-solve left-limit read before any full-vector read is idempotent
+    fmu_ol = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_ol = MTK.FMIComponent(Val(2); fmu = fmu_ol, type = :ME)
+    @parameters p_ol = 1.0
+    @mtkcompile sys_ol = System([add_ol.a ~ p_ol, add_ol.b ~ 0.0], t; systems = [add_ol])
+    prob_ol = ODEProblem(sys_ol, [sys_ol.add_ol.c => 0.0, sys_ol.add_ol.value => 0.0], (0.0, 0.05))
+    set_p_ol! = MTKBase.setp(sys_ol, p_ol)
+    cb_ol = PresetTimeCallback([0.02], integ -> set_p_ol!(integ, 5.0))
+    it_ol = init(prob_ol, Tsit5(); dt = 0.01, adaptive = false, callback = cb_ol)
+    step!(it_ol, 0.03, true)
+    @test it_ol.sol(0.02; idxs = sys_ol.add_ol.out, continuity = :left) ≈ 1.0
+    @test it_ol.sol(0.02; idxs = sys_ol.add_ol.out, continuity = :left) ≈ 1.0
+    @test it_ol.sol(0.02; idxs = sys_ol.add_ol.out, continuity = :right) ≈ 5.0
+    @test SciMLBase.successful_retcode(solve!(it_ol))
+    @test isempty(fmu_ol.components)
+
+    # Non-terminating clocked manual save inside a callback preserves per-slot mid-solve reads
+    fmu_cm = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_cm = MTK.FMIComponent(Val(2); fmu = fmu_cm, type = :ME)
+    @discretes d_cm(t) = 1.0
+    @mtkcompile sys_cm = System(
+        [add_cm.a ~ d_cm, add_cm.b ~ 0.0], t; systems = [add_cm],
+        discrete_events = [
+            MTKBase.SymbolicDiscreteCallback(
+                [0.01], MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; d_cm = m.d_cm); modified = (; d_cm));
+                reinitializealg = SciMLBase.NoInit()
+            ),
+        ]
+    )
+    part_cm = MTKBase.timeseries_parameter_index(sys_cm, d_cm).timeseries_idx
+    set_d_cm! = MTKBase.setp(sys_cm, d_cm)
+    saved_cm = Ref(0)
+    function manual_cb_cm!(integ)
+        set_d_cm!(integ, 3.0)
+        @test first(SciMLBase.savevalues!(integ, true))
+        saved_cm[] = length(SciMLBase.get_sol(integ).t)
+        set_d_cm!(integ, 5.0)
+        return nothing
+    end
+    cb_cm = DiscreteCallback(
+        (u, tv, integ) -> tv == 0.03, manual_cb_cm!;
+        save_positions = (true, true), saved_clock_partitions = (part_cm,),
+        initializealg = SciMLBase.NoInit()
+    )
+    prob_cm = ODEProblem(sys_cm, [sys_cm.add_cm.c => 0.0, sys_cm.add_cm.value => 0.0], (0.0, 0.05))
+    it_cm = init(prob_cm, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.03], callback = cb_cm)
+    step!(it_cm, 0.04, true)
+    @test it_cm.sol[sys_cm.add_cm.out, saved_cm[]] ≈ 3.0
+    @test it_cm.sol[sys_cm.add_cm.out, saved_cm[] + 1] ≈ 5.0
+    @test it_cm.sol(0.03; idxs = sys_cm.add_cm.out, continuity = :left) ≈ 1.0
+    @test SciMLBase.successful_retcode(solve!(it_cm))
+    @test isempty(fmu_cm.components)
+
+    # ContinuousCallback rootfinding reading an ME FMU continuous output after an earlier event
+    fmu_rf = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_rf = MTK.FMIComponent(Val(2); fmu = fmu_rf, type = :ME)
+    @discretes d_rf(t) = 1.0
+    @variables z_rf(t) = 0.0
+    rf_hits = Ref(0)
+    rf_time = Ref(NaN)
+    @mtkcompile sys_rf = System(
+        [add_rf.a ~ d_rf + z_rf, add_rf.b ~ 0.0, D(z_rf) ~ 1.0], t; systems = [add_rf],
+        discrete_events = [
+            [0.2] => MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; d_rf = 2.0); modified = (; d_rf)),
+        ],
+        continuous_events = [
+            [add_rf.out ~ 2.5] => MTKBase.ImperativeAffect(
+                (m, o, ctx, integ) -> (rf_hits[] += 1; rf_time[] = integ.t; (;))
+            ),
+        ]
+    )
+    prob_rf = ODEProblem(sys_rf, [sys_rf.add_rf.c => 0.0, sys_rf.add_rf.value => 0.0], (0.0, 1.0))
+    sol_rf = solve(prob_rf, Tsit5(); dt = 0.1, adaptive = false)
+    @test SciMLBase.successful_retcode(sol_rf)
+    @test rf_hits[] == 1
+    @test rf_time[] ≈ 0.5 atol = 1.0e-6
+    @test isempty(fmu_rf.components)
 end

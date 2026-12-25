@@ -1856,17 +1856,11 @@ function _extract_adapted_discrete_affect(cs::SciMLBase.CallbackSet, extras)
     return main
 end
 
-function _adapt_vector_affect_entries(entries, adapters, extras)
-    return map(entries) do f
-        if _is_prepared_or_empty(f)
-            f
-        else
-            _extract_adapted_discrete_affect(
-                apply_callback_adapters(SciMLBase.DiscreteCallback(Returns(false), f), adapters),
-                extras
-            )
-        end
-    end
+function _adapt_vector_entry(f, adapt, extras)
+    _is_prepared_or_empty(f) && return f
+    return _extract_adapted_discrete_affect(
+        adapt(SciMLBase.DiscreteCallback(Returns(false), f)), extras
+    )
 end
 
 function _rebuild_vector_callback(cb::SciMLBase.VectorContinuousCallback, affect!)
@@ -1905,20 +1899,11 @@ function _adapt_vector_layer(cb::SciMLBase.VectorContinuousCallback, adapt)
             return cb
         end
         extras = Any[]
-        one_adapter = (adapt,)
-        new_affects = _adapt_vector_affect_entries(va.affects, one_adapter, extras)
+        new_affects = map(f -> _adapt_vector_entry(f, adapt, extras), va.affects)
         new_affect_negs = map(eachindex(va.affect_negs)) do i
             f = va.affect_negs[i]
-            if i <= length(va.affects) && f === va.affects[i]
-                new_affects[i]
-            elseif _is_prepared_or_empty(f)
-                f
-            else
-                _extract_adapted_discrete_affect(
-                    adapt(SciMLBase.DiscreteCallback(Returns(false), f)),
-                    extras
-                )
-            end
+            (i <= length(va.affects) && f === va.affects[i]) ? new_affects[i] :
+                _adapt_vector_entry(f, adapt, extras)
         end
         new_va = VectorAffect(va.eq2affect, new_affects, new_affect_negs)
         # Run this adapter on a placeholder affect so initialize/finalize hooks are adapted

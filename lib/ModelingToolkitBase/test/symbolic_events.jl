@@ -3152,7 +3152,9 @@ end
     prob_mix = ODEProblem(sys_mix, [], (0.0, 1.0))
     sol_mix_ok = solve(prob_mix, Tsit5(); save_idxs = [sys_mix.x, sys_mix.p1, sys_mix.q_mix])
     @test ModelingToolkitBase.saves_observations(obs_mix[], sol_mix_ok)
-    @test obs_mix[](sol_mix_ok, firstindex(sol_mix_ok.t)).p1 == 1.0
+    @test obs_mix[](sol_mix_ok, firstindex(sol_mix_ok.t)).p1 == 2.0
+    @test sol_mix_ok[sys_mix.p1][1] == 1.0
+    @test sol_mix_ok[sys_mix.p1][end] == 2.0
     sol_mix_bad = solve(prob_mix, Tsit5(); save_idxs = [sys_mix.x, sys_mix.p2, sys_mix.q_mix])
     @test !ModelingToolkitBase.saves_observations(obs_mix[], sol_mix_bad)
     @test_throws ArgumentError obs_mix[](sol_mix_bad, 1)

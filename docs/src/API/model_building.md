@@ -230,7 +230,9 @@ saved index (or `nothing` before callbacks restart with `erase_sol = false`) and
 `finalizing` is `true` during finalization, including an automatic endpoint save.
 
 A component that records optional output samples can check whether the selected states
-and discrete clock partitions suffice before reading `observe(sol, i; live_parameters)`.
+and discrete clock partitions suffice before reading `observe(sol, i; live_parameters)`,
+which evaluates `state_values(sol, i)` with `live_parameters` (defaulting to
+`parameter_values(sol)`).
 
 ```@docs
 ModelingToolkitBase.saves_observations
