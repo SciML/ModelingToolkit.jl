@@ -1565,7 +1565,7 @@ function _root_system(x)
     return x
 end
 
-function _foreach_sibling_wrapper(f, wrapper, integrator; include_preinit::Bool = false)
+function _foreach_sibling_wrapper(f, wrapper, integrator; include_all::Bool = false)
     sys = _root_system(SciMLBase.get_sol(integrator).prob)
     buffer = SciMLBase.unwrap_parameters(integrator.p)
     for param in MTKBase.parameters(sys)
@@ -1574,10 +1574,7 @@ function _foreach_sibling_wrapper(f, wrapper, integrator; include_preinit::Bool 
         other = parameter_values(buffer, idx)
         other isa Union{FMI2InstanceWrapper, FMI3InstanceWrapper} || continue
         other === wrapper && continue
-        owned = other.owner !== nothing && other.owner.value === integrator
-        preinit_owned = include_preinit && other.pending_preinit !== nothing &&
-            other.pending_preinit.owner.value === integrator
-        (owned || preinit_owned) || continue
+        (include_all || (other.owner !== nothing && other.owner.value === integrator)) || continue
         f(other)
     end
     return nothing
@@ -1594,14 +1591,22 @@ function cleanup_failed_instance!(wrapper, cause; terminate)
         end
     end
     integrator = isnothing(wrapper.owner) ? nothing : wrapper.owner.value
+    sol_t = integrator !== nothing ? SciMLBase.get_sol(integrator).t : nothing
+    if sol_t !== nothing
+        h = find_sol_history(wrapper, sol_t)
+        h !== nothing && (h.retained_restart = false)
+    end
     release!(wrapper, terminate)
     if integrator !== nothing
         # A failed callback can exit before the solver invokes sibling finalizers.
         try
-            _foreach_sibling_wrapper(wrapper, integrator; include_preinit = true) do other
+            _foreach_sibling_wrapper(wrapper, integrator; include_all = true) do other
+                h = find_sol_history(other, sol_t)
+                h !== nothing && (h.retained_restart = false)
                 if other.owner !== nothing && other.owner.value === integrator
                     release!(other, true)
-                else
+                elseif other.pending_preinit !== nothing &&
+                        other.pending_preinit.owner.value === integrator
                     other.pending_preinit = nothing
                 end
             end
@@ -2372,7 +2377,10 @@ function record_me_native_save!(observed_at, set_phase!, integrator, i, finalizi
                         Float64(sol.t[i - 1]) == saved_time
                 )
             )
-            flushed = save_me_points!(observed_at, set_phase!, history, o, integrator; stop_slot = i) || flushed
+            flushed = save_me_points!(
+                observed_at, set_phase!, history, o, integrator;
+                disambiguate_current = true, stop_slot = i
+            ) || flushed
         end
     end
     if flushed && wrapper.instance !== nothing
@@ -2438,7 +2446,7 @@ function _run_me_native_affect!(f::MENativeAffect, integrator, uw_p, args...)
     result = try
         f.affect!(integrator, args...)
     finally
-        history.native_affect_depth -= 1
+        history.native_affect_depth = max(0, history.native_affect_depth - 1)
     end
     post_uw_p = SciMLBase.unwrap_parameters(integrator.p)
     post = observed_at(integrator.u, post_uw_p, integrator.t)
@@ -2505,6 +2513,8 @@ function _run_me_init_hook!(h::MEInitHook, cb, u, t, integrator, uw_p)
         h.init(h.original_cb, u, t, integrator)
     catch
         wrapper.pending_preinit = nothing
+        h = find_sol_history(wrapper, SciMLBase.get_sol(integrator).t)
+        h !== nothing && (h.retained_restart = false)
         rethrow()
     end
     if wrapper.pending_preinit !== nothing &&
@@ -2641,10 +2651,11 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
     end
     if terminate
         if history !== nothing
-            if save_me_points!(observed_at, set_phase!, history, o, integrator)
-                sync_me_point!(wrapper, states, inputs, params, time)
-            end
-            save_me_output!(wrapper, history, time, o.event_epoch, o.observation_phase, states, inputs, params)
+            save_me_points!(observed_at, set_phase!, history, o, integrator)
+            save_me_output!(
+                wrapper, history, time, o.event_epoch, o.observation_phase,
+                states, inputs, params; synchronize = true
+            )
         end
         wrapper.in_solve = false
         SciMLBase.terminate!(integrator)
@@ -2953,6 +2964,7 @@ function fmiMEInitialize!(
     if retained
         seal_retained_history!(existing, wrapper, observed_at, set_phase!, integrator)
     end
+    existing !== nothing && (existing.retained_restart = false)
     reset_instance!(wrapper; keep_preinit = true)
     history = if haskey(m, :epoch)
         if retained

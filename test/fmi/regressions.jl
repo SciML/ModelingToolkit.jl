@@ -3530,7 +3530,7 @@ end
     @test isempty(fmu_s1.components)
     @test isempty(fmu_s2.components)
 
-    # fmiMEEvent! terminate on step >= 2 re-syncs before caching final state-dependent output
+    # Eventful FMU termination on the second step preserves saved state-dependent output snapshots
     fmu_t2 = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     completed_t2 = Ref(0)
     orig_comp_t2 = fmu_t2.cCompletedIntegratorStep
@@ -3544,14 +3544,22 @@ end
     fmu_t2.cCompletedIntegratorStep = Base.unsafe_convert(Ptr{Cvoid}, comp_hook_t2)
     GC.@preserve comp_hook_t2 begin
         try
-            sys_t2 = adder_system(fmu_t2, :ME)
-            prob_t2 = ODEProblem(sys_t2, [sys_t2.adder.c => 0.0], (0.0, 0.05))
+            @named add_t2 = MTK.FMIComponent(Val(2); fmu = fmu_t2, type = :ME)
+            @discretes d_t2(t) = 1.0
+            @mtkcompile sys_t2 = System(
+                [add_t2.a ~ d_t2, add_t2.b ~ 0.0], t; systems = [add_t2],
+                discrete_events = [
+                    [0.01] => MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; d_t2 = 2.0); modified = (; d_t2)),
+                ]
+            )
+            prob_t2 = ODEProblem(sys_t2, [sys_t2.add_t2.c => 0.0, sys_t2.add_t2.value => 0.0], (0.0, 0.05))
             sol_t2 = solve(prob_t2, Tsit5(); dt = 0.01, adaptive = false)
             @test sol_t2.retcode == SciMLBase.ReturnCode.Terminated
             @test sol_t2.t[end] ≈ 0.02
-            @test sol_t2(0.01; idxs = sys_t2.adder.out2) ≈ 0.08
-            @test sol_t2(0.02; idxs = sys_t2.adder.out2) ≈ 0.16
-            @test sol_t2[sys_t2.adder.out2][end] ≈ 0.16
+            @test sol_t2(0.01; idxs = sys_t2.add_t2.out2, continuity = :left) ≈ 0.08
+            @test sol_t2(0.02; idxs = sys_t2.add_t2.out2) ≈ 0.16
+            @test sol_t2[sys_t2.add_t2.out2][end] ≈ 0.16
+            @test_throws r"FMI.*snapshot" sol_t2(0.015; idxs = sys_t2.add_t2.out2)
             @test isempty(fmu_t2.components)
         finally
             fmu_t2.cCompletedIntegratorStep = orig_comp_t2
@@ -3614,4 +3622,87 @@ end
     @test sol_msve(0.03; idxs = sys_msve.add_msve.out, continuity = :left) ≈ 2.0
     @test sol_msve(0.03; idxs = sys_msve.add_msve.out, continuity = :right) ≈ 6.0
     @test isempty(fmu_msve.components)
+
+    # Manual savevalues! under save_everystep = false disambiguates slot before a subsequent setp
+    fmu_msv2 = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_msv2 = MTK.FMIComponent(Val(2); fmu = fmu_msv2, type = :ME)
+    @parameters p_msv2 = 1.0
+    @mtkcompile sys_msv2 = System([add_msv2.a ~ p_msv2, add_msv2.b ~ 0.0], t; systems = [add_msv2])
+    prob_msv2 = ODEProblem(sys_msv2, [sys_msv2.add_msv2.c => 0.0, sys_msv2.add_msv2.value => 0.0], (0.0, 0.05))
+    it_msv2 = init(prob_msv2, Tsit5(); dt = 0.01, adaptive = false, save_everystep = false)
+    step!(it_msv2, 0.02, true)
+    MTKBase.setp(sys_msv2, p_msv2)(it_msv2, 5.0)
+    SciMLBase.savevalues!(it_msv2, true)
+    MTKBase.setp(sys_msv2, p_msv2)(it_msv2, 9.0)
+    @test it_msv2.sol[sys_msv2.add_msv2.out, 2] ≈ 5.0
+    @test it_msv2.sol(0.02; idxs = sys_msv2.add_msv2.out, continuity = :left) ≈ 5.0
+    sol_msv2 = solve!(it_msv2)
+    @test SciMLBase.successful_retcode(sol_msv2)
+    @test sol_msv2[sys_msv2.add_msv2.out, 1] ≈ 1.0
+    @test sol_msv2[sys_msv2.add_msv2.out, 2] ≈ 5.0
+    @test sol_msv2[sys_msv2.add_msv2.out][end] ≈ 9.0
+    @test isempty(fmu_msv2.components)
+
+    # Failed reinit!(; erase_sol = false) clears retained_restart before reinit!(; erase_sol = true)
+    fmu_rf1 = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_rf1 = MTK.FMIComponent(Val(2); fmu = fmu_rf1, type = :ME)
+    @parameters p_rf1 = 1.0
+    @mtkcompile sys_rf1 = System([add_rf1.a ~ p_rf1, add_rf1.b ~ 0.0], t; systems = [add_rf1])
+    fail_reinit_rf1 = Ref(false)
+    cb_rf1 = DiscreteCallback(
+        (u, tv, integ) -> false, integ -> nothing;
+        initialize = (cb, u, tv, integ) -> (fail_reinit_rf1[] && error("boom reinit"); nothing)
+    )
+    prob_rf1 = ODEProblem(sys_rf1, [sys_rf1.add_rf1.c => 0.0, sys_rf1.add_rf1.value => 0.0], (0.0, 0.04))
+    it_rf1 = init(prob_rf1, Tsit5(); dt = 0.01, adaptive = false, callback = cb_rf1)
+    @test SciMLBase.successful_retcode(solve!(it_rf1))
+    fail_reinit_rf1[] = true
+    @test_throws ErrorException("boom reinit") SciMLBase.reinit!(
+        it_rf1, copy(it_rf1.u); t0 = 0.0, tf = 0.04, erase_sol = false
+    )
+    fail_reinit_rf1[] = false
+    MTKBase.setp(sys_rf1, p_rf1)(it_rf1, 5.0)
+    SciMLBase.reinit!(it_rf1, copy(it_rf1.u); t0 = 0.0, tf = 0.04, erase_sol = true)
+    sol_rf1 = solve!(it_rf1)
+    @test SciMLBase.successful_retcode(sol_rf1)
+    @test sol_rf1[sys_rf1.add_rf1.out][1] ≈ 5.0
+    @test sol_rf1(0.015; idxs = sys_rf1.add_rf1.out) ≈ 5.0
+    @test isempty(fmu_rf1.components)
+
+    fmu_r1 = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    fmu_r2 = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_r1 = MTK.FMIComponent(Val(2); fmu = fmu_r1, type = :ME)
+    @named add_r2 = MTK.FMIComponent(Val(2); fmu = fmu_r2, type = :ME)
+    @parameters p_r = 1.0
+    @mtkcompile sys_r = System([add_r1.a ~ p_r, add_r1.b ~ 0.0, add_r2.a ~ p_r, add_r2.b ~ 0.0], t; systems = [add_r1, add_r2])
+    prob_r = ODEProblem(
+        sys_r,
+        [sys_r.add_r1.c => 0.0, sys_r.add_r1.value => 0.0, sys_r.add_r2.c => 0.0, sys_r.add_r2.value => 0.0],
+        (0.0, 0.04)
+    )
+    it_r = init(prob_r, Tsit5(); dt = 0.01, adaptive = false)
+    @test SciMLBase.successful_retcode(solve!(it_r))
+    orig_enter_init_r1 = fmu_r1.cEnterInitializationMode
+    function fail_enter_init_r1(instance)
+        return Cuint(FMI.fmi2StatusError)
+    end
+    fail_hook_r1 = @cfunction($fail_enter_init_r1, Cuint, (Ptr{Cvoid},))
+    fmu_r1.cEnterInitializationMode = Base.unsafe_convert(Ptr{Cvoid}, fail_hook_r1)
+    GC.@preserve fail_hook_r1 begin
+        try
+            @test_throws r"FMU Error in fmi2EnterInitializationMode" SciMLBase.reinit!(
+                it_r, copy(it_r.u); t0 = 0.0, tf = 0.04, erase_sol = false
+            )
+        finally
+            fmu_r1.cEnterInitializationMode = orig_enter_init_r1
+        end
+    end
+    MTKBase.setp(sys_r, p_r)(it_r, 5.0)
+    SciMLBase.reinit!(it_r, copy(it_r.u); t0 = 0.0, tf = 0.04, erase_sol = true)
+    sol_r2 = solve!(it_r)
+    @test SciMLBase.successful_retcode(sol_r2)
+    @test sol_r2[sys_r.add_r2.out][1] ≈ 5.0
+    @test sol_r2(0.015; idxs = sys_r.add_r2.out) ≈ 5.0
+    @test isempty(fmu_r1.components)
+    @test isempty(fmu_r2.components)
 end
