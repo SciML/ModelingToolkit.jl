@@ -2992,7 +2992,8 @@ end
     D = Differential(t)
     @variables x(t) = 1.0
     adapted_cbs = Any[]
-    marker_cb = SciMLBase.DiscreteCallback((u, t, integ) -> false, identity)
+    extra_hits = Ref(0)
+    marker_cb = SciMLBase.DiscreteCallback((u, t, integ) -> t == 0.2, integ -> (extra_hits[] += 1))
     disc_cb_affect = ModelingToolkitBase.ImperativeAffect(
         (m, o, ctx, integ) -> (;);
         prepare = (f, observe, setters) -> (
@@ -3060,6 +3061,29 @@ end
     @test wrapped_calls[] >= 2
     @test prep_hits[] >= 1
     @test plain_hits[] >= 1
+    @test extra_hits[] == 1
+
+    # EMPTY_AFFECT ContinuousCallback with custom initialize hook must still be adapted
+    init_adapted = Ref(false)
+    disc_init = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (;);
+        prepare = (f, observe, setters) -> (
+            f,
+            cb -> begin
+                cb isa SciMLBase.ContinuousCallback && (init_adapted[] = true)
+                cb
+            end,
+        )
+    )
+    init_cb = ModelingToolkitBase.ImperativeAffect((m, o, ctx, integ) -> (;))
+    @named sys_init = System(
+        [D(x) ~ -1.0], t;
+        discrete_events = [SymbolicDiscreteCallback([0.2], disc_init)],
+        continuous_events = [SymbolicContinuousCallback([x ~ 0.5], nothing; initialize = init_cb)]
+    )
+    sys_init = mtkcompile(sys_init)
+    ODEProblem(sys_init, [], (0.0, 1.0))
+    @test init_adapted[]
 end
 
 
