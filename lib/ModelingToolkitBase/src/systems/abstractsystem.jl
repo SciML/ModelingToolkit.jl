@@ -152,6 +152,60 @@ function SymbolicIndexingInterface.is_parameter(sys::AbstractSystem, sym::Union{
     return is_parameter(sys, unwrap(sym))
 end
 
+"""
+    $TYPEDSIGNATURES
+
+Whether `p` is a numeric array parameter of known size, which `complete` stores element
+by element when `split = false`.
+"""
+function is_scalarizable_array_parameter(p::SymbolicT)
+    return SU.is_array_shape(SU.shape(p)) && symbolic_has_known_size(p) &&
+        symtype(p) <: AbstractArray{<:Number}
+end
+
+"""
+    $TYPEDSIGNATURES
+
+If every element of the sized array `arr` appears in `parameter_symbols(sys)`, return an
+array of their positions with the shape of `arr`. Otherwise return `nothing`. This is how
+array parameters are addressed in a system completed with `split = false`, which stores
+their elements individually.
+"""
+function scalarized_parameter_index(sys::AbstractSystem, arr::SymbolicT)
+    is_scalarizable_array_parameter(arr) || return nothing
+    ps = parameter_symbols(sys)
+    idxs = Int[]
+    for i in SU.stable_eachindex(arr)
+        idx = findfirst(isequal(arr[i]), ps)
+        idx === nothing && return nothing
+        push!(idxs, idx)
+    end
+    return reshape(idxs, map(length, SU.shape(arr)::SU.ShapeVecT)...)
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Find the array parameter named `name` (or `nameof(sys)₊name` for a subsystem's) whose
+elements are stored individually in `parameter_symbols(sys)`, and return its positions
+as in [`scalarized_parameter_index`](@ref).
+"""
+function scalarized_parameter_index(sys::AbstractSystem, name::Symbol)
+    namespaced = count(NAMESPACE_SEPARATOR, string(name)) == 1
+    for p in parameter_symbols(sys)
+        arr, isarr = split_indexed_var(p)
+        isarr && hasname(arr) || continue
+        arrname = getname(arr)
+        if isequal(arrname, name) ||
+                namespaced && isequal(name, Symbol(nameof(sys), NAMESPACE_SEPARATOR_SYMBOL, arrname))
+            return scalarized_parameter_index(sys, arr)
+        end
+    end
+    return nothing
+end
+
+scalarized_parameter_index(::AbstractSystem, _) = nothing
+
 function SymbolicIndexingInterface.is_parameter(sys::AbstractSystem, sym::Int)
     return !is_split(sys) && sym in 1:length(parameter_symbols(sys))
 end
@@ -164,7 +218,8 @@ function SymbolicIndexingInterface.is_parameter(sys::AbstractSystem, sym::Symbol
     end
     return any(isequal(sym), parameter_symbols(sys)) ||
         hasname(sym) && !(iscall(sym) && operation(sym) == getindex) &&
-        is_parameter(sys, getname(sym))
+        is_parameter(sys, getname(sym)) ||
+        scalarized_parameter_index(sys, sym) !== nothing
 end
 
 function SymbolicIndexingInterface.is_parameter(sys::AbstractSystem, sym::Symbol)
@@ -182,7 +237,8 @@ function SymbolicIndexingInterface.is_parameter(sys::AbstractSystem, sym::Symbol
         count(
         isequal(sym),
         Symbol.(nameof(sys), NAMESPACE_SEPARATOR_SYMBOL, named_parameters)
-    ) == 1
+    ) == 1 ||
+        scalarized_parameter_index(sys, sym) !== nothing
 end
 
 SymbolicIndexingInterface.is_parameter(sys::AbstractSystem, ::ParameterIndex) = is_split(sys)
@@ -218,6 +274,9 @@ function SymbolicIndexingInterface.parameter_index(sys::AbstractSystem, sym)
     if idx === nothing && hasname(sym) && !(iscall(sym) && operation(sym) == getindex)
         idx = parameter_index(sys, getname(sym))
     end
+    if idx === nothing
+        idx = scalarized_parameter_index(sys, sym)
+    end
     return idx
 end
 
@@ -231,23 +290,18 @@ function SymbolicIndexingInterface.parameter_index(sys::AbstractSystem, sym::Sym
             return idx
         end
     end
-    pnames = [
-        getname(x)
-            for x in parameter_symbols(sys)
-            if hasname(x) && !(iscall(x) && operation(x) == getindex)
-    ]
+    named = findall(
+        x -> hasname(x) && !(iscall(x) && operation(x) == getindex), parameter_symbols(sys)
+    )
+    pnames = Symbol[getname(parameter_symbols(sys)[i]) for i in named]
     idx = findfirst(isequal(sym), pnames)
-    if idx !== nothing
-        return idx
-    elseif count(NAMESPACE_SEPARATOR, string(sym)) == 1
-        return findfirst(
-            isequal(sym),
-            Symbol.(
-                nameof(sys), NAMESPACE_SEPARATOR_SYMBOL, pnames
-            )
+    if idx === nothing && count(NAMESPACE_SEPARATOR, string(sym)) == 1
+        idx = findfirst(
+            isequal(sym), Symbol.(nameof(sys), NAMESPACE_SEPARATOR_SYMBOL, pnames)
         )
     end
-    return nothing
+    idx === nothing || return named[idx]
+    return scalarized_parameter_index(sys, sym)
 end
 
 function SymbolicIndexingInterface.is_timeseries_parameter(sys::AbstractSystem, sym)
@@ -696,13 +750,10 @@ function complete(
         if add_initial_parameters
             sys = add_initialization_parameters(sys; split, _unhack_sys)::T
         end
-        if !split && any(
-                p -> SU.is_array_shape(SU.shape(p)) && symbolic_has_known_size(p),
-                get_ps(sys)
-            )
+        if !split && any(is_scalarizable_array_parameter, get_ps(sys))
             ps = SymbolicT[]
             for p in get_ps(sys)
-                if SU.is_array_shape(SU.shape(p)) && symbolic_has_known_size(p)
+                if is_scalarizable_array_parameter(p)
                     for i in SU.stable_eachindex(p)
                         push!(ps, p[i])
                     end

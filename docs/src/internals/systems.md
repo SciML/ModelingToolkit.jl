@@ -185,6 +185,7 @@ the above structure of equations. It performs the following operations:
 - If `split = true` (recommended) creates the `IndexCache` which contains indexing and
   structure information for parameters. Also reorders all parameters as required by
   the data structure.
+- If `split = false`, replaces numeric array parameters of known size by their elements.
 - Disabling namespacing for the top-level system.
 
 Note that this list may change between versions. In general, systems are allowed to perform any

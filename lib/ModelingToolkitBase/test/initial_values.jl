@@ -338,6 +338,40 @@ end
     nlprob = NonlinearProblem(nlsys, [x => 1.0])
     @test nlprob.p[1:2] == [5.0, 7.0]
     @test nlprob.f(nlprob.u0, nlprob.p) == [12.0]
+
+    # The whole array and its name stay addressable through SymbolicIndexingInterface.
+    @test is_parameter(sys_noinit, A)
+    @test is_parameter(sys_noinit, :A)
+    @test parameter_index(sys_noinit, A) == [1, 2]
+    @test parameter_index(sys_noinit, :A) == [1, 2]
+    @test parameter_index(sys_noinit, A[2]) == 2
+    @test getp(prob_noinit, :A)(prob_noinit) == [5.0, 7.0]
+    prob_noinit.ps[:A] = [10.0, 20.0]
+    @test prob_noinit.p == [10.0, 20.0]
+    prob_noinit.ps[A] = [1.0, 2.0]
+    @test prob_noinit.p == [1.0, 2.0]
+    prob_noinit = ODEProblem(sys_noinit, [], (0.0, 1.0); build_initializeprob = false)
+    @test setp_oop(sys_noinit, :A)(prob_noinit, [10.0, 20.0]) == [10.0, 20.0]
+    @test remake(prob_noinit; p = [A => [10.0, 20.0]]).ps[A] == [10.0, 20.0]
+    @test remake(prob_noinit; p = [:A => [10.0, 20.0]]).ps[A] == [10.0, 20.0]
+
+    # Scalar parameters keep their own position after scalarized array elements.
+    sys_after = complete(
+        System([D(x) ~ A[1] * t + A[2] + c - x], t, [x], [A, c]; name = :sys_after);
+        split = false, add_initial_parameters = false
+    )
+    @test parameter_index(sys_after, :c) == 3
+    @test parameter_index(sys_after, c) == 3
+    @test parameter_index(sys_after, :A) == [1, 2]
+
+    # Non-numeric array parameters are not scalarized.
+    @parameters (f::Function)[1:2] = [sin, cos]
+    sys_fn = complete(
+        System([D(x) ~ -x + 0 * length(f)], t, [x], [f]; name = :sys_fn);
+        split = false, add_initial_parameters = false
+    )
+    @test isequal(parameters(sys_fn), [f])
+    @test ODEProblem(sys_fn, [], (0.0, 1.0); build_initializeprob = false) isa ODEProblem
 end
 
 @testset "Temporary values for solved variables are guesses" begin
