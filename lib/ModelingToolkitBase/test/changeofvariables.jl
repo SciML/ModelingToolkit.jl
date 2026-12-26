@@ -156,3 +156,143 @@ new_sys = change_of_variables(sys, t, forward_subs, backward_subs; simplify = fa
 @test simplify(equations(new_sys)[2]) == simplify((D(w) ~ α^2 + 2 * α * w^0.5 * By))
 @test simplify(equations(new_sys)[3]) ==
     simplify((D(v) ~ μ - 1 / 2 * (α^2 + σ^2) + σ * Bx + α * By))
+
+# Multivariate Itô's lemma: linear combination, product, multiple Brownians,
+# mixed/diagonal second derivatives, reordered substitutions, and numeric noise
+@testset "Multivariate SDE change of variables" begin
+    @independent_variables t
+    @brownians B B1 B2
+    @parameters μ1 μ2 σ1 σ2 σ11 σ12 σ21 σ22
+    @variables x(t) y(t) p(t) q(t)
+    D = Differential(t)
+
+    # `mtkcompile` may reorder equations, so look them up by their unknown
+    drift_of(sys, v) = only(eq.rhs for eq in equations(sys) if isequal(eq.lhs, D(v)))
+    noise_of(sys, v) = noise_eqs(sys)[findfirst(isequal(value(v)), unknowns(sys)), 1]
+
+    # Example 1: p = x + 2y (uncompiled brownians and compiled noise_eqs)
+    @named s_lin = System([D(x) ~ μ1 + σ1 * B, D(y) ~ μ2 + σ2 * B], t)
+    new_lin = change_of_variables(
+        s_lin, t, [x + 2y => p, y => q], [x => p - 2q, y => q]; simplify = false
+    )
+    @test isequal(
+        value(simplify(equations(new_lin)[1].rhs - (μ1 + 2μ2 + B * σ1 + 2B * σ2); expand = true)),
+        0
+    )
+
+    @mtkcompile s_lin_c = System([D(x) ~ μ1 + σ1 * B, D(y) ~ μ2 + σ2 * B], t)
+    new_lin_c = change_of_variables(
+        s_lin_c, t, [x + 2y => p, y => q], [x => p - 2q, y => q]; simplify = true
+    )
+    @test isequal(value(simplify(drift_of(new_lin_c, p) - (μ1 + 2μ2); expand = true)), 0)
+    @test isequal(value(simplify(noise_of(new_lin_c, p) - (σ1 + 2σ2); expand = true)), 0)
+
+    # Example 2: p = x * y (cross-term σ1 * σ2 and distinct partial derivatives)
+    @named s_prod = System([D(x) ~ μ1 + σ1 * B, D(y) ~ μ2 + σ2 * B], t)
+    new_prod = change_of_variables(
+        s_prod, t, [x * y => p, y => q], [x => p / q, y => q]; simplify = false
+    )
+    @test isequal(
+        value(
+            simplify(
+                equations(new_prod)[1].rhs -
+                    ((p * μ2) / q + q * μ1 + σ1 * σ2 + B * q * σ1 + (B * p * σ2) / q);
+                expand = true
+            )
+        ),
+        0
+    )
+
+    @mtkcompile s_prod_c = System([D(x) ~ μ1 + σ1 * B, D(y) ~ μ2 + σ2 * B], t)
+    new_prod_c = change_of_variables(
+        s_prod_c, t, [x * y => p, y => q], [x => p / q, y => q]; simplify = true
+    )
+    @test isequal(
+        value(
+            simplify(
+                drift_of(new_prod_c, p) - ((p * μ2) / q + q * μ1 + σ1 * σ2);
+                expand = true
+            )
+        ),
+        0
+    )
+    @test isequal(
+        value(simplify(noise_of(new_prod_c, p) - (q * σ1 + (p * σ2) / q); expand = true)),
+        0
+    )
+
+    # Multiple shared Brownians: cross-term sums over all independent Brownians
+    @named s_multi = System(
+        [D(x) ~ μ1 + σ11 * B1 + σ12 * B2, D(y) ~ μ2 + σ21 * B1 + σ22 * B2], t
+    )
+    new_multi = change_of_variables(
+        s_multi, t, [x * y => p, y => q], [x => p / q, y => q]; simplify = false
+    )
+    expected_multi = (p * μ2) / q + q * μ1 + σ11 * σ21 + σ12 * σ22 +
+        B1 * (q * σ11 + (p * σ21) / q) + B2 * (q * σ12 + (p * σ22) / q)
+    @test isequal(
+        value(simplify(equations(new_multi)[1].rhs - expected_multi; expand = true)), 0
+    )
+
+    # Disjoint Brownians: cross-term is zero
+    @named s_disj = System([D(x) ~ μ1 + σ1 * B1, D(y) ~ μ2 + σ2 * B2], t)
+    new_disj = change_of_variables(
+        s_disj, t, [x * y => p, y => q], [x => p / q, y => q]; simplify = false
+    )
+    expected_disj = (p * μ2) / q + q * μ1 + B1 * q * σ1 + (B2 * p * σ2) / q
+    @test isequal(
+        value(simplify(equations(new_disj)[1].rhs - expected_disj; expand = true)), 0
+    )
+
+    # Reordered forward_subs relative to equations(sys)
+    @named s_reordered = System([D(x) ~ μ1 + σ1 * B, D(y) ~ μ2 + σ2 * B], t)
+    new_reordered = change_of_variables(
+        s_reordered, t, [y => q, x * y => p], [x => p / q, y => q]; simplify = false
+    )
+    @test isequal(
+        value(
+            simplify(
+                equations(new_reordered)[2].rhs -
+                    ((p * μ2) / q + q * μ1 + σ1 * σ2 + B * q * σ1 + (B * p * σ2) / q);
+                expand = true
+            )
+        ),
+        0
+    )
+
+    # Numeric noise coefficients (constant Itô correction term)
+    @named s_num = System([D(x) ~ 1 + 2 * B, D(y) ~ 3 + 5 * B], t)
+    new_num = change_of_variables(
+        s_num, t, [x * y => p, y => q], [x => p / q, y => q]; simplify = false
+    )
+    expected_num = (3p) / q + q + 10 + 2B * q + (5B * p) / q
+    @test isequal(
+        value(simplify(equations(new_num)[1].rhs - expected_num; expand = true)), 0
+    )
+
+    # Both diagonal and mixed second derivatives: p = x^2 * y
+    @named s_sq = System([D(x) ~ μ1 + σ1 * B, D(y) ~ μ2 + σ2 * B], t)
+    new_sq = change_of_variables(
+        s_sq, t, [x^2 * y => p, y => q], [x => sqrt(p / q), y => q]; simplify = false
+    )
+    expected_sq = (p * μ2) / q + 2q * sqrt(p / q) * μ1 + q * σ1^2 +
+        2sqrt(p / q) * σ1 * σ2 + B * (2q * sqrt(p / q) * σ1 + (p * σ2) / q)
+    @test isequal(
+        value(simplify(equations(new_sq)[1].rhs - expected_sq; expand = true)), 0
+    )
+
+    # No noise: `isSDE = true` must return the ODE drift, with no Itô correction
+    @named s_ode = System([D(x) ~ μ1 * x, D(y) ~ μ2 * y], t)
+    for isSDE in (true, false)
+        new_sq_ode = change_of_variables(
+            s_ode, t, [x^2 => p, y => q], [x => sqrt(p), y => q]; isSDE
+        )
+        @test isequal(value(simplify(drift_of(new_sq_ode, p) - 2μ1 * p; expand = true)), 0)
+        new_prod_ode = change_of_variables(
+            s_ode, t, [x * y => p, y => q], [x => p / q, y => q]; isSDE
+        )
+        @test isequal(
+            value(simplify(drift_of(new_prod_ode, p) - (μ1 + μ2) * p; expand = true)), 0
+        )
+    end
+end

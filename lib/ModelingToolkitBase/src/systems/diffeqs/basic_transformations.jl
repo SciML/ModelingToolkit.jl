@@ -99,16 +99,15 @@ function change_of_variables(
     )
     t = iv
 
-    old_vars = first.(backward_subs)
-    new_vars = last.(forward_subs)
-
     # use: f = Y(t, X)
-    # use: dY = (∂f/∂t + μ∂f/∂x + (1/2)*σ^2*∂2f/∂x2)dt + σ∂f/∂xdW
+    # use: dY = (∂f/∂t + ∑_i μ_i ∂f/∂x_i + (1/2) ∑_{i,j} (∑_k σ_{ik} σ_{jk}) ∂²f/∂x_i∂x_j)dt
+    #           + ∑_k (∑_i σ_{ik} ∂f/∂x_i) dW_k
     old_eqs = equations(sys)
     neqs = get_noise_eqs(sys)
     brownvars = brownians(sys)
 
     if neqs === nothing && length(brownvars) === 0
+        isSDE = false
         neqs = ones(1, length(old_eqs))
     elseif neqs !== nothing
         isSDE = true
@@ -119,7 +118,8 @@ function change_of_variables(
         end
     else
         isSDE = true
-        neqs = Vector{Any}[]
+        drift_eqs = Vector{Equation}(undef, length(old_eqs))
+        neqs = Vector{Vector{Any}}(undef, length(old_eqs))
         for (i, eq) in enumerate(old_eqs)
             neq = Any[]
             right = eq.rhs
@@ -128,30 +128,66 @@ function change_of_variables(
                 right = lin_exp[2]
                 push!(neq, lin_exp[1])
             end
-            push!(neqs, neq)
-            old_eqs[i] = eq.lhs ~ right
+            neqs[i] = neq
+            drift_eqs[i] = eq.lhs ~ right
         end
+        old_eqs = drift_eqs
     end
 
     # df/dt = ∂f/∂x dx/dt + ∂f/∂t
     dfdt = Symbolics.derivative(first.(forward_subs), t)
-    ∂f∂x = [
-        Symbolics.derivative(first(f_sub), old_var)
-            for (f_sub, old_var) in zip(forward_subs, old_vars)
-    ]
-    ∂2f∂x2 = Symbolics.derivative.(∂f∂x, old_vars)
     new_eqs = Equation[]
 
-    for (new_var, ex, first, second) in zip(new_vars, dfdt, ∂f∂x, ∂2f∂x2)
-        for (eqs, neq) in zip(old_eqs, neqs)
-            if SU.query(isequal(value(eqs.lhs)), value(ex))
-                ex = substitute(ex, eqs.lhs => eqs.rhs)
-                if isSDE
-                    for (noise, B) in zip(neq, brownvars)
-                        ex = ex + 1 / 2 * noise^2 * second + noise * first * B
+    for (f_sub, ex) in zip(forward_subs, dfdt)
+        f, new_var = f_sub
+        active = Tuple{Int, SymbolicT}[]
+        for (i, eq) in enumerate(old_eqs)
+            eq_lhs = value(eq.lhs)
+            if SU.query(isequal(eq_lhs), value(ex))
+                ex = substitute(ex, eq.lhs => eq.rhs)
+                if isSDE && iscall(eq_lhs)
+                    op = operation(eq_lhs)
+                    if op isa Differential && op.order == 1 && isequal(op.x, value(t))
+                        push!(active, (i, only(arguments(eq_lhs))))
                     end
                 end
             end
+        end
+        if isSDE && !isempty(active)
+            f_u = value(f)
+            ex_u = value(ex)
+            terms = SymbolicT[ex_u isa SymbolicT ? ex_u : SConst(ex_u)]
+            first_derivs = [Symbolics.derivative(f_u, v) for (_, v) in active]
+            for (a, (i, v_i)) in enumerate(active)
+                d1 = first_derivs[a]
+                _iszero(d1) && continue
+                neq_i = neqs[i]
+                for (noise, B) in zip(neq_i, brownvars)
+                    _iszero(noise) && continue
+                    term = noise * d1 * B
+                    push!(terms, term isa SymbolicT ? term : SConst(term))
+                end
+                d2 = Symbolics.derivative(d1, v_i)
+                if !_iszero(d2)
+                    for noise in neq_i
+                        _iszero(noise) && continue
+                        term = (1 / 2) * noise^2 * d2
+                        push!(terms, term isa SymbolicT ? term : SConst(term))
+                    end
+                end
+                # Off-diagonal Itô terms: (1/2) * 2 * (∂²f/∂x_i∂x_j) * ∑_k σ_{ik} σ_{jk}.
+                for b in (a + 1):length(active)
+                    j, v_j = active[b]
+                    d2_ij = Symbolics.derivative(d1, v_j)
+                    _iszero(d2_ij) && continue
+                    for (noise_i, noise_j) in zip(neq_i, neqs[j])
+                        (_iszero(noise_i) || _iszero(noise_j)) && continue
+                        term = noise_i * noise_j * d2_ij
+                        push!(terms, term isa SymbolicT ? term : SConst(term))
+                    end
+                end
+            end
+            ex = SU.add_worker(VartypeT, terms)
         end
         ex = substitute(ex, Dict(forward_subs))
         ex = substitute(ex, Dict(backward_subs))
