@@ -152,8 +152,74 @@ function SymbolicIndexingInterface.is_parameter(sys::AbstractSystem, sym::Union{
     return is_parameter(sys, unwrap(sym))
 end
 
+"""
+    $TYPEDSIGNATURES
+
+Whether `p` is a known-size array parameter with a `Real`, `Number`, `AbstractFloat` or
+`Complex{<:AbstractFloat}` element type, which `split = false` replaces by its elements.
+Other element types (such as `Int` or `Bool`) keep their parent storage so that `tofloat`
+does not alter them.
+"""
+function is_scalarizable_array_parameter(p::SymbolicT)
+    SU.is_array_shape(SU.shape(p)) && symbolic_has_known_size(p) || return false
+    T = symtype(p)
+    T <: AbstractArray{<:Number} || return false
+    E = eltype(T)
+    return E === Real || E === Number || E <: AbstractFloat ||
+        E <: Complex{<:AbstractFloat}
+end
+
+"""
+    $TYPEDSIGNATURES
+
+If every element of the sized array `arr` (or the array parameter named `name`, or
+`nameof(sys)₊name`) is in `parameter_symbols(sys)`, return the array of their positions.
+Otherwise return `nothing`. This addresses array parameters under `split = false`.
+"""
+function scalarized_parameter_index end
+
+function scalarized_parameter_index(
+        sys::AbstractSystem, arr::SymbolicT
+    )::Union{Nothing, Array{Int}}
+    is_scalarizable_array_parameter(arr) || return nothing
+    idxs = Array{Int}(undef, map(length, SU.shape(arr)::SU.ShapeVecT)...)
+    isempty(idxs) && return nothing
+    pos = Dict{SymbolicT, Int}(p => i for (i, p) in enumerate(parameter_symbols(sys)))
+    for (k, i) in enumerate(SU.stable_eachindex(arr))
+        idxs[k] = get(pos, arr[i], 0)
+        idxs[k] == 0 && return nothing
+    end
+    return idxs
+end
+
+function scalarized_parameter_index(
+        sys::AbstractSystem, name::Symbol
+    )::Union{Nothing, Array{Int}}
+    namespaced = count(NAMESPACE_SEPARATOR, string(name)) == 1
+    for p in parameter_symbols(sys)
+        arr, isarr = split_indexed_var(p)
+        isarr && hasname(arr) || continue
+        arrname = getname(arr)
+        if isequal(arrname, name) ||
+                namespaced && isequal(name, Symbol(nameof(sys), NAMESPACE_SEPARATOR_SYMBOL, arrname))
+            return scalarized_parameter_index(sys, arr)
+        end
+    end
+    return nothing
+end
+
+scalarized_parameter_index(::AbstractSystem, _) = nothing
+
 function SymbolicIndexingInterface.is_parameter(sys::AbstractSystem, sym::Int)
     return !is_split(sys) && sym in 1:length(parameter_symbols(sys))
+end
+
+function SymbolicIndexingInterface.is_parameter(
+        sys::AbstractSystem, sym::AbstractArray{Int}
+    )
+    (is_split(sys) || isempty(sym)) && return false
+    n = length(parameter_symbols(sys))
+    return all(i -> 1 <= i <= n, sym)
 end
 
 function SymbolicIndexingInterface.is_parameter(sys::AbstractSystem, sym::SymbolicT)
@@ -164,7 +230,8 @@ function SymbolicIndexingInterface.is_parameter(sys::AbstractSystem, sym::Symbol
     end
     return any(isequal(sym), parameter_symbols(sys)) ||
         hasname(sym) && !(iscall(sym) && operation(sym) == getindex) &&
-        is_parameter(sys, getname(sym))
+        is_parameter(sys, getname(sym)) ||
+        scalarized_parameter_index(sys, sym) !== nothing
 end
 
 function SymbolicIndexingInterface.is_parameter(sys::AbstractSystem, sym::Symbol)
@@ -182,7 +249,8 @@ function SymbolicIndexingInterface.is_parameter(sys::AbstractSystem, sym::Symbol
         count(
         isequal(sym),
         Symbol.(nameof(sys), NAMESPACE_SEPARATOR_SYMBOL, named_parameters)
-    ) == 1
+    ) == 1 ||
+        scalarized_parameter_index(sys, sym) !== nothing
 end
 
 SymbolicIndexingInterface.is_parameter(sys::AbstractSystem, ::ParameterIndex) = is_split(sys)
@@ -214,9 +282,13 @@ function SymbolicIndexingInterface.parameter_index(sys::AbstractSystem, sym)
     if sym isa Int
         return sym
     end
-    idx = findfirst(isequal(sym), parameter_symbols(sys))
+    ps = parameter_symbols(sys)
+    idx = findfirst(isequal(sym), ps)
     if idx === nothing && hasname(sym) && !(iscall(sym) && operation(sym) == getindex)
         idx = parameter_index(sys, getname(sym))
+    end
+    if idx === nothing
+        idx = scalarized_parameter_index(sys, sym)
     end
     return idx
 end
@@ -231,23 +303,21 @@ function SymbolicIndexingInterface.parameter_index(sys::AbstractSystem, sym::Sym
             return idx
         end
     end
-    pnames = [
-        getname(x)
-            for x in parameter_symbols(sys)
-            if hasname(x) && !(iscall(x) && operation(x) == getindex)
-    ]
-    idx = findfirst(isequal(sym), pnames)
-    if idx !== nothing
-        return idx
-    elseif count(NAMESPACE_SEPARATOR, string(sym)) == 1
-        return findfirst(
-            isequal(sym),
-            Symbol.(
-                nameof(sys), NAMESPACE_SEPARATOR_SYMBOL, pnames
-            )
-        )
+    ps = parameter_symbols(sys)
+    check_ns = count(NAMESPACE_SEPARATOR, string(sym)) == 1
+    sysname = check_ns ? nameof(sys) : nothing
+    ns_idx = nothing
+    for (i, x) in enumerate(ps)
+        hasname(x) && !(iscall(x) && operation(x) == getindex) || continue
+        pname = getname(x)
+        isequal(pname, sym) && return i
+        if check_ns && ns_idx === nothing &&
+                isequal(sym, Symbol(sysname, NAMESPACE_SEPARATOR_SYMBOL, pname))
+            ns_idx = i
+        end
     end
-    return nothing
+    ns_idx === nothing || return ns_idx
+    return scalarized_parameter_index(sys, sym)
 end
 
 function SymbolicIndexingInterface.is_timeseries_parameter(sys::AbstractSystem, sym)
@@ -695,6 +765,19 @@ function complete(
         _unhack_sys = reverse_all_default_reversible_transformations(sys)
         if add_initial_parameters
             sys = add_initialization_parameters(sys; split, _unhack_sys)::T
+        end
+        if !split && any(is_scalarizable_array_parameter, get_ps(sys))
+            ps = SymbolicT[]
+            for p in get_ps(sys)
+                if is_scalarizable_array_parameter(p)
+                    for i in SU.stable_eachindex(p)
+                        push!(ps, p[i])
+                    end
+                else
+                    push!(ps, p)
+                end
+            end
+            @set! sys.ps = unique!(ps)
         end
         cb_alg_eqs = Equation[alg_equations(_unhack_sys); observed(_unhack_sys)]
         if has_continuous_events(sys) && is_time_dependent(sys)
