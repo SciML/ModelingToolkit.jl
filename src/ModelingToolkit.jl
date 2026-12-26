@@ -77,7 +77,7 @@ using UnPack: @unpack
 RuntimeGeneratedFunctions.init(@__MODULE__)
 
 import DifferentiationInterface as DI
-using ADTypes: AutoForwardDiff, AutoFiniteDiff
+using ADTypes: AutoForwardDiff, AutoFiniteDiff, AutoSparse
 import SciMLPublic: @public
 import PreallocationTools
 import PreallocationTools: DiffCache
@@ -139,6 +139,7 @@ using ModelingToolkitBase: build_function_wrapper, BuildFunctionWrapperOptions,
 # caller's source directory rather than `src/`. Keep the includes at real top level.
 include("linearization.jl")
 include("linearization_hybrid.jl")
+include("linearization_descriptor.jl")
 include("systems/analysis_points.jl")
 include("systems/solver_nlprob.jl")
 

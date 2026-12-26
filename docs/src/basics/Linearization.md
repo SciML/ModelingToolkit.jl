@@ -382,6 +382,37 @@ The analysis-point functions [`get_sensitivity`](@ref), [`get_comp_sensitivity`]
 `HybridLinearization` instead of the continuous linearization, and `linearize_hybrid` accepts
 analysis points as inputs and outputs in the same way as `linearize`.
 
+## Descriptor systems
+
+`linearize` eliminates the algebraic unknowns: it solves the linearized algebraic equations for
+them and substitutes the result into the other equations. With the default `autodiff` the returned
+matrices are dense. If there are algebraic unknowns, many entries that are zero in the model's
+equations can also become nonzero, because through that solve an equation comes to depend on
+variables that it does not contain. With `descriptor = true`, `linearize` skips this step and
+returns the unreduced system
+
+```math
+\begin{aligned}
+E ẋ &= Ax + Bu + g\\
+y &= Cx + Du + h
+\end{aligned}
+```
+
+with sparse matrices that keep the structural zeros of the model's equations. `E` has zero rows
+for the algebraic equations, and the vectors `g` and `h` are the constant terms in absolute
+coordinates; for deviations from an equilibrium, omit both:
+
+```julia
+(; E, A, B, C, D, g, h), ssys, extras = linearize(sys, [u], [y]; op, descriptor = true)
+H(s) = C * ((s * E - A) \ Matrix(B)) + D
+```
+
+The keyword is also accepted by [`linearization_function`](@ref), for linearizing at many
+operating points or parameter values, and by the functions that build on it, such as
+[`get_sensitivity`](@ref). The coefficients of equations that are affine in the unknowns and
+inputs are extracted symbolically, and only the other equations are differentiated with
+automatic differentiation. `linearize_hybrid` does not support it.
+
 ## Docstrings
 
 ```@index
