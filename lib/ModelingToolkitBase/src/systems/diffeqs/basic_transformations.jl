@@ -1108,6 +1108,7 @@ function respecialize(sys::AbstractSystem, mapping; all = false)
         else
             new_p = SSym(getname(k); type = T, shape = SU.shape(v))
         end
+        new_p = toparam(new_p)
 
         get_ps(sys)[idx] = new_p
         initial_conditions(sys)[new_p] = v
@@ -1125,18 +1126,25 @@ function respecialize(sys::AbstractSystem, mapping; all = false)
     @set! sys.bindings = Dict([substituter(k) => substituter(v) for (k, v) in bindings(sys)])
     @set! sys.initial_conditions = Dict([substituter(k) => substituter(v) for (k, v) in initial_conditions(sys)])
     @set! sys.guesses = Dict([k => substituter(v) for (k, v) in guesses(sys)])
+    ps = Set(get_ps(sys))
+    event_substituter(ex) = substitute(ex, subrules; filterer = !in(ps))
     @set! sys.continuous_events = map(get_continuous_events(sys)) do cev
-        SymbolicContinuousCallback(
-            map(substituter, cev.conditions), substituter(cev.affect),
-            substituter(cev.affect_neg), substituter(cev.initialize),
-            substituter(cev.finalize), cev.rootfind,
-            cev.reinitializealg, cev.zero_crossing_id
+        setproperties(
+            cev, (;
+                conditions = map(event_substituter, cev.conditions),
+                affect = event_substituter(cev.affect), affect_neg = event_substituter(cev.affect_neg),
+                initialize = event_substituter(cev.initialize), finalize = event_substituter(cev.finalize),
+            )
         )
     end
     @set! sys.discrete_events = map(get_discrete_events(sys)) do dev
-        SymbolicDiscreteCallback(
-            map(substituter, dev.conditions), substituter(dev.affect),
-            substituter(dev.initialize), substituter(dev.finalize), dev.reinitializealg
+        setproperties(
+            dev, (;
+                conditions = is_timed_condition(dev.conditions) ? dev.conditions :
+                    event_substituter(dev.conditions),
+                affect = event_substituter(dev.affect),
+                initialize = event_substituter(dev.initialize), finalize = event_substituter(dev.finalize),
+            )
         )
     end
     if get_schedule(sys) !== nothing
