@@ -729,6 +729,10 @@ function eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixCLI
     to_rm = vars_to_rm
     empty!(eqs_to_rm)
     coeffs = eqs_to_rm
+    fullvars_set = Set{SymbolicT}(fullvars)
+    for v in fullvars
+        push!(fullvars_set, split_indexed_var(v)[1])
+    end
     for e in eqs_to_substitute
         # Refer to equations by their new indices now
         e = old_to_new_eq[e]
@@ -736,7 +740,7 @@ function eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixCLI
         # Ignore ones already in `mm`
         e in mm_rows && continue
         eq = eqs[e]
-        all_int_vars, resid = StateSelection.find_eq_solvables!(state, e, to_rm, coeffs; allow_symbolic, allow_parameter)
+        all_int_vars, resid = StateSelection.find_eq_solvables!(state, e, to_rm, coeffs; fullvars_set, allow_symbolic, allow_parameter)
         if all_int_vars && SU._iszero(resid)
             push!(mm.nzrows, e)
             # `find_eq_solvables!` writes into `solvable_graph`, so it is populated here.
