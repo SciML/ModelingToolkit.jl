@@ -73,6 +73,33 @@ end
     @test sol.objective < -1.0e5
 end
 
+@testset "Constrained optimization problem expression" begin
+    @variables x y
+    sys = complete(
+        OptimizationSystem(
+            (x - 2)^2 + (y - 1)^2, [x, y], [];
+            constraints = [x + y ~ 1], name = :quadratic
+        )
+    )
+    op = [x => 0.25, y => 0.25]
+    for iip in (true, false)
+        @testset "iip = $iip" begin
+            prob = OptimizationProblem{iip}(sys, op; cons_j = true, cons_h = true)
+            ex = OptimizationProblem{iip}(
+                sys, op; cons_j = true, cons_h = true, expression = Val{true}
+            )
+            generated = Core.eval(Module(:OptimizationExpressionEvaluation), ex)
+            @test generated isa OptimizationProblem{iip}
+            @test isequal(generated.f.expr, prob.f.expr)
+            @test Base.invokelatest(generated.f, generated.u0, generated.p) == 3.625
+            @test Base.invokelatest(generated.f.cons, generated.u0, generated.p) == [-0.5]
+            residual = [NaN]
+            Base.invokelatest(generated.f.cons, residual, generated.u0, generated.p)
+            @test residual == [-0.5]
+        end
+    end
+end
+
 @testset "inequality constraint" begin
     @variables x y
     @parameters a b
