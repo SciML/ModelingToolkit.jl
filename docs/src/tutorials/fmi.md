@@ -135,7 +135,9 @@ the eventful solution is garbage-collected. After mutating an observed ordinary
 parameter directly on a live integrator with `setp`, advance the integrator or call
 `savevalues!(integrator, true)` before reading the current slot directly via
 `integrator.sol[output, end]`, since an un-disambiguated read at `integrator.t`
-evaluates the live integrator state.
+evaluates the live integrator state. Manual `savevalues!` splitting after an
+out-of-callback `setp` requires discrete saving (`save_discretes = true` on a system
+with a discrete clock under an `OrdinaryDiffEqCore` solver).
 
 ```@repl fmi
 sol(0.0:0.1:1.0; idxs = sys.mass__a)

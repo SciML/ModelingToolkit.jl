@@ -939,13 +939,15 @@ mutable struct MEOutputHistory
     start_slot::Int
     last_epoch::Float64
     last_neg_phase::Float64
+    live_epoch::Float64
+    live_phase::Float64
 end
 
 function MEOutputHistory(run_id::Int, sol_t)
     return MEOutputHistory(
         run_id, WeakRef(sol_t), Dict{NTuple{3, Float64}, Vector{Float64}}(), 1, false,
         false, false, false, 0, WeakRef(nothing), nothing, 0, Dict{Int, MENativeBoundary}(),
-        nothing, nothing, true, false, 1, NaN, 0.0
+        nothing, nothing, true, false, 1, NaN, 0.0, 0.0, 0.0
     )
 end
 
@@ -1587,7 +1589,8 @@ function _cleanup_integrator_siblings!(wrapper, integrator, failures)
         _foreach_sibling_wrapper(wrapper, integrator; include_all = true) do other
             hist = find_sol_history(other, sol_t)
             hist !== nothing && (hist.retained_restart = false)
-            if other.owner !== nothing && other.owner.value === integrator
+            if (other.owner !== nothing && other.owner.value === integrator) ||
+                    (other.owner === nothing && !other.in_solve && other.instance !== nothing)
                 try
                     deactivate_me_history!(other)
                     reset_instance!(other; terminate = true)
@@ -1817,6 +1820,8 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
             run_id = wrapper.archive.active_run_id
             history = run_id > 0 ? get(wrapper.archive.histories, run_id, nothing) : nothing
             if history !== nothing && history.active
+                stale_live_token = abs(epoch_val - history.live_epoch) >= 0.5 ||
+                    abs(phase_val - history.live_phase) >= 0.5
                 integ = wrapper.owner === nothing ? nothing : wrapper.owner.value
                 if integ !== nothing
                     cur_t = Float64(integ.t)
@@ -1846,11 +1851,11 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
                         _in_fd_band(abs_dt, max(1.0, abs(cur_t))) ||
                         (abs(cur_t) < 1.0 && _in_fd_band(abs_dt, abs(cur_t))) ||
                         _in_fd_band(abs_dt, integ_dt)
-                    is_past = phase_val <= -0.5 || (
+                    is_past = phase_val <= -0.5 || stale_live_token || (
                         strictly_past && (!is_fd_probe || _has_saved_time(active_ts, t_f, integ.tdir))
                     )
                 else
-                    is_past = phase_val <= -0.5
+                    is_past = phase_val <= -0.5 || stale_live_token
                 end
             end
         elseif !isinteger(run_val)
@@ -2050,6 +2055,12 @@ function (fp::MEFlushPending)(wrapper, history, ::Val{:post_sibling_event}, src_
     src_parts !== nothing && !any(p -> p in src_parts, fp.observed_at.partitions) && return false
     integ = wrapper.owner === nothing ? nothing : wrapper.owner.value
     integ === nothing && return false
+    if fp.set_phase! !== nothing
+        next_phase = history.live_phase + 1.0
+        history.live_phase = next_phase
+        _set_integrator_state!(fp.set_phase!, integ, next_phase)
+        isdefined(integ, :derivative_discontinuity) || SciMLBase.u_modified!(integ, true)
+    end
     uw_p = SciMLBase.unwrap_parameters(integ.p)
     history.pending_params = _snapshot_pending_params(fp.observed_at, integ.u, uw_p, integ.t)
     return true
@@ -2469,6 +2480,13 @@ function _run_me_native_affect!(f::MENativeAffect, integrator, uw_p, args...)
             !clocks_mutated
     )
     if unrecoverable
+        if f.set_phase! !== nothing
+            next_phase = history.live_phase + 1.0
+            history.live_phase = next_phase
+            _set_integrator_state!(f.set_phase!, integrator, next_phase)
+            isdefined(integrator, :derivative_discontinuity) || SciMLBase.u_modified!(integrator, true)
+            post = observed_at(integrator.u, post_uw_p, integrator.t)
+        end
         history.native_affect_ran = true
         history.native_boundary =
             MENativeBoundary(me_key(post, integrator.t), lastindex(times) + 1, copy(post_inputs))
@@ -2600,10 +2618,8 @@ function adapt_me_callback(cb::SciMLBase.ContinuousCallback, observed_at, set_ph
 end
 function adapt_me_callback(cb::SciMLBase.VectorContinuousCallback, observed_at, set_phase!)
     affect! = wrap_me_affect(cb.affect!, observed_at, set_phase!)
-    affect_neg! = cb.affect_neg! === cb.affect! ? affect! :
-        wrap_me_affect(cb.affect_neg!, observed_at, set_phase!)
     return SciMLBase.VectorContinuousCallback(
-        cb.condition, affect!, affect_neg!, cb.len;
+        cb.condition, affect!, cb.len;
         initialize = wrap_me_initialize(cb.initialize, cb, observed_at),
         finalize = wrap_me_finalize(cb.finalize, cb),
         cb.idxs, cb.rootfind, cb.interp_points,
@@ -2723,6 +2739,7 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
     end
     if history !== nothing
         epoch = o.event_epoch + 1
+        history.live_epoch = Float64(epoch)
         event_states = changed && haskey(m, :states) ? updates.states : states
         save_me_output!(wrapper, history, time, epoch, o.observation_phase, event_states, inputs, params)
         updates = (; updates..., epoch)
@@ -2978,7 +2995,8 @@ function fmiMEInitialize!(
                     (
                     !(
                         existing.saw_save_hook || (
-                            isdefined(integrator, :opts) &&
+                            hasfield(typeof(sol), :discretes) && sol.discretes !== nothing &&
+                                isdefined(integrator, :opts) &&
                                 hasfield(typeof(integrator.opts), :save_discretes) &&
                                 integrator.opts.save_discretes
                         )
@@ -3003,6 +3021,7 @@ function fmiMEInitialize!(
             neg_phase && _set_integrator_state!(set_phase!, integrator, 0.0)
             fresh = allocate_me_history!(wrapper, sol.t)
             fresh.eventful = true
+            fresh.live_phase = phase0
             fresh.start_slot = length(sol.t) + 1
             fresh.next_saved = length(sol.t) + 1
             run_val = Float64(fresh.run_id)
@@ -3069,7 +3088,8 @@ function fmiMEInitialize!(
         end
     end
     had_startup_change = (!retained && history !== nothing && history.eventful) ||
-        pre_init_changed || has_do
+        pre_init_changed || has_do ||
+        (history !== nothing && !isdefined(integrator, :derivative_discontinuity))
     had_startup_change || SciMLBase.derivative_discontinuity!(integrator, false)
     wrapper.pending_preinit = nothing
     history === nothing && return updates

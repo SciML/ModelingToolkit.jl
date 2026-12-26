@@ -1913,7 +1913,7 @@ function _adapt_vector_layer(cb::SciMLBase.VectorContinuousCallback, adapt)
         filter!(x -> !_cb_present(result, x), extras)
         return isempty(extras) ? result : SciMLBase.CallbackSet(result, extras...)
     end
-    return (_is_prepared_or_empty(va) && _is_prepared_or_empty(cb.affect_neg!) && _has_default_hooks(cb)) ? cb : adapt(cb)
+    return (_is_prepared_or_empty(va) && _has_default_hooks(cb)) ? cb : adapt(cb)
 end
 
 function _adapt_vector_layer(cs::SciMLBase.CallbackSet, adapt)
