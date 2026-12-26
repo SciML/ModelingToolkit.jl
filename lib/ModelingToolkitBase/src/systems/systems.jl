@@ -228,6 +228,49 @@ function scalarized_vars(vars)
     return scal
 end
 
+function is_redundant_literal_equation(eq::Equation)
+    lhs, rhs = eq.lhs, eq.rhs
+    isconst(lhs) && isconst(rhs) || return false
+    left, right = unwrap_const(lhs), unwrap_const(rhs)
+    left isa Number && right isa Number || return false
+    isfinite(left) && isfinite(right) ||
+        throw(ArgumentError(lazy"Equation $eq has a non-finite constant."))
+    left == right && return true
+    throw(ArgumentError(lazy"Inconsistent equation $eq has unequal numeric literals."))
+end
+
+function remove_redundant_literal_equations(sys::System)
+    eqs = get_eqs(sys)
+    retained = eqs
+    for (i, eq) in pairs(eqs)
+        if is_redundant_literal_equation(eq)
+            if retained === eqs
+                retained = eqs[1:(i - 1)]
+            end
+        elseif retained !== eqs
+            push!(retained, eq)
+        end
+    end
+    if retained !== eqs
+        @set! sys.eqs = retained
+    end
+
+    systems = get_systems(sys)
+    children = systems
+    for (i, child) in pairs(systems)
+        updated = remove_redundant_literal_equations(child)
+        updated === child && continue
+        if children === systems
+            children = copy(systems)
+        end
+        children[i] = updated
+    end
+    if children !== systems
+        @set! sys.systems = children
+    end
+    return sys
+end
+
 function _mtkcompile(
         sys::AbstractSystem; verbose::MTKVerbosity = DEFAULT_MTK_VERBOSE, kwargs...
     )
@@ -250,6 +293,9 @@ function _mtkcompile(
     # For non-jump systems, convert noise_eqs to brownians for simplification
     if has_noise_eqs(sys) && get_noise_eqs(sys) !== nothing
         sys = noise_to_brownians(sys; names = :αₘₜₖ)
+    end
+    if is_time_dependent(sys)
+        sys = remove_redundant_literal_equations(sys)
     end
     if !has_some_equations(sys) && !is_time_dependent(sys) && !_iszero(cost(sys))
         return simplify_optimization_system(sys; verbose, kwargs...)::System
