@@ -1793,7 +1793,7 @@ end
 @inline function _snap_token(x)
     xf = Float64(x)
     r = round(xf)
-    return abs(xf - r) <= 1.0e-4 ? r : xf
+    return abs(xf - r) <= 1.0e-4 ? (r + 0.0) : xf
 end
 
 @inline _same_token(a, b) = abs(Float64(a) - Float64(b)) < 0.5
@@ -2305,7 +2305,8 @@ function _save_me_points_loop!(
                     (boundary === nothing || boundary === before) && history.samples !== nothing
                 get!(history.samples, (key[1], time, orig_phase), sample)
                 prev_neg_phase < 0.0 && get!(history.samples, (key[1], time, prev_neg_phase), sample)
-            elseif i > firstindex(sol.t) && sol.t[i - 1] == time &&
+            elseif (manual === nothing || boundary !== manual) &&
+                    i > firstindex(sol.t) && sol.t[i - 1] == time &&
                     orig_phase >= 0.0 && history.samples !== nothing
                 # Solvers whose dense interpolant reads pre-disambiguation `sol.k` (e.g. FBDF)
                 # approach the post-event side with its new live phase rather than `-i`.
