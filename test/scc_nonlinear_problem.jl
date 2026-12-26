@@ -415,6 +415,124 @@ end
     @test SciMLBase.successful_retcode(sol)
 end
 
+@testset "SCC cache preserves a large integer conditional branch" begin
+    limit = Int64(2)^53
+    exact = limit + 1
+    @parameters p
+    @variables x [irreducible = true] y [irreducible = true] cached
+    # Keep y in the comparison so the SCC caches the observed value itself.
+    # For real y, the threshold is exactly `limit`.
+    threshold = ifelse(y^2 >= 0, limit, exact)
+    conditionals = (
+        ("ifelse", ifelse, 0.5),
+        ("ifelse_eager", Symbolics.ifelse_eager, 0.5),
+        ("ifelse_branching", Symbolics.ifelse_branching, 0.5),
+        ("abs(ifelse(...))", (cond, a, b) -> abs(ifelse(cond, -a, b)), 0.5),
+        ("abs with integer branches", (cond, a, b) -> abs(ifelse(cond, -a, a - 1)), limit),
+        ("floor(ifelse(...))", (cond, a, b) -> floor(ifelse(cond, a, b)), 0.0),
+        ("ceil(ifelse(...))", (cond, a, b) -> ceil(ifelse(cond, a, b)), 1.0),
+        ("conditional under multiplication and addition", (cond, a, b) -> 3 * ifelse(cond, (a - 6) ÷ 3, b) + 6, 7.5),
+    )
+    @testset "$label" for (label, conditional, false_value) in conditionals
+        value = Symbolics.wrap(conditional(unwrap(x > 0), exact, 0.5))
+        eqs = [
+            0 ~ x^3 + x - p, cached ~ value,
+            0 ~ y^2 - ifelse(cached > threshold, 4, 9),
+        ]
+        @mtkcompile sys = System(eqs)
+        for (parameter, root, expected) in ((2.0, 2, exact), (-2.0, 3, false_value))
+            op = [x => sign(parameter), y => 2.5, p => parameter]
+            prob = SCCNonlinearProblem(sys, op)
+            @test length(prob.probs) == 2
+            sol = solve(prob, NewtonRaphson())
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[y] ≈ root
+            @test any(prob.p.caches) do buf
+                any(i -> isassigned(buf, i) && buf[i] === expected, eachindex(buf))
+            end
+
+            uncached_sol = solve(NonlinearProblem(sys, op), NewtonRaphson())
+            @test SciMLBase.successful_retcode(uncached_sol)
+            @test uncached_sol[y] ≈ root
+        end
+    end
+
+    @variables z(t) x(t) [irreducible = true] y(t) [irreducible = true] cached(t)
+    threshold = ifelse(y^2 >= 0, limit, exact)
+    eqs = [
+        D(z) ~ y, 0 ~ x^3 + x - 2, cached ~ ifelse(x > 0, exact, 0.5),
+        0 ~ y^2 - ifelse(cached > threshold, 4, 9),
+    ]
+    @mtkcompile odesys = System(eqs, t)
+    odeprob = ODEProblem(
+        odesys, [z => 0.0], (0.0, 0.01); guesses = [x => 1.0, y => 2.5]
+    )
+    @test odeprob.f.initialization_data.initializeprob isa SCCNonlinearProblem
+    odesol = solve(odeprob, Rodas5P())
+    @test SciMLBase.successful_retcode(odesol)
+    @test first(odesol[y]) ≈ 2 atol = 1.0e-6
+end
+
+@testset "SCC cache follows conditional callables" begin
+    @variables x
+    callable_type = SymbolicUtils.FnType{Tuple, Float64, Nothing}
+    f = Symbolics.SSym(:f; type = callable_type)
+    g = Symbolics.SSym(:g; type = callable_type)
+    expr = ifelse(unwrap(x > 0), f, g)(unwrap(x))
+    @test ModelingToolkit.scc_cache_type(expr) === Any
+end
+
+struct SCCCacheA <: Real
+    value::Int64
+end
+
+struct SCCCacheB <: Real
+    value::Int64
+end
+
+Base.hash(x::Union{SCCCacheA, SCCCacheB}, h::UInt) = hash((typeof(x), x.value), h)
+Base.isequal(x::Union{SCCCacheA, SCCCacheB}, y::Union{SCCCacheA, SCCCacheB}) = x === y
+
+const scc_cache_promotion_calls = Ref(0)
+
+function Base.promote_rule(::Type{SCCCacheA}, ::Type{SCCCacheB})
+    scc_cache_promotion_calls[] += 1
+    scc_cache_promotion_calls[] <= 8 || error("Repeated promotion of the same SCC cache types")
+    return Union{SCCCacheA, SCCCacheB}
+end
+
+@testset "SCC cache type selection for a union-returning promote_rule" begin
+    @test promote_type(SCCCacheA, SCCCacheB) === Union{SCCCacheA, SCCCacheB}
+    @variables x [irreducible = true] y [irreducible = true]
+    limit = Int64(2)^53
+    a, b = SCCCacheA(limit + 1), SCCCacheB(0)
+    # SymbolicUtils 4.56 rejects the union in `promote_type_fast_path`, whose return
+    # type assertion requires a DataType. Insert the conditional after system
+    # compilation to exercise SCC cache selection with the original branch values.
+    expr = Symbolics.STerm(ifelse, Symbolics.SArgsT((unwrap(x > 0), a, b)); type = Float64)
+    threshold = ifelse(y^2 >= 0, limit, limit + 1)
+    eq = 0 ~ y^2 - ifelse(Symbolics.wrap(expr) > threshold, 4, 9)
+    @mtkcompile sys = System([0 ~ x^3 + x - 2, 0 ~ y^2 - x])
+    var_sccs = ModelingToolkit.get_schedule(sys).var_sccs
+    decomposition = ModelingToolkit.SCCDecomposition(sys, var_sccs, [[1], [2]])
+    i = only(findall(subsys -> isequal(only(unknowns(subsys)), unwrap(y)), decomposition.subsystems))
+    decomposition.subsystems[i] = ModelingToolkit.ConstructionBase.setproperties(
+        decomposition.subsystems[i]; eqs = [eq]
+    )
+
+    scc_cache_promotion_calls[] = 0
+    ModelingToolkit.build_caches!(sys, decomposition)
+    T = only(T for (T, exprs) in decomposition.scc_cacheexprs[i] if any(isequal(expr), exprs))
+    @test T === Any
+    buffer = ModelingToolkitBase._new_cache_buffer(T, 1)
+    for branch in (a, b)
+        @test begin
+            buffer[1] = branch
+            buffer[1] === branch
+        end
+    end
+end
+
 @testset "`subexpressions_not_involving_vars!`" begin
     @variables x[1:3]
     @parameters (f::Function)(..)
@@ -766,6 +884,45 @@ end
     @test sol[u2] ≈ exp(sol[u1]) atol = 1.0e-8
     @test sol[u3]^2 + sol[u3] ≈ sol[u2] atol = 1.0e-8
     @test sol[u4] ≈ sin(sol[u3]) + sol[u1] atol = 1.0e-8
+end
+
+@testset "Linear SCC state cache" begin
+    @variables begin
+        x, [irreducible = true]
+        y, [irreducible = true]
+        z, [irreducible = true]
+        w, [irreducible = true]
+    end
+    four_blocks = [
+        0 ~ 2 - x^3 - x,
+        0 ~ ifelse(x > 0, x, 0.5) - y^2,
+        0 ~ ifelse(y > 0, 4.0, 9.0) - z^2,
+        0 ~ 2 - z * w,
+    ]
+    homogeneous_cache = [
+        0 ~ 2 - x^3 - x,
+        0 ~ ifelse(x > 0, 4.0, 9.0) - z^2,
+        0 ~ 2 - z * w,
+    ]
+    cases = (
+        ("four-block model", [x, y, z, w], four_blocks, [1.0, 1.0, 2.0, 1.0]),
+        ("homogeneous conditional", [x, z, w], homogeneous_cache, [1.0, 2.0, 1.0]),
+    )
+    @testset "$label with persistent prefix = $persistent" for (label, vars, eqs, roots) in cases, persistent in (false, true)
+        @named model = System(eqs)
+        if persistent
+            model, _ = ModelingToolkitBase.add_diffcache(model, 5)
+        end
+        sys = mtkcompile(model)
+        prob = SCCNonlinearProblem(sys, vars .=> (0.9 .* roots))
+        @test length(prob.probs) == length(vars)
+        @test last(prob.probs) isa LinearProblem
+        @test length(ModelingToolkit.get_index_cache(sys).caches_buffer_sizes) == Int(persistent)
+        @test count(buf -> eltype(buf) === Float64, prob.p.caches) == 2
+        sol = solve(prob, NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol)
+        @test [sol[var] for var in vars] ≈ roots
+    end
 end
 
 @testset "SCC cache buffers are zero-initialized, not `undef`" begin
