@@ -78,7 +78,7 @@ function input_affine_form(eqs, inputs)
     all(isvariable, u) || throw(ArgumentError("The inputs must be variables; got $(inputs)."))
     g, f, affine = _affine_expansion(rhss, u, _AffineCache())
     affine || throw(ArgumentError("The equations are not affine in the inputs."))
-    return wrap.(f), wrap.(g)
+    return (isempty(f) ? f : wrap.(f)), (isempty(g) ? g : wrap.(g))
 end
 
 function _scalarized(x)

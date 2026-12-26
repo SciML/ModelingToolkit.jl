@@ -146,10 +146,21 @@ end
         @variables x(t) u(t)
         f, g = input_affine_form(Equation[], [u])
         @test isempty(f)
+        @test f isa Vector{Num}
+        @test g isa Matrix{Num}
         @test size(g) == (0, 1)
+        @test isempty(f + g * [u])
         f, g = input_affine_form([D(x) ~ -x], Num[])
         @test isequal(f, Num[-x])
         @test size(g) == (1, 0)
+        @test g isa Matrix{Num}
+        @test isequal(f + g * Num[], Num[-x])
+        f, g = input_affine_form(Equation[], Num[])
+        @test isempty(f)
+        @test f isa Vector{Num}
+        @test g isa Matrix{Num}
+        @test size(g) == (0, 0)
+        @test isempty(f + g * Num[])
     end
 
     @testset "Inlined linear system of equations" begin
