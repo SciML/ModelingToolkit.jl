@@ -289,10 +289,26 @@ function _mtkcompile!(
         state, sys; fully_determined, dummy_derivative, verbose, kwargs...
     )
     fullunknowns = [observables(sys); unknowns(sys)]
-    @set! sys.observed = MTKBase.topsort_equations(sys, observed(sys), fullunknowns; verbose)
+    obs = map(restore_bool_constant, observed(sys))
+    @set! sys.observed = MTKBase.topsort_equations(sys, obs, fullunknowns; verbose)
     sys = state.sys = MTKBase.invalidate_cache!(sys)
 
     return sys
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Tearing solves `b ~ true` through the residual `true - b`, which turns the constant into
+the integer `1`. If `eq` assigns a constant `0` or `1` to a `Bool` variable, return it with
+the constant converted back to `Bool`. Otherwise, return `eq`.
+"""
+function restore_bool_constant(eq::Equation)
+    SU.symtype(eq.lhs) === Bool || return eq
+    SU.isconst(eq.rhs) || return eq
+    val = SU.unwrap_const(eq.rhs)
+    val isa Number && !(val isa Bool) && (iszero(val) || isone(val)) || return eq
+    return eq.lhs ~ Symbolics.SConst(isone(val))
 end
 
 function _mtkcompile_worker!(

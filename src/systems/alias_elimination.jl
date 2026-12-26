@@ -620,14 +620,16 @@ function eliminate_zero_variables!(state::TearingState, mm::CLIL.SparseMatrixCLI
     for v in zero_vars
         sym = fullvars[v]
         ttsym = StateSelection.is_only_discrete(structure) ? sym : default_toterm(sym)
-        subrules[sym] = Symbolics.COMMON_ZERO
-        subrules[ttsym] = Symbolics.COMMON_ZERO
+        # A zero `Bool` must stay a `Bool`, since it can be the condition of an `ifelse`
+        zero_sym = SU.symtype(sym) === Bool ? Symbolics.SConst(false) : Symbolics.COMMON_ZERO
+        subrules[sym] = zero_sym
+        subrules[ttsym] = zero_sym
         # Protected variables (whose differential chain contains an irreducible variable)
         # are retained as unknowns along with their `var ~ 0` equation. We still substitute
         # their zero value into other equations (via `subrules`), but do not eliminate them,
         # mark them observed, or analytically integrate their antiderivatives.
         v in protected_vars && continue
-        push!(state.additional_observed, ttsym ~ Symbolics.COMMON_ZERO)
+        push!(state.additional_observed, ttsym ~ zero_sym)
         # Also need to handle corresponding integrated forms
         ∫var = diff_to_var[v]
         # If this is already the lowest order derivative, do nothing
