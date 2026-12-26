@@ -293,6 +293,18 @@ end
     @test length(prob.p) == 5
 end
 
+@testset "Matrix parameters with `split = false` (#5396)" begin
+    @variables x(t) = 1.0
+    @parameters M[1:2, 1:2] = [1.0 2.0; 3.0 4.0]
+    eqs = [D(x) ~ M[1, 1] * t + M[2, 1] + M[1, 2] - x]
+
+    for ps in ([M], [M...])
+        sys = mtkcompile(System(eqs, t, [x], ps; name = :sys); split = false)
+        prob = ODEProblem(sys, [], (0.0, 1.0))
+        @test prob.f(prob.u0, prob.p, 0.4) ≈ [4.4]
+    end
+end
+
 @testset "Temporary values for solved variables are guesses" begin
     @parameters σ ρ β = missing [guess = 8 / 3]
     @variables x(t) y(t) z(t) w(t) w2(t)
