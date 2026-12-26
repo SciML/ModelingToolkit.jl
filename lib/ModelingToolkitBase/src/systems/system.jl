@@ -2124,8 +2124,22 @@ function _fresh_per_task_caches(sys::System)
     )
 end
 
+# `BasicSymbolic` has no `deepcopy_internal` in SymbolicUtils, so `deepcopy` clones the
+# hash-consed `COMMON_*` sentinels and breaks `===` checks (e.g.
+# `bindings(sys)[p] === COMMON_MISSING`). Seed `iddict` so copies keep the singletons.
+function _preserve_common_sentinels!(iddict::IdDict)
+    iddict[COMMON_NOTHING] = COMMON_NOTHING
+    iddict[COMMON_MISSING] = COMMON_MISSING
+    iddict[COMMON_TRUE] = COMMON_TRUE
+    iddict[COMMON_FALSE] = COMMON_FALSE
+    iddict[COMMON_SENTINEL] = COMMON_SENTINEL
+    iddict[COMMON_INF] = COMMON_INF
+    return iddict
+end
+
 function Base.deepcopy_internal(sys::System, iddict::IdDict)
     haskey(iddict, sys) && return iddict[sys]::System
+    _preserve_common_sentinels!(iddict)
     return iddict[sys] = invoke(
         Base.deepcopy_internal, Tuple{Any, IdDict}, _fresh_per_task_caches(sys), iddict
     )::System
