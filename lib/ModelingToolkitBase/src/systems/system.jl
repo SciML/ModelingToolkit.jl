@@ -1289,50 +1289,6 @@ has_variableratejumps(js::System) = any(x -> x isa VariableRateJump, jumps(js))
 # TODO: do we need this? it's kind of weird to keep
 has_equations(js::System) = !isempty(equations(js))
 
-function noise_equations_equal(sys1::System, sys2::System)
-    neqs1 = get_noise_eqs(sys1)
-    neqs2 = get_noise_eqs(sys2)
-    if neqs1 === nothing && neqs2 === nothing
-        return true
-    elseif neqs1 === nothing || neqs2 === nothing
-        return false
-    end
-    ndims(neqs1) == ndims(neqs2) || return false
-
-    eqs1 = get_eqs(sys1)
-    eqs2 = get_eqs(sys2)
-
-    # get the permutation vector of `eqs2` in terms of `eqs1`
-    # eqs1_used tracks the elements of `eqs1` already used in the permutation
-    eqs1_used = falses(length(eqs1))
-    # the permutation of `eqs1` that gives `eqs2`
-    eqs2_perm = Int[]
-    for eq in eqs2
-        # find the first unused element of `eqs1` equal to `eq`
-        idx = findfirst(i -> isequal(eq, eqs1[i]) && !eqs1_used[i], eachindex(eqs1))
-        # none found, so noise equations are not equal
-        idx === nothing && return false
-        push!(eqs2_perm, idx)
-    end
-
-    if neqs1 isa Vector
-        return isequal(@view(neqs1[eqs2_perm]), neqs2)
-    else
-        return isequal(@view(neqs1[eqs2_perm, :]), neqs2)
-    end
-end
-
-function ignored_connections_equal(sys1::System, sys2::System)
-    ic1 = get_ignored_connections(sys1)
-    ic2 = get_ignored_connections(sys2)
-    if ic1 === nothing && ic2 === nothing
-        return true
-    elseif ic1 === nothing || ic2 === nothing
-        return false
-    end
-    return _eq_unordered(ic1[1], ic2[1]) && _eq_unordered(ic1[2], ic2[2])
-end
-
 """
     $(TYPEDSIGNATURES)
 
