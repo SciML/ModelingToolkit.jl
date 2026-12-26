@@ -6,6 +6,7 @@ using SteadyStateDiffEq
 using SciMLBase, Symbolics
 using SymbolicIndexingInterface: getu, getp
 using StaticArrays
+using ForwardDiff
 using LinearAlgebra, Test
 using SymbolicUtils
 using Graphs
@@ -1010,6 +1011,67 @@ include("scc_array_cache_regression.jl")
             @test SciMLBase.successful_retcode(sol)
             @test sol[x] ≈ 1.0
             @test sol[y] ≈ 1.0
+        end
+    end
+
+    @testset "Bounded SCC blocks with differentiated, Float32 and static states" begin
+        @parameters p = 0.1
+        @variables x [bounds = (0.0, 2.0), irreducible = true] y [irreducible = true]
+        @mtkcompile sys = System([0 ~ (x - 1) * (x - 3) - p, 0 ~ y^2 - x])
+        xblock(prob) = only(filter(b -> any(isequal(x), unknowns(b.f.sys)), prob.probs))
+        yblock(prob) = only(filter(b -> any(isequal(y), unknowns(b.f.sys)), prob.probs))
+
+        @testset "ForwardDiff" begin
+            solve_x(pv, alg) = solve(SCCNonlinearProblem(sys, [x => 1.5, y => 1.5, p => pv]), alg)
+            prob = SCCNonlinearProblem(sys, [x => 1.5, y => 1.5])
+            @test xblock(prob).lb == [0.0]
+            @test xblock(prob).ub == [2.0]
+            sol = solve_x(0.1, NewtonRaphson())
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[x] ≈ 2 - sqrt(1.1)
+            @test ForwardDiff.derivative(pv -> solve_x(pv, NewtonRaphson())[x], 0.1) ≈ -1 / (2 * sqrt(1.1))
+            @test ForwardDiff.derivative(pv -> solve_x(pv, NewtonRaphson())[y], 0.1) ≈
+                -1 / (4 * sqrt(2 - sqrt(1.1)) * sqrt(1.1))
+        end
+
+        @testset "Float32" begin
+            op = [x => 1.5f0, y => 1.5f0, p => 0.0f0]
+            metadata = SCCNonlinearProblem(sys, op)
+            explicit = SCCNonlinearProblem(sys, op; lb = 0.0f0, ub = 2.0f0)
+            @test xblock(metadata).lb == [0.0]
+            @test xblock(metadata).ub == [2.0]
+            @test yblock(metadata).lb === nothing
+            @test yblock(metadata).ub === nothing
+            for block in explicit.probs
+                @test block.lb == 0.0
+                @test block.ub == 2.0
+            end
+            for prob in (metadata, explicit)
+                sol = solve(prob, NewtonRaphson())
+                @test SciMLBase.successful_retcode(sol)
+                @test sol[x] ≈ 1.0
+                @test sol[y] ≈ 1.0
+            end
+        end
+
+        @testset "Static arrays" begin
+            op = SA[x => 1.5, y => 1.5, p => 0.0]
+            metadata = SCCNonlinearProblem{false}(sys, op)
+            explicit = SCCNonlinearProblem{false}(sys, op; lb = 0.0, ub = 2.0)
+            @test xblock(metadata).lb == [0.0]
+            @test xblock(metadata).ub == [2.0]
+            @test yblock(metadata).lb === nothing
+            @test yblock(metadata).ub === nothing
+            for block in explicit.probs
+                @test block.lb == 0.0
+                @test block.ub == 2.0
+            end
+            for prob in (metadata, explicit)
+                sol = solve(prob, NewtonRaphson())
+                @test SciMLBase.successful_retcode(sol)
+                @test sol[x] ≈ 1.0
+                @test sol[y] ≈ 1.0
+            end
         end
     end
 

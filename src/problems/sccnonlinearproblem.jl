@@ -745,6 +745,24 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
     # yes, `get_p_constructor` since this is only used for `LinearProblem` and
     # will retain the shape of `A`
     u0_constructor = get_p_constructor(u0_constructor, typeof(u0), u0_eltype)
+    lb = get(kwargs, :lb, MTKBase.DeriveBounds())
+    ub = get(kwargs, :ub, MTKBase.DeriveBounds())
+    # `NonlinearSolveBase.BoundedWrapper` needs a mutable state of a floating type that
+    # `ForwardDiff` can reinterpret: bounded problems use `Float64` or wider, and dense
+    # states instead of static ones.
+    bounded_states = if lb isa MTKBase.DeriveBounds && ub isa MTKBase.DeriveBounds
+        any(MTKBase.flat_unknowns(sys)) do var
+            lo, hi = getbounds(var)
+            !(isequal(lo, -Inf) && isequal(hi, Inf))
+        end
+    else
+        !(lb isa MTKBase.DeriveBounds || lb === nothing) || !(ub isa MTKBase.DeriveBounds || ub === nothing)
+    end
+    dense_states = bounded_states && u0 isa StaticArrays.StaticArray
+    if bounded_states
+        u0_eltype = promote_type(u0_eltype, Float64)
+        dense_states && (u0_constructor = identity)
+    end
     # `SCCNonlinearProblem` has no `kwargs` of its own: the SCC solve merges the
     # `kwargs` of each block, so the solve-time `verbose` goes on the nonlinear blocks.
     subprob_kwargs = if haskey(kwargs, :verbose)
@@ -753,8 +771,6 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
     else
         (;)
     end
-    lb = get(kwargs, :lb, MTKBase.DeriveBounds())
-    ub = get(kwargs, :ub, MTKBase.DeriveBounds())
     subprobs = []
     subber = Symbolics.FixpointSubstituter{true}(AtomicArrayDictSubstitutionWrapper(op))
     bound_subber = Symbolics.FixpointSubstituter{true}(Dict(eq.lhs => eq.rhs for eq in observed(sys)))
@@ -766,6 +782,7 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
         if f isa LinearFunction
             _u0 = isempty(symbolic_idxs) ? _u0 : zeros(u0_eltype, length(_u0))
             _u0 = u0_constructor(u0_eltype.(_u0))
+            dense_states && (_u0 = collect(_u0))
             cachevars = decomposition.scc_cachevars[i]
             cacheexprs = decomposition.scc_cacheexprs[i]
             for T in keys(cachevars)
@@ -817,6 +834,7 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
                 end
             end
             _u0 = u0_constructor(u0_eltype.(_u0))
+            dense_states && (_u0 = collect(_u0))
             subsys = decomposition.subsystems[i]
             prob = if MTKBase.has_any_homotopy(subsys)
                 # `f` is the λ-swept residual for this block (see `SCCNonlinearFunction`);
