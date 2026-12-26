@@ -10,12 +10,14 @@ import ModelingToolkit: t_nounits as t, D_nounits as D
 
 # ExplicitImports only sees an extension module once its trigger package is loaded, so
 # every weakdep is loaded here to bring the extensions into the checked module set.
+import DescriptorSystems
 using FMIImport
 using OrdinaryDiffEqBDF
 using OrdinaryDiffEqDefault
 using OrdinaryDiffEqRosenbrock
 
 const MTK_EXTENSIONS = (
+    :MTKDescriptorSystemsExt,
     :MTKFMIExt,
     :MTKOrdinaryDiffEqBDFExt,
     :MTKOrdinaryDiffEqDefaultExt,
