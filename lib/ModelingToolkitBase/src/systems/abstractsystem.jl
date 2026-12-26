@@ -2499,14 +2499,14 @@ end
 ###
 ### System utils
 ###
-struct ObservedFunctionCache{S, O}
+struct ObservedFunctionCache{S}
     sys::S
     dict::Dict{Any, Any}
     steady_state::Bool
     eval_expression::Bool
     eval_module::Module
     checkbounds::Bool
-    optimize::O
+    optimize::Any
 end
 
 # Constructors (taking a `GeneratedFunctionOptions` directly, and a backward-compatible
