@@ -243,6 +243,18 @@ function _strip_homotopy(ir::IRStructure{VartypeT}, x::SymbolicT)
     return _rewrite_homotopy_nodes(ir, x, (a, s) -> a)
 end
 
+rew(ir::IRStructure{VartypeT}, x::SymbolicT) = _strip_homotopy(ir, x)
+rew(ir::IRStructure{VartypeT}, x) = rew(ir, unwrap(x))
+rew(ir::IRStructure{VartypeT}, eq::Equation) = Equation(rew(ir, eq.lhs), rew(ir, eq.rhs))
+rew(ir::IRStructure{VartypeT}, ieq::Inequality) = ieq
+rew(ir::IRStructure{VartypeT}, x::Union{Vector, Matrix}) = map(Base.Fix1(rew, ir), x)
+rew(ir::IRStructure{VartypeT}, x::Nothing) = nothing
+function rew_map(ir::IRStructure{VartypeT}, d::SymmapT)
+    newd = copy(d)
+    map!(Base.Fix1(rew, ir), values(newd.dict))
+    return newd
+end
+
 """
     strip_homotopy(sys::System)
 
@@ -260,31 +272,23 @@ them evaluates as `actual` through the numeric fallback.
 """
 function strip_homotopy(sys::System)
     ir = get_irstructure(sys)
-    rew(x::SymbolicT) = _strip_homotopy(ir, x)
-    rew(x) = rew(unwrap(x))
-    rew(eq::Equation) = Equation(rew(eq.lhs), rew(eq.rhs))
-    rew(x::Union{Vector, Matrix}) = map(rew, x)
-    rew(x::Nothing) = nothing
-    function rew_map(d::SymmapT)
-        newd = copy(d)
-        for (k, v) in d
-            newv = rew(v)
-            newv === v || (newd.dict[k] = newv)
-        end
-        return newd
+    sys = ConstructionBase.setproperties(
+        sys; eqs = rew(ir, get_eqs(sys)),
+        observed = rew(ir, get_observed(sys)),
+        initialization_eqs = rew(ir, get_initialization_eqs(sys)),
+        costs = rew(ir, get_costs(sys)),
+        constraints = map!(Base.Fix1(rew, ir), copy(get_constraints(sys)), get_constraints(sys)),
+        bindings = rew_map(ir, parent(get_bindings(sys))),
+        initial_conditions = rew_map(ir, get_initial_conditions(sys)),
+        guesses = rew_map(ir, get_guesses(sys)),
+        systems = map!(strip_homotopy, copy(get_systems(sys)), get_systems(sys))
+    )
+    neqs = get_noise_eqs(sys)
+    if neqs isa Vector{SymbolicT}
+        sys = ConstructionBase.setproperties(sys; noise_eqs = rew(ir, neqs))
+    elseif neqs isa Matrix{SymbolicT}
+        sys = ConstructionBase.setproperties(sys; noise_eqs = rew(ir, neqs))
     end
-    @set! sys.eqs = rew(get_eqs(sys))
-    @set! sys.observed = rew(get_observed(sys))
-    @set! sys.initialization_eqs = rew(get_initialization_eqs(sys))
-    @set! sys.noise_eqs = rew(get_noise_eqs(sys))
-    @set! sys.costs = rew(get_costs(sys))
-    @set! sys.constraints = map(get_constraints(sys)) do c
-        c isa Equation ? rew(c) : c
-    end
-    @set! sys.bindings = rew_map(parent(get_bindings(sys)))
-    @set! sys.initial_conditions = rew_map(get_initial_conditions(sys))
-    @set! sys.guesses = rew_map(get_guesses(sys))
-    @set! sys.systems = map(strip_homotopy, get_systems(sys))
     return sys
 end
 

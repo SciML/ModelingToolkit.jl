@@ -547,7 +547,7 @@ function get_initialization_problem_type(
         :overdetermined_initialization => WarnLevel,
         :underdetermined_initialization => WarnLevel,
     )
-    return get_initialization_problem_type(sys, isys, verbosity; kwargs...)
+    return @invokelatest get_initialization_problem_type(sys, isys, verbosity; kwargs...)
 end
 
 function get_initialization_problem_type(
