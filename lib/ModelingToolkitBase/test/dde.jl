@@ -1,9 +1,21 @@
 using ModelingToolkitBase, DelayDiffEq, OrdinaryDiffEq, StaticArrays, Test
 import DiffEqNoiseProcess
+using SciMLBase: DDEFunction
 using SymbolicIndexingInterface: current_time, get_history_function, is_markovian,
     parameter_values, state_values
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 using Setfield: @set!
+
+@testset "Empty delay RHS" begin
+    @named sys = System(Equation[], t; is_dde = true)
+    sys = complete(sys)
+    u = Float64[]
+    history(p, t) = u
+    @test DDEFunction{false}(sys)(u, history, nothing, 0.0) == u
+    du = similar(u)
+    DDEFunction{true}(sys)(du, u, history, nothing, 0.0)
+    @test isempty(du)
+end
 
 p0 = 0.2;
 q0 = 0.3;
