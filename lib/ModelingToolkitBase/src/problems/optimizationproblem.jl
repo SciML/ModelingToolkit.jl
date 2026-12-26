@@ -278,14 +278,35 @@ function SciMLBase.OptimizationProblem{iip}(
         multiobjective::Bool = false,
         kwargs...
     ) where {iip}
+    fn_opts = SciMLFunctionOptions(; check_compatibility, expression, kwargs...)
+    opts = SciMLProblemOptions(
+        sys;
+        fn_opts, tofloat = false, check_length = false,
+        build_initializeprob = supports_initialization(sys),
+        time_dependent_init = is_time_dependent(sys),
+        circular_dependency_max_cycle_length = length(all_symbols(sys)),
+        kwargs...
+    )
+    return OptimizationProblem{iip}(sys, op, opts; lb, ub, multiobjective, kwargs...)
+end
+
+"""
+    SciMLBase.OptimizationProblem{iip}(sys::System, op, opts::SciMLProblemOptions; lb = nothing, ub = nothing, multiobjective = false, kwargs...)
+
+Public entry point that builds an `OptimizationProblem` directly from a pre-assembled
+`SciMLProblemOptions`, bypassing the `kwargs...` wrapper above.
+"""
+function SciMLBase.OptimizationProblem{iip}(
+        sys::System, op, opts::SciMLProblemOptions{E};
+        lb = nothing, ub = nothing, multiobjective::Bool = false, kwargs...
+    ) where {iip, E}
     check_complete(sys, OptimizationProblem)
-    check_compatibility && check_compatible_system(OptimizationProblem, sys)
+    opts.fn_opts.check_compatibility && check_compatible_system(OptimizationProblem, sys)
 
     f, u0,
         p = process_SciMLProblem(
         (multiobjective ? MultiObjectiveOptimizationFunction{iip} : OptimizationFunction{iip}),
-        sys, op;
-        check_compatibility, tofloat = false, check_length = false, expression, kwargs...
+        sys, op, opts; options_struct = Val(true), kwargs...
     )
 
     dvs = flat_unknowns(sys)
@@ -333,7 +354,7 @@ function SciMLBase.OptimizationProblem{iip}(
     ptype = getmetadata(sys, ProblemTypeCtx, nothing)
     kwargs = (; lb, ub, int, lcons, ucons, problem_type = ptype, kwargs...)
     args = (; f, u0, p)
-    return maybe_codegen_scimlproblem(expression, OptimizationProblem{iip}, args; kwargs...)
+    return maybe_codegen_scimlproblem(Val{E}, OptimizationProblem{iip}, args; kwargs...)
 end
 
 function check_compatible_system(

@@ -161,6 +161,24 @@ using Test
     @test SciMLBase.successful_retcode(solve(hybrid_prob, Tsit5(); rng = Xoshiro(1)))
 end
 
+@testset "`FunctionWrapperSpecialize` `ODEProblem` from `SciMLProblemOptions`" begin
+    @parameters a = 2.0
+    @variables x(t) = 1.0
+    sys = mtkcompile(System([D(x) ~ -a * x], t; name = :fws_options))
+    opts = ModelingToolkitBase.SciMLProblemOptions(
+        sys; fn_opts = ModelingToolkitBase.SciMLFunctionOptions(; t = 0.0),
+        build_initializeprob = true, time_dependent_init = true,
+        circular_dependency_max_cycle_length = length(all_symbols(sys))
+    )
+    prob = ODEProblem{true, SciMLBase.FunctionWrapperSpecialize}(
+        sys, [], (0.0, 1.0), opts
+    )
+    @test SciMLBase.specialization(prob.f) === SciMLBase.FunctionWrapperSpecialize
+    du = zeros(1)
+    prob.f(du, prob.u0, prob.p, 0.0)
+    @test du ≈ [-2.0]
+end
+
 @testset "Despecialized callback and bound parameter" begin
     @parameters gain = 2.0
     @parameters rate = 3gain
