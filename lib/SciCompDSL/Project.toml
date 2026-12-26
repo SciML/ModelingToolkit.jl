@@ -27,7 +27,7 @@ SciCompDSLDynamicQuantitiesExt = "DynamicQuantities"
 
 [compat]
 Distributions = "0.25.88"
-DocStringExtensions = "0.9.5"
+DocStringExtensions = "0.9.5, 0.10"
 DynamicQuantities = "1.13"
 MLStyle = "0.4.17"
 ModelingToolkit = "11.21"
