@@ -290,3 +290,232 @@ end
     @test occursin("$x exceeded its upper bound 1.0", report)
     @test !occursin(string(y), report)
 end
+
+@testset "Symbolic instability analysis prints only the terms that blow up" begin
+    diagnose = SciMLBase.diagnose_symbolic_instability
+
+    # a singularity through an observed variable names the term and the equation's
+    # left-hand side, not the equation
+    @variables y(t)
+    @mtkcompile sys = System([D(x) ~ 1 / y, y ~ x - 1], t)
+    msg = diagnose(sys, [1.0], [1.0])
+    @test occursin("in the equation for ", msg)
+    @test occursin("division by very small value y(t) ≈ 0", msg)
+    @test !occursin("1 / y(t)", msg)
+    @test isempty(diagnose(sys, [3.0], [3.0]))
+
+    # subexpressions with parameters cannot be evaluated without their values, and are
+    # skipped rather than substituted into
+    @parameters p = 1.0
+    @mtkcompile psys = System([D(x) ~ x / (p - x)], t)
+    @test isempty(diagnose(psys, [1.0], [1.0]))
+    # but a parameter bound to a number has a value
+    @parameters pb
+    @mtkcompile bsys = System([D(x) ~ 1 / (x - pb)], t; bindings = [pb => 1.0])
+    @test occursin("division by very small value", diagnose(bsys, [1.0], [1.0]))
+    @test isempty(diagnose(bsys, [3.0], [3.0]))
+    # a variable bound to a number is valued from the state, not from its binding
+    @variables xb(t)
+    @mtkcompile xbsys = System([D(xb) ~ 1 / xb], t; bindings = [xb => 1.0])
+    @test occursin("division by very small value xb(t)", diagnose(xbsys, [0.0], [0.0]))
+    @test isempty(diagnose(xbsys, [1.0], [1.0]))
+    @mtkcompile xb0sys = System([D(xb) ~ 1 / xb], t; bindings = [xb => 0.0])
+    @test isempty(diagnose(xb0sys, [1.0], [1.0]))
+    # a bound parameter array keeps its axes
+    @parameters kk[0:2]
+    @mtkcompile kksys = System([D(x) ~ 1 / (x - kk[0])], t; bindings = [kk => [1.0, 2.0, 3.0]])
+    @test occursin("division by very small value", diagnose(kksys, [1.0], [1.0]))
+    @test isempty(diagnose(kksys, [3.0], [3.0]))
+
+    # a term whose value is not finite although its arguments are
+    @mtkcompile esys = System([D(x) ~ exp(y), y ~ 900 + x], t)
+    msg = diagnose(esys, [0.0], [0.0])
+    @test occursin("exp(y(t)) = Inf is not finite (arguments: 900)", msg)
+    # and the terms that contain it are not reported
+    @test count("is not finite", msg) == 1
+
+    # a deep chain of observed equations, each using the previous one three times: its
+    # `full_equations` print exponentially large, but the terms are small
+    function chain(N)
+        @variables z(t) = 1.0 w(t)[1:N]
+        @parameters c[1:N] = collect(range(0.5, 1.5; length = N))
+        eqs = [
+            D(z) ~ -z + w[N]; w[1] ~ z / (1 + c[1] * z^2);
+            [w[i] ~ (w[i - 1] + c[i]) / (1 + c[i] * w[i - 1]^2) + sqrt(c[i] + w[i - 1]^2) for i in 2:N]
+        ]
+        return mtkcompile(System(eqs, t; name = :chain))
+    end
+    csys = chain(200)
+    diagnose(csys, [3.0], [3.0])
+    stats = @timed diagnose(csys, [3.0], [3.0])
+    @test stats.bytes < 50_000_000
+    @test count("raised to power", stats.value) == 1
+    @test length(stats.value) < 500
+
+    # at most `DIAGNOSIS_MAX_FINDINGS` findings are listed
+    n = ModelingToolkitBase.DIAGNOSIS_MAX_FINDINGS + 10
+    @variables q(t)[1:n]
+    @mtkcompile qsys = System([D(q[i]) ~ -q[i]^2 for i in 1:n], t)
+    msg = diagnose(qsys, fill(2.0, n), fill(2.0, n))
+    @test count("raised to power", msg) == ModelingToolkitBase.DIAGNOSIS_MAX_FINDINGS
+    @test occursin("(and 10 more of these)", msg)
+    # a term that blows up is listed even when the large terms being amplified fill the cap
+    @variables r(t)
+    @mtkcompile rsys = System([[D(q[i]) ~ -q[i]^2 for i in 1:n]; D(r) ~ 1 / r], t)
+    state = [isequal(v, r) ? 0.0 : 2.0 for v in ModelingToolkitBase.flat_unknowns(rsys)]
+    msg = diagnose(rsys, state, state)
+    @test occursin("division by very small value r(t) ≈ 0", msg)
+    @test count("raised to power", msg) == ModelingToolkitBase.DIAGNOSIS_MAX_FINDINGS - 1
+    @test occursin("(and 11 more of these)", msg)
+    # a power that overflows blows up, and is listed with the terms that do
+    @mtkcompile powsys = System([[D(q[i]) ~ -q[i]^2 for i in 1:n]; D(r) ~ -r^400], t)
+    state = [isequal(v, r) ? 10.0 : 2.0 for v in ModelingToolkitBase.flat_unknowns(powsys)]
+    msg = diagnose(powsys, state, state)
+    @test occursin("(r(t) ≈ 10) raised to power 400", msg)
+end
+
+struct UnprintableError <: Exception end
+Base.showerror(::IO, ::UnprintableError) = error("cannot print this error")
+throws_unprintable(x) = x < 0 ? throw(UnprintableError()) : x
+@register_symbolic throws_unprintable(x)
+
+@testset "Symbolic instability analysis does not throw" begin
+    diagnose = SciMLBase.diagnose_symbolic_instability
+    @variables y(t) z(t)
+
+    # an observed variable that the equations do not use cannot be why the integration
+    # failed: it is not checked, even if it cannot be evaluated
+    @mtkcompile sys = System([D(x) ~ -x, y ~ sqrt(x)], t)
+    @test isempty(diagnose(sys, [-1.0], [-1.0]))
+    # the solver's result is returned, not an error
+    prob = ODEProblem(sys, [x => -1.0], (0.0, 10.0); build_initializeprob = false)
+    sol = solve(prob, Tsit5(); maxiters = 1)
+    @test sol.retcode == ReturnCode.MaxIters
+
+    # an observed variable that is used and cannot be evaluated: the innermost term that
+    # throws is reported, once, and the analysis goes on
+    @mtkcompile sys2 = System([D(x) ~ 1 / x + z, z ~ log(1 + sqrt(x))], t)
+    msg = diagnose(sys2, [-1.0e-12], [-1.0e-12])
+    @test occursin("in the equation for z(t): sqrt(x(t)) threw DomainError at the last accepted state (arguments: -1e-12)", msg)
+    @test count("threw", msg) == 1
+    # and not again by the check for `sqrt`
+    @test !occursin("sqrt of", msg)
+    @test occursin("division by very small value x(t)", msg)
+
+    # a term that throws in several equations is reported once
+    @variables ys(t)[1:5]
+    @named msys = System([D(ys[i]) ~ i + sqrt(x) for i in 1:5], t, [collect(ys); x], [])
+    msys = complete(msys)
+    @test count("threw", diagnose(msys, [ones(5); -1.0], [ones(5); -1.0])) == 1
+
+    # the branch of an `ifelse` that its condition does not take is not evaluated
+    @variables ya(t) a(t)
+    @named isys = System(
+        [D(x) ~ 1.0, D(ya) ~ 1 / a], t, [x, ya], [];
+        observed = [a ~ ifelse(x > 0, sqrt(x), 0.0)]
+    )
+    isys = complete(isys)
+    msg = diagnose(isys, [-1.0, 1.0], [-1.0, 1.0])
+    @test occursin("division by very small value a(t) ≈ 0", msg)
+    @test !occursin("threw", msg)
+    @test isempty(diagnose(isys, [4.0, 1.0], [4.0, 1.0]))
+
+    # an error whose message cannot be printed
+    @mtkcompile usys = System([D(x) ~ -x + y, y ~ throws_unprintable(x)], t)
+    @test occursin("throws_unprintable(x(t)) threw UnprintableError", diagnose(usys, [-1.0], [-1.0]))
+
+    # assertions at a complex state
+    @mtkcompile asys = System([D(x) ~ -x], t; assertions = [(x != 0) => "nonzero"])
+    msg = diagnose(asys, [0.0 + 0.0im], [0.0 + 0.0im])
+    @test occursin("Assertion violated", msg)
+    @test !occursin("Assertion violated", diagnose(asys, [1.0 + 1.0im], [1.0 + 1.0im]))
+    @mtkcompile asys = System([D(x) ~ -x], t; assertions = [(x > 0) => "positive"])
+    @test !occursin("Assertion violated", diagnose(asys, [1.0 + 1.0im], [1.0 + 1.0im]))
+end
+
+@testset "Symbolic instability analysis of array equations" begin
+    diagnose = SciMLBase.diagnose_symbolic_instability
+    @variables q(t)[1:2]
+    # array equations are not scalarized by `complete`; the analysis checks their elements
+    function array_system(rhs)
+        @named asys = System([D(q) ~ rhs], t, collect(q), [])
+        return complete(asys)
+    end
+
+    msg = diagnose(array_system(1 ./ q), [0.0, 1.0], [0.0, 1.0])
+    @test occursin("division by very small value (q(t))[1] ≈ 0", msg)
+    @test !occursin("(q(t))[2]", msg)
+    @test isempty(diagnose(array_system(1 ./ q), [1.0, 1.0], [1.0, 1.0]))
+    msg = diagnose(array_system(sqrt.(q)), [0.0, 1.0], [0.0, 1.0])
+    @test occursin("sqrt of (q(t))[1] = 0", msg)
+    msg = diagnose(array_system(log.(q)), [1.0, 0.0], [1.0, 0.0])
+    @test occursin("log of (q(t))[2] = 0", msg)
+    msg = diagnose(array_system(inv.(q)), [1.0, 0.0], [1.0, 0.0])
+    @test occursin("(q(t))[2]", msg)
+    @test !occursin("(q(t))[1]", msg)
+    # only the denominator needs a value
+    @parameters c
+    msg = diagnose(array_system(c ./ q), [0.0, 1.0], [0.0, 1.0])
+    @test occursin("division by very small value (q(t))[1] ≈ 0", msg)
+
+    # array-valued observed variables, after scalarization
+    @variables w(t)[1:2]
+    @mtkcompile osys = System([D(q) ~ 1 ./ w, w ~ q .- 1], t)
+    msg = diagnose(osys, [1.0, 2.0], [1.0, 2.0])
+    @test count("division by very small value", msg) == 1
+    @test occursin("(w(t))[1]", msg)
+
+    # an array-valued observed variable used by an unscalarized equation
+    @named wsys = System([D(q) ~ 1 ./ w], t, collect(q), []; observed = [w ~ q .- 1])
+    wsys = complete(wsys)
+    msg = diagnose(wsys, [1.0, 2.0], [1.0, 2.0])
+    @test occursin("division by very small value (w(t))[1] ≈ 0", msg)
+    @test isempty(diagnose(wsys, [3.0, 2.0], [3.0, 2.0]))
+
+    # an equation that uses one element of an observed array variable does not use the
+    # equations of its other elements
+    @variables s(t) v(t)[1:2]
+    @mtkcompile vsys = System([D(x) ~ -x, D(s) ~ 1 / v[2], v ~ [sqrt(x), s - 1]], t)
+    state = [isequal(u, x) ? -1.0 : 1.0 for u in ModelingToolkitBase.flat_unknowns(vsys)]
+    msg = diagnose(vsys, state, state)
+    @test occursin("division by very small value (v(t))[2] ≈ 0", msg)
+    @test !occursin("sqrt", msg)
+
+    # a term that uses a whole observed array variable
+    @named ssys = System([D(x) ~ 1 / sum(w)], t, [x], []; observed = [w ~ [x - 1, x - 1]])
+    ssys = complete(ssys)
+    msg = diagnose(ssys, [1.0], [1.0])
+    @test occursin("division by very small value", msg)
+    @test occursin("w(t)", msg)
+    @test isempty(diagnose(ssys, [3.0], [3.0]))
+    # and an observed variable that uses a whole observed array
+    @variables zs(t)
+    @named zsys = System([D(x) ~ 1 / zs], t, [x], []; observed = [w ~ [x - 1, x - 1], zs ~ sum(w)])
+    zsys = complete(zsys)
+    @test occursin("division by very small value zs(t)", diagnose(zsys, [1.0], [1.0]))
+    # a reduction that overflows although the elements are finite
+    @named osys2 = System([D(x) ~ -zs], t, [x], []; observed = [w ~ [x * 1e200, x * 1e200], zs ~ sum(w)])
+    osys2 = complete(osys2)
+    @test occursin("= Inf is not finite", diagnose(osys2, [1e108], [1e108]))
+    @test isempty(diagnose(zsys, [3.0], [3.0]))
+    @mtkcompile zcsys = System([D(x) ~ 1 / zs, w ~ [x - 1, x - 1], zs ~ sum(w)], t)
+    @test occursin("division by very small value", diagnose(zcsys, [1.0], [1.0]))
+    @test isempty(diagnose(zcsys, [3.0], [3.0]))
+
+    # an observed array equation that nothing uses is not scalarized, however large
+    @variables big(t)[1:100_000]
+    @named bsys = System([D(x) ~ 1 / x], t, [x], []; observed = [big ~ fill(x, 100_000)])
+    bsys = complete(bsys)
+    diagnose(bsys, [0.0], [0.0])
+    stats = @timed diagnose(bsys, [0.0], [0.0])
+    @test occursin("division by very small value x(t)", stats.value)
+    @test stats.bytes < 10_000_000
+
+    # the analysis does not grow the system's IR
+    ir = ModelingToolkitBase.get_irstructure(osys)
+    nir = length(ir)
+    for k in 1:5
+        diagnose(osys, [k, 2.0], [k, 2.0])
+    end
+    @test length(ir) == nir
+end
