@@ -97,6 +97,29 @@ function __explicitfun_copy_states(@nospecialize(p), sols)
     return nothing
 end
 
+function _index_limited_specs(sys::System)
+    specs = getmetadata(sys, MTKBase.LimitedCtx, nothing)
+    specs === nothing && return nothing
+    all_dvset = Set{SymbolicT}(unwrap.(flat_unknowns(sys)))
+    ir = get_irstructure(sys)
+    varbuffer = Set{SymbolicT}()
+    by_var = Dict{SymbolicT, Vector{Pair{SymbolicT, SymbolicT}}}()
+    for (var, lexpr) in specs
+        empty!(varbuffer)
+        SU.search_variables!(varbuffer, ir, unwrap(lexpr))
+        bad = filter(in(all_dvset), varbuffer)
+        if !isempty(bad)
+            throw(
+                ArgumentError(
+                    lazy"the limiter expression `$(lexpr)` for `$(var)` may only reference `limitnew`, `limitold`, and parameters; it references the unknowns $(collect(bad))."
+                )
+            )
+        end
+        push!(get!(Vector{Pair{SymbolicT, SymbolicT}}, by_var, var), var => lexpr)
+    end
+    return by_var
+end
+
 """
     $TYPEDSIGNATURES
 
@@ -112,7 +135,8 @@ equations are subset, delete accordingly. Requires that `sys` is complete and fl
 function subset_system(
         sys::System, vscc::Vector{Int}, escc::Vector{Int};
         available_vars = Set{SymbolicT}(),
-        limited_specs_by_var = nothing
+        limited_specs_by_var = nothing,
+        disable_limiters::Bool = false
     )
     check_complete(sys, "subset_system")
     @assert isempty(get_systems(sys)) "`subset_system` requires a flattened system"
@@ -143,19 +167,25 @@ function subset_system(
             subsys, MTKBase.ParameterArrayAssignments, cached_param_arr_assigns
         )
     end
-    if limited_specs_by_var === nothing &&
-            getmetadata(sys, MTKBase.LimitedCtx, nothing) !== nothing
-        limited_specs_by_var = MTKBase.index_limited_specs(sys)
-    end
-    if limited_specs_by_var !== nothing
-        subspecs = Pair{SymbolicT, SymbolicT}[]
-        for var in _dvs
-            vspecs = get(limited_specs_by_var, var, nothing)
-            vspecs === nothing || append!(subspecs, vspecs)
+    if disable_limiters
+        if getmetadata(sys, MTKBase.LimitedCtx, nothing) !== nothing
+            subsys = setmetadata(subsys, MTKBase.LimitedCtx, nothing)
         end
-        subsys = setmetadata(
-            subsys, MTKBase.LimitedCtx, isempty(subspecs) ? nothing : subspecs
-        )
+    else
+        if limited_specs_by_var === nothing &&
+                getmetadata(sys, MTKBase.LimitedCtx, nothing) !== nothing
+            limited_specs_by_var = _index_limited_specs(sys)
+        end
+        if limited_specs_by_var !== nothing
+            subspecs = Pair{SymbolicT, SymbolicT}[]
+            for var in _dvs
+                vspecs = get(limited_specs_by_var, var, nothing)
+                vspecs === nothing || append!(subspecs, vspecs)
+            end
+            subsys = setmetadata(
+                subsys, MTKBase.LimitedCtx, isempty(subspecs) ? nothing : subspecs
+            )
+        end
     end
 
     return subsys
@@ -188,12 +218,12 @@ end
 
 function SCCDecomposition(
         sys::System, var_sccs::Vector{Vector{Int}}, eq_sccs::Vector{Vector{Int}};
-        combine_sccs = true
+        combine_sccs = true, disable_limiters::Bool = false
     )
     active_decomposition = SCCDecomposition()
     final_decomposition = SCCDecomposition()
     available_vars = Set{SymbolicT}()
-    limited_specs_by_var = MTKBase.index_limited_specs(sys)
+    limited_specs_by_var = disable_limiters ? nothing : _index_limited_specs(sys)
     ts = get_tearing_state(sys)::TearingState
     icg = BipartiteGraphs.InducedCondensationGraph(ts.structure.graph, var_sccs)
     active = Set{Int}()
@@ -206,7 +236,7 @@ function SCCDecomposition(
             )
         end
         subsys = subset_system(
-            sys, vscc, escc; available_vars, limited_specs_by_var
+            sys, vscc, escc; available_vars, limited_specs_by_var, disable_limiters
         )
         push!(active_decomposition.subsystems, subsys)
         push!(active_decomposition.var_sccs, vscc)
@@ -659,9 +689,10 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
     )
     op = calculate_op_from_u0_p(sys, u0, p)
 
+    disable_limiters = haskey(kwargs, :postcondition) && kwargs[:postcondition] === nothing
     explicitfuns = Union{Returns{Nothing}, CacheWriter{Any}, typeof(__explicitfun_copy_states)}[]
     nlfuns = []
-    decomposition = SCCDecomposition(sys, var_sccs, eq_sccs; combine_sccs)
+    decomposition = SCCDecomposition(sys, var_sccs, eq_sccs; combine_sccs, disable_limiters)
 
 
     # Invalidate the SCC information - `decomposition` is the source of truth now
@@ -821,10 +852,14 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
                 end
             end
             _u0 = u0_constructor(u0_eltype.(_u0))
-            block_kwargs = MTKBase.merge_limited_postcondition(
-                decomposition.subsystems[i], iip, subprob_kwargs;
-                eval_expression, eval_module
-            )
+            block_kwargs = if disable_limiters
+                subprob_kwargs
+            else
+                MTKBase.merge_limited_postcondition(
+                    decomposition.subsystems[i], iip, subprob_kwargs;
+                    eval_expression, eval_module
+                )
+            end
             prob = if MTKBase.has_any_homotopy(decomposition.subsystems[i])
                 # `f` is the λ-swept residual for this block (see `SCCNonlinearFunction`);
                 # solving the block sweeps λ from the `simplified` form to `actual`. Blocks

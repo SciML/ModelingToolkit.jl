@@ -5,6 +5,7 @@ using ModelingToolkitBase: limited, limitnew, limitold, has_limited, has_any_lim
     t_nounits as t, D_nounits as D
 using ForwardDiff
 using NonlinearSolve
+using Random
 import NonlinearSolveBase
 using OrdinaryDiffEqSDIRK
 # `NonlinearSolveAlg` — the only stepper option that consumes `ODEFunction.nlstep_data` —
@@ -851,6 +852,7 @@ end
         if @isdefined(ModelingToolkit)
             @variables w(t) z(t)
             sol_vs = Float64[]
+            sol_fs = Float64[]
             for use_limiter in (false, true)
                 q = use_limiter ? limited(v^2, L) : v^2
                 @mtkcompile sys_s = System(
@@ -863,14 +865,16 @@ end
                 )
                 @test prob_s isa SciMLBase.NonlinearLeastSquaresProblem
                 @test !any(u -> occursin("limited_", string(u)), string.(unknowns(prob_s.f.sys)))
-                sol_s = solve(prob_s, GaussNewton(); abstol = 1.0e-12, reltol = 1.0e-12)
+                sol_s = solve(prob_s, LevenbergMarquardt(); abstol = 1.0e-12, reltol = 1.0e-12)
                 @test SciMLBase.successful_retcode(sol_s)
                 x = sol_s[v]
                 gradient = 4x * exp(x^2) * (exp(x^2) - exp(1.0)) + 6x^2 * (x^3 - 1.01)
                 @test abs(gradient) < 1.0e-8
                 push!(sol_vs, x)
+                push!(sol_fs, (exp(x^2) - exp(1.0))^2 + (x^3 - 1.01)^2)
             end
             @test sol_vs[1] ≈ sol_vs[2] atol = 1.0e-10
+            @test sol_fs[1] ≈ sol_fs[2] atol = 1.0e-12
         end
     end
     @testset "explicit corrector retains state layout" begin
@@ -1150,6 +1154,7 @@ end
             ip_inc = ModelingToolkitBase.InitializationProblem(
                 s_uninit, 0.0, [y => 0.0]; allow_incomplete = true, algebraic_only = true
             )
+            @test !any(u -> occursin("limited_", string(u)), string.(unknowns(ip_inc.f.sys)))
             @test SciMLBase.successful_retcode(solve(ip_inc, NewtonRaphson()))
         end
         @testset "eval_expression and eval_module are honored for limited problems" begin
@@ -1172,16 +1177,34 @@ end
             @variables x(t) v1(t) v2(t)
             @parameters Vs = 5.0
             @mtkcompile s_mg = System(
-                [D(x) ~ -x, 0 ~ Vs - limited(v1^2 + v2^2, L), 0 ~ v2 - 0.5 * v1], t
+                [D(x) ~ -x, 0 ~ Vs - limited(v1^2 + v2^2, L) - v1, 0 ~ v2 - 0.5 * v1], t
             )
-            mg = ModelingToolkitBase.MissingGuessValue.Constant(0.0)
-            oprob = ODEProblem(s_mg, [x => 1.0], (0.0, 0.1); missing_guess_value = mg)
-            ip = oprob.f.initialization_data.initializeprob
-            aux = only(filter(u -> occursin("limited_1", string(u)), unknowns(ip.f.sys)))
-            aux_idx = findfirst(isequal(aux), unknowns(ip.f.sys))
-            @test ip.u0[aux_idx] == 0.0
-            oprob2 = remake(oprob; p = [Vs => 6.0])
-            @test oprob2.f.initialization_data.initializeprob.u0[aux_idx] == 0.0
+            for (use_scc, expect_const) in ((true, false), (false, true)),
+                    mg in (
+                        ModelingToolkitBase.MissingGuessValue.Constant(0.25),
+                        ModelingToolkitBase.MissingGuessValue.Random(MersenneTwister(42)),
+                    )
+                oprob = ODEProblem(
+                    s_mg, [x => 1.0], (0.0, 0.1); missing_guess_value = mg, use_scc
+                )
+                u0_orig = copy(oprob.u0)
+                ip = oprob.f.initialization_data.initializeprob
+                aux = only(filter(u -> occursin("limited_1", string(u)), unknowns(ip.f.sys)))
+                aux_idx = findfirst(isequal(aux), unknowns(ip.f.sys))
+                seed = ip.u0[aux_idx]
+                if expect_const &&
+                        ModelingToolkitBase.Moshi.Data.isa_variant(
+                        mg, ModelingToolkitBase.MissingGuessValue.Constant
+                    )
+                    @test seed == 0.25
+                end
+                setter = ModelingToolkitBase.SymbolicIndexingInterface.setp_oop(oprob, [Vs])
+                oprob2 = remake(oprob; p = setter(oprob, [6.0]))
+                oprob3 = remake(oprob; p = setter(oprob, [7.0]))
+                @test oprob2.f.initialization_data.initializeprob.u0[aux_idx] == seed
+                @test oprob3.f.initialization_data.initializeprob.u0[aux_idx] == seed
+                @test oprob.u0 == u0_orig
+            end
         end
         @testset "generate_limited_postcondition uses flat_unknowns indices" begin
             @variables w[1:2] v

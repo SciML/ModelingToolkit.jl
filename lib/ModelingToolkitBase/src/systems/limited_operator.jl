@@ -335,20 +335,6 @@ function _validate_limited_expr(
     return nothing
 end
 
-function index_limited_specs(sys::AbstractSystem)
-    specs = getmetadata(sys, LimitedCtx, nothing)
-    specs === nothing && return nothing
-    dvset = Set{SymbolicT}(unwrap.(flat_unknowns(sys)))
-    ir = get_irstructure(sys)
-    varbuffer = Set{SymbolicT}()
-    by_var = Dict{SymbolicT, Vector{Pair{SymbolicT, SymbolicT}}}()
-    for (var, lexpr) in specs
-        _validate_limited_expr(ir, unwrap(var), unwrap(lexpr), dvset, varbuffer)
-        push!(get!(Vector{Pair{SymbolicT, SymbolicT}}, by_var, var), var => lexpr)
-    end
-    return by_var
-end
-
 """
     lower_limited(sys::AbstractSystem)
 
@@ -757,6 +743,17 @@ function attach_initialization_limiters(
     dvset = Set{SymbolicT}(unwrap.(dvs))
     isys_obs = Set{SymbolicT}(unwrap.(observables(isys)))
     sys_dvs = Set{SymbolicT}(unwrap.(flat_unknowns(_sys)))
+    allow_aug_cache = Ref{Union{Nothing, Bool}}(
+        allow_augmentation isa Bool ? allow_augmentation : nothing
+    )
+    can_augment() = begin
+        val = allow_aug_cache[]
+        if val === nothing
+            val = Bool(allow_augmentation())
+            allow_aug_cache[] = val
+        end
+        return val
+    end
     active_specs = Tuple{SymbolicT, SymbolicT, SymbolicT, SymbolicT}[]
     init_specs = Pair{SymbolicT, SymbolicT}[]
     needs_pcnr = false
@@ -775,7 +772,7 @@ function attach_initialization_limiters(
         isempty(zs) && continue
         limiter_u = unwrap(obs_subber(unwrap(limiter)))
         push!(active_specs, (q_src, q0, limiter_u, q))
-        (needs_pcnr && allow_augmentation) && continue
+        (needs_pcnr && can_augment()) && continue
         if length(zs) == 1
             z = only(zs)
             a, b, islinear = get_linear_expander_for!(isys, z, true)(q)
@@ -787,7 +784,7 @@ function attach_initialization_limiters(
         needs_pcnr = true
     end
     isempty(active_specs) && return isys
-    if !needs_pcnr || !allow_augmentation
+    if !needs_pcnr || !can_augment()
         isempty(init_specs) && return isys
         existing = getmetadata(isys, LimitedCtx, nothing)
         merged = existing === nothing ? init_specs : [existing; init_specs]

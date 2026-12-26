@@ -94,9 +94,12 @@ in the PCNR augmented form:
 
 Solving therefore requires a solver that supports `postcondition` (e.g. `NewtonRaphson`
 and the other native NonlinearSolve.jl methods); unsupported solvers throw instead of
-silently ignoring the limiter. With generated limiters, construct `NonlinearProblem` and
-`NonlinearLeastSquaresProblem` directly (`expression = Val{true}` cannot emit the runtime
-corrector).
+silently ignoring the limiter. To disable generated limiters, pass
+`postcondition = nothing` either at problem construction (on `NonlinearProblem`,
+`NonlinearLeastSquaresProblem`, `SCCNonlinearProblem`, or `InitializationProblem`) or at
+solve time (`solve(prob; postcondition = nothing)`). With generated limiters, construct
+`NonlinearProblem` and `NonlinearLeastSquaresProblem` directly (`expression = Val{true}`
+cannot emit the runtime corrector).
 
 For **time-dependent** systems the operator is stripped to `actual` during `mtkcompile`,
 so the same component library compiles unchanged for transient simulation. The stripped
@@ -116,7 +119,9 @@ initialization system and compiled into its `postcondition` hook:
   - Otherwise (for example, a floating diode `limited(v1 - v2, ...)` or a nonlinear
     expression `limited(v^2, ...)`), the uncompiled initialization system is augmented in
     PCNR form with an irreducible auxiliary unknown and recompiled for square,
-    non-singular systems. Because `limited` is stripped during time-dependent compilation,
+    non-singular systems. When no explicit guess is supplied for such an auxiliary,
+    numeric `remake` reuses the initial auxiliary seed chosen when building the problem.
+    Because `limited` is stripped during time-dependent compilation,
     a non-affine limited quantity that algebraically folds into an enclosing expression
     (for example, `limited(v^2, L)^2` simplifying to `v^4`) may not be re-matched during
     initialization augmentation. For least-squares initialization (both non-square and
