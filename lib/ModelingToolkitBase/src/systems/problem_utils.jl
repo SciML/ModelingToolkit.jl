@@ -112,18 +112,6 @@ end
 """
     $(TYPEDSIGNATURES)
 
-Utility function to get the value `val` corresponding to key `var` in `varmap`, and
-return `getindex(val, idx)` if it exists or `nothing` otherwise.
-"""
-function get_and_getindex(varmap, var, idx)
-    val = get(varmap, var, nothing)
-    val === nothing && return nothing
-    return val[idx]
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
 Return the list of variables in `varlist` not present in `varmap`. Uses the same criteria
 for missing array variables and `toterm` forms as [`add_fallbacks!`](@ref).
 """
@@ -701,61 +689,6 @@ function evaluate_varmap!(
         varmap[k] = subber(v)
     end
     flush_pending_writes!(pending)
-    return
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-Remove keys in `varmap` whose values are `nothing`.
-
-If `missing_values` is not `nothing`, it is assumed to be a collection and all removed
-keys will be added to it.
-"""
-function filter_missing_values!(varmap::AbstractDict; missing_values = nothing)
-    return filter!(varmap) do kvp
-        if kvp[2] !== nothing
-            return true
-        end
-        if missing_values !== nothing
-            push!(missing_values, kvp[1])
-        end
-        return false
-    end
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-For each `k => v` in `varmap` where `k` is an array (or array symbolic) add
-`k[i] => v[i]` for all `i  in eachindex(k)`. Return the modified `varmap`.
-"""
-function scalarize_varmap!(varmap::AbstractDict)
-    for k in collect(keys(varmap))
-        symbolic_type(k) == ArraySymbolic() || continue
-        for i in eachindex(k)
-            varmap[k[i]] = varmap[k][i]
-        end
-    end
-    return varmap
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-For each array variable in `vars`, scalarize the corresponding entry in `varmap`.
-If a scalarized entry already exists, it is not overridden.
-"""
-function scalarize_vars_in_varmap!(varmap::AbstractDict, vars)
-    for var in vars
-        symbolic_type(var) == ArraySymbolic() || continue
-        symbolic_has_known_size(var) || continue
-        haskey(varmap, var) || continue
-        for i in eachindex(var)
-            haskey(varmap, var[i]) && continue
-            varmap[var[i]] = varmap[var][i]
-        end
-    end
     return
 end
 
@@ -1769,9 +1702,6 @@ function (siu::SetInitialUnknowns)(p::AbstractVector, u0)
     end
     return p
 end
-
-safe_float(x) = x
-safe_float(x::AbstractArray) = isempty(x) ? x : float(x)
 
 """
     PromoteToTunableEltype(observed, floatT)
