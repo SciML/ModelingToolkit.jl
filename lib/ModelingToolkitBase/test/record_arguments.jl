@@ -72,3 +72,18 @@ end
     prob = ODEProblem(mtkcompile(sys), [z => 0.0], (0.0, 1.0))
     @test prob.f(prob.u0, prob.p, 0.0) == [6.0]
 end
+
+@testset "Bounds checks in reconstructed record fields" begin
+    @variables s(t)::RecordArgumentPair z(t)
+    @parameters k::Int lut[1:2]::Int
+    @mtkcompile sys = System(
+        [D(s.x) ~ -s.x, s.y ~ 1 + mod(lut[k], 3), D(z) ~ record_argument_sum(s)],
+        t, [s, z], [k, lut]
+    )
+    for (idx, expected) in ((1, 3.0), (2, 4.0))
+        prob = ODEProblem(sys, [s.x => 1.0, z => 0.0, k => idx, lut => [1, 2]], (0.0, 1.0))
+        @test sort(prob.f(prob.u0, prob.p, 0.0)) == [-1.0, expected]
+    end
+    prob = ODEProblem(sys, [s.x => 1.0, z => 0.0, k => 0, lut => [1, 2]], (0.0, 1.0))
+    @test_throws BoundsError prob.f(prob.u0, prob.p, 0.0)
+end

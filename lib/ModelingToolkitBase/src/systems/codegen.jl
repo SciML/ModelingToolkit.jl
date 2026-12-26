@@ -2336,6 +2336,24 @@ function calculate_A_b(sys::System; sparse = false, throw = true)
     b = Vector{SymbolicT}(undef, length(rhss))
     query_predicate = in(Set{SymbolicT}(dvs))
     ir = get_irstructure(sys)
+    # Linear expansion cannot determine which unknown a runtime index selects.
+    dvs_and_arrs = Set{SymbolicT}(dvs)
+    for var in dvs
+        push!(dvs_and_arrs, split_indexed_var(var)[1])
+    end
+    indexed = Set{SymbolicT}()
+    for (i, resid) in enumerate(rhss)
+        empty!(indexed)
+        SU.search_variables!(indexed, resid; is_atomic = is_symbolically_indexed)
+        for v in indexed
+            SU.query(in(dvs_and_arrs), arguments(v)[1]) || continue
+            any(is_runtime_index, Iterators.drop(arguments(v), 1)) || continue
+            err = NotAffineError(fulleqs[i].rhs, v)
+            store_to_mutable_cache!(sys, CachedLinearAb, err)
+            throw || return nothing
+            Base.throw(err)
+        end
+    end
     # `linear_expansion` caches values based on `var`. This loop ordering helps
     # avoid invalidating the cache frequently.
     for (j, var) in enumerate(dvs)

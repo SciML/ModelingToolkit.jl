@@ -1082,7 +1082,10 @@ function observed2graph(sys::AbstractSystem, eqs::Vector{Equation}, unknowns::Ve
             throw(ArgumentError("The lhs $(eq.lhs) of $eq, doesn't appear in unknowns."))
         assigns[i] = lhs_j
         empty!(vars)
-        SU.search_variables!(vars, eq.rhs; is_atomic = OperatorIsAtomic{SU.Operator}())
+        SU.search_variables!(
+            vars, eq.rhs;
+            is_atomic = v -> !is_symbolically_indexed(v) && OperatorIsAtomic{SU.Operator}()(v)
+        )
         for v in vars
             j = get(v2j, v, nothing)
             if j isa Int

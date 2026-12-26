@@ -97,3 +97,27 @@ end
     p = MTKParameters(sys, nothing)
     @test_nowarn fn(unext, u, p, 0)
 end
+
+@testset "Bounds checks in shifted observed assignments" begin
+    @variables x(t) y(t) z(t)
+    @parameters i::Int j::Int ix[1:2]::Int
+    @mtkcompile sys = System(
+        [
+            y(k) ~ x(k - 1) + x(k - 2),
+            z(k) ~ x(k) + 1 + mod(ix[i], 3),
+            z(k) * x(k) ~ 3 + ix[j],
+        ], t
+    )
+    f = ImplicitDiscreteFunction(sys)
+    u_next = fill(2.0, 3)
+    u = ones(3)
+    for (idx, residual) in ((1, -4.0), (2, -6.0))
+        p = MTKParameters(sys, [i => idx, j => 1, ix => [1, 2]])
+        @test f(u_next, u, p, 0.0) ≈ [-1.0, -1.0, residual]
+    end
+    for idx in (0, 3)
+        p = MTKParameters(sys, [i => idx, j => 1, ix => [1, 2]])
+        @test_throws BoundsError f(u_next, u, p, 0.0)
+        @test_throws BoundsError f(zeros(3), u_next, u, p, 0.0)
+    end
+end
