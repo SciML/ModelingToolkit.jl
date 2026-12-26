@@ -1917,11 +1917,16 @@ tgrad_no_rule(a, s) = a * s^2
         @test prob.f.tgrad(prob.u0, prob.p, 0.4) ≈ [1.6]
     end
 
-    # `tgrad_no_rule` has no derivative rule, so its derivative is left unexpanded. Two calls
-    # are equal only if no fresh symbol is left inside it.
+    @parameters __mtk_tgrad_1 = 5.0
+    @named sys = System([D(x) ~ x * t + __mtk_tgrad_1 * t], t, [x], [__mtk_tgrad_1])
+    sys = mtkcompile(sys)
+    prob = ODEProblem(sys, [], (0.0, 1.0); tgrad = true)
+    @test prob.f.tgrad(prob.u0, prob.p, 0.25) ≈ [6.0]
+
+    # Even when differentiation cannot finish, restore the original terms.
     @named sys = System([D(x) ~ tgrad_no_rule(x, t) + d * t], t, [x], [d])
     sys = mtkcompile(sys)
-    @test isequal(calculate_tgrad(sys), calculate_tgrad(sys))
+    @test isequal(calculate_tgrad(sys), [D(tgrad_no_rule(x, t)) + d])
 end
 
 @testset "Time gradients of whole-array state operations" begin
