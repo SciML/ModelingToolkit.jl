@@ -4003,7 +4003,7 @@ end
         end
     end
 
-    # Multistep FBDF with callback calling u_modified!(integ, false) after parameter mutation
+    # Multistep FBDF with callback clearing derivative_discontinuity! after parameter mutation
     fmu_fb = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named add_fb = MTK.FMIComponent(Val(2); fmu = fmu_fb, type = :ME)
     @parameters p_fb = 1.0
@@ -4018,7 +4018,7 @@ end
         (u, tv, integ) -> tv == 0.02,
         integ -> begin
             integ.ps[sys_fb.p_fb] = 5.0
-            SciMLBase.u_modified!(integ, false)
+            SciMLBase.derivative_discontinuity!(integ, false)
         end
     )
     sol_fb = solve(
@@ -4026,8 +4026,10 @@ end
     )
     @test SciMLBase.successful_retcode(sol_fb)
     @test sol_fb[sys_fb.add_fb.out][1] ≈ 1.0
+    @test sol_fb(0.02; idxs = sys_fb.add_fb.out, continuity = :left) ≈ 1.0
+    @test sol_fb(0.02; idxs = sys_fb.add_fb.out, continuity = :right) ≈ 5.0
     @test sol_fb[sys_fb.add_fb.out][end] ≈ 5.0
-    @test sol_fb[sys_fb.y_fb][end] > 0.14
+    @test sol_fb[sys_fb.y_fb][end] ≈ 0.17 atol = 1.0e-4
     @test isempty(fmu_fb.components)
 
     # Single-ME-FMU throwing cb.initialize cleans up its own unowned out-of-solve instance

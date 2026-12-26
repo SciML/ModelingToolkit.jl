@@ -2042,7 +2042,7 @@ function (fp::MEFlushPending)(wrapper, history, ::Val{:flush_samples}; disambigu
 end
 
 function (fp::MEFlushPending)(wrapper, history, ::Val{:pre_sibling_event}, src_parts)
-    src_parts !== nothing && !any(p -> p in src_parts, fp.observed_at.partitions) && return false
+    !any(p -> p in src_parts, fp.observed_at.partitions) && return false
     fp(wrapper, history, Val(:flush_samples); disambiguate_current = true)
     history.eventful = true
     return true
@@ -2054,12 +2054,12 @@ function _advance_live_phase!(set_phase!, history, integrator)
     next_phase = history.live_phase + 1.0
     history.live_phase = next_phase
     _set_integrator_state!(set_phase!, integrator, next_phase)
-    SciMLBase.u_modified!(integrator, true)
+    SciMLBase.derivative_discontinuity!(integrator, true)
     return true
 end
 
 function (fp::MEFlushPending)(wrapper, history, ::Val{:post_sibling_event}, src_parts)
-    src_parts !== nothing && !any(p -> p in src_parts, fp.observed_at.partitions) && return false
+    !any(p -> p in src_parts, fp.observed_at.partitions) && return false
     integ = wrapper.owner === nothing ? nothing : wrapper.owner.value
     integ === nothing && return false
     _advance_live_phase!(fp.set_phase!, history, integ)
@@ -2079,7 +2079,7 @@ function _write_init_discrete_outputs!(
         wrapper, integrator, observed_at, set_discrete_outputs!, do_vals, visited
     )
     sol = SciMLBase.get_sol(integrator)
-    do_partitions = get(observed_at.mod_partitions, :discrete_outputs, Int[])
+    do_partitions = _discrete_output_notify_parts(observed_at)
     set_discrete_outputs!(integrator, do_vals)
     if is_parameter_timeseries(sol) == Timeseries()
         disc = get_parameter_timeseries_collection(sol)
@@ -2099,8 +2099,7 @@ function _write_init_discrete_outputs!(
             end
         end
     end
-    resync_parts = _discrete_output_notify_parts(observed_at)
-    isempty(resync_parts) || _notify_sibling_me_init!(wrapper, integrator, resync_parts, visited)
+    isempty(do_partitions) || _notify_sibling_me_init!(wrapper, integrator, do_partitions, visited)
     return nothing
 end
 
@@ -2115,7 +2114,7 @@ end
 
 function (r::MEInitResync)(wrapper, integ, src_parts, visited)
     haskey(visited, wrapper) && return false
-    src_parts !== nothing && !any(p -> p in src_parts, r.observed_at.partitions) && return false
+    !any(p -> p in src_parts, r.observed_at.partitions) && return false
     visited[wrapper] = nothing
     uw_p = SciMLBase.unwrap_parameters(integ.p)
     o = r.observed_at(integ.u, uw_p, integ.t)
@@ -3085,11 +3084,10 @@ function fmiMEInitialize!(
     end
     had_startup_change = (!retained && history !== nothing && history.eventful) ||
         pre_init_changed || has_do
-    if history !== nothing && !isdefined(integrator, :derivative_discontinuity)
-        SciMLBase.u_modified!(integrator, true)
-    elseif !had_startup_change
-        SciMLBase.derivative_discontinuity!(integrator, false)
-    end
+    SciMLBase.derivative_discontinuity!(
+        integrator,
+        had_startup_change || (history !== nothing && !isdefined(integrator, :derivative_discontinuity))
+    )
     wrapper.pending_preinit = nothing
     history === nothing && return updates
     history.tracked = tracking_states_saved(sol, integrator, set_run!, set_epoch!, set_phase!)
