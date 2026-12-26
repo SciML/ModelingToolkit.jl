@@ -220,3 +220,296 @@ end
     # Access own variables (namespaced)
     @test isequal(renamespace(outer, q), outer.q)
 end
+
+@testset "PDESystem symbolic array inputs" begin
+    @parameters z[1:2]
+    @variables a(z...)[1:2]
+    Dz = Differential(z[1])
+    zdomains = [z[1] ∈ (0.0, 1.0), z[2] ∈ (0.0, 1.0)]
+    @named sys = PDESystem(Dz.(a) .~ 0, a .~ 0, zdomains, z, a)
+
+    @test sys.eqs isa Vector{Equation}
+    @test isequal(sys.eqs, [Dz(a[1]) ~ 0, Dz(a[2]) ~ 0])
+    @test sys.bcs isa Vector{Equation}
+    @test isequal(sys.bcs, [a[1] ~ 0, a[2] ~ 0])
+    @test sys.ivs isa Vector && isequal(sys.ivs, [z[1], z[2]])
+    @test sys.dvs isa Vector && isequal(sys.dvs, [a[1], a[2]])
+
+    # Names are looked up as for listed variables: a listed element is returned as given
+    @named one_iv = PDESystem(Dz.(a) .~ 0, [], [], [z[2]], [a])
+    @test isequal(one_iv.z, z[2])
+
+    # Array equations in a list; an array of variables in a list stays one entry
+    @variables w(t, x)[1:2]
+    @named nested = PDESystem(
+        [Dt(w) ~ [0, 0]], [w ~ [0, 0], u(t, 0) ~ 0], domains, [t, x], [w, u]
+    )
+    @test isequal(nested.eqs, [Dt(w[1]) ~ 0, Dt(w[2]) ~ 0])
+    @test isequal(nested.bcs, [w[1] ~ 0, w[2] ~ 0, u(t, 0) ~ 0])
+    @test isequal(nested.dvs, [w, u])
+
+    # One analytic solution for an array of dependent variables, and an array parameter
+    @parameters p[1:2]
+    @named arr_analytic = PDESystem(
+        Dt(w) ~ [0, 0], [], domains, [t, x], [w], [p], analytic = w ~ [p[1] * x, p[2] * x]
+    )
+    @test arr_analytic.analytic_func[w]([[2, 3]], 0.0, 0.5) ≈ [1.0, 1.5]
+    @test isequal(arr_analytic.ps, [p])
+end
+
+@testset "PDESystem analytic solutions of array variables" begin
+    @variables a(t, x)[1:2]
+    @parameters α
+    eqs = Dt.(a) .~ 0
+    # One solution per element, for the array or its listed elements
+    for dependent in (a, collect(a))
+        @named sys = PDESystem(
+            eqs, [], [], [t, x], dependent, [α], analytic = a .~ [α * x, 2x]
+        )
+        @test sys.analytic_func[a[1]]([3], 0.0, 0.5) == 1.5
+        @test sys.analytic_func[a[2]]([3], 0.0, 0.5) == 1.0
+    end
+
+    # One solution per entry of `dvs`, as before: an array equation does not count per element
+    for (dependent, solution) in (
+            (a, a ~ [x, 2x]), (a, [a[1] ~ x]), ([a], a .~ [x, 2x]),
+            ([a], [a[1] ~ x, a[1] ~ 2x]),
+        )
+        @test_throws ArgumentError PDESystem(
+            eqs, [], [], [t, x], dependent, analytic = solution, name = :bad
+        )
+    end
+
+    # A solution is keyed by its left-hand side
+    @variables s(t)[1:1] v(t)
+    @named partly = PDESystem(
+        s ~ [0], [], [], t, [s[1], v], analytic = [s ~ [t], v ~ 2t]
+    )
+    @test partly.analytic_func[s]([], 2.0) == [2.0]
+    @test partly.analytic_func[v]([], 2.0) == 4.0
+end
+
+@testset "PDESystem tuple inputs" begin
+    @variables v(..)
+    @parameters α
+    eqs = (eq, Dt(v(t, x)) ~ α * Dxx(v(t, x)))
+    tuple_bcs = (u(0, x) ~ 0, v(0, x) ~ 0)
+    @named sys = PDESystem(
+        eqs, tuple_bcs, Tuple(domains), (t, x), (u, v), (h => 1, α => 2),
+        analytic = (u(t, x) ~ h * x, v(t, x) ~ α * x)
+    )
+
+    @test isequal(sys.eqs, collect(eqs))
+    @test sys.bcs isa Vector{Equation} && isequal(sys.bcs, collect(tuple_bcs))
+    @test isequal(sys.ivs, [t, x]) && isequal(sys.dvs, [u, v])
+    @test sys.ps isa Vector && isequal(first.(sys.ps), [h, α])
+    @test sys.analytic_func[u(t, x)]([3, 5], 0.0, 0.5) == 1.5
+    @test sys.analytic_func[v(t, x)]([3, 5], 0.0, 0.5) == 2.5
+end
+
+@testset "PDESystem scalar inputs" begin
+    @named sys = PDESystem(eq, bcs[1], domains, x, u(t, x), h)
+    @test isequal(sys.eqs, [eq]) && isequal(sys.bcs, [bcs[1]])
+    @test isequal(sys.ivs, [x]) && isequal(sys.dvs, [u(t, x)]) && isequal(sys.ps, [h])
+
+    @named paired = PDESystem(eq, [], domains[1], t, u, h => 1)
+    @test sys.bcs isa Vector{Equation} && paired.bcs isa Vector{Equation}
+    @test isempty(paired.bcs)
+    @test isequal(paired.dvs, [u]) && isequal(first.(paired.ps), [h])
+
+    # `ps = nothing` is the same as leaving `ps` unset
+    @named no_ps = PDESystem(eq, bcs, domains, [t, x], [u], nothing)
+    @test no_ps.ps isa SciMLBase.NullParameters
+    @test isempty(parameters(no_ps))
+
+    # ...but still collects the parameters of its subsystems, as `ps = []` does
+    @parameters α
+    @named child = PDESystem(eq, bcs, domains, [t, x], [u], [α])
+    @named parent = PDESystem(eq, bcs, domains, [t, x], [u], nothing; systems = [child])
+    @named parent_empty = PDESystem(eq, bcs, domains, [t, x], [u], []; systems = [child])
+    @test length(parameters(parent)) == 1
+    @test isequal(parameters(parent), parameters(parent_empty))
+end
+
+@testset "PDESystem iterator inputs" begin
+    @variables v(..)
+    @named sys = PDESystem(
+        (e for e in [eq, eq]), (b for b in bcs), domains,
+        Iterators.flatten(([t], [x])), Iterators.flatten(([u], [v]))
+    )
+    @test isequal(sys.eqs, [eq, eq]) && isequal(sys.bcs, bcs)
+    @test isequal(sys.ivs, [t, x]) && isequal(sys.dvs, [u, v])
+
+    @named large = PDESystem(fill(eq, 10_000), bcs, domains, [t, x], [u])
+    @test large.eqs isa Vector{Equation} && length(large.eqs) == 10_000
+end
+
+@testset "PDESystem keeps array equations whose sides differ in shape" begin
+    @variables a[1:2]
+    for given in (Equation(a, [0]), Equation(a, [0, 0, 0]), Equation(a, 0), Equation(0, a))
+        @named sys = PDESystem(given, [given], domains, [t, x], [u])
+        @test isequal(sys.eqs, [given]) && isequal(sys.bcs, [given])
+    end
+end
+
+@testset "PDESystem keeps matrix equations that stay symbolic when collected" begin
+    @variables a(t)[1:2, 1:2] b(t)[1:2, 1:2]
+    for given in (b ~ a^2, b ~ a * a, b ~ transpose(a^2), b ~ sin.(a^2))
+        @named sys = PDESystem([given], [], [], [t], [a, b])
+        @test length(sys.eqs) == 1 && isequal(only(sys.eqs), given)
+    end
+end
+
+@testset "PDESystem keeps broadcast equations that cannot be scalarized" begin
+    @variables a(t)[1:2, 1:2] b(t)[1:2, 1:2]
+    given = a .~ b^t
+    @named listed = PDESystem([a ~ b], [given], [], [t], [a, b])
+    @test length(listed.bcs) == 1 && isequal(only(listed.bcs), given)
+    @named bare = PDESystem([a ~ b], given, [], [t], [a, b])
+    @test length(bare.bcs) == 1 && isequal(only(bare.bcs), given)
+    @named equation = PDESystem(given, [], [], [t], [a, b])
+    @test length(equation.eqs) == 1 && isequal(only(equation.eqs), given)
+    @named ic = PDESystem([a ~ b], [a .~ sin.(b^t)], [], [t], [a, b])
+    @test length(ic.bcs) == 1
+end
+
+@testset "PDESystem keeps arrays that scalarize to themselves" begin
+    @variables a(t)[1:2, 1:2] b(t)[1:2, 1:2]
+    given = Symbolics.unwrap(b^t)
+    @named sys = PDESystem([given], [], [], [t], [a])
+    @test length(sys.eqs) == 1 && isequal(only(sys.eqs), given)
+    @named direct = PDESystem(given, [], [], [t], [a])
+    @test length(direct.eqs) == 1 && isequal(only(direct.eqs), given)
+end
+
+@testset "PDESystem accepts array literals of equations" begin
+    @variables a(t) b(t)
+    literal = Symbolics.Arr([a ~ 0, b ~ 1])
+    @named sys = PDESystem(literal, literal, [], [t], [a, b], analytic = literal)
+    @test isequal(sys.eqs, [a ~ 0, b ~ 1]) && isequal(sys.bcs, [a ~ 0, b ~ 1])
+    @test sys.eqs isa Vector{Equation}
+    @named listed = PDESystem([literal], [literal], [], [t], [a, b])
+    @test isequal(listed.eqs, [a ~ 0, b ~ 1]) && isequal(listed.bcs, [a ~ 0, b ~ 1])
+    @test listed.eqs isa Vector{Equation}
+end
+
+@testset "PDESystem keeps nested equations" begin
+    @variables ψ(..) a[1:2]
+    complex_eq = Dt(ψ(t, x)) ~ im * Dxx(ψ(t, x))
+    complex_bc = ψ(t, 0) ~ cos(t) + im * sin(t)
+    @named sys = PDESystem([complex_eq], [complex_bc, ψ(t, 1) ~ 0], domains, [t, x], [ψ])
+    @test length(sys.eqs) == 1 && isequal(sys.eqs[1], complex_eq)
+    @test length(sys.bcs) == 2 && isequal(sys.bcs[1], complex_bc)
+    @test isequal(sys.bcs[2], ψ(t, 1) ~ 0)
+
+    # A complex analytic solution with its function supplied
+    complex_solution = ψ(t, x) ~ cos(t) + im * sin(t)
+    @named solved = PDESystem(
+        [complex_eq], [], domains, [t, x], [ψ], analytic = [complex_solution],
+        analytic_func = Dict(ψ(t, x) => (ps, t, x) -> cis(t))
+    )
+    @test length(solved.analytic) == 1 && isequal(only(solved.analytic), complex_solution)
+    @test solved.analytic_func[ψ(t, x)]([], 0.0, 0.5) == 1
+
+    # A symbolic array of equations in a list is still expanded
+    @named listed = PDESystem(eq, [a .~ 0, bcs[1]], domains, [t, x], [u])
+    @test isequal(listed.bcs, [a[1] ~ 0, a[2] ~ 0, bcs[1]])
+end
+
+@testset "PDESystem arrays of unknown size" begin
+    @variables a(t)::Vector{Real} b(t)::Vector{Real} c(t)[1:2]
+    @parameters p::Vector{Real}
+    ode = Dt(u(t, x)) ~ 0
+
+    # Equations which cannot be expanded are stored as given
+    for given in (
+            Equation(a, b), Equation(a, c), Equation(c, a), Equation(a, 0), Equation(0, a),
+        )
+        @named sys = PDESystem([given], given, [], [t], [a, b])
+        @test sys.eqs isa Vector{Equation} && isequal(sys.eqs, [given])
+        @test sys.bcs isa Vector{Equation} && isequal(sys.bcs, [given])
+    end
+    @named single = PDESystem(Equation(a, b), [], [], [t], [a, b])
+    @test isequal(single.eqs, [Equation(a, b)])
+
+    # A symbolic array of unknown size stays a single value, alone or in a list
+    for container in (a, [a])
+        @named sys = PDESystem(container, container, [], [t], [u])
+        @test length(sys.eqs) == 1 && isequal(only(sys.eqs), a)
+        @test length(sys.bcs) == 1 && isequal(only(sys.bcs), a)
+    end
+    for container in (p, [p])
+        @named sys = PDESystem(ode, [], [], container, [u])
+        @test length(sys.ivs) == 1 && isequal(only(sys.ivs), p)
+        @named sys = PDESystem(ode, [], [], [t], [u], container)
+        @test length(sys.ps) == 1 && isequal(only(sys.ps), p)
+    end
+    for container in (a, [a])
+        @named sys = PDESystem(ode, [], [], [t], container, analytic = Equation(a, b))
+        @test length(sys.dvs) == 1 && isequal(only(sys.dvs), a)
+    end
+end
+
+struct PDERecord
+    x::Real
+    y::Real
+end
+@symstruct PDERecord
+
+@testset "PDESystem record equations" begin
+    @variables r(t)::PDERecord q(t)::PDERecord
+    given = r ~ q
+    @named sys = PDESystem([given], given, domains, [t, x], [u])
+    @test length(sys.eqs) == 1 && isequal(only(sys.eqs), given)
+    @test length(sys.bcs) == 1 && isequal(only(sys.bcs), given)
+end
+
+@testset "PDESystem heat mode" begin
+    heat_bcs = [u(0, x) ~ sin(π * x), u(t, 0) ~ 0, u(t, 1) ~ 0]
+    @named heat = PDESystem(
+        eq, heat_bcs, domains, [t, x], [u], [h],
+        analytic = u(t, x) ~ sin(π * x) * exp(-h * π^2 * t)
+    )
+    f(τ, ξ) = heat.analytic_func[u(t, x)]([2], τ, ξ)
+    δ = 1.0e-4
+    for τ in (0.1, 0.25), ξ in (0.3, 0.5)
+        ∂t = (f(τ + δ, ξ) - f(τ - δ, ξ)) / 2δ
+        ∂xx = (f(τ, ξ + δ) - 2f(τ, ξ) + f(τ, ξ - δ)) / δ^2
+        @test ∂t ≈ 2∂xx rtol = 1.0e-5
+    end
+end
+
+using DynamicQuantities
+using ModelingToolkitBase: ValidationError
+
+@testset "PDESystem unit checks on symbolic arrays" begin
+    @parameters y [unit = u"m"]
+    @variables c(y)[1:2] [unit = u"K"]
+    @constants g = 1.0 [unit = u"K/m"]
+    Dy = Differential(y)
+    ydomain = [y ∈ (0.0, 1.0)]
+    @named sys = PDESystem(Dy.(c) .~ g, [], ydomain, [y], c)
+    @test isequal(sys.eqs, [Dy(c[1]) ~ g, Dy(c[2]) ~ g])
+    @test_throws ValidationError PDESystem(
+        Dy.(c) .~ [g, y], [], ydomain, [y], c, name = :bad
+    )
+
+    # The dependent variable array is the only source of units
+    @parameters s
+    @variables d(s)[1:2] [unit = u"K"]
+    @constants k = 1.0 [unit = u"K"]
+    sdomain = [s ∈ (0.0, 1.0)]
+    @named units = PDESystem(d .~ [k, k], [], sdomain, [s], d)
+    @test isequal(units.eqs, [d[1] ~ k, d[2] ~ k])
+    @test_throws ValidationError PDESystem(d .~ [1, 1], [], sdomain, [s], d, name = :bad)
+end
+
+@testset "PDESystem unit checks on entries of a symbolic array literal" begin
+    @variables p(t) [unit = u"K"] q(t) [unit = u"K"]
+    literal = Symbolics.Arr([p, q])
+    @test_throws ValidationError PDESystem(
+        [p ~ 1, q ~ 2], [], [], [t], literal, name = :bad
+    )
+    @named units = PDESystem([p ~ p, q ~ q], [], [], [t], literal)
+    @test length(units.eqs) == 2
+end
