@@ -1027,11 +1027,3 @@ function (iuv::IgnoreUnderconstrainedVariable)(structure::SystemStructure, ils::
     push!(iuv.underconstrained, v)
     return ils
 end
-
-function exactdiv(a::Integer, b)
-    d, r = divrem(a, b)
-    @assert r == 0
-    return d
-end
-
-swap!(v, i, j) = v[i], v[j] = v[j], v[i]
