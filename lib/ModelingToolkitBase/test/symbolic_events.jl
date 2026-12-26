@@ -1633,6 +1633,220 @@ end
     @test sol[inner.p][end] ≈ 1.0
 end
 
+@testset "Symbolic constraints and assignment targets" begin
+    @parameters p = 2.0 q = 1.0
+    @variables x(t) = 0.0
+    eqs = [D(x) ~ 1.0]
+
+    for affect in (p ~ x + Pre(x), x + Pre(x) ~ p)
+        @mtkcompile sys = System(
+            eqs, t, [x], [p]; discrete_events = [[0.5] => [affect]]
+        )
+        sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+
+        @test SciMLBase.successful_retcode(sol)
+        @test sol(0.5; idxs = x, continuity = :left) ≈ 0.5
+        @test sol(0.5; idxs = x, continuity = :right) ≈ 1.5
+        @test sol[x][end] ≈ 2.0
+        @test sol.ps[p] == 2.0
+    end
+
+    for assignment in (q => t, p => 3.0)
+        target = first(assignment)
+        @test_throws "Cannot assign to non-discrete parameter $target in a callback" @mtkcompile sys = System(
+            eqs, t, [x], [p, q]; discrete_events = [[0.5] => [assignment]]
+        )
+    end
+
+    @discretes d(t) = 1.0
+    @mtkcompile sys = System(
+        [D(x) ~ d], t, [x], [d]; discrete_events = [[0.5] => [d => t]]
+    )
+    sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[x][end] ≈ 0.75
+    @test sol[d] ≈ [1.0, 0.5]
+end
+
+@testset "Assignment targets are checked at system completion" begin
+    @testset "Prebuilt affect uses callback declarations" begin
+        @variables x(t) = 0.0 k(t) = 1.0
+        k = ModelingToolkitBase.toparam(k)
+        event = SymbolicDiscreteCallback(
+            [0.5], AssignmentAffect([k => t]); discrete_parameters = [k]
+        )
+        @mtkcompile sys = System([D(x) ~ k], t, [x], [k]; discrete_events = [event])
+        sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x][end] ≈ 0.75
+        @test sol[k] ≈ [1.0, 0.5]
+    end
+
+    @testset "Forwarded keywords cannot declare discretes" begin
+        @parameters p = 2.0
+        @variables x(t) = 0.0
+        event = SymbolicDiscreteCallback([0.5], [p => t]; declared_discretes = [unwrap(p)])
+        @test_throws "Cannot assign to non-discrete parameter p in a callback" @mtkcompile sys = System(
+            [D(x) ~ p], t, [x], [p]; discrete_events = [event]
+        )
+    end
+
+    @testset "Explicit system parameters" begin
+        @variables x(t) = 0.0 v = 2.0
+        @test_throws "Cannot assign to non-discrete parameter v in a callback" @mtkcompile sys = System(
+            [D(x) ~ v], t, [x], [v]; discrete_events = [[0.5] => [v => t]]
+        )
+    end
+
+    @testset "Indexed parameter targets" begin
+        @parameters a[1:2] = [2.0, 3.0]
+        @variables x(t) = 0.0
+        @test_throws "Cannot assign to non-discrete parameter $(a[1]) in a callback" @mtkcompile sys = System(
+            [D(x) ~ a[1]], t, [x], [a]; discrete_events = [[0.5] => [a[1] => t]]
+        )
+
+        @discretes d(t)[1:2] = [1.0, 2.0]
+        @mtkcompile sys = System(
+            [D(x) ~ d[1]], t, [x], [d]; discrete_events = [[0.5] => [d[1] => t]]
+        )
+        sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x][end] ≈ 0.75
+        @test sol[d[1]] ≈ [1.0, 0.5]
+    end
+end
+
+@testset "Assignment targets and bound parameters" begin
+    @testset "Non-discrete bound parameter" begin
+        @parameters p = 2.0
+        @variables x(t) = 0.0 v
+        @test_throws ArgumentError("Cannot assign to non-discrete parameter v in a callback. Declare the target with `@discretes`.") @mtkcompile sys = System(
+            [D(x) ~ v], t, [x], [p, v]; bindings = [v => p],
+            discrete_events = [[0.5] => [v => t]]
+        )
+    end
+
+    @testset "Declared discrete with a binding" begin
+        @parameters p = 2.0
+        @variables x(t) = 0.0 k(t)
+        k = ModelingToolkitBase.toparam(k)
+        event = SymbolicDiscreteCallback([0.5], [k => t]; discrete_parameters = [k])
+        @mtkcompile sys = System(
+            [D(x) ~ k], t, [x], [p, k]; bindings = [k => p], discrete_events = [event]
+        )
+        sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x][end] ≈ 1.25
+        @test sol[k] ≈ [2.0, 0.5]
+    end
+
+    @testset "Prebuilt and raw pair declarations" begin
+        @variables x(t) = 0.0 k(t) = 1.0
+        @discretes d(t) = 1.0
+        k = ModelingToolkitBase.toparam(k)
+        assignments = [d => t, k => t]
+        for affect in (assignments, AssignmentAffect(assignments))
+            event = SymbolicDiscreteCallback([0.5], affect; discrete_parameters = [k])
+            @mtkcompile sys = System([D(x) ~ d + k], t, [x], [d, k]; discrete_events = [event])
+            sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[x][end] ≈ 1.5
+            @test sol[d] ≈ [1.0, 0.5]
+            @test sol[k] ≈ [1.0, 0.5]
+        end
+    end
+end
+
+@testset "Pair resets and shared prebuilt callbacks" begin
+    @testset "Explicit unknown role takes precedence" begin
+        @variables x(t) = 0.0
+        x = ModelingToolkitBase.toparam(x)
+        @mtkcompile sys = System(
+            [D(x) ~ 1.0], t, [x], []; discrete_events = [[0.5] => [x => 0.0]]
+        )
+        sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol(0.5; idxs = x, continuity = :left) ≈ 0.5
+        @test sol(0.5; idxs = x, continuity = :right) ≈ 0.0 atol = 1.0e-12
+        @test sol[x][end] ≈ 0.5
+    end
+
+    @testset "Shared prebuilt affect equality" begin
+        @variables x(t)
+        affect = AssignmentAffect([x => 0.0])
+        first = SymbolicDiscreteCallback([0.5], affect)
+        second = SymbolicDiscreteCallback([0.5], affect)
+        @test first == second
+        @test isequal(first, second)
+        @test hash(first) == hash(second)
+    end
+
+    @testset "Shared prebuilt affect with inferred and explicit discretes" begin
+        @discretes d(t)
+        @variables k(t)
+        k = ModelingToolkitBase.toparam(k)
+        affect = AssignmentAffect([d => d, k => t])
+        declared = [unwrap(k)]
+        first = SymbolicDiscreteCallback([0.5], affect; discrete_parameters = declared)
+        second = SymbolicDiscreteCallback([0.5], affect; discrete_parameters = declared)
+        @test first == second
+        @test isequal(first, second)
+        @test hash(first) == hash(second)
+        @test length(Set([first, second])) == 1
+
+        separate = SymbolicDiscreteCallback([0.5], affect; discrete_parameters = copy(declared))
+        @test !isequal(first, separate)
+    end
+end
+
+@testset "Pair targets in a mixed state and parameter array" begin
+    @variables a(t)[1:2]
+    eqs = [D(a[1]) ~ a[2]]
+
+    @test_throws ArgumentError("Cannot assign to non-discrete parameter $(a[2]) in a callback. Declare the target with `@discretes`.") @mtkcompile sys = System(
+        eqs, t, [a[1]], [a[2]]; discrete_events = [[0.5] => [a[2] => t]]
+    )
+    @test_throws ArgumentError("Cannot assign to non-discrete parameter $(a[2]) in a callback. Declare the target with `@discretes`.") @mtkcompile sys = System(
+        eqs, t, [a[1]], [a[2]]; discrete_events = [[0.5] => [a => [0.0, 9.0]]]
+    )
+
+    @mtkcompile sys = System(
+        eqs, t, [a[1]], [a[2]]; discrete_events = [[0.5] => [a[1] => 0.0]]
+    )
+    sol = solve(ODEProblem(sys, [a[1] => 0.0, a[2] => 2.0], (0.0, 1.0)), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test only(sol(0.5; continuity = :left)) ≈ 1.0
+    @test only(sol(0.5; continuity = :right)) ≈ 0.0 atol = 1.0e-12
+    @test only(sol.u[end]) ≈ 1.0
+    @test sol.ps[a[2]] == 2.0
+end
+
+@testset "Shared equation affects deduplicate through extend" begin
+    @variables x(t)
+    @discretes d(t)
+    equations = [D(x) ~ d]
+    affect = [d ~ Pre(d) + 1]
+    declared = [unwrap(d)]
+    first = SymbolicDiscreteCallback([0.5], affect; discrete_parameters = declared)
+    second = SymbolicDiscreteCallback([0.5], affect; discrete_parameters = declared)
+
+    @test first == second
+    @test isequal(first, second)
+    @test hash(first) == hash(second)
+
+    @named base = System(equations, t, [x], [d]; discrete_events = [first])
+    @named child = System(equations, t, [x], [d]; discrete_events = [second])
+    extended = extend(child, base)
+    @test length(ModelingToolkitBase.discrete_events(extended)) == 1
+
+    sys = mtkcompile(extended)
+    sol = solve(ODEProblem(sys, [x => 0.0, d => 1.0], (0.0, 1.0)), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[d] == [1.0, 2.0]
+    @test sol[x][end] ≈ 1.5
+end
+
 mutable struct ParamTest
     y::Any
 end
@@ -1926,8 +2140,10 @@ if !@isdefined(ModelingToolkit)
         @mtkcompile sys = System([D(x) ~ 1, D(y) ~ 2 + d], t; continuous_events = [evt])
         prob = ODEProblem(sys, [x => 0, y => 0, d => 1], (0.0, 2.0))
         sol = solve(prob, Tsit5())
-        @test sol(1 - eps(); idxs = [x, y, d]) ≈ [1.0, 3.0, 1.0]
-        @test all(sol(1.001; idxs = [x, y, d]) .>= [3.0, 4.0, 6.0])
+        event_time = only(sol.t[i] for i in 2:length(sol.t) if sol.t[i] == sol.t[i - 1])
+        # The state slopes (1, 3) become (1, 8) after the reset to (3, 4).
+        @test sol(event_time - 0.01; idxs = [x, y, d], continuity = :left) ≈ [0.99, 2.97, 1.0]
+        @test sol(event_time + 0.01; idxs = [x, y, d], continuity = :right) ≈ [3.01, 4.08, 6.0]
     end
 end
 
