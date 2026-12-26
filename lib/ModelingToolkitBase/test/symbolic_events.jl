@@ -2069,6 +2069,28 @@ if !@isdefined(ModelingToolkit)
         sol = solve(ODEProblem(s, [], (0.0, 12.0)), Tsit5())
         @test sol[gi] ≈ [1, 2, 3, 2, 1]
     end
+
+    @testset "Issue#4870: One-sided events with the same condition both fire" begin
+        # Case 2 of the issue
+        @variables x(t) = 0.0
+        c_up = only(@discretes c_up(t) = 0.0)
+        c_dn = only(@discretes c_dn(t) = 0.0)
+        cb_up = SymbolicContinuousCallback([x ~ 0.5], [c_up => c_up + 1]; affect_neg = nothing)
+        cb_dn = SymbolicContinuousCallback([x ~ 0.5], nothing; affect_neg = [c_dn => c_dn + 1])
+
+        @testset "$name" for (name, events) in [
+                "rising first" => [cb_up, cb_dn], "falling first" => [cb_dn, cb_up],
+            ]
+            @named sys = System([D(x) ~ cos(t)], t, [x], [c_up, c_dn]; continuous_events = events)
+            s = mtkcompile(sys)
+            # `x = sin(t)` rises through 0.5 at t ≈ 0.5, 6.8 and falls through it at t ≈ 2.6, 8.9
+            sol = solve(ODEProblem(s, [], (0.0, 13.0)), Tsit5())
+            @test SciMLBase.successful_retcode(sol)
+            ts = [0.25, 1.0, 4.0, 8.0, 12.0]
+            @test sol(ts; idxs = c_up).u ≈ [0, 1, 1, 2, 2]
+            @test sol(ts; idxs = c_dn).u ≈ [0, 0, 1, 1, 2]
+        end
+    end
 end
 
 @testset "`ImperativeAffect` internals" begin
