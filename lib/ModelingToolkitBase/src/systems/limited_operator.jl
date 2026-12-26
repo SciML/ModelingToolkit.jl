@@ -28,20 +28,21 @@ iterates, so the PCNR consistency property holds. Solving such problems requires
 that supports `postcondition` (e.g. `NewtonRaphson` and the other native NonlinearSolve.jl
 methods).
 
-For time-dependent systems the operator is stripped to `actual` during `mtkcompile`, so
-components carrying limiters compile unchanged for transient simulation; wherever the
-operator is evaluated numerically it is simply `actual`. The limiters are remembered
-though and re-attached in two places:
+For time-dependent systems `mtkcompile` preserves `limited` during structural
+simplification and then strips the operator to `actual` for transient simulation,
+recording both the stripped limiters (for implicit stage solves) and a reversible
+transformation (for initialization). Wherever the operator is evaluated numerically outside
+a limited nonlinear solve it is simply `actual`. The limiters come back in two places:
 
-  - **Initialization:** [`InitializationProblem`](@ref) applies the recorded limiters to
-    the generated initialization system (conjugating onto the initialization unknown when
-    the limited quantity is affine in a single unknown, or applying PCNR augmentation
-    otherwise) and attaches the resulting `postcondition` hook to the initialization
-    problem (including per-block for `SCCNonlinearProblem`). Least-squares initialization
-    (non-square or structurally singular) applies affine single-unknown limiters and omits
-    non-affine PCNR augmentation to preserve its objective. Passing an explicit
-    `postcondition` overrides generated limiters and uses unsplit initialization. Explicit
-    initial conditions that eliminate a limited quantity from the initialization unknowns,
+  - **Initialization:** [`InitializationProblem`](@ref) restores the recorded `limited`
+    nodes into the generated initialization system. Active single-unknown affine limiters
+    are conjugated directly onto the unknown, while general (non-affine or multi-unknown)
+    active limiters are lowered with the same PCNR [`lower_limited`](@ref) pass used for
+    time-independent systems (including per-block for `SCCNonlinearProblem` and for
+    least-squares initialization), attaching the resulting `postcondition` hook to the
+    initialization problem. Passing an explicit `postcondition` strips the limiters and
+    uses unsplit initialization. Limiters eliminated from the solved initialization
+    equations (for example, by explicit initial conditions or unconstrained derivatives),
     and linear initialization systems, are left untouched.
   - **Implicit transient stages:** an `ODEProblem` built with `nlstep = true` re-attaches
     the limiters to the nonlinear system of implicit stage equations, so an implicit solver
@@ -208,6 +209,53 @@ function _substitute_equations(ir::IRStructure, rules::Dict{SymbolicT, SymbolicT
     return [Equation(subber(unwrap(eq.lhs)), subber(unwrap(eq.rhs))) for eq in eqs]
 end
 
+function _strip_limited_expr(ir::IRStructure{VartypeT}, expr::SymbolicT)
+    expr_u = unwrap(expr)
+    has_limited(ir, expr_u) || return expr_u
+    nodes = collect_limited_nodes!(OrderedSet{SymbolicT}(), ir, (expr_u,))
+    isempty(nodes) && return expr_u
+    rules = Dict{SymbolicT, SymbolicT}(node => unwrap(arguments(node)[1]) for node in nodes)
+    return SU.IRSubstituter{false}(ir, rules)(expr_u)
+end
+
+function _strip_limited_equation(ir::IRStructure{VartypeT}, eq::Equation)
+    lhs = unwrap(eq.lhs)
+    rhs = unwrap(eq.rhs)
+    (has_limited(ir, lhs) || has_limited(ir, rhs)) || return eq
+    return Equation(_strip_limited_expr(ir, lhs), _strip_limited_expr(ir, rhs))
+end
+
+# Internal metadata keys coordinating deferred `limited` stripping across `mtkcompile`
+# and the tag-probe compilation path in `compile_limited_initializesystem`.
+struct _DeferLimitedLoweringCtx end
+struct _PendingLimitedStripCtx end
+struct _InitProbeSystemCtx end
+
+"""
+    StripLimitedTransformation(eqs, observed, schedule)
+
+Reversible transformation attached by [`strip_limited_system`](@ref) when called from
+`mtkcompile` on a time-dependent system. It stays applied for transient simulation
+(`reverse_transformation_by_default` is `false`) and is reversed during initialization
+(`reverse_transformation_during_initialization` is `true`) so that initialization systems
+retain the exact `limited(actual, limiter)` AST nodes and lower them via
+[`lower_limited`](@ref).
+"""
+struct StripLimitedTransformation <: ReversibleTransformations
+    eqs::Vector{Equation}
+    observed::Vector{Equation}
+    schedule::Union{Nothing, Schedule}
+end
+
+reverse_transformation_by_default(::StripLimitedTransformation) = false
+reverse_transformation_during_initialization(::StripLimitedTransformation) = true
+
+function reverse_transformation(sys::System, tf::StripLimitedTransformation)
+    return ConstructionBase.setproperties(
+        sys; eqs = tf.eqs, observed = tf.observed, schedule = tf.schedule
+    )
+end
+
 # The sentinels appear inside limiter arguments, so `System`'s variable discovery collects
 # them alongside the real parameters. They are `GlobalScope`d, so a limiter written inside
 # a subsystem still refers to these exact two symbols after flattening and they can be
@@ -215,6 +263,87 @@ end
 _is_sentinel(x) = isequal(x, LIMIT_NEW) || isequal(x, LIMIT_OLD)
 
 _remove_sentinels(vars) = filter(v -> !_is_sentinel(unwrap(v)), vars)
+
+function _strip_limited_nodes(sys::AbstractSystem)
+    ir = get_irstructure(sys)
+    eqs = equations(sys)
+    obs = observed(sys)
+    orig_sched = has_schedule(sys) ? get_schedule(sys) : nothing
+    has_eq_lim = has_limited_in_equations(ir, eqs)
+    has_obs_lim = has_limited_in_equations(ir, obs)
+    has_sched_lim = orig_sched isa Schedule &&
+        any(v -> has_limited(ir, unwrap(v)), values(orig_sched.dummy_sub))
+    has_u_sent = any(v -> _is_sentinel(unwrap(v)), unknowns(sys))
+    has_p_sent = any(v -> _is_sentinel(unwrap(v)), get_ps(sys))
+    deferred = getmetadata(sys, _DeferLimitedLoweringCtx, false)
+    if !has_eq_lim && !has_obs_lim && !has_sched_lim && !has_u_sent && !has_p_sent && !deferred
+        return sys
+    end
+    nodes = OrderedSet{SymbolicT}()
+    if has_eq_lim
+        collect_limited_nodes!(
+            nodes, ir, Iterators.flatten(((eq.lhs, eq.rhs) for eq in eqs))
+        )
+    end
+    if has_obs_lim
+        collect_limited_nodes!(
+            nodes, ir, Iterators.flatten(((eq.lhs, eq.rhs) for eq in obs))
+        )
+    end
+    if has_sched_lim
+        collect_limited_nodes!(nodes, ir, values(orig_sched.dummy_sub))
+    end
+    rules = Dict{SymbolicT, SymbolicT}(node => unwrap(arguments(node)[1]) for node in nodes)
+    new_eqs = has_eq_lim ? _substitute_equations(ir, rules, eqs) : eqs
+    new_obs = has_obs_lim ? _substitute_equations(ir, rules, obs) : obs
+    new_sched = if has_sched_lim
+        subber = SU.IRSubstituter{false}(ir, rules)
+        new_dummy = Dict{SymbolicT, SymbolicT}(
+            k => subber(unwrap(v)) for (k, v) in orig_sched.dummy_sub
+        )
+        Schedule(orig_sched.var_sccs, new_dummy)
+    else
+        orig_sched
+    end
+    newsys = if has_u_sent || has_p_sent
+        if has_sched_lim
+            ConstructionBase.setproperties(
+                sys;
+                eqs = new_eqs,
+                observed = new_obs,
+                schedule = new_sched,
+                unknowns = has_u_sent ? _remove_sentinels(unknowns(sys)) : unknowns(sys),
+                ps = has_p_sent ? _remove_sentinels(get_ps(sys)) : get_ps(sys),
+            )
+        else
+            ConstructionBase.setproperties(
+                sys;
+                eqs = new_eqs,
+                observed = new_obs,
+                unknowns = has_u_sent ? _remove_sentinels(unknowns(sys)) : unknowns(sys),
+                ps = has_p_sent ? _remove_sentinels(get_ps(sys)) : get_ps(sys),
+            )
+        end
+    elseif has_sched_lim
+        ConstructionBase.setproperties(
+            sys; eqs = new_eqs, observed = new_obs, schedule = new_sched
+        )
+    else
+        ConstructionBase.setproperties(sys; eqs = new_eqs, observed = new_obs)
+    end
+    return deferred ? setmetadata(newsys, _DeferLimitedLoweringCtx, false) : newsys
+end
+
+function _finalize_time_dependent_limited(sys::AbstractSystem)
+    if getmetadata(sys, _PendingLimitedStripCtx, false)
+        sys = strip_limited_system(sys; reversible = true)
+        sys = setmetadata(sys, _PendingLimitedStripCtx, false)
+        sys = setmetadata(sys, _DeferLimitedLoweringCtx, false)
+    elseif getmetadata(sys, _DeferLimitedLoweringCtx, false)
+        sys = setmetadata(sys, _DeferLimitedLoweringCtx, false)
+    end
+    return sys
+end
 
 """
     $(TYPEDSIGNATURES)
@@ -225,44 +354,95 @@ expression `actual` to its limiter (in terms of `LIMIT_NEW`/`LIMIT_OLD` and para
 
 The nodes themselves are gone from the equations, so a transient compilation and the
 `ODEFunction` it generates are exactly what they would be without the annotation. The
-registry is what lets [`attach_initialization_limiters`](@ref) and
-[`attach_stage_limiters`](@ref) put the limiting back for initialization solves and for
-the implicit stage solves of an `nlstep` problem.
+registry is what lets [`attach_stage_limiters`](@ref) put the limiting back for the
+implicit stage solves of an `nlstep` problem.
 """
 struct StageLimitedCtx end
 
 """
-    strip_limited_system(sys::AbstractSystem)
+    strip_limited_system(sys::AbstractSystem; reversible::Bool = false)
 
-Return a copy of `sys` with every `limited(actual, limiter)` node in the equations and
-observed equations replaced by `actual`, recording the stripped quantities in the
-[`StageLimitedCtx`](@ref) metadata. Used for time-dependent compilation, where the
+Return a copy of `sys` with every `limited(actual, limiter)` node in the equations,
+observed equations, and schedule derivative substitutions replaced by `actual`, recording
+the stripped quantities in the [`StageLimitedCtx`](@ref) metadata. When
+`reversible = true`, also records a [`StripLimitedTransformation`](@ref) so initialization
+restores the unstripped `limited` nodes. Used for time-dependent compilation, where the
 right-hand side itself carries no limiting: a transient solve limits (if at all) inside
 the nonlinear solve of an implicit step, which is a separate system built later.
 """
-function strip_limited_system(sys::AbstractSystem)
+function strip_limited_system(sys::AbstractSystem; reversible::Bool = false)
     ir = get_irstructure(sys)
     eqs = equations(sys)
     obs = observed(sys)
+    orig_sched = has_schedule(sys) ? get_schedule(sys) : nothing
+    sched_vals = orig_sched isa Schedule ? values(orig_sched.dummy_sub) : ()
     nodes = collect_limited_nodes!(
         OrderedSet{SymbolicT}(), ir,
-        Iterators.flatten(((eq.lhs, eq.rhs) for eq in Iterators.flatten((eqs, obs))))
+        Iterators.flatten(
+            (
+                Iterators.flatten(((eq.lhs, eq.rhs) for eq in Iterators.flatten((eqs, obs)))),
+                sched_vals,
+            )
+        )
     )
-    isempty(nodes) && return sys
-    # `limited(actual, limiter) -> actual`; the substituter applies the rules bottom-up,
-    # so a (rejected elsewhere, but harmless here) nested annotation still resolves.
+    if isempty(nodes)
+        has_u_sent = any(v -> _is_sentinel(unwrap(v)), unknowns(sys))
+        has_p_sent = any(v -> _is_sentinel(unwrap(v)), get_ps(sys))
+        if has_u_sent || has_p_sent
+            return ConstructionBase.setproperties(
+                sys;
+                unknowns = has_u_sent ? _remove_sentinels(unknowns(sys)) : unknowns(sys),
+                ps = has_p_sent ? _remove_sentinels(get_ps(sys)) : get_ps(sys),
+            )
+        end
+        return sys
+    end
+    # Reject nested `limited` operators consistently with `lower_limited`.
+    for node in nodes
+        args = arguments(node)
+        actual, limiter = unwrap(args[1]), unwrap(args[2])
+        if has_limited(ir, actual) || has_limited(ir, limiter)
+            throw(ArgumentError("`limited` operators may not be nested; found $(node)."))
+        end
+    end
+    # `limited(actual, limiter) -> actual`.
     rules = Dict{SymbolicT, SymbolicT}(node => unwrap(arguments(node)[1]) for node in nodes)
     specs = Pair{SymbolicT, SymbolicT}[
         unwrap(arguments(node)[1]) => unwrap(arguments(node)[2])
             for node in nodes
     ]
-    newsys = ConstructionBase.setproperties(
-        sys;
-        eqs = _substitute_equations(ir, rules, eqs),
-        observed = _substitute_equations(ir, rules, obs),
-        unknowns = _remove_sentinels(unknowns(sys)),
-        ps = _remove_sentinels(get_ps(sys))
-    )
+    new_sched = if orig_sched isa Schedule
+        subber = SU.IRSubstituter{false}(ir, rules)
+        new_dummy = Dict{SymbolicT, SymbolicT}(
+            k => subber(unwrap(v)) for (k, v) in orig_sched.dummy_sub
+        )
+        Schedule(orig_sched.var_sccs, new_dummy)
+    else
+        orig_sched
+    end
+    newsys = if orig_sched isa Schedule
+        ConstructionBase.setproperties(
+            sys;
+            eqs = _substitute_equations(ir, rules, eqs),
+            observed = _substitute_equations(ir, rules, obs),
+            schedule = new_sched,
+            unknowns = _remove_sentinels(unknowns(sys)),
+            ps = _remove_sentinels(get_ps(sys))
+        )
+    else
+        ConstructionBase.setproperties(
+            sys;
+            eqs = _substitute_equations(ir, rules, eqs),
+            observed = _substitute_equations(ir, rules, obs),
+            unknowns = _remove_sentinels(unknowns(sys)),
+            ps = _remove_sentinels(get_ps(sys))
+        )
+    end
+    if reversible && newsys isa System
+        newsys = with_reversible_transformation(
+            newsys, StripLimitedTransformation(copy(eqs), copy(obs), orig_sched)
+        )
+    end
     return setmetadata(newsys, StageLimitedCtx, specs)
 end
 
@@ -284,17 +464,16 @@ struct LimitedCtx end
     $(TYPEDSIGNATURES)
 
 Metadata key mapping each PCNR auxiliary unknown (`#limited_k`) introduced by
-[`lower_limited`](@ref) or `_augment_init_limiters` to its defining expression in the
-source system's variables: a `Dict{SymbolicT, SymbolicT}`. Used by
-[`ReconstructInitializeprob`](@ref) to evaluate auxiliary initialization unknowns from the
-outer problem state.
+[`lower_limited`](@ref) to its defining expression in the source system's variables: a
+`Dict{SymbolicT, SymbolicT}`. Used by [`ReconstructInitializeprob`](@ref) to evaluate
+auxiliary initialization unknowns from the outer problem state.
 """
 struct LimitedAuxCtx end
 
 function _rebuild_limited_system(
         sys::AbstractSystem;
-        eqs, unknowns, ps = get_ps(sys), guesses, initial_conditions,
-        new_vars, existing, new_specs, aux_map
+        eqs, observed = get_observed(sys), unknowns, ps = get_ps(sys), guesses,
+        initial_conditions, new_vars, existing, new_specs, aux_map
     )
     # Keep the constructor-built caches coherent for the injected auxiliary variables:
     # `var_to_name` resolves names to the metadata-carrying instances, and structural
@@ -309,7 +488,7 @@ function _rebuild_limited_system(
     end
     newsys = ConstructionBase.setproperties(
         sys;
-        eqs, unknowns, ps, guesses, initial_conditions,
+        eqs, observed, unknowns, ps, guesses, initial_conditions,
         var_to_name = new_var_to_name,
         irreducibles = new_irreducibles,
     )
@@ -392,19 +571,52 @@ function lower_limited(sys::AbstractSystem)
     end
 
     lowered_eqs = _substitute_equations(ir, rules, eqs)
+    obs = observed(sys)
+    lowered_obs = if !isempty(obs) && has_limited_in_equations(ir, obs)
+        sub_obs = _substitute_equations(ir, rules, obs)
+        [_strip_limited_equation(ir, eq) for eq in sub_obs]
+    else
+        obs
+    end
 
     # The consistency value `actual` is written both as a default (consumed by plain
     # `u0` construction) and as a guess (consumed by initialization machinery), so the
     # auxiliary unknowns never require user-provided initial values in either pipeline.
+    # For initialization systems, only attach a concrete expression guess when every
+    # unknown it references already has a concrete value/guess, leaving missing auxiliaries
+    # to `missing_guess_value` and `ReconstructInitializeprob` seed reuse.
     newguesses = copy(get_guesses(sys))
     newics = copy(get_initial_conditions(sys))
-    for (var, guess) in guessmap
-        newguesses[var] = guess
-        newics[var] = guess
+    if is_initializesystem(sys)
+        probe_sys = getmetadata(sys, _InitProbeSystemCtx, nothing)
+        sys_dvs = union(
+            Set{SymbolicT}(unwrap.(flat_unknowns(sys))),
+            as_atomic_array_set(unknowns(sys))
+        )
+        for (var, guess) in guessmap
+            q_resolved = probe_sys === nothing ? guess :
+                unwrap(substitute_observed(probe_sys, guess))
+            q_resolved = _strip_limited_expr(ir, q_resolved)
+            qvars = filter(in(sys_dvs), unwrap.(get_variables(q_resolved)))
+            if !isempty(qvars) && all(
+                    v -> _has_concrete_init_value(newics, v) ||
+                        _has_concrete_init_value(newguesses, v),
+                    qvars
+                )
+                newguesses[var] = q_resolved
+                newics[var] = q_resolved
+            end
+        end
+    else
+        for (var, guess) in guessmap
+            newguesses[var] = guess
+            newics[var] = guess
+        end
     end
     return _rebuild_limited_system(
         sys;
         eqs = [lowered_eqs; new_eqs],
+        observed = lowered_obs,
         unknowns = [_remove_sentinels(unknowns(sys)); new_vars],
         ps = _remove_sentinels(get_ps(sys)),
         guesses = newguesses,
@@ -423,6 +635,9 @@ system before structural simplification: time-independent systems are lowered vi
 """
 function apply_limited_lowering(sys::AbstractSystem)
     has_any_limited(sys) || return sys
+    if getmetadata(sys, _DeferLimitedLoweringCtx, false)
+        return is_time_dependent(sys) ? setmetadata(sys, _PendingLimitedStripCtx, true) : sys
+    end
     if is_time_dependent(sys)
         return strip_limited_system(sys)
     else
@@ -632,13 +847,6 @@ function _conjugate_limiter(ir::IRStructure{VartypeT}, limiter, a, b)
     return unwrap(SU.ifelse_branching(_limiter_iszero(a), limitnew, (wrap(conjugated) - b) / a))
 end
 
-function _replace_differentials(ir::IRStructure{VartypeT}, q::SymbolicT)
-    diffs = collect_applied_operators(q, Differential)
-    isempty(diffs) && return q
-    rules = Dict{SymbolicT, SymbolicT}(d => default_toterm(d) for d in diffs)
-    return SU.IRSubstituter{false}(ir, rules)(q)
-end
-
 function _has_concrete_init_value(dd, v::SymbolicT)
     if SU.is_array_shape(SU.shape(v))
         return all(vi -> _has_concrete_init_value(dd, unwrap(vi)), collect(v))
@@ -648,171 +856,149 @@ function _has_concrete_init_value(dd, v::SymbolicT)
         !isequal(val, COMMON_NOTHING)
 end
 
-function _augment_init_limiters(
-        isys0::AbstractSystem,
-        specs::Vector{Tuple{SymbolicT, SymbolicT, SymbolicT, SymbolicT}}
-    )
-    ir = get_irstructure(isys0)
-    existing = getmetadata(isys0, LimitedCtx, nothing)
-    offset = existing === nothing ? 0 : length(existing)
-    existing_aux = getmetadata(isys0, LimitedAuxCtx, nothing)
-    aux_map = existing_aux === nothing ? Dict{SymbolicT, SymbolicT}() : copy(existing_aux)
+"""
+    compile_limited_initializesystem(isys::AbstractSystem, compile_isys; disable_limiters::Bool = false)
 
-    q_to_var = Dict{SymbolicT, SymbolicT}()
-    rules = Dict{SymbolicT, SymbolicT}()
-    new_specs = Pair{SymbolicT, SymbolicT}[]
-    new_vars = SymbolicT[]
-    new_eqs = Equation[]
-    guessmap = Tuple{SymbolicT, SymbolicT, SymbolicT}[]
-    for (q_src, q0, limiter_u, q_resolved) in specs
-        var = get!(q_to_var, q0) do
-            name = Symbol("#limited_", offset + length(new_vars) + 1)
-            v = unwrap(only(@variables $name [irreducible = true]))
-            push!(new_vars, v)
-            rules[q0] = v
-            neg_q0 = unwrap(-wrap(q0))
-            haskey(rules, neg_q0) || (rules[neg_q0] = unwrap(-wrap(v)))
-            push!(new_eqs, wrap(v) ~ wrap(q0))
-            push!(guessmap, (v, q0, q_resolved))
-            aux_map[v] = q_src
-            v
-        end
-        push!(new_specs, var => limiter_u)
+Compile an uncompiled initialization system `isys` using `compile_isys`, lowering every
+active `limited(actual, limiter)` node through the standard PCNR [`lower_limited`](@ref)
+pass (identical to a time-independent nonlinear system, including least-squares
+initialization).
+
+When `isys` contains no `limited` nodes, `compile_isys(isys)` runs once unchanged. When
+`disable_limiters = true` (e.g. an explicit `postcondition` was supplied), all `limited`
+nodes are stripped before compiling once so the original state layout is preserved.
+
+Otherwise, a tag-probe compilation determines which `limited` nodes survive into the
+compiled residual equations with unknown-dependent `actual` arguments. If none survive or
+the stripped initialization system is linear, `isys` is stripped and compiled directly so
+any cancellations previously blocked by opaque `limited` nodes take effect. If every active
+limited quantity resolves to an affine function of a single unknown of the stripped probe
+system, the limiters are conjugated directly onto those unknowns without recompiling (which
+also avoids tearing a parameter-dependent gain into a division). Otherwise, inactive nodes
+are stripped from `isys` and a second compilation runs standard `mtkcompile` ->
+`apply_limited_lowering` -> `lower_limited`.
+"""
+function compile_limited_initializesystem(
+        isys::AbstractSystem, compile_isys; disable_limiters::Bool = false
+    )
+    has_any_limited(isys) || return compile_isys(isys)
+    if disable_limiters
+        return compile_isys(_strip_limited_nodes(isys))
     end
 
-    lowered_eqs = _substitute_equations(ir, rules, equations(isys0))
-    newguesses = copy(get_guesses(isys0))
-    newics = copy(get_initial_conditions(isys0))
-    isys0_dvs = union(
-        Set{SymbolicT}(unwrap.(flat_unknowns(isys0))),
-        as_atomic_array_set(unknowns(isys0))
-    )
-    for (var, q0, q_resolved) in guessmap
-        qvars = filter(in(isys0_dvs), unwrap.(get_variables(q_resolved)))
-        if !isempty(qvars) && all(
-                v -> _has_concrete_init_value(newics, v) ||
-                    _has_concrete_init_value(newguesses, v),
-                qvars
-            )
-            newguesses[var] = q_resolved
-            newics[var] = q_resolved
-        end
-    end
-    return _rebuild_limited_system(
-        isys0;
-        eqs = [lowered_eqs; new_eqs],
-        unknowns = [unknowns(isys0); new_vars],
-        guesses = newguesses,
-        initial_conditions = newics,
-        new_vars, existing, new_specs, aux_map,
-    )
-end
-
-"""
-    attach_initialization_limiters(sys::AbstractSystem, isys::AbstractSystem, isys_uncompiled = nothing; compile_fn = nothing, allow_augmentation = true)
-
-Re-attach the limiters that [`strip_limited_system`](@ref) recorded for the time-dependent
-system `sys` to its compiled initialization system `isys`.
-
-When every active limited quantity resolves to an affine function `a * z + b` of a single
-initialization unknown `z`, the limiter is conjugated onto `z` via
-[`_conjugate_limiter`](@ref) and recorded in [`LimitedCtx`](@ref) without recompiling
-`isys`. Otherwise, if `allow_augmentation` is `true` and `isys_uncompiled` and `compile_fn`
-are provided, `isys_uncompiled` is PCNR-augmented with irreducible auxiliary unknowns and
-recompiled via `compile_fn`. When `allow_augmentation` is `false` (used for least-squares
-initialization, whether non-square or square structurally singular), affine single-unknown
-limiters are still attached while non-affine PCNR augmentation is skipped to preserve the
-original objective.
-
-Returns `isys` unchanged when `sys` has no recorded limiters, when `isys` has no unknowns,
-when `isys` is linear (solved directly without Newton iterations), or when no limited
-quantity depends on any unknown of `isys`.
-"""
-function attach_initialization_limiters(
-        sys::AbstractSystem, isys::AbstractSystem,
-        isys_uncompiled::Union{Nothing, AbstractSystem} = nothing;
-        compile_fn = nothing, allow_augmentation = true
-    )
-    specs = getmetadata(sys, StageLimitedCtx, nothing)
-    (specs === nothing || isempty(specs)) && return isys
     ir = get_irstructure(isys)
-    for (actual, limiter) in specs
-        if has_limited(ir, unwrap(actual)) || has_limited(ir, unwrap(limiter))
+    eqs = equations(isys)
+    obs = observed(isys)
+    nodes = collect_limited_nodes!(
+        OrderedSet{SymbolicT}(), ir,
+        Iterators.flatten(((eq.lhs, eq.rhs) for eq in Iterators.flatten((eqs, obs))))
+    )
+    isempty(nodes) && return compile_isys(_strip_limited_nodes(isys))
+
+    probe_rules = Dict{SymbolicT, SymbolicT}()
+    tag_to_node = Dict{Int, SymbolicT}()
+    for (k, node) in enumerate(nodes)
+        args = arguments(node)
+        actual, limiter = unwrap(args[1]), unwrap(args[2])
+        if has_limited(ir, actual) || has_limited(ir, limiter)
             throw(
-                ArgumentError(lazy"`limited` operators may not be nested; found `$(actual)`.")
+                ArgumentError(lazy"`limited` operators may not be nested; found `$(node)`.")
             )
         end
+        probe_node = SymbolicUtils.term(limited, actual, Symbolics.SConst(k); type = Real)
+        probe_rules[node] = probe_node
+        tag_to_node[k] = node
     end
-    dvs = flat_unknowns(isys)
-    isempty(dvs) && return isys
-    if isys isa System && length(dvs) <= length(equations(isys)) &&
-            calculate_A_b(isys; throw = false) !== nothing
-        return isys
-    end
-    _sys = reverse_transformations_for_initialization(sys)
-    obs_subber = get_ir_info(_sys).obs_subber
-    ir_sys = get_irstructure(_sys)
-    dvset = Set{SymbolicT}(unwrap.(dvs))
-    isys_obs = Set{SymbolicT}(unwrap.(observables(isys)))
-    sys_dvs = Set{SymbolicT}(unwrap.(flat_unknowns(_sys)))
-    allow_aug_cache = Ref{Union{Nothing, Bool}}(
-        allow_augmentation isa Bool ? allow_augmentation : nothing
+
+    isys_probe = ConstructionBase.setproperties(
+        isys;
+        eqs = _substitute_equations(ir, probe_rules, eqs),
+        observed = _substitute_equations(ir, probe_rules, obs),
+        unknowns = _remove_sentinels(unknowns(isys)),
+        ps = _remove_sentinels(get_ps(isys)),
     )
-    can_augment() = begin
-        val = allow_aug_cache[]
-        if val === nothing
-            val = Bool(allow_augmentation())
-            allow_aug_cache[] = val
+    isys_probe = setmetadata(isys_probe, _DeferLimitedLoweringCtx, true)
+    isys_pre = compile_isys(isys_probe)
+
+    ir_pre = get_irstructure(isys_pre)
+    eqs_pre = equations(isys_pre)
+    pre_nodes = collect_limited_nodes!(
+        OrderedSet{SymbolicT}(), ir_pre,
+        Iterators.flatten(((eq.lhs, eq.rhs) for eq in eqs_pre))
+    )
+    pre_dvs = Set{SymbolicT}(unwrap.(flat_unknowns(isys_pre)))
+    active_tags = Set{Int}()
+    active_entries = Tuple{Int, SymbolicT}[]
+    seen_entries = Set{Tuple{Int, SymbolicT}}()
+    for node in pre_nodes
+        args = arguments(node)
+        a_pre = unwrap(args[1])
+        tag_expr = unwrap(args[2])
+        if SU.isconst(tag_expr)
+            tag = unwrap_const(tag_expr)
+            if tag isa Int && haskey(tag_to_node, tag)
+                if any(in(pre_dvs), unwrap.(get_variables(a_pre)))
+                    push!(active_tags, tag)
+                    entry = (tag, a_pre)
+                    if !(entry in seen_entries)
+                        push!(seen_entries, entry)
+                        push!(active_entries, entry)
+                    end
+                end
+            end
         end
-        return val
     end
-    active_specs = Tuple{SymbolicT, SymbolicT, SymbolicT, SymbolicT}[]
+
+    stripped_pre = _strip_limited_nodes(isys_pre)
+    if isempty(active_entries)
+        return compile_isys(_strip_limited_nodes(isys))
+    end
+    stripped_dvs = flat_unknowns(stripped_pre)
+    if stripped_pre isa System && length(stripped_dvs) <= length(equations(stripped_pre)) &&
+            calculate_A_b(stripped_pre; throw = false) !== nothing
+        return compile_isys(_strip_limited_nodes(isys))
+    end
+
     init_specs = Pair{SymbolicT, SymbolicT}[]
-    needs_pcnr = false
-    for (actual, limiter) in specs
-        q_src = unwrap(obs_subber(unwrap(actual)))
-        q0 = _replace_differentials(ir_sys, q_src)
-        q = unwrap(substitute_observed(isys, q0))
-        qvars = unwrap.(get_variables(q))
-        # Skip quantities referencing uninitialized states of `sys` that are neither
-        # unknowns nor observables of `isys`, so PCNR augmentation does not pull them
-        # back into `isys_uncompiled` before `uninit` handling runs.
-        if any(v -> v in sys_dvs && !(v in dvset) && !(v in isys_obs), qvars)
-            continue
-        end
-        zs = unique(filter(in(dvset), qvars))
-        isempty(zs) && continue
-        limiter_u = unwrap(obs_subber(unwrap(limiter)))
-        push!(active_specs, (q_src, q0, limiter_u, q))
-        (needs_pcnr && can_augment()) && continue
+    all_affine = true
+    for (tag, a_pre) in active_entries
+        zs = unique(filter(in(pre_dvs), unwrap.(get_variables(a_pre))))
         if length(zs) == 1
             z = only(zs)
-            a, b, islinear = get_linear_expander_for!(isys, z, true)(q)
+            a, b, islinear = get_linear_expander_for!(stripped_pre, z, true)(a_pre)
             if islinear && !SU._iszero(unwrap(a))
-                push!(init_specs, z => _conjugate_limiter(ir, limiter_u, a, b))
+                limiter_u = unwrap(arguments(tag_to_node[tag])[2])
+                push!(init_specs, z => _conjugate_limiter(ir_pre, limiter_u, a, b))
                 continue
             end
         end
-        needs_pcnr = true
+        all_affine = false
+        break
     end
-    isempty(active_specs) && return isys
-    if !needs_pcnr || !can_augment()
-        isempty(init_specs) && return isys
-        existing = getmetadata(isys, LimitedCtx, nothing)
+    if all_affine && !isempty(init_specs)
+        existing = getmetadata(stripped_pre, LimitedCtx, nothing)
         merged = existing === nothing ? init_specs : [existing; init_specs]
-        return setmetadata(isys, LimitedCtx, merged)
+        return setmetadata(stripped_pre, LimitedCtx, merged)
     end
-    if isys_uncompiled !== nothing && compile_fn !== nothing
-        augmented = _augment_init_limiters(isys_uncompiled, active_specs)
-        return compile_fn(augmented)
+
+    filter_rules = Dict{SymbolicT, SymbolicT}()
+    for (tag, node) in tag_to_node
+        if !(tag in active_tags)
+            filter_rules[node] = unwrap(arguments(node)[1])
+        end
     end
-    throw(
-        ArgumentError(
-            "cannot attach `limited` operators to a pre-compiled `initializesystem` " *
-                "when a limited quantity is not an affine function of a single " *
-                "initialization unknown."
+    isys_filtered = if isempty(filter_rules)
+        isys
+    else
+        ConstructionBase.setproperties(
+            isys;
+            eqs = _substitute_equations(ir, filter_rules, eqs),
+            observed = _substitute_equations(ir, filter_rules, obs),
         )
-    )
+    end
+    isys_filtered = setmetadata(isys_filtered, _InitProbeSystemCtx, stripped_pre)
+    compiled = compile_isys(isys_filtered)
+    return setmetadata(compiled, _InitProbeSystemCtx, nothing)
 end
 
 """

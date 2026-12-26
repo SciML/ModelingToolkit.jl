@@ -108,36 +108,33 @@ solves of an implicit step — see below.
 
 ## Limiting during initialization
 
-When a time-dependent system has an initialization problem that requires nonlinear solving
-(for example, steady-state initialization `initialization_eqs = [D(v) ~ 0]` or algebraic
-DAE equations), the limiters recorded by `mtkcompile` are re-attached automatically to the
-initialization system and compiled into its `postcondition` hook:
+Time-dependent `mtkcompile` preserves `limited` through structural simplification and strips
+it to `actual` only afterwards for transient simulation, recording a reversible
+transformation for initialization. As a result, when a time-dependent system has an
+initialization problem that requires nonlinear solving (for example, steady-state
+initialization `initialization_eqs = [D(v) ~ 0]` or algebraic DAE equations),
+`InitializationProblem` restores the exact `limited(actual, limiter)` expressions into
+the initialization system and lowers every active limited quantity with the same PCNR
+`lower_limited` pass used for time-independent nonlinear systems:
 
   - When every active limited quantity resolves to an affine function of a single
     initialization unknown, the limiter is conjugated directly onto that unknown without
-    recompiling the initialization system.
-  - Otherwise (for example, a floating diode `limited(v1 - v2, ...)` or a nonlinear
-    expression `limited(v^2, ...)`), the uncompiled initialization system is augmented in
-    PCNR form with an irreducible auxiliary unknown and recompiled for square,
-    non-singular systems. When no explicit guess is supplied for such an auxiliary,
-    numeric `remake` reuses the initial auxiliary seed chosen when building the problem.
-    Because `limited` is stripped during time-dependent compilation,
-    a non-affine limited quantity that algebraically folds into an enclosing expression
-    (for example, `limited(v^2, L)^2` simplifying to `v^4`) or whose unary minus is
-    distributed across a sum (for example, `Vs - limited(v1^2 + v2^2, L)`) may not be
-    re-matched during initialization augmentation, leaving the auxiliary unknown decoupled
-    unless the limited expression is introduced as an explicit variable. For least-squares
-    initialization (both non-square and
-    square structurally singular systems), affine single-unknown limiters still apply while
-    non-affine limiters are omitted to preserve the original objective.
+    introducing auxiliary variables (avoiding tearing parameter-dependent gains into
+    divisions). Otherwise, every active limited quantity (including folded or negated
+    expressions, torn intermediates, `limited` nodes inside `initialization_eqs`, and
+    high-index DAE constraints) is lowered with the same PCNR `lower_limited` pass as a
+    standalone `NonlinearProblem` or `NonlinearLeastSquaresProblem`. When no explicit guess
+    is supplied for an auxiliary unknown, numeric `remake` reuses the initial auxiliary
+    seed chosen when building the problem.
   - Multi-block initialization problems (`SCCNonlinearProblem`) attach the `postcondition`
     only to the SCC blocks that contain limited unknowns, and underdetermined or
     overdetermined initialization problems (`NonlinearLeastSquaresProblem`) receive the
-    hook as well. Passing an explicit `postcondition` to `InitializationProblem` overrides
-    generated limiters and bypasses SCC splitting so the callback sees the full
-    initialization state vector.
-  - When explicit initial conditions eliminate a limited quantity from the initialization
-    unknowns, or when the initialization system is linear, no `postcondition` is attached.
+    same PCNR lowering. Passing an explicit `postcondition` to `InitializationProblem`
+    strips the generated limiters and bypasses SCC splitting so the callback sees the full
+    original initialization state vector.
+  - When a limited quantity is eliminated from the solved initialization equations (for
+    example, by explicit initial conditions or unconstrained derivatives), or when the
+    initialization system is linear, no `postcondition` or auxiliary unknown is attached.
 
 ## Limiting inside a transient solve
 

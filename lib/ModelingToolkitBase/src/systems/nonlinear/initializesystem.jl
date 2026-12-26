@@ -231,7 +231,8 @@ function generate_initializesystem_timevarying(
         get!(derivative_rules, D(eq.lhs), D(eq.rhs))
         # Add as guesses
         if !has_possibly_indexed_value(guesses, eq.lhs)
-            write_possibly_indexed_array!(guesses, eq.lhs, eq.rhs, COMMON_NOTHING)
+            rhs_guess = has_limited(ir, eq.rhs) ? _strip_limited_expr(ir, eq.rhs) : eq.rhs
+            write_possibly_indexed_array!(guesses, eq.lhs, rhs_guess, COMMON_NOTHING)
         end
     end
 
