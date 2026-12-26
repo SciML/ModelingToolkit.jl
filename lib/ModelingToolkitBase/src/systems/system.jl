@@ -1476,6 +1476,28 @@ end
 """
     $(TYPEDSIGNATURES)
 
+Whether `head` is the head of the `default_toterm` of a positive-order `D`
+derivative of `var`.
+"""
+function _is_derivative_toterm_head(head::SymbolicT, var::SymbolicT, D::Differential)
+    hasname(head) || return false
+    maxlen = length(String(getname(head)))
+    dv = default_toterm(D(var))
+    for _ in 1:(maxlen + 1)
+        dvhead = split_indexed_var(dv)[1]
+        isequal(dvhead, head) && return true
+        hasname(dvhead) || return false
+        # Every iteration appends the independent variable's name, so a genuine
+        # match is reached before the generated name is longer than `head`.
+        length(String(getname(dvhead))) > maxlen && break
+        dv = default_toterm(D(dv))
+    end
+    return false
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
 Translate `initialization_equations(sys)` of a time-dependent system for the
 time-independent steady-state residual system. Bare unknowns and observables in
 initialization equations refer to values at the initial time, which are the
@@ -1489,24 +1511,38 @@ function steady_state_initialization_eqs(sys::System)
     initeqs = copy(get_initialization_eqs(sys))
     isempty(initeqs) && return initeqs
     D = Differential(get_iv(sys))
+    dvs_and_obs = SymbolicT[]
+    append!(dvs_and_obs, unknowns(sys))
+    append!(dvs_and_obs, observables(sys))
     subrules = Dict{SymbolicT, SymbolicT}()
-    for v in Iterators.flatten((unknowns(sys), observables(sys)))
-        subrules[D(v)] = Symbolics.COMMON_ZERO
+    scalar_zero = SU.zero_of_vartype(VartypeT)
+    for v in dvs_and_obs
+        sh = SU.shape(v)
+        subrules[D(v)] = Symbolics.symbolic_zero(SU.symtype(v), sh)
+        if SU.is_array_shape(sh) && sh isa SU.ShapeVecT
+            for i in SU.stable_eachindex(v)
+                subrules[D(v[i])] = scalar_zero
+            end
+        end
     end
     for var in brownians(sys)
         subrules[var] = Symbolics.COMMON_ZERO
     end
     heads = Set{SymbolicT}()
-    foreach(Base.Fix1(push!, heads) ∘ first ∘ split_indexed_var, unknowns(sys))
-    foreach(Base.Fix1(push!, heads) ∘ first ∘ split_indexed_var, observables(sys))
+    foreach(Base.Fix1(push!, heads) ∘ first ∘ split_indexed_var, dvs_and_obs)
     diff_heads = Set{SymbolicT}()
-    foreach(Iterators.flatten((unknowns(sys), observables(sys)))) do v
+    foreach(dvs_and_obs) do v
         push!(diff_heads, split_indexed_var(D(v))[1])
         push!(diff_heads, split_indexed_var(default_toterm(D(v)))[1])
     end
+    function iszero_diff_head(head)
+        (isparameter(head) || head in heads) && return false
+        return head in diff_heads ||
+            any(v -> _is_derivative_toterm_head(head, v, D), dvs_and_obs)
+    end
     ir = get_irstructure(sys)
     expand_array_derivatives!(initeqs, ir)
-    ss_subber = SU.IRSubstituter{false}(ir, subrules)
+    ss_subber = SU.IRSubstituter{false}(ir, ExpandDerivativeDict(subrules))
     map!(ss_subber, initeqs, initeqs)
     vs_buffer = Set{SymbolicT}()
     vs = SU.IRStructureSearchBuffer(ir, vs_buffer)
@@ -1519,13 +1555,13 @@ function steady_state_initialization_eqs(sys::System)
                 # `Initial(D(x))` is stored as `Initial(xˍt)`; all derivatives are
                 # zero at steady state.
                 arg = split_indexed_var(only(arguments(split_indexed_var(v)[1])))[1]
-                if arg in diff_heads
-                    rules[v] = Symbolics.COMMON_ZERO
+                if iszero_diff_head(arg)
+                    rules[v] = Symbolics.symbolic_zero(SU.symtype(v), SU.shape(v))
                 end
             else
                 head = split_indexed_var(v)[1]
-                if head in diff_heads
-                    rules[v] = Symbolics.COMMON_ZERO
+                if iszero_diff_head(head)
+                    rules[v] = Symbolics.symbolic_zero(SU.symtype(v), SU.shape(v))
                 elseif head in heads
                     rules[v] = Initial(v)
                 end
