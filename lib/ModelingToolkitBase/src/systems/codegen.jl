@@ -486,6 +486,11 @@ function calculate_tgrad(sys::System; simplify = false)
     rhs = substitute.(rhs, Ref(rule))
     tgrad = [expand_derivatives(Differential(iv)(r), simplify) for r in rhs]
     reverse_rule = Dict(map((x, xt) -> x => xt, detime_dvs.(xs), xs))
+    for x in xs
+        parent, indexed = split_indexed_var(x)
+        indexed || continue
+        reverse_rule[detime_dvs(parent)] = parent
+    end
     tgrad = Num.(substitute.(tgrad, Ref(reverse_rule)))
     return tgrad
 end
