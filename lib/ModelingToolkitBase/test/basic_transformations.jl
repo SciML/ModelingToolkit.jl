@@ -1,5 +1,5 @@
 using ModelingToolkitBase, OrdinaryDiffEq, DataInterpolations, DynamicQuantities, Test
-using LinearAlgebra, Symbolics
+using LinearAlgebra, Symbolics, NonlinearSolve
 using ModelingToolkitStandardLibrary.Blocks: RealInput, RealOutput
 using Symbolics: value
 using SymbolicUtils: symtype, _iszero, FnType
@@ -396,6 +396,13 @@ struct Baz <: AbstractFoo end
 foofn(x) = 4
 @register_symbolic foofn(x::AbstractFoo)
 
+abstract type AbstractMedium end
+struct Medium <: AbstractMedium
+    k::Float64
+end
+medium_gain(m::AbstractMedium, x) = m.k * x
+@register_symbolic medium_gain(m::AbstractMedium, x)
+
 @testset "`respecialize`" begin
     @parameters p::AbstractFoo q[1:2]::AbstractFoo r
     @discretes p2(t)::AbstractFoo
@@ -459,6 +466,72 @@ foofn(x) = 4
     @parameters foo::AbstractFoo
     @test_throws ["does not exist"] respecialize(sys, [foo => Bar()])
 
+    # After respecialize, leaving the pre-respecialize parameter symbol in the
+    # operating point must raise a named ArgumentError.
+    MED = Medium(2.0)
+    MED2 = Medium(3.0)
+    @variables vx vy vz
+    @parameters md::AbstractMedium = MED
+    nlsys = mtkcompile(
+        System(
+            [0 ~ medium_gain(md, vx) - 4.0, 0 ~ vy^2 - vx, 0 ~ vz - medium_gain(md, vy)],
+            [vx, vy, vz], [md]; name = :respec_op
+        )
+    )
+    nlsys_r = respecialize(nlsys)
+    u0 = [vx => 1.0, vy => 1.0, vz => 1.0]
+    prob_default = NonlinearProblem(nlsys_r, u0)
+    @test length(prob_default.p.nonnumeric) == 1
+    @test only(prob_default.p.nonnumeric[1]) == MED
+    err = @test_throws ArgumentError NonlinearProblem(nlsys_r, [u0; md => MED])
+    msg = sprint(showerror, err.value)
+    @test occursin("md", msg)
+    @test occursin("operating point", msg)
+    @test occursin("parameters(sys)", msg)
+    err = @test_throws ArgumentError remake(prob_default; p = [md => MED2])
+    msg = sprint(showerror, err.value)
+    @test occursin("md", msg)
+    @test occursin("operating point", msg)
+    @test occursin("parameters(sys)", msg)
+
+    @parameters mdn::AbstractMedium = MED mdn2::AbstractMedium = MED2 rn = 1.0
+    @variables vn = 1.0
+    for init_eq in (mdn ~ mdn2, rn ~ mdn, mdn ~ rn)
+        nlsys_n = mtkcompile(
+            System(
+                [0 ~ vn^2 + medium_gain(mdn, vn) - medium_gain(mdn2, vn) - rn],
+                [vn], [mdn, mdn2, rn]; initialization_eqs = [init_eq], name = :neutral_nn
+            )
+        )
+        err = @test_throws ArgumentError NonlinearProblem(nlsys_n, [vn => 1.0])
+        msg = sprint(showerror, err.value)
+        @test occursin("Non-numeric parameter `mdn` cannot appear", msg)
+        @test occursin("initialization equations", msg)
+        @test !occursin("operating point", msg)
+    end
+
+    @parameters b[1:2]::Medium
+    stale_b = only(
+        let b = nothing
+            @parameters b[1:2]::AbstractMedium
+        end
+    )
+    nlsys_b = mtkcompile(
+        System(
+            [0 ~ vn^2 - medium_gain(b[1], 1.0) - medium_gain(b[2], 1.0)],
+            [vn], [b]; initial_conditions = [b => [MED, MED]], name = :array_op
+        )
+    )
+    err = @test_throws ArgumentError NonlinearProblem(nlsys_b, [vn => 1.0, stale_b[1] => MED2])
+    msg = sprint(showerror, err.value)
+    @test occursin("whole-array symbol", msg)
+    @test occursin("`parameters(sys)`", msg)
+    @test occursin("complete array of the expected shape", msg)
+    @test occursin("indices you want to keep", msg)
+    current_b = only(parameters(nlsys_b))
+    prob_b = NonlinearProblem(nlsys_b, [vn => 1.0, current_b => [MED2, MED]])
+    @test prob_b.ps[current_b] == [MED2, MED]
+
     # `MTKParameters` creates the value of a buffer added by `add_diffcache`, so it has no default.
     sysd, buffer = ModelingToolkitBase.add_diffcache(sys1, 4)
     sysd = complete(sysd)
@@ -470,6 +543,13 @@ foofn(x) = 4
     @test symtype(ps[findfirst(isequal(rp2), ps)]) <: Baz
     prob = ODEProblem(sys2, [q => [Bar(), Bar()], r => 1], (0.0, 1.0))
     @test prob.p.caches[1] isa Vector{ModelingToolkitBase.DiffCacheAllocatorAPIWrapper{Float64}}
+end
+
+@testset "Scalar parameter equation residual" begin
+    @parameters a
+    residual = ModelingToolkitBase.parameter_equation_to_residual(a ~ 3)
+    evaluated = substitute(residual, Dict(a => 5))
+    @test isequal(evaluated, 0 ~ -2)
 end
 
 struct Gain <: AbstractFoo
