@@ -409,9 +409,10 @@ function generate_rhs(
         # Older Symbolics versions lack the option and keep the scalarized form.
         codegen_opts = setproperties(codegen_opts, (; scalarize_single_element_regions = false))
     end
-    # Very large right-hand sides are chunked automatically. This is sound because in-place
-    # SciML functions are called with an `out` (`du`) that is distinct from `u` and `p`, as the
-    # SciMLBase in-place function documentation states for `f(du, u, p, t)`.
+    # Very large right-hand sides are chunked automatically. In-place SciML functions are called
+    # with an `out` (`du`) that is distinct from `u` and `p`, as the SciMLBase in-place function
+    # documentation states for `f(du, u, p, t)`. Keep direct writes on this default path;
+    # explicitly requested and sparse chunking additionally protect aliased inputs.
     res = build_function_wrapper(
         sys, rhss, collect(Any, args), BuildFunctionWrapperOptions(;
             p_start, extra_assignments, u_arg, n_param_buffers, p_end_kw...,
@@ -544,6 +545,19 @@ Generate the jacobian function for the equations of a [`System`](@ref).
 
 $GENERATE_X_KWARGS
 - `simplify`, `sparse`: Forwarded to [`calculate_jacobian`](@ref).
+- `chunk_size`: If `sparse`, how the in-place function is split into helpers that each fill
+  a slice of the stored values: `0` (default) never, a positive value aims for that many
+  symbolic statements per helper, and `-1` splits very large Jacobians automatically. `-1`
+  leaves the Jacobian whole if helpers would repeat a shared call of unknown cost (a callable
+  parameter, a registered function, or a method on a type of your own). This check sees
+  declared types only: declare such a parameter with its concrete type, not `Real`. The
+  result equals the unsplit one, even for inputs that alias `J.nzval` (see
+  `BuildFunctionWrapperOptions`). `optimize` rules see the whole matrix first; rules that
+  change its pattern, or give values that are not symbolic, leave it whole. Problem
+  constructors such as `ODEFunction` do not forward `chunk_size`, so they never split it:
+  call `generate_jacobian` directly. Automatic chunking of the right-hand side
+  (`generate_rhs`, recompute mode) has no shared-call check.
+- `chunk_sharing`: `:recompute` (default) or `:scratch`; see `BuildFunctionWrapperOptions`.
 - `checkbounds`: Whether to check correctness of indices at runtime if `sparse`.
   Also forwarded to `build_function_wrapper`.
 
@@ -551,8 +565,10 @@ All other keyword arguments are forwarded to [`build_function_wrapper`](@ref).
 """
 function generate_jacobian(
         sys::System, opts::GeneratedFunctionOptions;
-        simplify::Bool = false, sparse::Bool = false
+        simplify::Bool = false, sparse::Bool = false, chunk_size::Integer = 0,
+        chunk_sharing::Symbol = :recompute
     )
+    _validate_chunk_sharing(chunk_sharing)
     (; eval_expression, eval_module, compiler_options) = opts
     expression = expression_val(opts)
     wrap_gfw = wrap_gfw_val(opts)
@@ -564,27 +580,128 @@ function generate_jacobian(
     jac = calculate_jacobian(sys; simplify, sparse, dvs)
     p = reorder_parameters(sys)
     t = get_iv(sys)
-    if t !== nothing && sparse && opts.codegen.checkbounds
-        wrap_code = assert_jac_length_header(sys) # checking sparse J indices at runtime is expensive for large systems
-    else
-        wrap_code = (identity, identity)
-    end
     args = (dvs, p...)
     nargs = 2
     if is_time_dependent(sys)
         args = (args..., t)
         nargs = 3
     end
-    res = build_function_wrapper(
-        sys, jac, collect(Any, args), BuildFunctionWrapperOptions(;
-            u_arg = 1,
-            codegen_function_options = setproperties(opts.codegen, (; wrap_code))
+    res = nothing
+    if jac isa SparseMatrixCSC
+        res = chunked_sparse_jacobian(sys, jac, collect(Any, args), opts, chunk_size, chunk_sharing)
+    end
+    if res === nothing
+        if t !== nothing && sparse && opts.codegen.checkbounds
+            wrap_code = assert_jac_length_header(sys) # checking sparse J indices at runtime is expensive for large systems
+        else
+            wrap_code = (identity, identity)
+        end
+        res = build_function_wrapper(
+            sys, jac, collect(Any, args), BuildFunctionWrapperOptions(;
+                u_arg = 1,
+                codegen_function_options = setproperties(opts.codegen, (; wrap_code))
+            )
         )
-    )
+    end
     return maybe_compile_function(
         expression, wrap_gfw, (2, nargs, is_split(sys)), res;
         compiler_options, eval_expression, eval_module
     )
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+The out-of-place and in-place functions of the sparse Jacobian `jac`, with the in-place one
+chunked, or `nothing` if it is not to be chunked (see the `chunk_size` option of
+[`BuildFunctionWrapperOptions`](@ref)).
+
+Both chunking modes generate helpers that fill the stored values of the Jacobian in
+storage order. `:recompute` partitions output slices and recomputes their shared work;
+`:scratch` partitions the optimized IR and shares real intermediates through scratch.
+The scratch callable also accepts `(out, scratch, args...)`. When enabled by
+`iip_config[1]`, the out-of-place function is the ordinary whole function and is only
+compiled if called; otherwise it is an unimplemented stub. `optimize` rules are written for
+the whole sparse matrix, so in either mode they are applied to it, as in the out-of-place
+function, and its optimized stored values are then split (`_chunk_stored_values`); rules
+that change the sparsity pattern leave the Jacobian whole.
+"""
+function chunked_sparse_jacobian(
+        sys::System, jac::SparseMatrixCSC, args::Vector{Any},
+        opts::GeneratedFunctionOptions, chunk_size::Integer, chunk_sharing::Symbol
+    )
+    chunk_size == 0 && return nothing
+    scratch = chunk_sharing === :scratch
+    # Rules of the caller are written for the whole sparse matrix, which is what the ordinary
+    # and out-of-place functions give them. With rules, the chunked function is generated
+    # from the whole matrix too, which `build_function_wrapper` optimizes before splitting
+    # its stored values (`_chunk_stored_values`).
+    rules = resolve_optimize_option(opts.codegen.optimize)
+    optimized = rules !== nothing && !isempty(rules)
+    if scratch
+        opts.codegen.iip_config[2] || return nothing
+    else
+        # Recompute mode preserves the existing two-function chunking contract.
+        opts.codegen.iip_config == (true, true) || return nothing
+    end
+    vals = SymbolicT[unwrap(val) for val in nonzeros(jac)]
+    # Ordinary sparse codegen writes the stored values in storage order whatever the
+    # `outputidxs` of the caller, so they are not destinations in the stored-value vector.
+    vals_codegen = setproperties(
+        opts.codegen, (; outputidxs = nothing, optimize = optimized ? rules : nothing)
+    )
+    if scratch
+        vals_codegen = setproperties(vals_codegen, (; iip_config = (false, true)))
+    end
+    chunked = build_function_wrapper(
+        sys, optimized ? jac : vals, copy(args), BuildFunctionWrapperOptions(;
+            u_arg = 1, chunk_size, chunk_sharing, require_chunking = true,
+            codegen_function_options = vals_codegen
+        )
+    )
+    chunked === nothing && return nothing
+    if scratch
+        oop = if opts.codegen.iip_config[1]
+            build_function_wrapper(
+                sys, jac, copy(args), BuildFunctionWrapperOptions(;
+                    u_arg = 1,
+                    codegen_function_options = setproperties(opts.codegen, (; iip_config = (true, false)))
+                )
+            )[1]
+        else
+            chunked[1]
+        end
+        # Keep the scratch-taking method available on the sparse-matrix adapter.
+        checked = get_iv(sys) !== nothing && opts.codegen.checkbounds
+        I, J = Int[], Int[]
+        if checked
+            I, J, _ = findnz(W_sparsity(sys))
+        end
+        return oop, :($(_ScratchJacobian)($(chunked[2]), $checked, $I, $J))
+    end
+    fill_vals = chunked[2]
+    signature = fill_vals.args[1]
+    all(arg -> arg isa Symbol, signature.args) || return nothing
+    out = signature.args[1]::Symbol
+
+    body = Expr(:block)
+    if get_iv(sys) !== nothing && opts.codegen.checkbounds
+        # checking the indices of a sparse `J` at runtime is expensive for large systems
+        I, J, _ = findnz(W_sparsity(sys))
+        push!(body.args, Expr(:call, assert_jac_length, out, I, J))
+    end
+    call = Expr(:call, _mark_helper(fill_vals), Expr(:., out, QuoteNode(:nzval)))
+    append!(call.args, @view signature.args[2:end])
+    push!(body.args, call, out)
+    iip = Expr(:function, signature, body)
+
+    oop = build_function_wrapper(
+        sys, jac, copy(args), BuildFunctionWrapperOptions(;
+            u_arg = 1,
+            codegen_function_options = setproperties(opts.codegen, (; iip_config = (true, false)))
+        )
+    )[1]
+    return oop, iip
 end
 
 function assert_jac_length(arr::SparseMatrixCSC, I::Vector{<:Integer}, J::Vector{<:Integer})
@@ -2639,3 +2756,24 @@ function generate_custom_function(
         return eval_or_rgf(fnexpr[1]; eval_expression, eval_module)
     end
 end
+
+"""
+    _ScratchJacobian(f, checkbounds, rows, cols)
+
+Sparse-matrix adapter for a scratch-backed nonzero evaluator. Both `(out, args...)`
+and `(out, scratch, args...)` return `out`; the latter reuses caller-owned scratch.
+See [`scratch_length`](@ref) for buffer sizing and wrapper limitations.
+"""
+struct _ScratchJacobian{F}
+    f::F
+    checkbounds::Bool
+    rows::Vector{Int}
+    cols::Vector{Int}
+end
+function (f::_ScratchJacobian)(out, args::Vararg{Any, N}) where {N}
+    f.checkbounds && assert_jac_length(out, f.rows, f.cols)
+    f.f(out.nzval, args...)
+    return out
+end
+
+scratch_length(f::_ScratchJacobian) = scratch_length(f.f)

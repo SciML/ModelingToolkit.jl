@@ -361,11 +361,25 @@ Given a function expression `expr`, return a callable version of it.
   this is the cache and context module for the `RuntimeGeneratedFunction`.
 - `compiler_options`: A [`CompilerOptions`](@ref) controlling LLVM optimization level,
   compilation mode, and type inference for the generated function.
+  Non-default options are unsupported for scratch constructors when `eval_expression = true`.
+
+Without `eval_expression`, on Julia versions before 1.12, the helpers that chunked code
+generation marks (`_mark_helper`), the helpers of a chunked function and the function that
+fills the stored values of a chunked sparse Jacobian, are compiled as
+`RuntimeGeneratedFunction`s of their own (see `_compile_closed_calls`). Any other code in
+`expr`, such as the closures of a system's `preface`, is compiled as it is.
 """
 function eval_or_rgf(
         expr::Expr; eval_expression = false, eval_module = @__MODULE__,
         compiler_options::CompilerOptions = CompilerOptions()
     )
+    if _is_scratch_constructor(expr)
+        if !eval_expression
+            return _compile_scratch_constructor(expr; eval_module, compiler_options)
+        elseif _has_options(compiler_options)
+            throw(ArgumentError("non-default compiler_options are unsupported for scratch constructors with eval_expression = true"))
+        end
+    end
     if _has_options(compiler_options)
         if _COMPILER_OPTIONS_SUPPORTED
             expr = _inject_compiler_options_meta(expr, compiler_options)
@@ -384,11 +398,135 @@ function eval_or_rgf(
     if eval_expression
         return eval_module.eval(expr)
     else
-        return drop_expr(RuntimeGeneratedFunction(eval_module, eval_module, expr))
+        return _compile_rgf(expr, eval_module, compiler_options)
     end
 end
 
 eval_or_rgf(::Nothing; kws...) = nothing
+
+# Whether `eval_or_rgf` compiles marked helpers separately (see `_compile_closed_calls`).
+const _SEPARATE_CLOSED_CALLS = VERSION < v"1.12"
+
+# The `RuntimeGeneratedFunction` of the function expression `expr`, whose compiler options,
+# if any, are already applied (as metadata, or by the choice of `eval_module`).
+function _compile_rgf(expr::Expr, eval_module, compiler_options::CompilerOptions)
+    if _SEPARATE_CLOSED_CALLS
+        expr = _compile_closed_calls(expr, eval_module, compiler_options)
+    end
+    return drop_expr(RuntimeGeneratedFunction(eval_module, eval_module, expr))
+end
+
+"""
+    _compile_closed_calls(expr, eval_module, compiler_options)
+
+Return the function expression `expr` with each call of a marked helper, a function that
+chunked code generation calls where it defines it, `(function (a, b, ...) ... end)(x, y, ...)`,
+and marks with `_mark_helper`, replaced by a call of a `RuntimeGeneratedFunction` of its own.
+These are the helpers of a chunked function (`_call_chunks`) and the function that fills the
+stored values of a chunked sparse Jacobian (`chunked_sparse_jacobian`), whose bodies are
+whole generated functions of their arguments that use no local variable of the code around
+them. Other code, such as a closure in the `preface` of a system, which may read a local
+variable in ways that no syntactic scan sees (for example through an interpolation in quoted
+syntax), is left as it is, and an `expr` without a marked helper is returned itself.
+
+`RuntimeGeneratedFunctions` makes each closure in its body an opaque closure. On Julia 1.10
+and 1.11, an opaque closure that is not inlined is compiled for arguments of type `Any`, so
+every call in a large helper would be dynamically dispatched and allocate. A helper of its
+own is compiled for the types of its arguments, like any other function, so `eval_or_rgf`
+does this on those versions (`_SEPARATE_CLOSED_CALLS`). A call from a
+`RuntimeGeneratedFunction` into one compiled together with it may still box its arguments
+that are not arrays (such as `MTKParameters` and the time): on Julia 1.10 always, on later
+versions when the caller is itself called from a `RuntimeGeneratedFunction`, as the helpers
+of a sparse Jacobian are. This allocates a few dozen bytes per helper call. From Julia
+1.12, opaque closures are compiled for the types of their arguments and allocate nothing,
+so the helpers are left as they are.
+"""
+function _compile_closed_calls(ex, eval_module, compiler_options::CompilerOptions)
+    ex isa Expr || return ex
+    ex.head === :quote && return ex
+    if Meta.isexpr(ex, :call) && _is_marked_helper(ex.args[1])
+        f = _unmark_helper(ex.args[1])
+        if _has_options(compiler_options) && _COMPILER_OPTIONS_SUPPORTED
+            f = _inject_compiler_options_meta(f, compiler_options)
+        end
+        callee = _compile_rgf(f, eval_module, compiler_options)
+        args = Any[_compile_closed_calls(a, eval_module, compiler_options) for a in @view ex.args[2:end]]
+        return Expr(:call, callee, args...)
+    end
+    args = Any[_compile_closed_calls(a, eval_module, compiler_options) for a in ex.args]
+    # Code without a marked helper is kept as the very same expression.
+    all(i -> args[i] === ex.args[i], eachindex(args)) && return ex
+    return Expr(ex.head, args...)
+end
+
+# The metadata that marks a helper function of chunked code generation (`_mark_helper`). Julia
+# ignores metadata it does not know, so the marked function behaves as the unmarked one.
+const _HELPER_MARK = :__mtk_generated_helper
+
+# Mark the anonymous function expression `f`, with plain argument names, which generated code
+# calls where it defines it and whose body uses no local variable of the code around it, as a
+# helper that `_compile_closed_calls` compiles separately.
+function _mark_helper(f::Expr)
+    @assert _is_plain_anonymous_function(f)
+    body = f.args[2]
+    stmts = Meta.isexpr(body, :block) ? body.args : Any[body]
+    return Expr(:function, f.args[1], Expr(:block, Expr(:meta, _HELPER_MARK), stmts...))
+end
+
+function _is_marked_helper(f)
+    _is_plain_anonymous_function(f) || return false
+    body = f.args[2]
+    Meta.isexpr(body, :block) && !isempty(body.args) || return false
+    mark = body.args[1]
+    return Meta.isexpr(mark, :meta, 1) && mark.args[1] === _HELPER_MARK
+end
+
+_unmark_helper(f::Expr) = Expr(:function, f.args[1], Expr(:block, f.args[2].args[2:end]...))
+
+function _is_plain_anonymous_function(f)
+    Meta.isexpr(f, :function, 2) || return false
+    signature = f.args[1]
+    return Meta.isexpr(signature, :tuple) && all(arg -> arg isa Symbol, signature.args)
+end
+
+# Add to `names` the symbols that occur in `ex` outside quoted syntax.
+function _referenced_names!(names::Set{Symbol}, ex)
+    if ex isa Symbol
+        push!(names, ex)
+    elseif ex isa Expr && ex.head !== :quote
+        foreach(a -> _referenced_names!(names, a), ex.args)
+    end
+    return names
+end
+
+# Realize the generated constructor without eval: only function leaves become RGFs.
+# All other fields are literal constructor data, so this also works in the caller's world.
+function _compile_scratch_component(expr; eval_module, compiler_options)
+    expr isa Expr || return expr
+    if _is_scratch_constructor(expr)
+        return _compile_scratch_constructor(expr; eval_module, compiler_options)
+    elseif Meta.isexpr(expr, :tuple)
+        return Tuple(map(x -> _compile_scratch_component(x; eval_module, compiler_options), expr.args))
+    elseif Meta.isexpr(expr, :macrocall) && expr.args[1] == GlobalRef(Base, Symbol("@noinline"))
+        helper = deepcopy(expr.args[end])
+        insert!(helper.args[2].args, 1, Expr(:meta, :noinline))
+        return eval_or_rgf(helper; eval_module, compiler_options)
+    elseif Meta.isexpr(expr, :function) || Meta.isexpr(expr, :->)
+        return eval_or_rgf(expr; eval_module, compiler_options)
+    end
+    throw(ArgumentError("unsupported scratch constructor component: $(expr.head)"))
+end
+
+function _compile_scratch_constructor(expr; eval_module, compiler_options)
+    callee = expr.args[1]
+    constructor = if Meta.isexpr(callee, :curly)
+        Core.apply_type(_ScratchChunkedFunction, callee.args[2])
+    else
+        _ScratchJacobian
+    end
+    fields = map(x -> _compile_scratch_component(x; eval_module, compiler_options), expr.args[2:end])
+    return constructor(fields...)
+end
 
 function _inject_compiler_options_meta(expr::Expr, co::CompilerOptions)
     if expr.head === :function || expr.head === :->
@@ -785,12 +923,49 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   of the output, and the generated in-place function calls them in turn while the out-of-place
   function `vcat`s their results. `-1` does this automatically, into helpers reaching about
   $DEFAULT_CHUNK_SIZE statements each, unless the helpers would recompute too many shared
-  subexpressions; `0` (the default) never splits; a positive value splits any function with more
-  reachable statements than `chunk_size` into helpers of about `chunk_size` statements. The
+  subexpressions, or, with `require_chunking`, more than one of them would make the same call
+  that is not a known scalar math function of Julia numbers (such as a call of a callable
+  parameter, of a registered function, or of a method of a Julia function on a type of the
+  user), whose cost is not known; `0` (the default) never splits; a positive value splits
+  any function with more reachable statements than `chunk_size` into helpers of about
+  `chunk_size` statements. The
   statements of each slice are counted by a traversal of the IR from its elements.
-  A chunked in-place function writes each helper's slice directly into `out`, so enabling this
-  requires that `out` does not alias any input (an unchunked function happens to tolerate this
-  only incidentally).
+  Automatic chunking (`chunk_size = -1`) without `require_chunking` writes `out` directly
+  and requires `out` to share no memory with the inputs.
+  Explicitly requested (`chunk_size > 0`) and sparse chunked in-place functions give the
+  same result as the unchunked one, which reads its
+  inputs before it stores the results, for any arguments whose memory is reachable through
+  their fields, including inputs that share memory with `out`. Its helpers write `out`
+  directly only if the inputs provably share no memory with it (`_chunk_inputs_disjoint`):
+  `out` is an `Array` or a `SubArray` of one, and walking the fields and array elements of
+  every input finds no array whose bytes meet those of `out`. This holds without allocating
+  for numbers, arrays, `MTKParameters` (including array-valued constants, interpolations and
+  other callables held as nonnumeric parameters, and `DiffCache` caches), tuples and array
+  wrappers. Otherwise the helpers write a copy of `out`, which is copied back once they have
+  all run (undefined elements of `out` that they do not write stay undefined): for an input that aliases `out`, an array with `#undef` elements, an `@atomic`
+  field that may hold a reference, or inputs too large to walk within a budget of about
+  `length(out)` values (at least 256; a `Dict` with references costs its number of slots),
+  which bounds the walk by the cost of the copy. An
+  `out` of another type, such as a `ComponentArray`, always takes this copying path. Not
+  covered: global state read by registered functions or held in modules, raw addresses held
+  as integers or wrapped by `unsafe_wrap`, and separate `mmap` views of the same file.
+- `chunk_sharing`: `:recompute` (default) recomputes shared work in each helper.
+  `:scratch` computes shared real scalar values once and passes them through scratch. It does
+  not split a function with explicit `outputidxs`, since its helpers reorder the writes.
+  Scratch sharing pays off when the argument number types are uniform. With mixed
+  number types, union-typed helpers compile and run slower, so `:recompute` may be better.
+  The in-place callable also accepts `(out, scratch, args...)` to reuse storage; use
+  [`scratch_length`](@ref) for its required size. With `wrap_gfw = true`, call
+  `f.f_iip(out, scratch, args...)` directly: the extra scratch argument is not accepted
+  by `GeneratedFunctionWrapper` itself.
+- `require_chunking`: Return `nothing` instead of the functions if `chunk_size` does not lead
+  to a split. For callers that only want to generate `expr` in this form if it is chunked,
+  and have a whole form to fall back on: automatic chunking (`chunk_size = -1`) then also
+  declines to repeat a shared call of unknown cost in more than one helper, as described
+  under `chunk_size`. A `SparseMatrixCSC` `expr` is then split by its stored values, after
+  `optimize` has been applied to the whole matrix: the first argument of the in-place
+  function is the stored-value vector (such as `J.nzval`), not the matrix, and the
+  out-of-place function is an unimplemented stub.
 - `codegen_function_options`: A [`Symbolics.CodegenFunctionOptions`](@ref) holding the
   code-generation options forwarded to `codegen_function`. `build_function_wrapper` reads
   `wrap_code` and `optimize` from it and writes the transformed values back (the composed
@@ -817,7 +992,14 @@ struct BuildFunctionWrapperOptions
     extra_assignments::Vector{Assignment}
     n_param_buffers::Union{Nothing, Int}
     chunk_size::Int
+    chunk_sharing::Symbol
+    require_chunking::Bool
     codegen::Symbolics.CodegenFunctionOptions
+end
+
+function _validate_chunk_sharing(chunk_sharing::Symbol)
+    chunk_sharing in (:recompute, :scratch) || throw(ArgumentError("invalid chunk_sharing: $chunk_sharing"))
+    return nothing
 end
 
 function BuildFunctionWrapperOptions(;
@@ -826,7 +1008,7 @@ function BuildFunctionWrapperOptions(;
         histfn = DDE_HISTORY_FUN, histfn_symbolic = histfn,
         create_bindings = false, output_type = nothing, mkarray = nothing,
         wrap_mtkparameters = true, extra_assignments = Assignment[],
-        n_param_buffers = nothing, chunk_size::Integer = 0,
+        n_param_buffers = nothing, chunk_size::Integer = 0, chunk_sharing::Symbol = :recompute, require_chunking::Bool = false,
         codegen_function_options::Symbolics.CodegenFunctionOptions = Symbolics.CodegenFunctionOptions()
     )
     # The constructor only accepts valid `build_function_wrapper` options; there is no
@@ -835,11 +1017,12 @@ function BuildFunctionWrapperOptions(;
     # `wrap_code`/`optimize` from it and writes the transformed values back before calling
     # `codegen_function`). The backwards-compatible keyword form of `build_function_wrapper`
     # is responsible for assembling that `CodegenFunctionOptions` from loose keywords.
+    _validate_chunk_sharing(chunk_sharing)
     return BuildFunctionWrapperOptions(
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn, histfn_symbolic, create_bindings, output_type, mkarray,
-        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_size,
-        codegen_function_options
+        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_size, chunk_sharing,
+        require_chunking, codegen_function_options
     )
 end
 
@@ -852,6 +1035,8 @@ arguments (documented on `BuildFunctionWrapperOptions`) are bundled into a
 [`build_function_wrapper(sys, expr, args, opts::BuildFunctionWrapperOptions)`](@ref). This
 method exists only for backwards compatibility; new code should construct a
 `BuildFunctionWrapperOptions` and call that method directly.
+`chunk_size` and `require_chunking` are wrapper options and are forwarded to that
+constructor, rather than being collected into the Symbolics code-generation options.
 """
 Base.@nospecializeinfer function build_function_wrapper(
         sys::AbstractSystem, @nospecialize(expr), @nospecialize(args...); p_start = 2,
@@ -861,7 +1046,9 @@ Base.@nospecializeinfer function build_function_wrapper(
         wrap_code = (identity, identity),
         create_bindings = false, @nospecialize(output_type::Union{Nothing, Type} = nothing), mkarray = nothing,
         wrap_mtkparameters = true, extra_assignments = Assignment[],
-        n_param_buffers::Int = -1, optimize = nothing, @nospecialize(kwargs...)
+        n_param_buffers::Int = -1, chunk_sharing::Symbol = :recompute,
+        chunk_size::Integer = 0, require_chunking::Bool = false,
+        optimize = nothing, @nospecialize(kwargs...)
     )
     # Thin, backwards-compatible keyword entry point: bundle the options into a single
     # `BuildFunctionWrapperOptions` (computing the `sys`-dependent defaults here, where
@@ -874,7 +1061,8 @@ Base.@nospecializeinfer function build_function_wrapper(
     opts = BuildFunctionWrapperOptions(;
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn, histfn_symbolic, create_bindings, output_type, mkarray,
-        wrap_mtkparameters, extra_assignments, n_param_buffers,
+        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_sharing,
+        chunk_size, require_chunking,
         codegen_function_options = Symbolics.CodegenFunctionOptions(; wrap_code, optimize, kwargs...)
     )
     return build_function_wrapper(sys, expr, collect(Any, args), opts)
@@ -891,10 +1079,18 @@ _is_plain_array_type(T) = T isa Type && T <: Array
 # the elements of `expr` are counted (a graph traversal, `ir` is typically shared with much
 # unrelated work), and each slice is grown element by element until its own reachable
 # statements, which are exactly what its helper has to compile, reach `target`.
-function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
+#
+# With `opaque_calls_once`, automatic mode also returns `nothing` if more than one slice would
+# reach the same opaque call (`_is_opaque_call`), whose cost is unknown, rather than have each
+# helper evaluate it. The chunked sparse Jacobian asks for this, since it falls back to its
+# whole evaluator; other functions, such as a right-hand side, are split as without it.
+function _chunk_ranges(
+        ir::IRStructure{VartypeT}, expr, chunk_size::Int; opaque_calls_once::Bool = false
+    )
     chunk_size == 0 && return nothing
     expr isa AbstractVector{SymbolicT} || return nothing
     auto = chunk_size < 0
+    single_opaque = auto && opaque_calls_once
     target = auto ? DEFAULT_CHUNK_SIZE : chunk_size
     idxs = map(Base.Fix1(getindex, ir), expr)
     nverts = length(ir)
@@ -914,6 +1110,8 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
     start = 1
     empty!(reachable)
     fill!(visited, false)
+    # The slice whose helper first reaches each opaque call (with `single_opaque` only).
+    opaque_owner = single_opaque ? zeros(Int32, nverts) : Int32[]
     for (i, idx) in enumerate(idxs)
         if !visited[idx]
             SU.get_reachability!(reachable, ir, idx; visited)
@@ -923,6 +1121,15 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
         if length(reachable) >= target || i == length(idxs)
             push!(ranges, start:i)
             chunked += length(reachable)
+            if single_opaque
+                slice = Int32(length(ranges))
+                for node in reachable
+                    _is_opaque_call(ir[node]) || continue
+                    # Each helper reaching a call evaluates it once more.
+                    opaque_owner[node] == 0 || return nothing
+                    opaque_owner[node] = slice
+                end
+            end
             start = i + 1
             empty!(reachable)
             fill!(visited, false)
@@ -934,20 +1141,431 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
     return ranges
 end
 
+# The pure scalar functions that the chunking heuristic counts as ordinary statements when
+# their operands are numbers of Julia's own types (`_is_known_numeric_type`): arithmetic,
+# elementary, comparison and logical functions, `ifelse`, `getindex`, and scalar special
+# functions. The functions of NaNMath, which are all scalar math, count too
+# (`_is_pure_scalar_function`). A tuple rather than a hashed set, whose hashes of functions
+# would not survive precompilation.
+const _PURE_SCALAR_FUNCTIONS = (
+    +, -, *, /, \, ^, //, inv, div, rem, mod, fld, cld, mod1, abs, abs2, sign, signbit,
+    copysign, flipsign, sqrt, cbrt, exp, exp2, exp10, expm1, log, log2, log10, log1p,
+    sin, cos, tan, sec, csc, cot, asin, acos, atan, asec, acsc, acot,
+    sinh, cosh, tanh, sech, csch, coth, asinh, acosh, atanh, asech, acsch, acoth,
+    sind, cosd, tand, sinpi, cospi, deg2rad, rad2deg, hypot, min, max, clamp,
+    floor, ceil, round, trunc, real, imag, conj, zero, one, identity, float, muladd, fma,
+    ifelse, !, &, |, xor, <, <=, >, >=, ==, !=, isless, isequal, iszero, isone, isnan,
+    isinf, isfinite, getindex, gamma, SpecialFunctions.loggamma, SpecialFunctions.digamma,
+    SpecialFunctions.trigamma, SpecialFunctions.erf, SpecialFunctions.erfc,
+    SpecialFunctions.erfinv, SpecialFunctions.erfcinv, SpecialFunctions.erfcx,
+    SpecialFunctions.beta, SpecialFunctions.logbeta, SpecialFunctions.besselj0,
+    SpecialFunctions.besselj1, SpecialFunctions.bessely0, SpecialFunctions.bessely1,
+)
+
+function _is_pure_scalar_function(f)
+    any(g -> g === f, _PURE_SCALAR_FUNCTIONS) && return true
+    return f isa Function && parentmodule(typeof(f)) === NaNMath
+end
+
+# Whether values of the symbolic type `T` are numbers of the types of Julia itself (or
+# ForwardDiff duals), or `Array`s of them, for which the methods of `_PURE_SCALAR_FUNCTIONS`
+# are those of Julia and these packages rather than of a user.
+function _is_known_numeric_type(@nospecialize(T))
+    T isa Union && return _is_known_numeric_type(T.a) && _is_known_numeric_type(T.b)
+    T isa Type || return false
+    T <: Array && return _is_known_numeric_type(eltype(T))
+    T <: Number || return false
+    return nameof(Base.moduleroot(parentmodule(T))) in (:Core, :Base, :ForwardDiff)
+end
+
+# Whether the statement `x` is a call whose cost the chunking heuristic cannot see, which
+# automatic recompute chunking must not evaluate in more than one helper. Each call counts as
+# one statement however expensive it is, so splitting could otherwise evaluate a shared
+# forcing function in every helper. Only a call of a pure scalar function on operands of
+# known numeric types is taken as cheap; any other call is opaque, including a callable
+# parameter, a registered function, and a method of a generic function of Julia on a type of
+# a user (such as `Base.atan(::Forcing, t)`), whose dispatch selects user code. A dependent
+# variable such as `x(t)` is a call of a symbolic function but an input of the generated code.
+function _is_opaque_call(x::SymbolicT)
+    iscall(x) || return false
+    f = operation(x)
+    f isa SymbolicT && return isparameter(f)
+    _is_pure_scalar_function(f) || return true
+    return !all(a -> _is_known_numeric_type(SU.symtype(a)), arguments(x))
+end
+
+"""
+    _chunk_inputs_disjoint(dests::Tuple, args::Tuple)
+
+Whether the inputs `args` of a chunked in-place function provably share no memory with
+the buffers `dests` it writes (its output, and its scratch in scratch mode), nor do those
+buffers overlap each other. Only then may the helpers write `dests` directly. Otherwise the
+caller writes into fresh buffers and copies the output at the end, so no input value that is
+reachable through the fields of the arguments can be read after an earlier helper has
+overwritten it.
+
+The proof is structural and does not rely on `Base.dataids`, which wrappers need not
+forward:
+
+  - A buffer in `dests` must be an `Array`, or a `SubArray` of one; the byte range of that
+    `Array` is what the helpers may write.
+  - An input `Array` is disjoint if its byte range does not meet a buffer and, unless its
+    elements are pointer-free isbits values, if each element is assigned and disjoint.
+  - Pointer-free isbits values (numbers, `nothing`, ...) refer to no other memory.
+  - `String`s and `Symbol`s are immutable. Types and modules are not walked: like other
+    global state, the fields of a type and the globals of a module are not covered.
+  - A `Dict` is disjoint if its storage does not meet a buffer and its keys and values are
+    disjoint; with pointer-free isbits keys and values, only its storage is checked.
+    Walking its keys and values visits every slot of the table, empty or not, so it costs
+    the number of slots (`length(d.slots)`) of the budget, charged before the walk.
+  - Any other value (`Tuple`, `MTKParameters`, `SubArray`, `PermutedDimsArray`, `Ref`,
+    closures, interpolations, custom wrappers, ...) is disjoint if all its fields are
+    defined and disjoint. The fields of a mutable object are stored in that object, which
+    Julia never allocates inside an `Array`; an `Array` that `unsafe_wrap`s the address of an
+    object is not covered.
+
+The walk gives up, which takes the copying path, when it has visited more values (or
+dictionary slots) than the budget `_walk_budget(dests)` (at least `_MIN_WALK_BUDGET`, otherwise the length of the
+buffers, which bounds the cost of the copying path), beyond the nesting depth
+`_MAX_WALK_DEPTH`, at pointers (`Ptr`, `Core.LLVMPtr`), at undefined fields and array
+elements, at `@atomic` fields that may hold references, at a `Memory` reached directly, and
+at values with no fields that are not isbits (such as a `Core.SimpleVector`), whose contents
+it cannot read. A value whose static type is abstract is walked by a dynamically dispatched
+call, and what is reached through it is walked for at most `_MAX_HOP_BUDGET` (511) values,
+after which the walk takes the copying path. The copying path is correct for any input,
+because the inputs are not written until all helpers have run.
+
+Not covered, because it is not reachable through the fields of the arguments: global state
+read by registered functions, raw addresses held as integers or wrapped by `unsafe_wrap`, and
+separate `mmap` views of the same file.
+"""
+function _chunk_inputs_disjoint(dests::Tuple, args::Tuple)
+    roots = map(_storage_root, dests)
+    _roots_known(roots) || return false
+    _dest_roots_disjoint(roots) || return false
+    a, b = _root_pair(roots)
+    return _each_disjoint_from(a, b, _walk_budget(dests), args...) >= 0
+end
+
+# The `Array` whose memory a destination buffer writes, or `nothing` if it is not known, and
+# whether that is known from the type of the buffer alone.
+_storage_root(x::Array) = x
+_storage_root(x::SubArray) = _storage_root(parent(x))
+_storage_root(x) = nothing
+_has_storage_root(::Type{<:Array}) = true
+_has_storage_root(::Type{<:SubArray{T, N, P}}) where {T, N, P} = _has_storage_root(P)
+_has_storage_root(::Type) = false
+
+_roots_known(::Tuple{Vararg{Array}}) = true
+_roots_known(_) = false
+
+# The walk passes the destination arrays, which are heap objects, rather than isbits byte
+# ranges, so that dynamically dispatched calls over abstractly typed values need no boxing.
+_root_pair(roots::Tuple{Array}) = (roots[1], nothing)
+_root_pair(roots::Tuple{Array, Array}) = roots
+
+_dest_roots_disjoint(::Tuple{Any}) = true
+_dest_roots_disjoint(r::Tuple{Any, Any}) = _span_clear(r[1], nothing, _storage_span(r[2]))
+
+# Byte range of the memory of an `Array` or a `Memory`.
+function _storage_span(x)
+    start = UInt(pointer(x))
+    return (start, start + UInt(sizeof(x)))
+end
+
+function _span_off(root, s)
+    r = _storage_span(root)
+    return s[2] <= r[1] || r[2] <= s[1]
+end
+_span_clear(a, b, s) = _span_off(a, s) && (b === nothing || _span_off(b, s))
+
+# The number of values the walk may visit before it gives up. The copying path costs a copy
+# of the buffers and a copy back, so a walk of about as many steps costs no more than the
+# path it may avoid; the floor keeps the fast path for small outputs with ordinary inputs.
+const _MIN_WALK_BUDGET = 256
+_walk_budget(dests::Tuple) = max(_MIN_WALK_BUDGET, sum(length, dests))
+
+# Deep structures take the copying path; the budget also ends cycles.
+const _MAX_WALK_DEPTH = 16
+# A walk of a value whose type is not known where it is read is a dynamically dispatched
+# call, which boxes its `Int` arguments and result unless they are small enough for Julia's
+# cache of boxed integers. Such a call is given at most this much of the budget.
+const _MAX_HOP_BUDGET = 511
+# Values of concrete type are walked inline, up to this many per generated walk.
+const _MAX_INLINE_NODES = 64
+
+# Splat recursion rather than `all` with a closure, which can box over heterogeneous tuples.
+# `Vararg{Any, N}` makes Julia specialize on the remaining arguments instead of boxing them.
+# The walk returns the remaining budget, or -1 if it gave up.
+_each_disjoint_from(a, b, budget) = budget
+function _each_disjoint_from(a, b, budget, x, rest::Vararg{Any, N}) where {N}
+    budget = _disjoint_walk(a, b, 0, budget, x)
+    budget < 0 && return budget
+    return _each_disjoint_from(a, b, budget, rest...)
+end
+
+# A pointer is the only way an isbits value can refer to other memory. Generators may only
+# call functions defined before them.
+function _ptr_free_type(T)
+    isprimitivetype(T) && return !(T <: Ptr || T <: Core.LLVMPtr)
+    return all(_ptr_free_type, fieldtypes(T))
+end
+_ptr_free_isbits(T) = isconcretetype(T) && isbitstype(T) && _ptr_free_type(T)
+
+# Statements that walk the value `val` of declared type `T`, `level` values below the value
+# the generated walk was called with. They decrement `budget` per value visited, per call,
+# and per array element that needs no visit of its own, and return -1 from the walk if it
+# gives up, or `nothing` if `val` needs no check. A value of concrete
+# type is walked inline: passing an immutable that holds references to a call that
+# inference leaves dynamic, as it may for this recursion, would allocate a box for it. A
+# value of abstract type, or of a type that repeats on the current inline path (which keeps
+# recursive types from expanding exponentially), is walked by a call.
+function _walk_stmts(T, val, level, seen, nodes)
+    if isconcretetype(T) && isbitstype(T)
+        return _ptr_free_type(T) ? nothing : :(return -1)
+    end
+    (T === String || T === Symbol || T === Module || T <: Type) && return nothing
+    level < _MAX_WALK_DEPTH || return :(return -1)
+    if !isconcretetype(T) || T in seen || nodes[] >= _MAX_INLINE_NODES
+        return _walk_call(val, level)
+    end
+    nodes[] += 1
+    seen = (seen..., T)
+    y = gensym(:value)
+    body = Expr(:block, :(budget -= 1), :(budget < 0 && return -1))
+    if T <: Array
+        push!(body.args, :(_span_clear(a, b, _storage_span($y)) || return -1))
+        if !_ptr_free_isbits(eltype(T))
+            i = gensym(:i)
+            el = _walk_stmts(eltype(T), :(@inbounds $y[$i]), level + 1, seen, nodes)
+            # Elements such as `String`s need no visit, but they still cost a step each.
+            el === nothing && (el = :(budget -= 1; budget < 0 && return -1))
+            push!(
+                body.args, :(
+                    for $i in eachindex($y)
+                        isassigned($y, $i) || return -1
+                        $el
+                    end
+                )
+            )
+        end
+    elseif T <: Dict
+        for field in (:slots, :keys, :vals)
+            span = :(_storage_span(getfield($y, $(QuoteNode(field)))))
+            push!(body.args, :(_span_clear(a, b, $span) || return -1))
+        end
+        K, V = keytype(T), valtype(T)
+        if !(_ptr_free_isbits(K) && _ptr_free_isbits(V))
+            k, v = gensym(:key), gensym(:val)
+            kex = _walk_stmts(K, k, level + 1, seen, nodes)
+            vex = _walk_stmts(V, v, level + 1, seen, nodes)
+            # Keys and values that need no check, such as `Symbol`s, need no loop. The loop
+            # visits every slot of the table, empty or not, so it costs the number of slots,
+            # charged before it runs: a large reserved table with few entries gives up.
+            if !(kex === vex === nothing)
+                nslots = :(length(getfield($y, :slots)))
+                push!(body.args, :(budget -= $nslots), :(budget < 0 && return -1))
+                push!(
+                    body.args, :(
+                        for ($k, $v) in $y
+                            $kex
+                            $vex
+                        end
+                    )
+                )
+            end
+        end
+    elseif fieldcount(T) == 0
+        # A value that is not isbits yet has no fields holds memory the walk cannot read,
+        # such as the elements of a `Core.SimpleVector`.
+        return :(return -1)
+    else
+        for i in 1:fieldcount(T)
+            FT = fieldtype(T, i)
+            _ptr_free_isbits(FT) && continue
+            # An `@atomic` field may be written concurrently; it is not read.
+            Base.isfieldatomic(T, i) && return :(return -1)
+            push!(body.args, :(isdefined($y, $i) || return -1))
+            fex = _walk_stmts(FT, :(getfield($y, $i)), level + 1, seen, nodes)
+            fex === nothing || push!(body.args, fex)
+        end
+    end
+    return :(
+        let $y = $val
+            $body
+        end
+    )
+end
+
+function _walk_call(val, level)
+    given, rest = gensym(:given), gensym(:rest)
+    return quote
+        budget -= 1
+        budget < 0 && return -1
+        $given = min(budget, $_MAX_HOP_BUDGET)
+        $rest = _disjoint_walk(a, b, depth + $level, $given, $val)::Int
+        $rest < 0 && return -1
+        budget -= $given - $rest
+    end
+end
+
+# The walk of `x`, starting `depth` values below an argument: the remaining budget, or -1.
+@generated function _disjoint_walk(a, b, depth, budget, x)
+    stmts = _walk_stmts(x, :x, 0, (), Ref(0))
+    return quote
+        depth < $_MAX_WALK_DEPTH || return -1
+        $stmts
+        return budget
+    end
+end
+
+# A copy of a buffer with its type, so that the helpers are compiled for one output type
+# whichever path is taken. A `SubArray` is copied into a new parent that holds only its
+# elements, if its index types allow it (integers, unit and step ranges, slices of `OneTo`
+# and integer vectors). Otherwise it keeps its indices into an uninitialised parent of the
+# type and size of the original one, a view itself if that is a view: one allocation of that
+# size, of which only the viewed elements are written. Undefined elements (`#undef`) of a
+# buffer of references stay undefined in the copy, as `copy` keeps them for an `Array`; a
+# buffer of isbits values is copied in bulk.
+_same_type_copy(x::Array) = copy(x)
+function _same_type_copy(x::SubArray)
+    y = _same_type_similar(x)
+    _store_assigned!(y, x)
+    return y
+end
+
+# Store the elements of `src` into `dest`, which has its shape, leaving the elements of
+# `dest` whose counterparts in `src` are undefined as they are.
+function _store_assigned!(dest, src)
+    if isbitstype(eltype(src))
+        copyto!(dest, src)
+    else
+        for (i, j) in zip(eachindex(dest), eachindex(src))
+            isassigned(src, j) && (dest[i] = src[j])
+        end
+    end
+    return dest
+end
+
+# Store into `out` what the helpers of a chunked in-place function wrote into `target`, unless
+# they wrote `out` itself. `target` is a copy of `out` (`_chunk_output_target`), so elements
+# that are undefined in `target` were undefined in `out` and were not written: they stay
+# undefined in `out` rather than being read.
+function _copy_back!(out, target)
+    target === out || _store_assigned!(out, target)
+    return out
+end
+
+# As `_copy_back!(out, target)`, but the increasing positions `skipped` (zeros skipped by
+# `skipzeros`) were not written by any helper and are not stored: they hold the values `out`
+# had when it was copied, which must not overwrite a value an earlier position stored into
+# an element of `out` that they share (a view with repeated indices).
+function _copy_back!(out, target, skipped::Vector{Int})
+    target === out && return out
+    isempty(skipped) && return _copy_back!(out, target)
+    next = 1
+    for (k, (i, j)) in enumerate(zip(eachindex(out), eachindex(target)))
+        if next <= length(skipped) && skipped[next] == k
+            next += 1
+            continue
+        end
+        if isbitstype(eltype(target)) || isassigned(target, j)
+            out[i] = target[j]
+        end
+    end
+    return out
+end
+_same_type_similar(x::Array) = similar(x)
+function _same_type_similar(x::SubArray)
+    y = _compact_view(x)
+    y isa typeof(x) && return y
+    return typeof(x)(_same_type_similar(parent(x)), x.indices, x.offset1, x.stride1)
+end
+function _compact_view(x::SubArray)
+    indices = map(_compact_index, x.indices)
+    any(isnothing, indices) && return nothing
+    extents = map(i -> i isa Integer ? 1 : length(i), x.indices)
+    N = ndims(parent(x))
+    dims = ntuple(k -> k <= length(extents) ? extents[k] : 1, Val(N))
+    return view(similar(parent(x), dims), indices...)
+end
+_compact_index(i::Integer) = one(i)
+_compact_index(i::Base.OneTo) = typeof(i)(length(i))
+_compact_index(i::UnitRange) = typeof(i)(1, length(i))
+_compact_index(i::StepRange) = typeof(i)(1, 1, length(i))
+_compact_index(i::Base.Slice{<:Base.OneTo}) = typeof(i)(_compact_index(i.indices))
+_compact_index(i::Vector{<:Integer}) = typeof(i)(1:length(i))
+_compact_index(i) = nothing
+
+# The buffer a chunked in-place function writes into: `out` itself if no input can alias it,
+# otherwise a copy that is written back after all helpers have run. An `out` whose memory is
+# not known from its type is always copied, so the result has a single type.
+function _chunk_output_target(out, args::Tuple)
+    _has_storage_root(typeof(out)) || return copy(out)
+    return _chunk_inputs_disjoint((out,), args) ? out : _same_type_copy(out)
+end
+
+# The local name of the buffer the helpers of a chunked in-place function write. It is fixed
+# rather than a `gensym`, so that building the same function twice gives equal expressions
+# and hence the same `RuntimeGeneratedFunction`, which is compiled once. If an argument or a
+# helper already uses the name, a numbered one that none uses is taken.
+function _chunk_target_name(signature, helpers)
+    used = _referenced_names!(Set{Symbol}(), signature)
+    foreach(helper -> _referenced_names!(used, helper), helpers)
+    name = :__mtk_chunk_target
+    i = 0
+    while name in used
+        i += 1
+        name = Symbol(:__mtk_chunk_target_, i)
+    end
+    return name
+end
+
 # Combine the helper functions `helpers` (generated anonymous `:function` expressions with the
 # same signature) into one function with that signature. The in-place version calls each
 # helper in turn and returns `out`, the out-of-place version `vcat`s the results of the helpers.
-function _call_chunks(helpers::Vector{Expr}, iip::Bool)
+# A helper writes its slice before later helpers read the inputs. With `protect_output`,
+# unless the inputs provably
+# share no memory with `out` (`_chunk_inputs_disjoint`), the in-place version therefore runs
+# the helpers on a copy of `out` and copies it back at the end, so that, like the unchunked
+# function, it reads every input value reachable through the fields of its arguments before
+# it stores into `out`. The helpers are called from one place, with a target of one type
+# (`_chunk_output_target`), so each is compiled once. The helpers are marked (`_mark_helper`)
+# so that `eval_or_rgf` may compile them separately. `skipped` are the increasing output
+# positions that no helper writes (zeros skipped by `skipzeros`), which the copy back of the
+# in-place version does not store.
+function _call_chunks(
+        helpers::Vector{Expr}, iip::Bool,
+        skipped::Vector{Int} = Int[]; protect_output::Bool = true
+    )
     signature = helpers[1].args[1]
     all(arg -> arg isa Symbol, signature.args) || return nothing
     body = Expr(:block)
+    out = signature.args[1]
+    target = out
+    if iip && protect_output
+        target = _chunk_target_name(signature, helpers)
+        inputs = Expr(:tuple)
+        append!(inputs.args, @view signature.args[2:end])
+        choose = GlobalRef(@__MODULE__, :_chunk_output_target)
+        push!(body.args, :($target = $choose($out, $inputs)))
+    end
     results = Expr(:call, :vcat)
     for helper in helpers
-        call = Expr(:call, helper)
-        append!(call.args, signature.args)
+        call = Expr(:call, _mark_helper(helper), target)
+        append!(call.args, @view signature.args[2:end])
         push!(iip ? body.args : results.args, call)
     end
-    push!(body.args, iip ? signature.args[1] : results)
+    if iip
+        if protect_output
+            copyback = Expr(:call, GlobalRef(@__MODULE__, :_copy_back!), out, target)
+            isempty(skipped) || push!(copyback.args, skipped)
+            push!(body.args, copyback)
+        end
+        push!(body.args, out)
+    else
+        push!(body.args, results)
+    end
     return Expr(:function, signature, body)
 end
 
@@ -965,7 +1583,7 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
     for range in chunk_ranges
         helper_opts = setproperties(
             opts, (;
-                chunk_size = 0,
+                chunk_size = 0, require_chunking = false,
                 codegen = setproperties(
                     opts.codegen, (; outputidxs = collect(range), iip_config = helper_iip_config)
                 ),
@@ -975,14 +1593,27 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
         vcat_oop && push!(oop_helpers, oop)
         push!(iip_helpers, iip)
     end
-    iip = _call_chunks(iip_helpers, true)
+    # The helpers write no zero with `skipzeros`, as the unchunked function does not, so the
+    # copy back must not store those positions either.
+    skipped = Int[]
+    if opts.codegen.skipzeros
+        for (i, x) in enumerate(expr)
+            _iszero(x) && push!(skipped, i)
+        end
+    end
+    # Automatic chunking (chunk_size = -1) without require_chunking writes out directly
+    # and requires out to share no memory with the inputs.
+    iip = _call_chunks(
+        iip_helpers, true, skipped;
+        protect_output = opts.chunk_size > 0 || opts.require_chunking
+    )
     iip === nothing && return nothing
     if vcat_oop
         oop = _call_chunks(oop_helpers, false)
     else
         whole_opts = setproperties(
             opts, (;
-                chunk_size = 0,
+                chunk_size = 0, require_chunking = false,
                 codegen = setproperties(opts.codegen, (; iip_config = (true, false))),
             )
         )
@@ -990,6 +1621,51 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
     end
     oop === nothing && return nothing
     return oop, iip
+end
+
+# The in-place function that fills the stored values of the sparse matrix `jac`, split into
+# helpers, or `nothing`. The `optimize` rules of `codegen_options` are written for the whole
+# matrix, so they are applied to it first, to the same `ir` and `jac` as in the unchunked
+# function, and its optimized stored values are then split over the optimized IR, by
+# `_chunk_ranges` (with `opaque_calls_once`) or `_build_scratch_chunked`. The helpers apply
+# no rules of their own. A matrix whose rules change its sparsity pattern, or give anything
+# other than a sparse matrix of symbolic values, is left whole. The out-of-place function is
+# a stub: the caller generates the whole one.
+function _chunk_stored_values(ir, jac::SparseMatrixCSC, args, codegen_options, chunk_size, chunk_sharing)
+    optimized_ir, optimized = SU.Code.apply_optimization_rules(
+        ir, Symbolics._recursive_unwrap(jac), codegen_options.optimize
+    )
+    optimized isa SparseMatrixCSC && size(optimized) == size(jac) &&
+        optimized.colptr == jac.colptr && rowvals(optimized) == rowvals(jac) || return nothing
+    all(x -> x isa SymbolicT, nonzeros(optimized)) || return nothing
+    vals = SymbolicT[x for x in nonzeros(optimized)]
+    codegen_options = setproperties(
+        codegen_options, (; optimize = nothing, iip_config = (false, true))
+    )
+    if chunk_sharing === :scratch
+        return _build_scratch_chunked(optimized_ir, vals, args, codegen_options, chunk_size)
+    end
+    for x in vals
+        SU.populate_ir!(optimized_ir, x)
+    end
+    ranges = _chunk_ranges(optimized_ir, vals, Int(chunk_size); opaque_calls_once = true)
+    ranges === nothing && return nothing
+    helpers = Expr[]
+    for range in ranges
+        helper_options = setproperties(codegen_options, (; outputidxs = collect(range)))
+        push!(
+            helpers, Symbolics.codegen_function(optimized_ir, vals[range], args, helper_options)[2]
+        )
+    end
+    skipped = Int[]
+    if codegen_options.skipzeros
+        for (i, x) in enumerate(vals)
+            _iszero(x) && push!(skipped, i)
+        end
+    end
+    iip = _call_chunks(helpers, true, skipped)
+    iip === nothing && return nothing
+    return Symbolics.get_unimplemented_fn(length(args), "out-of-place"), iip
 end
 
 """
@@ -1011,7 +1687,7 @@ Base.@nospecializeinfer function build_function_wrapper(
     (;
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn_symbolic, create_bindings, output_type, mkarray, wrap_mtkparameters,
-        extra_assignments, n_param_buffers, chunk_size,
+        extra_assignments, n_param_buffers, chunk_size, chunk_sharing,
     ) = opts
     orig_args = args
     # Resolve the `sys`/`args`-dependent defaults (left as `nothing` when constructing the
@@ -1023,6 +1699,9 @@ Base.@nospecializeinfer function build_function_wrapper(
     # `n_param_buffers` as `nothing`; normalize it to the sentinel here.
     n_param_buffers = n_param_buffers === nothing ? -1 : n_param_buffers
     isscalar = !(expr isa AbstractArray || symbolic_type(expr) == ArraySymbolic())
+    # A sparse matrix that must be chunked is split by its stored values, after `optimize`
+    # has been applied to the whole matrix (`_chunk_stored_values`).
+    stored_values = opts.require_chunking && expr isa SparseMatrixCSC
     # Copy so the in-place mutations below (`insert!`, `deleteat!`, `setindex!`) do not
     # affect the caller's vector.
     args = copy(args)
@@ -1078,19 +1757,23 @@ Base.@nospecializeinfer function build_function_wrapper(
 
     # A very large function is split into helpers that each fill a slice of the output, decided
     # here from the reachable statements, before any of the work below is done on the whole
-    # function. The chunked in-place function requires that `out` does not alias any input.
-    if chunk_size != 0 && opts.codegen.iip_config == (true, true) && !wrap_delays &&
+    # function. The chunked in-place function copies array inputs that alias `out` first.
+    if opts.chunk_sharing === :recompute && chunk_size != 0 && opts.codegen.iip_config == (true, true) && !wrap_delays &&
             !create_bindings && isempty(compress_args) && isempty(extra_assignments) &&
             pref === nothing &&
             all(==(identity), opts.codegen.wrap_code) && opts.codegen.outputidxs === nothing &&
             mkarray === nothing && _is_plain_array_type(output_type) &&
             _is_plain_array_type(opts.codegen.similarto)
-        chunk_ranges = _chunk_ranges(ir, expr, chunk_size)
+        chunk_ranges = _chunk_ranges(
+            ir, expr, chunk_size; opaque_calls_once = opts.require_chunking
+        )
         if chunk_ranges !== nothing
             chunked = _build_chunked(sys, expr, orig_args, opts, chunk_ranges)
             chunked === nothing || return chunked
         end
     end
+    opts.require_chunking && opts.chunk_sharing === :recompute && !stored_values &&
+        return nothing
 
     # Subset the `IRStructure` so that optimization passes run on the minimal set of
     # expressions
@@ -1217,6 +1900,25 @@ Base.@nospecializeinfer function build_function_wrapper(
     # rest (`nanmath`, `checkbounds`, `iip_config`, ...), so `codegen_function` still sees a
     # single concrete `CodegenFunctionOptions` type and is compiled once.
     codegen_options = setproperties(opts.codegen, (; wrap_code, similarto, optimize))
+    if stored_values
+        expr isa SparseMatrixCSC && opts.chunk_size != 0 && !wrap_delays &&
+            !create_bindings && isempty(compress_args) && isempty(extra_assignments) &&
+            pref === nothing && all(==(identity), opts.codegen.wrap_code) &&
+            opts.codegen.outputidxs === nothing || return nothing
+        return _chunk_stored_values(
+            ir, expr, args, codegen_options, opts.chunk_size, opts.chunk_sharing
+        )
+    end
+    if opts.chunk_sharing === :scratch && opts.chunk_size != 0 &&
+            !wrap_delays && !create_bindings && isempty(compress_args) &&
+            isempty(extra_assignments) && pref === nothing &&
+            all(==(identity), opts.codegen.wrap_code)
+        ir, expr = SU.Code.apply_optimization_rules(ir, Symbolics._recursive_unwrap(expr), optimize)
+        codegen_options = setproperties(codegen_options, (; optimize = nothing))
+        chunked = _build_scratch_chunked(ir, expr, args, codegen_options, opts.chunk_size)
+        chunked === nothing || return chunked
+    end
+    opts.require_chunking && return nothing
     return Symbolics.codegen_function(ir, expr, args, codegen_options)
 end
 
