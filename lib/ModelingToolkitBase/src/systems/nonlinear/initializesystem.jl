@@ -844,9 +844,9 @@ function promote_with_nothing(::Type{T}, p::MTKParameters) where {T}
     return p
 end
 function promote_with_nothing(::Type{T}, p::SciMLBase.DespecializedParameters) where {T}
-    return SciMLBase.DespecializedParameters(
-        promote_with_nothing(T, SciMLBase.unwrap_parameters(p))
-    )
+    unwrapped = promote_with_nothing(T, SciMLBase.unwrap_parameters(p))
+    T <: ForwardDiff.Dual && unwrapped isa MTKParameters && return unwrapped
+    return SciMLBase.DespecializedParameters(unwrapped)
 end
 
 function promote_u0_p(u0, p, t0)

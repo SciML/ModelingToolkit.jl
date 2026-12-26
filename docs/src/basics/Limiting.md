@@ -123,8 +123,11 @@ initialization system and compiled into its `postcondition` hook:
     numeric `remake` reuses the initial auxiliary seed chosen when building the problem.
     Because `limited` is stripped during time-dependent compilation,
     a non-affine limited quantity that algebraically folds into an enclosing expression
-    (for example, `limited(v^2, L)^2` simplifying to `v^4`) may not be re-matched during
-    initialization augmentation. For least-squares initialization (both non-square and
+    (for example, `limited(v^2, L)^2` simplifying to `v^4`) or whose unary minus is
+    distributed across a sum (for example, `Vs - limited(v1^2 + v2^2, L)`) may not be
+    re-matched during initialization augmentation, leaving the auxiliary unknown decoupled
+    unless the limited expression is introduced as an explicit variable. For least-squares
+    initialization (both non-square and
     square structurally singular systems), affine single-unknown limiters still apply while
     non-affine limiters are omitted to preserve the original objective.
   - Multi-block initialization problems (`SCCNonlinearProblem`) attach the `postcondition`

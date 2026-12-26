@@ -7,6 +7,7 @@ using ForwardDiff
 using NonlinearSolve
 using Random
 import NonlinearSolveBase
+using OrdinaryDiffEqBDF
 using OrdinaryDiffEqSDIRK
 # `NonlinearSolveAlg` — the only stepper option that consumes `ODEFunction.nlstep_data` —
 # is not exported by any package that declares it.
@@ -1205,6 +1206,179 @@ end
                 @test oprob3.f.initialization_data.initializeprob.u0[aux_idx] == seed
                 @test oprob.u0 == u0_orig
             end
+            # Array-unknown model: `var"#limited_1"` must not inherit an expression
+            # guess referencing unguessed array unknowns, so numeric remake reuses the
+            # exact fresh auxiliary seed.
+            @variables ax(t) aw(t)[1:2]
+            @parameters aVs = 5.0
+            @mtkcompile s_arr = System(
+                [D(ax) ~ -ax, 0 ~ aVs - limited(aw[1]^2 + aw[2]^2, L) - aw[1], 0 ~ aw[2] - 0.5 * aw[1]],
+                t
+            )
+            for mg in (
+                    ModelingToolkitBase.MissingGuessValue.Constant(0.25),
+                    ModelingToolkitBase.MissingGuessValue.Random(MersenneTwister(7)),
+                )
+                oprob = ODEProblem(
+                    s_arr, [ax => 1.0], (0.0, 0.1);
+                    missing_guess_value = mg, use_scc = false
+                )
+                ip = oprob.f.initialization_data.initializeprob
+                aux = only(filter(u -> occursin("limited_1", string(u)), unknowns(ip.f.sys)))
+                aux_idx = findfirst(isequal(aux), unknowns(ip.f.sys))
+                seed = ip.u0[aux_idx]
+                if ModelingToolkitBase.Moshi.Data.isa_variant(
+                        mg, ModelingToolkitBase.MissingGuessValue.Constant
+                    )
+                    @test seed == 0.25
+                end
+                setter = ModelingToolkitBase.SymbolicIndexingInterface.setp_oop(oprob, [aVs])
+                oprob2 = remake(oprob; p = setter(oprob, [6.0]))
+                @test oprob2.f.initialization_data.initializeprob.u0[aux_idx] == seed
+            end
+        end
+        @testset "ForwardDiff through limited ODE initialization (MTKParameters IFT)" begin
+            L_half = max(limitold - 0.5, min(limitold + 0.5, limitnew))
+            @variables x(t) v1(t) v2(t)
+            @parameters Vs = 5.0
+            @mtkcompile s_h = System(
+                [D(x) ~ -x, 0 ~ Vs - limited(v1^2 + v2^2, L_half) - v1, 0 ~ v2 - 0.5 * v1],
+                t
+            )
+            v1_exact = (-1 + sqrt(26.0)) / 2.5
+            v1_neg = (-1 - sqrt(26.0)) / 2.5
+            dv1_exact = 1 / sqrt(26.0)
+            mg = ModelingToolkitBase.MissingGuessValue.Constant(0.25)
+
+            for use_scc in (false, true)
+                for init_kw in (
+                        (;),
+                        (; initializealg = SciMLBase.OverrideInit(nlsolve = NewtonRaphson())),
+                        (; postcondition = nothing),
+                    )
+                    prob_kw = haskey(init_kw, :postcondition) ?
+                        (; missing_guess_value = mg, use_scc, postcondition = nothing) :
+                        (; missing_guess_value = mg, use_scc)
+                    solve_kw = haskey(init_kw, :initializealg) ?
+                        (; abstol = 1.0e-12, reltol = 1.0e-12, initializealg = init_kw.initializealg) :
+                        (; abstol = 1.0e-12, reltol = 1.0e-12)
+                    op0 = ODEProblem(s_h, Dict(x => 1.0, Vs => 5.0), (0.0, 0.1); prob_kw...)
+                    sol0 = solve(op0, FBDF(); solve_kw...)
+                    v10 = sol0[v1][1]
+                    if @isdefined(ModelingToolkit)
+                        @test v10 ≈ v1_exact atol = 1.0e-10
+                    else
+                        @test isapprox(v10, v1_exact; atol = 1.0e-10) ||
+                            isapprox(v10, v1_neg; atol = 1.0e-10)
+                    end
+                    dv_expected = 1 / (2.5 * v10 + 1)
+                    dv = ForwardDiff.derivative(5.0) do vs_val
+                        opd = ODEProblem(
+                            s_h, Dict(x => 1.0, Vs => vs_val), (0.0, 0.1); prob_kw...
+                        )
+                        solve(opd, FBDF(); solve_kw...)[v1][1]
+                    end
+                    @test dv ≈ dv_expected atol = 1.0e-8
+                end
+            end
+
+            # Direct InitializationProblem solve across all polyalg sub-algorithms.
+            for alg in (
+                    FastShortcutNonlinearPolyalg(),
+                    Broyden(),
+                    Klement(),
+                    NewtonRaphson(),
+                    TrustRegion(),
+                    RobustMultiNewton(),
+                )
+                ip0 = ModelingToolkitBase.InitializationProblem(
+                    s_h, 0.0, Dict(x => 1.0, Vs => 5.0);
+                    missing_guess_value = mg, use_scc = false
+                )
+                sol0_ip = solve(ip0, alg; abstol = 1.0e-12, reltol = 1.0e-12)
+                if !@isdefined(ModelingToolkit) && !SciMLBase.successful_retcode(sol0_ip)
+                    continue
+                end
+                v1_idx0 = findfirst(isequal(v1), unknowns(ip0.f.sys))
+                dv_expected = 1 / (2.5 * sol0_ip.u[v1_idx0] + 1)
+                d_ip = ForwardDiff.derivative(5.0) do vs_val
+                    ipd = ModelingToolkitBase.InitializationProblem(
+                        s_h, 0.0, Dict(x => 1.0, Vs => vs_val);
+                        missing_guess_value = mg, use_scc = false
+                    )
+                    sol_ip = solve(ipd, alg; abstol = 1.0e-12, reltol = 1.0e-12)
+                    v1_idx = findfirst(isequal(v1), unknowns(ipd.f.sys))
+                    sol_ip.u[v1_idx]
+                end
+                @test d_ip ≈ dv_expected atol = 1.0e-8
+            end
+            # SimpleNewtonRaphson does not support `postcondition`; verify the
+            # MTKParameters IFT disambiguation method works when opted out.
+            d_simple = ForwardDiff.derivative(5.0) do vs_val
+                ipd = ModelingToolkitBase.InitializationProblem(
+                    s_h, 0.0, Dict(x => 1.0, Vs => vs_val);
+                    missing_guess_value = mg, use_scc = false, postcondition = nothing
+                )
+                sol_ip = solve(ipd, SimpleNewtonRaphson(); abstol = 1.0e-12, reltol = 1.0e-12)
+                v1_idx = findfirst(isequal(v1), unknowns(ipd.f.sys))
+                sol_ip.u[v1_idx]
+            end
+            @test d_simple ≈ dv1_exact atol = 1.0e-8
+
+            # Multi-parameter gradient (chunk size N = 2).
+            @variables x2(t) w1(t) w2(t)
+            @parameters p1 = 5.0 p2 = 0.5
+            @mtkcompile s_g = System(
+                [D(x2) ~ -x2, 0 ~ p1 - limited(w1^2 + w2^2, L_half) - w1, 0 ~ w2 - p2 * w1],
+                t
+            )
+            g = ForwardDiff.gradient([5.0, 0.5]) do pv
+                opd = ODEProblem(
+                    s_g, Dict(x2 => 1.0, p1 => pv[1], p2 => pv[2]), (0.0, 0.1);
+                    missing_guess_value = mg, use_scc = false
+                )
+                solve(opd, FBDF(); abstol = 1.0e-12, reltol = 1.0e-12)[w1][1]
+            end
+            # w1^2 * (1 + p2^2) + w1 - p1 = 0 => dw1/dp1 = 1/sqrt(26), dw1/dp2 = -2*p2*w1^2/sqrt(26)
+            @test g[1] ≈ dv1_exact atol = 1.0e-8
+            @test g[2] ≈ -(2 * 0.5 * v1_exact^2) / sqrt(26.0) atol = 1.0e-8
+
+            # Differential IC sensitivity (Dual in p.initials).
+            @variables xd(t) vd(t)
+            @parameters Vd = 5.0
+            @mtkcompile s_ic = System(
+                [D(xd) ~ -xd, 0 ~ Vd * xd - limited(vd^2, L_half) - vd], t
+            )
+            d_ic = ForwardDiff.derivative(1.0) do x0
+                opd = ODEProblem(
+                    s_ic, Dict(xd => x0, Vd => 5.0), (0.0, 0.1);
+                    missing_guess_value = mg, use_scc = false
+                )
+                solve(opd, FBDF(); abstol = 1.0e-12, reltol = 1.0e-12)[vd][1]
+            end
+            @test d_ic ≈ 5.0 / sqrt(21.0) atol = 1.0e-8
+
+            # Out-of-place (iip = false).
+            d_oop = ForwardDiff.derivative(5.0) do vs_val
+                opd = ODEProblem{false}(
+                    s_h, Dict(x => 1.0, Vs => vs_val), (0.0, 0.1);
+                    missing_guess_value = mg, use_scc = false
+                )
+                solve(opd, FBDF(); abstol = 1.0e-12, reltol = 1.0e-12)[v1][1]
+            end
+            @test d_oop ≈ dv1_exact atol = 1.0e-8
+
+            # Numeric remake with Dual parameter on a concretized Float64 ODEProblem.
+            op_f64 = ODEProblem(
+                s_h, Dict(x => 1.0, Vs => 5.0), (0.0, 0.1);
+                missing_guess_value = mg, use_scc = false
+            )
+            setter_vs = ModelingToolkitBase.SymbolicIndexingInterface.setp_oop(op_f64, [Vs])
+            d_remake = ForwardDiff.derivative(5.0) do vs_val
+                opd = remake(op_f64; p = setter_vs(op_f64, [vs_val]))
+                solve(opd, FBDF(); abstol = 1.0e-12, reltol = 1.0e-12)[v1][1]
+            end
+            @test d_remake ≈ dv1_exact atol = 1.0e-8
         end
         @testset "generate_limited_postcondition uses flat_unknowns indices" begin
             @variables w[1:2] v

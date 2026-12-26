@@ -639,6 +639,15 @@ function _replace_differentials(ir::IRStructure{VartypeT}, q::SymbolicT)
     return SU.IRSubstituter{false}(ir, rules)(q)
 end
 
+function _has_concrete_init_value(dd, v::SymbolicT)
+    if SU.is_array_shape(SU.shape(v))
+        return all(vi -> _has_concrete_init_value(dd, unwrap(vi)), collect(v))
+    end
+    val = get_possibly_indexed(dd, v, COMMON_NOTHING)
+    return val !== COMMON_NOTHING && val !== COMMON_MISSING && val !== nothing &&
+        !isequal(val, COMMON_NOTHING)
+end
+
 function _augment_init_limiters(
         isys0::AbstractSystem,
         specs::Vector{Tuple{SymbolicT, SymbolicT, SymbolicT, SymbolicT}}
@@ -674,12 +683,15 @@ function _augment_init_limiters(
     lowered_eqs = _substitute_equations(ir, rules, equations(isys0))
     newguesses = copy(get_guesses(isys0))
     newics = copy(get_initial_conditions(isys0))
-    isys0_dvs = Set{SymbolicT}(unwrap.(flat_unknowns(isys0)))
+    isys0_dvs = union(
+        Set{SymbolicT}(unwrap.(flat_unknowns(isys0))),
+        as_atomic_array_set(unknowns(isys0))
+    )
     for (var, q0, q_resolved) in guessmap
         qvars = filter(in(isys0_dvs), unwrap.(get_variables(q_resolved)))
-        if all(
-                v -> has_possibly_indexed_value(newics, v) ||
-                    has_possibly_indexed_value(newguesses, v),
+        if !isempty(qvars) && all(
+                v -> _has_concrete_init_value(newics, v) ||
+                    _has_concrete_init_value(newguesses, v),
                 qvars
             )
             newguesses[var] = q_resolved

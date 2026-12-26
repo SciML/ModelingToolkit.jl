@@ -1654,7 +1654,7 @@ Any changes to this method should also be made to the one in ChainRulesCoreExt.
 """
 function update_initializeprob!(initprob, prob)
     pgetter = get_scimlfn(prob).initialization_data.metadata.oop_reconstruct_u0_p.pgetter
-    p = pgetter(prob, initprob)
+    p = _unwrap_dual_despecialized_params(pgetter(prob, initprob))
     return remake(initprob; p)
 end
 
