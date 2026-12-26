@@ -73,7 +73,7 @@ tolerance(type) = type == :ME ? (; rtol = 1.0e-6, atol = 1.0e-8) : (; rtol = 0.0
         expected = fmi_values(model, version, type, names, times)
         vars = [getproperty(sys, Symbol(n)) for n in names]
         for (i, time) in enumerate(times)
-            @test [sol(time; idxs = v) for v in vars] ≈ expected[i] rtol = tolerance(type).rtol atol = tolerance(type).atol
+            @test [sol(time; idxs = v, continuity = :right) for v in vars] ≈ expected[i] rtol = tolerance(type).rtol atol = tolerance(type).atol
         end
         if version == 3 && model == "VanDerPol"
             @test all(MTK.isoutput, vars)
@@ -169,7 +169,7 @@ end
     @test sol.retcode == SciMLBase.ReturnCode.Terminated
     discrete = sys.fmu.Float64_discrete_output
     continuous = sys.fmu.Float64_continuous_output
-    @test sol(0.03; idxs = discrete) == 5.0
+    @test sol(0.03; idxs = discrete, continuity = :right) == 5.0
     old = copy(sol[continuous])
     set_p!(integ, 9.0)
     SciMLBase.reinit!(integ, copy(integ.u); t0 = 0.03, tf = 0.07, erase_sol = false, tstops = [])
