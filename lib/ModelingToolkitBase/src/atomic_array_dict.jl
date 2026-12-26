@@ -198,6 +198,22 @@ function as_atomic_dict_with_defaults(dict::AbstractDict{SymbolicT, SymbolicT}, 
     # whole-array entry it belongs to, rather than replacing it wholesale. This matches
     # `write_possibly_indexed_array!`, which seeds from the existing entry.
     for (root, writes) in indexed_array_writes
+        if !haskey(dd, root) && SU.isconst(default) && all(SU.isconst ∘ last, writes)
+            sz = size(root)
+            any(iszero, sz) && continue
+            defval = unwrap_const(default)
+            T = typeof(defval)
+            for (_, v) in writes
+                T = Base.promote_typejoin(T, typeof(unwrap_const(v)))
+            end
+            raw = Array{T}(undef, sz)
+            fill!(raw, defval)
+            for (si, v) in writes
+                raw[si] = unwrap_const(v)
+            end
+            __unsafe_aad_setindex!(dd, BSImpl.Const{VartypeT}(raw), root)
+            continue
+        end
         buffer::Array{SymbolicT} = if haskey(dd, root)
             collect(dd[root])
         else

@@ -2252,6 +2252,33 @@ function left_merge!(a::AtomicArrayDict{SymbolicT}, b::AtomicArrayDict{SymbolicT
         end
         sh = SU.shape(k)
         SU.is_array_shape(sh) || continue
+        if SU.isconst(v_a)
+            raw_a = unwrap_const(v_a)
+            if raw_a isa AbstractArray
+                T_a = eltype(raw_a)
+                has_sym_a = typeintersect(T_a, SU.BasicSymbolic) !== Union{}
+                if !has_sym_a && !(Nothing <: T_a)
+                    continue
+                end
+                if !has_sym_a && raw_a isa Array && SU.isconst(v)
+                    raw_b = unwrap_const(v)
+                    if raw_b isa Array && size(raw_a) == size(raw_b) &&
+                            typeintersect(eltype(raw_b), SU.BasicSymbolic) === Union{}
+                        any(isnothing, raw_a) || continue
+                        T_out = Base.promote_typejoin(T_a, eltype(raw_b))
+                        new_v = Array{T_out}(undef, size(raw_a))
+                        @inbounds for i in eachindex(raw_a, raw_b)
+                            xa = raw_a[i]
+                            new_v[i] = xa === nothing ? raw_b[i] : xa
+                        end
+                        a[k] = BSImpl.Const{VartypeT}(new_v)
+                        continue
+                    end
+                elseif !has_sym_a && !any(isnothing, raw_a)
+                    continue
+                end
+            end
+        end
         any(Base.Fix2(===, COMMON_NOTHING) ∘ Base.Fix1(getindex, v_a), SU.stable_eachindex(v_a)) || continue
 
         new_v = map(SU.stable_eachindex(v_a)) do i
