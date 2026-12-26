@@ -170,6 +170,9 @@ export tearing, dae_index_lowering, dummy_derivative,
     highest_order_variable_mask
 export StructuralTransformations
 
+include("input_affine_form.jl")
+export input_affine_form
+
 export SemilinearODEFunction, SemilinearODEProblem
 export analyze_initialization_jacobian
 export alias_elimination
