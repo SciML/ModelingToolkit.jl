@@ -305,13 +305,16 @@ function SciMLBase.OptimizationProblem{iip}(
             throw(ArgumentError("Expected both `ub` to be of the same length as the vector of optimization variables"))
     end
 
-    op = build_operating_point(sys, op)
-    lbmap = as_atomic_dict_with_defaults(Dict{SymbolicT, SymbolicT}(dvs .=> lb), COMMON_NOTHING)
-    left_merge!(lbmap, op)
-    lb = varmap_to_vars(lbmap, dvs; tofloat = false)
-    ubmap = as_atomic_dict_with_defaults(Dict{SymbolicT, SymbolicT}(dvs .=> ub), COMMON_NOTHING)
-    left_merge!(ubmap, op)
-    ub = varmap_to_vars(ubmap, dvs; tofloat = false)
+    if any(x -> x === nothing || unwrap(x) isa SymbolicT, lb) ||
+            any(x -> x === nothing || unwrap(x) isa SymbolicT, ub)
+        op = build_operating_point(sys, op)
+        lbmap = as_atomic_dict_with_defaults(Dict{SymbolicT, SymbolicT}(dvs .=> lb), COMMON_NOTHING)
+        left_merge!(lbmap, op)
+        lb = varmap_to_vars(lbmap, dvs; tofloat = false)
+        ubmap = as_atomic_dict_with_defaults(Dict{SymbolicT, SymbolicT}(dvs .=> ub), COMMON_NOTHING)
+        left_merge!(ubmap, op)
+        ub = varmap_to_vars(ubmap, dvs; tofloat = false)
+    end
 
     if !isnothing(lb) && all(lb .== -Inf) && !isnothing(ub) && all(ub .== Inf)
         lb = nothing

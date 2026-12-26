@@ -646,6 +646,27 @@ function evaluate_varmap!(varmap::AbstractDict{SymbolicT, SymbolicT}, vars; limi
     return
 end
 
+# Classify a scalar element `arr[idxs...]` backed by a plain `Const` `Array` whose
+# element type cannot contain `SU.BasicSymbolic`, avoiding `collect(val)` in `evaluate_varmap!`.
+function pending_const_array_entry(dd::PendingWritesWrapper, k::SymbolicT)
+    return Moshi.Match.@match k begin
+        BSImpl.Term(; f, args) && if f === getindex && has_const_int_indices(k) end => begin
+            SU.is_array_shape(SU.shape(k)) && return :not_hole_or_unknown
+            arr = args[1]
+            haskey(dd.buffers, arr) && return :not_hole_or_unknown
+            val = get(dd.base.dict, arr, COMMON_NOTHING)
+            val === COMMON_NOTHING && return :not_hole_or_unknown
+            SU.isconst(val) || return :not_hole_or_unknown
+            raw = unwrap_const(val)
+            raw isa Array || return :not_hole_or_unknown
+            typeintersect(eltype(raw), SU.BasicSymbolic) === Union{} || return :not_hole_or_unknown
+            elem = raw[get_stable_index(k)]
+            return elem === nothing ? :hole : :const
+        end
+        _ => return :not_hole_or_unknown
+    end
+end
+
 # The buffer of `arr` if `k` is a scalar element `arr[idxs...]` with constant integer
 # indices of an array whose value is a constant array or an array literal, else `nothing`.
 function pending_element_buffer!(dd::PendingWritesWrapper, k::SymbolicT)
@@ -680,7 +701,14 @@ function evaluate_varmap!(
     )
     for k in vars
         k = unwrap(k)
-        buffer = pending_element_buffer!(pending, k)
+        raw_state = pending_const_array_entry(pending, k)
+        if raw_state === :const
+            continue
+        elseif raw_state === :not_hole_or_unknown
+            buffer = pending_element_buffer!(pending, k)
+        else
+            buffer = nothing
+        end
         if buffer !== nothing
             idx = get_stable_index(k)
             v = buffer[idx]::SymbolicT
@@ -2280,7 +2308,18 @@ function build_operating_point(sys::AbstractSystem, op; fast_path = false)
     map!(values(op)) do v
         v === COMMON_SENTINEL && return COMMON_NOTHING
         Symbolics.isarraysymbolic(v) || return v
-        is_numeric_const_array(v) && return v
+        if SU.isconst(v)
+            raw = unwrap_const(v)
+            if raw isa AbstractArray
+                T = eltype(raw)
+                typeintersect(T, Union{CommonSentinel, SU.BasicSymbolic}) === Union{} && return v
+                if raw isa Array && typeintersect(T, SU.BasicSymbolic) === Union{}
+                    any(Base.Fix2(isa, CommonSentinel), raw) || return v
+                    new_raw = map(x -> x isa CommonSentinel ? nothing : x, raw)
+                    return BSImpl.Const{VartypeT}(new_raw)
+                end
+            end
+        end
         any(Base.Fix2(===, COMMON_SENTINEL) ∘ Base.Fix1(getindex, v), SU.stable_eachindex(v)) || return v
 
         new_v = map(SU.stable_eachindex(v)) do i
