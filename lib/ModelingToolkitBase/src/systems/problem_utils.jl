@@ -2486,7 +2486,7 @@ parameters change, to have them honored.
 """
 function resolve_constant_lags(constant_lags)
     (constant_lags === missing || constant_lags === nothing) && return missing
-    constant_lags isa Union{Tuple, AbstractArray} || return constant_lags
+    constant_lags isa Union{Tuple, AbstractArray, AbstractSet} || return constant_lags
     any(cl -> symbolic_type(cl) != NotSymbolic(), constant_lags) && return missing
     return constant_lags
 end
@@ -2520,7 +2520,8 @@ constructed is in implicit DAE form (`DAEProblem`). `opts.check_initialization_u
 `compiler_options` respectively, together with the `jac`, `sparse`, `sparsity` and
 `simplify` function options. The problem's `checkbounds`, `nanmath`, `sort_addmul` and
 `optimize` code-generation options, as stored in `opts.fn_opts.codegen`, are forwarded to
-the getters that read the initialization solution.
+`InitializationProblem` and to the getters that read the initialization solution. Other
+keyword arguments are solver keywords, forwarded as-is to `InitializationProblem`.
 """
 function maybe_build_initialization_problem(
         sys::AbstractSystem, iip::Bool, op::SymmapT, t, guesses,
@@ -2528,7 +2529,7 @@ function maybe_build_initialization_problem(
         specialize = SciMLBase.AutoDespecialize,
         map_specialize = specialize,
         # Intercept `expression` because we don't support it here yet
-        expression = Val{false},
+        expression = Val{false}, kwargs...
     )
     (;
         floatT, implicit_dae, initialization_eqs,
@@ -2551,7 +2552,8 @@ function maybe_build_initialization_problem(
     (; checkbounds, nanmath, sort_addmul, optimize) = opts.fn_opts.codegen.codegen
     codegen_kwargs = (; checkbounds, nanmath, sort_addmul, optimize)
     initializeprob = ModelingToolkitBase.InitializationProblem{iip, specialize}(
-        sys, t, op, opts; guesses, fast_path = true, jac, sparse, sparsity, simplify
+        sys, t, op, opts; guesses, fast_path = true, jac, sparse, sparsity, simplify,
+        codegen_kwargs..., kwargs...
     )
     initsys = initializeprob.f.sys::System
     needs_remake = false
@@ -2915,18 +2917,22 @@ function __process_SciMLProblem(
     end
 
     if build_initializeprob
-        # `kwargs` here is never anything but bespoke, `constructor`-specific extras (e.g.
-        # `steady_state`, `resid_prototype`) — everything `maybe_build_initialization_problem`
-        # and the `InitializationProblem`/`TProb` machinery it drives actually need is already
-        # captured by `opts`. Forwarding it further only serves to leak those extras deep
-        # into the (possibly quite different) `*Function` built for the initialization
-        # sub-problem, where they're meaningless at best and a hard error at worst.
+        # Only the solver keywords (`maxiters`, `abstol`, ...) are forwarded; the rest of
+        # `kwargs` is bespoke, `constructor`-specific extras (e.g. `steady_state`,
+        # `resid_prototype`) that are meaningless or an error for the `*Function` built for
+        # the initialization sub-problem. Everything else it needs is captured by `opts`.
+        init_kwargs = (;
+            (
+                k => v for (k, v) in pairs(kwargs)
+                    if k in SciMLBase.allowedkeywords && !haskey(STRUCTURAL_KWARGS, k)
+            )...,
+        )
         problem_specialize = SciMLBase.specialization(constructor)
         kws = maybe_build_initialization_problem(
             sys, constructor <: SciMLBase.AbstractSciMLFunction{true},
             op, t, guesses, opts;
             specialize = initialization_specialization(problem_specialize),
-            map_specialize = problem_specialize
+            map_specialize = problem_specialize, init_kwargs...
         )
 
         kwargs = merge(kwargs, kws)

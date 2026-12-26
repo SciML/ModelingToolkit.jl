@@ -160,6 +160,10 @@ prob = SDDEProblem(sys, [x(t) => 1.0 + t], tspan; constant_lags = [τp])
 @test isempty(prob.constant_lags)
 prob = SDDEProblem(sys, [x(t) => 1.0 + t], tspan; constant_lags = [1.0])
 @test prob.constant_lags == [1.0]
+prob = SDDEProblem(sys, [x(t) => 1.0 + t], tspan; constant_lags = Set([τp]))
+@test isempty(prob.constant_lags)
+prob = SDDEProblem(sys, [x(t) => 1.0 + t], tspan; constant_lags = Set([1.0]))
+@test collect(prob.constant_lags) == [1.0]
 prob = SDDEProblem(sys, [x(t) => 1.0 + t], tspan; constant_lags = nothing)
 @test isempty(prob.constant_lags)
 prob = SDDEProblem(sys, [x(t) => 1.0 + t], tspan)
@@ -344,5 +348,17 @@ end
         @test SciMLBase.successful_retcode(sol_fresh)
         @test sol_remade[y(t)][end] ≈ 0.125 rtol = 1.0e-6
         @test sol_fresh[y(t)][end] ≈ 0.125 rtol = 1.0e-6
+    end
+
+    @testset "lag sets" begin
+        prob = DDEProblem(sys, [y(t) => 1.0], tspan; constant_lags = Set([τ]))
+        @test isempty(prob.constant_lags)
+        remade = remake(prob; p = [τ => 0.5])
+        sol = solve(remade, alg_unconstrained; reltol = 1.0e-10, abstol = 1.0e-10)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[y(t)][end] ≈ 0.125 rtol = 1.0e-6
+
+        prob = DDEProblem(sys, [y(t) => 1.0, τ => 0.5], tspan; constant_lags = Set([0.5]))
+        @test collect(prob.constant_lags) == [0.5]
     end
 end

@@ -2945,3 +2945,30 @@ end
         @test sol(1.0)[1] ≈ exp(-2.0) rtol = 1.0e-6
     end
 end
+
+@testset "Nonlinear initialization honors code generation and solver options" begin
+    @variables xn(t)
+    @named sys_nl = System([D(xn) ~ -xn], t; initialization_eqs = [xn^3 + xn ~ 2])
+    sys_nl = mtkcompile(sys_nl)
+
+    function captured_exprs(checkbounds)
+        empty!(CapturingEvalModule.captured)
+        prob = ODEProblem(
+            sys_nl, [], (0.0, 1.0); guesses = [xn => 0.7], eval_expression = true,
+            eval_module = CapturingEvalModule, checkbounds
+        )
+        return string.(CapturingEvalModule.captured)
+    end
+    @test !any(contains("@inbounds"), captured_exprs(true))
+    @test any(contains("@inbounds"), captured_exprs(false))
+
+    prob = ODEProblem(sys_nl, [], (0.0, 1.0); guesses = [xn => 0.7])
+    initsol = solve(prob.f.initializeprob)
+    @test SciMLBase.successful_retcode(initsol)
+    @test only(initsol.u) ≈ 1.0 atol = 1.0e-8
+
+    prob = ODEProblem(
+        sys_nl, [], (0.0, 1.0); guesses = [xn => 0.7], maxiters = 1, abstol = 1.0e-11
+    )
+    @test solve(prob.f.initializeprob).retcode == SciMLBase.ReturnCode.MaxIters
+end
