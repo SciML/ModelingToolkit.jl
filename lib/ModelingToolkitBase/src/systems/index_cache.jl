@@ -155,7 +155,7 @@ function IndexCache(sys::AbstractSystem)
                 push!(idxs, idx::Int)
             end
             push!(found_array_syms, arrsym)
-            valid_arrsym || break
+            valid_arrsym || continue
             if idxs == idxs[begin]:idxs[end]
                 idxs = reshape(idxs[begin]:idxs[end], size(arrsym))::AbstractArray{Int}
             else
@@ -359,7 +359,7 @@ function IndexCache(sys::AbstractSystem)
             push!(idxs, idx::Int)
         end
         push!(found_array_syms, arrsym)
-        valid_arrsym || break
+        valid_arrsym || continue
         if idxs == idxs[begin]:idxs[end]
             idxs = reshape(idxs[begin]:idxs[end], size(arrsym))::AbstractArray{Int}
         else

@@ -268,3 +268,11 @@ end
         @test_nowarn DI.gradient(Base.Fix2(costfn, ps), prep, AutoForwardDiff(), [2.0, 3.0])
     end
 end
+
+@testset "partially present array does not stop registration of later arrays" begin
+    @variables a(t)[1:2] b(t)[1:2]
+    @named sys = System([D(a[1]) ~ 0, D(b[1]) ~ 0, D(b[2]) ~ 0], t)
+    sys = complete(sys)
+    @test variable_index(sys, a) === nothing
+    @test variable_index(sys, b) == variable_index.((sys,), [b[1], b[2]])
+end
