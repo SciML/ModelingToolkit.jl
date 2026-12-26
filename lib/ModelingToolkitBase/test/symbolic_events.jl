@@ -1,5 +1,6 @@
 using ModelingToolkitBase, OrdinaryDiffEq, StochasticDiffEq, JumpProcesses, Test
 import SciMLLogging
+import OrdinaryDiffEqCore: PIController
 using OrdinaryDiffEqRosenbrock
 using SciMLStructures: canonicalize, Discrete
 using ModelingToolkitBase: SymbolicContinuousCallback,
@@ -258,15 +259,10 @@ end
     p0 = 0
     t0 = 0
     @test get_callback(prob) isa ModelingToolkitBase.DiffEqCallbacks.ContinuousCallback
-    cb = ModelingToolkitBase.generate_continuous_callbacks(sys)
-    cond = cb.condition
-    out = [0.0]
-    cond.f(out, [0], p0, t0)
-    @test out[] ≈ -1 # signature is u,p,t
-    cond.f(out, [1], p0, t0)
-    @test out[] ≈ 0  # signature is u,p,t
-    cond.f(out, [2], p0, t0)
-    @test out[] ≈ 1  # signature is u,p,t
+    cond = get_callback(prob).condition
+    for state in 0:2
+        @test cond([state], t0, prob) ≈ state - 1
+    end
 
     prob = ODEProblem(sys, Pair[], (0.0, 2.0))
     prob_nosplit = ODEProblem(sys_nosplit, Pair[], (0.0, 2.0))
@@ -320,6 +316,25 @@ end
     sol = solve(prob, Tsit5())
     @test minimum(t -> abs(t - 1), sol.t) < 1.0e-9 # test that the solver stepped at the first root
     @test minimum(t -> abs(t - 2), sol.t) < 1.0e-9 # test that the solver stepped at the second root
+end
+
+@testset "Scalar continuous event with discontinuity detection" begin
+    @variables x(t) = 0.1
+    @discretes k(t) = 0.0
+    event = SymbolicContinuousCallback(
+        [x ~ 1.0], [k ~ Pre(k) + 1.0]; discrete_parameters = [k]
+    )
+    @mtkcompile sys = System(
+        [D(x) ~ ifelse(x < 1, 2x, 5 - 3x) + k], t; continuous_events = [event]
+    )
+    prob = ODEProblem(sys, [], (0.0, 1.5))
+    alg = Tsit5()
+    controller = PIController(alg; discontinuity_detection = true)
+    sol = solve(prob, alg; reltol = 1.0e-6, controller)
+
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.stats.nreject > 0
+    @test sol[k] == [0.0, 1.0]
 end
 
 @testset "Bouncing Ball" begin
