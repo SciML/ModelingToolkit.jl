@@ -104,7 +104,7 @@ function change_of_variables(
 
     # use: f = Y(t, X)
     # use: dY = (∂f/∂t + μ∂f/∂x + (1/2)*σ^2*∂2f/∂x2)dt + σ∂f/∂xdW
-    old_eqs = equations(sys)
+    old_eqs = copy(equations(sys))
     neqs = get_noise_eqs(sys)
     brownvars = brownians(sys)
 
