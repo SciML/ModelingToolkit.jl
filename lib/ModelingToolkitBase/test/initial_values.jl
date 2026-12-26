@@ -342,6 +342,9 @@ end
     # The whole array and its name stay addressable through SymbolicIndexingInterface.
     @test is_parameter(sys_noinit, A)
     @test is_parameter(sys_noinit, :A)
+    @test is_parameter(sys_noinit, [1, 2])
+    @test !is_parameter(sys_noinit, Int[])
+    @test !is_parameter(sys_noinit, [1, 3])
     @test parameter_index(sys_noinit, A) == [1, 2]
     @test parameter_index(sys_noinit, :A) == [1, 2]
     @test parameter_index(sys_noinit, A[2]) == 2
@@ -352,6 +355,7 @@ end
     @test prob_noinit.p == [1.0, 2.0]
     prob_noinit = ODEProblem(sys_noinit, [], (0.0, 1.0); build_initializeprob = false)
     @test setp_oop(sys_noinit, :A)(prob_noinit, [10.0, 20.0]) == [10.0, 20.0]
+    @test setp_oop(sys_noinit, [:A])(prob_noinit, ([10.0, 20.0],)) == [10.0, 20.0]
     @test remake(prob_noinit; p = [A => [10.0, 20.0]]).ps[A] == [10.0, 20.0]
     @test remake(prob_noinit; p = [:A => [10.0, 20.0]]).ps[A] == [10.0, 20.0]
 
@@ -360,9 +364,68 @@ end
         System([D(x) ~ A[1] * t + A[2] + c - x], t, [x], [A, c]; name = :sys_after);
         split = false, add_initial_parameters = false
     )
+    prob_after = ODEProblem(sys_after, [], (0.0, 1.0); build_initializeprob = false)
     @test parameter_index(sys_after, :c) == 3
     @test parameter_index(sys_after, c) == 3
     @test parameter_index(sys_after, :A) == [1, 2]
+    @test setp_oop(sys_after, [:A, :c])(prob_after, ([10.0, 20.0], 99.0)) ==
+        [10.0, 20.0, 99.0]
+    @test setp_oop(sys_after, (:A, :c))(prob_after, ([10.0, 20.0], 99.0)) ==
+        [10.0, 20.0, 99.0]
+    @test setp_oop(sys_after, [A, c])(prob_after, ([10.0, 20.0], 99.0)) ==
+        [10.0, 20.0, 99.0]
+
+    # Noncontiguous interleaved elements keep their exact slot order.
+    sys_inter = complete(
+        System([D(x) ~ A[1] * t + A[2] + c - x], t, [x], [A[2], c, A[1]]; name = :sys_inter);
+        split = false, add_initial_parameters = false
+    )
+    @test parameter_index(sys_inter, A) == [3, 1]
+    @test parameter_index(sys_inter, :A) == [3, 1]
+    prob_inter = ODEProblem(sys_inter, [], (0.0, 1.0); build_initializeprob = false)
+    prob_inter.ps[A] = [10.0, 20.0]
+    @test prob_inter.p == [20.0, 3.0, 10.0]
+
+    # Zero-length array parameters behave consistently for symbol and name queries.
+    @parameters A0[1:0] = Float64[]
+    sys_zero = complete(
+        System([D(x) ~ -x], t, [x], [A0]; name = :sys_zero);
+        split = false, add_initial_parameters = false
+    )
+    @test !is_parameter(sys_zero, A0)
+    @test !is_parameter(sys_zero, :A0)
+
+    # Declared non-floatable numeric array parameters keep their element type.
+    @parameters B[1:2]::Int = [5, 7] flags[1:2]::Bool = [true, false]
+    only_int_fn(a::Integer) = a + 1.5
+    @register_symbolic only_int_fn(a::Integer)
+    sys_int = complete(
+        System([D(x) ~ only_int_fn(B[1]) + B[2] - x], t, [x], [B]; name = :sys_int);
+        split = false, add_initial_parameters = false
+    )
+    @test isequal(parameters(sys_int), [B])
+    prob_int = ODEProblem(sys_int, [], (0.0, 1.0); build_initializeprob = false)
+    @test eltype(prob_int.ps[B]) === Int
+    @test prob_int.f(prob_int.u0, prob_int.p, 0.0) == [12.5]
+
+    sys_bool = complete(
+        System([D(x) ~ ifelse(flags[1], 1.0, 0.0) - x], t, [x], [flags]; name = :sys_bool);
+        split = false, add_initial_parameters = false
+    )
+    @test isequal(parameters(sys_bool), [flags])
+    prob_bool = ODEProblem(sys_bool, [], (0.0, 1.0); build_initializeprob = false)
+    @test eltype(prob_bool.ps[flags]) === Bool
+
+    # Scalar symbol lookup stays linear-allocation on large non-split systems.
+    sc_ps = [only(@parameters($(Symbol(:s, i)) = 1.0)) for i in 1:3000]
+    sys_sc = complete(
+        System([D(x) ~ sc_ps[end] - x], t, [x], sc_ps; name = :sys_sc);
+        split = false, add_initial_parameters = false
+    )
+    parameter_index(sys_sc, :s3000)
+    alloc_sc = @allocated idx_sc = parameter_index(sys_sc, :s3000)
+    @test idx_sc == 3000
+    @test alloc_sc < 1_000_000
 
     # Non-numeric array parameters are not scalarized.
     @parameters (f::Function)[1:2] = [sin, cos]
