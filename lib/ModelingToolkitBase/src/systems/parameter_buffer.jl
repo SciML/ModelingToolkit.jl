@@ -636,21 +636,95 @@ function restore_static_buffers(oldbufs::Tuple, newbufs::Tuple)
     end
 end
 
+const HardwareFloat = Union{Float16, Float32, Float64}
+
+_is_concrete_hardware_float(::Type{T}) where {T} = isconcretetype(T) && T <: HardwareFloat
+
+# Whether promoting `T1` and `T2` is exact and keeps the structure: two hardware floats or two
+# dense arrays of hardware floats with the same dimension.
+function _is_exact_float_promotion(::Type{T1}, ::Type{T2}) where {T1, T2}
+    # `T1` is a promotion of the replacement types, which may leave the rank open.
+    isconcretetype(T1) || return false
+    if T1 <: AbstractArray || T2 <: AbstractArray
+        return T1 <: Array && T2 <: Array && ndims(T1) == ndims(T2) &&
+            _is_concrete_hardware_float(eltype(T1)) && _is_concrete_hardware_float(eltype(T2))
+    end
+    return _is_concrete_hardware_float(T1) && _is_concrete_hardware_float(T2)
+end
+
+# `val` converted to `type` (see `_is_exact_float_promotion`), or `nothing` if an entry would
+# change.
+function _convert_exactly(::Type{T}, val::Number) where {T <: Number}
+    converted = convert(T, val)
+    return isequal(converted, val) ? converted : nothing
+end
+function _convert_exactly(::Type{<:AbstractArray{T}}, val::Array) where {T}
+    survives(x) = (T(x) == x) | isnan(x)
+    # Most inexact arrays differ early; reject those before allocating.
+    all(survives, Iterators.take(val, 1024)) || return nothing
+    converted = similar(val, T)
+    exact = true
+    @inbounds @simd for i in eachindex(val, converted)
+        converted[i] = val[i]
+        exact &= (converted[i] == val[i]) | isnan(val[i])
+    end
+    return exact ? converted : nothing
+end
+
+# `T`, widened as needed to not round any untouched value, and the untouched arrays already
+# converted to it while checking this (or `nothing`). A function barrier: the narrowed type
+# is not inferrable in the caller.
+function _widen_for_untouched(
+        ::Type{T}, oldbuf::AbstractVector, newbuf::AbstractVector
+    ) where {T}
+    converted = nothing
+    for i in eachindex(newbuf)
+        isassigned(newbuf, i) && continue
+        old = oldbuf[i]
+        typeof(old) <: T && continue
+        # Only widening between hardware floats is exact (not integers, nor BigFloat at a low precision); integer replacements keep the narrowed type.
+        _is_exact_float_promotion(T, typeof(old)) || continue
+        promoted = promote_type(T, typeof(old))
+        # `T` is already wide enough for every value of the old type.
+        promoted === T && continue
+        val = _convert_exactly(T, old)
+        if val === nothing
+            isconcretetype(promoted) || continue
+            return _widen_for_untouched(promoted, oldbuf, newbuf)
+        end
+        # Scalars are cheap to convert again, so only arrays are worth keeping.
+        val isa Array || continue
+        converted === nothing && (converted = similar(newbuf, Any))
+        converted[i] = val
+    end
+    return T, converted
+end
+
+# If `keep_untouched`, the narrowed type is promoted with the type of an untouched old value that
+# would round when converted to it, when both are hardware floats or dense arrays of the same
+# dimension, so that no untouched value is rounded. Otherwise the narrowed type is kept. This is for the
+# constants buffer, whose entries are whole parameters. `tunable`, `initials` and `discrete` are
+# flat numeric vectors consumed as one array by solvers and keep the narrowed type.
 function narrow_buffer_type_and_fallback_undefs(
-        oldbuf::AbstractVector, newbuf::AbstractVector
+        oldbuf::AbstractVector, newbuf::AbstractVector; keep_untouched = false
     )
     type = Union{}
     for i in eachindex(newbuf)
         isassigned(newbuf, i) || continue
         type = promote_type(type, typeof(newbuf[i]))
     end
+    converted = nothing
     if type == Union{}
         type = eltype(oldbuf)
+    elseif keep_untouched
+        type, converted = _widen_for_untouched(type, oldbuf, newbuf)
     end
     newerbuf = similar(newbuf, type)
     for i in eachindex(newbuf)
         if isassigned(newbuf, i)
             newerbuf[i] = newbuf[i]
+        elseif converted !== nothing && isassigned(converted, i)
+            newerbuf[i] = converted[i]
         else
             newerbuf[i] = oldbuf[i]
         end
@@ -856,7 +930,7 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
         oldbuf.discrete, newbuf.discrete
     )
     @set! newbuf.constant = narrow_buffer_type_and_fallback_undefs.(
-        oldbuf.constant, newbuf.constant
+        oldbuf.constant, newbuf.constant; keep_untouched = true
     )
     for (oldv, newv) in zip(oldbuf.nonnumeric, newbuf.nonnumeric)
         for i in eachindex(oldv)

@@ -92,3 +92,19 @@ out = similar(prob.f.jac_prototype)
 sparse_analytical_jacobian["ODEProblem"] = @benchmarkable ODEProblem($model, $u0, $tspan; jac, sparse)
 sparse_analytical_jacobian["f_oop"] = @benchmarkable $(prob.f.jac.f_oop)($(prob.u0), $(prob.p), $(first(tspan)))
 sparse_analytical_jacobian["f_iip"] = @benchmarkable $(prob.f.jac.f_iip)($out, $(prob.u0), $(prob.p), $(first(tspan)))
+
+# Repeated symbolic `remake_buffer` next to a large constant table that either fits the
+# replacement's `Float32` exactly or differs from its first entry.
+remake = SUITE["remake_buffer"] = BenchmarkGroup()
+@parameters table[1:1000, 1:1000]::Float64 [tunable = false] coeff[1:2, 1:2]::Float64 [tunable = false]
+@variables y(t)
+@named model = System([D(y) ~ table[1, 1] + coeff[1, 1]], t)
+model = complete(model)
+for (label, val) in (("exact", 0.125), ("early_inexact", 1 + eps()))
+    ps = ModelingToolkit.MTKParameters(
+        model, [table => fill(val, 1000, 1000), coeff => ones(2, 2), y => 1.0]
+    )
+    remake[label] = @benchmarkable ModelingToolkit.SymbolicIndexingInterface.remake_buffer(
+        $model, $ps, $([coeff]), $(Any[fill(2.0f0, 2, 2)])
+    )
+end
