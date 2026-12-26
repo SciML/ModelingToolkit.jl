@@ -120,6 +120,7 @@ it. Guard the call with the corresponding `has_x` query.
 | [`cost`](@ref)                                                                                                             | `costs`, `consolidate` |
 | [`brownians`](@ref)                                                                                                        | `brownians`            |
 | [`poissonians`](@ref)                                                                                                      | `poissonians`          |
+| [`ModelingToolkitBase.poissonian_rates`](@ref)                                                                             | `poissonian_rates`     |
 | [`jumps`](@ref)                                                                                                            | `jumps`                |
 
 The variable and parameter queries of the SymbolicIndexingInterface are answered from
@@ -145,6 +146,7 @@ and namespaced at each level. [`equations`](@ref), [`unknowns`](@ref),
 [`parameters`](@ref), [`observed`](@ref), [`observables`](@ref),
 [`initial_conditions`](@ref), [`guesses`](@ref), [`initialization_equations`](@ref),
 [`constraints`](@ref), [`cost`](@ref), [`brownians`](@ref), [`poissonians`](@ref),
+[`ModelingToolkitBase.poissonian_rates`](@ref),
 [`jumps`](@ref), [`continuous_events`](@ref), [`discrete_events`](@ref), and
 [`ModelingToolkit.assertions`](@ref) all behave this way, as do
 [`alg_equations`](@ref), [`diff_equations`](@ref), [`has_alg_equations`](@ref) and

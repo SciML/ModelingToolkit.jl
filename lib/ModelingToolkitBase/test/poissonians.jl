@@ -662,6 +662,165 @@ end
     end
 end
 
+@testset "Poissonian Rates Stored in the System" begin
+    @testset "Rates are taken from the poissonians' metadata" begin
+        @parameters β γ
+        @variables S(t) I(t)
+        @poissonians dN_inf(β * S * I) dN_rec(γ * I)
+        eqs = [D(S) ~ -dN_inf, D(I) ~ dN_inf - dN_rec]
+
+        @named sys = System(eqs, t)
+        @named sys2 = System(eqs, t, [S, I], [β, γ]; poissonians = [dN_inf, dN_rec])
+        for s in (sys, sys2)
+            @test issetequal(keys(ModelingToolkitBase.get_poissonian_rates(s)), [dN_inf, dN_rec])
+            @test isequal(ModelingToolkitBase.poissonian_rates(s), ModelingToolkitBase.get_poissonian_rates(s))
+            @test isequal(getpoissonianrate(s, dN_inf), β * S * I)
+            @test isequal(getpoissonianrate(s, dN_rec), γ * I)
+        end
+    end
+
+    @testset "The `poissonian_rates` keyword overrides the metadata" begin
+        @parameters λ μ
+        @variables X(t)
+        @poissonians dN(λ)
+
+        # The keyword's rate is used to discover the parameters, so `λ` isn't one
+        @named sys = System([D(X) ~ dN], t; poissonian_rates = [dN => 2μ])
+        @test isequal(getpoissonianrate(sys, dN), 2μ)
+        @test issetequal(parameters(sys), [μ])
+        @test isequal(getpoissonianrate(dN), λ)
+        @test isequal(only(ModelingToolkitBase.jumps(mtkcompile(sys))).rate, 2μ)
+        @test isequal(getpoissonianrate(copy(sys), dN), 2μ)
+
+        @named sys2 = System(
+            [D(X) ~ dN], t, [X], [λ, μ]; poissonians = [dN], poissonian_rates = Dict(dN => 2μ)
+        )
+        @test isequal(getpoissonianrate(sys2, dN), 2μ)
+    end
+
+    @testset "Errors for missing or unknown rates" begin
+        @parameters λ
+        @variables X(t)
+        @poissonians dN(λ) dM(λ)
+
+        # A rate for something that isn't a poissonian of the system
+        @test_throws ArgumentError System([D(X) ~ dN], t; poissonian_rates = [dM => λ], name = :sys)
+        @test_throws ArgumentError System(
+            [D(X) ~ dN], t, [X], [λ]; poissonians = [dN], poissonian_rates = [dM => λ], name = :sys
+        )
+
+        # A poissonian with no rate
+        dZ = Num(setmetadata(unwrap(only(@variables dZ)), ModelingToolkitBase.MTKVariableTypeCtx, POISSONIAN))
+        @test ispoissonian(dZ) && getpoissonianrate(dZ) === nothing
+        @test_throws ArgumentError System([D(X) ~ dZ], t; name = :sys)
+        @named zsys = System([D(X) ~ dZ], t; poissonian_rates = [dZ => λ])
+        @test isequal(getpoissonianrate(zsys, dZ), λ)
+
+        @test_throws ArgumentError getpoissonianrate(zsys, dM)
+    end
+
+    @testset "Rates are namespaced in composed systems" begin
+        @parameters λ = 10.0
+        @variables X(t) = 1.0 V(t) = 0.0 Y(t) = 1.0
+        @poissonians dN(λ * (X + t))
+
+        @named csys = System([D(X) ~ -X, D(V) ~ -V + dN], t)
+        @named psys = System([D(Y) ~ -Y], t; systems = [csys])
+        @named gsys = System(Equation[], t; systems = [psys])
+
+        # `ns` is `csys` as namespaced in the flattened `sys`
+        for (sys, ns) in ((psys, csys), (gsys, psys.csys))
+            fsys = ModelingToolkitBase.flatten(sys)
+
+            # The rate uses the namespaced variables and parameters, but not a namespaced `t`
+            rate = ns.λ * (ns.X + t)
+            dN_ns = only(ModelingToolkitBase.poissonians(fsys))
+            @test ModelingToolkitBase.getname(dN_ns) == Symbol(nameof(ns), "₊dN")
+            @test issetequal(keys(ModelingToolkitBase.poissonian_rates(fsys)), [dN_ns])
+            @test isequal(getpoissonianrate(fsys, dN_ns), rate)
+            @test isequal(getpoissonianrate(sys, dN_ns), rate)
+
+            # The poissonian in the flattened equations has the same rate
+            eq = only(filter(eq -> isequal(eq.lhs, D(ns.V)), equations(fsys)))
+            dN_eq = only(filter(ispoissonian, ModelingToolkitBase.get_variables(eq.rhs)))
+            @test isequal(getpoissonianrate(fsys, dN_eq), rate)
+
+            # The rate in the metadata of the namespaced poissonian isn't namespaced, like the
+            # default of a namespaced variable
+            @test isequal(getpoissonianrate(dN_ns), λ * (X + t))
+
+            # A system built from the flattened equations finds the rate's variables. Without
+            # the `poissonian_rates` keyword it would read the rate in the poissonian's
+            # metadata, as it does for defaults.
+            @named rebuilt = System(
+                equations(fsys), t; poissonian_rates = ModelingToolkitBase.poissonian_rates(fsys)
+            )
+            @test issetequal(unknowns(rebuilt), unknowns(fsys))
+            @test issetequal(parameters(rebuilt), [ns.λ])
+            @test isequal(getpoissonianrate(rebuilt, dN_ns), rate)
+
+            # The generated jump uses the namespaced rate, and the problem can be solved
+            compiled = mtkcompile(fsys)
+            @test isequal(only(ModelingToolkitBase.jumps(compiled)).rate, rate)
+            @test isempty(ModelingToolkitBase.get_poissonian_rates(compiled))
+            jprob = JumpProblem(compiled, [], (0.0, 1.0))
+            sol = solve(jprob, Tsit5(); rng = StableRNG(1234))
+            @test SciMLBase.successful_retcode(sol)
+        end
+    end
+
+    @testset "Time-dependent poissonian in a subsystem" begin
+        @parameters λ = 10.0
+        @variables X(t) = 1.0 V(t) = 0.0 Y(t) = 1.0 P(t)
+        P = ModelingToolkitBase.topoissonian(P, λ * X)
+        @named csys = System([D(X) ~ -X, D(V) ~ -V + P], t)
+        @named psys = System([D(Y) ~ -Y], t; systems = [csys])
+
+        fsys = ModelingToolkitBase.flatten(psys)
+        rate = csys.λ * csys.X
+        @test isequal(getpoissonianrate(fsys, only(ModelingToolkitBase.poissonians(fsys))), rate)
+        compiled = mtkcompile(fsys)
+        @test isequal(only(ModelingToolkitBase.jumps(compiled)).rate, rate)
+        jprob = JumpProblem(compiled, [], (0.0, 1.0))
+        @test SciMLBase.successful_retcode(solve(jprob, Tsit5(); rng = StableRNG(1234)))
+    end
+
+    @testset "ParentScope parameter used only in a subsystem's rate" begin
+        @parameters λ = 10.0
+        @variables X(t) = 1.0 V(t) = 0.0 Y(t) = 1.0
+        @poissonians dN(ParentScope(λ) * (1 + X))
+        @named csys = System([D(X) ~ -X, D(V) ~ -V + dN], t)
+        @test isempty(parameters(csys))
+
+        @named psys = System([D(Y) ~ -Y], t; systems = [csys])
+        @test issetequal(ModelingToolkitBase.get_ps(psys), [λ])
+
+        fsys = ModelingToolkitBase.flatten(psys)
+        @test issetequal(parameters(fsys), [λ])
+        rate = λ * (1 + csys.X)
+        @test isequal(getpoissonianrate(fsys, only(ModelingToolkitBase.poissonians(fsys))), rate)
+        jprob = JumpProblem(mtkcompile(fsys), [], (0.0, 1.0))
+        @test SciMLBase.successful_retcode(solve(jprob, Tsit5(); rng = StableRNG(1234)))
+    end
+
+    @testset "`extend` merges the rates" begin
+        @parameters λ μ
+        @variables X(t) Y(t)
+        @poissonians dN(λ) dM(μ)
+        @named base = System([D(X) ~ dN], t; poissonian_rates = [dN => 2λ])
+        @named sys = System([D(Y) ~ dM], t)
+
+        esys = extend(sys, base)
+        @test issetequal(ModelingToolkitBase.poissonians(esys), [dN, dM])
+        @test isequal(getpoissonianrate(esys, dN), 2λ)
+        @test isequal(getpoissonianrate(esys, dM), μ)
+
+        # The rate in `sys` takes priority over the one in `base`
+        @named sys2 = System([D(X) ~ dN], t; poissonian_rates = [dN => 3λ])
+        @test isequal(getpoissonianrate(extend(sys2, base), dN), 3λ)
+    end
+end
+
 # ============================================================================
 # Phase 4: Mathematical Correctness / Integration Tests
 # ============================================================================
