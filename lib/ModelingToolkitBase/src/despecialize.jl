@@ -14,28 +14,28 @@ singular_check(::__Despecialize2) = SymbolicT[]
 singular_check(::__Despecialize3) = SymbolicT[]
 
 __mtkcompile(
-        sys::__Despecialize4;
-        inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
-        outputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
-        disturbance_inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
-        sort_eqs = true, verbose::MTKVerbosity = MTKVerbosity(),
-        kwargs...
+    sys::__Despecialize4;
+    inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+    outputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+    disturbance_inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+    sort_eqs = true, verbose::MTKVerbosity = MTKVerbosity(),
+    kwargs...
 ) = nothing
 __mtkcompile(
-        sys::__Despecialize5;
-        inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
-        outputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
-        disturbance_inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
-        sort_eqs = true, verbose::MTKVerbosity = MTKVerbosity(),
-        kwargs...
+    sys::__Despecialize5;
+    inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+    outputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+    disturbance_inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+    sort_eqs = true, verbose::MTKVerbosity = MTKVerbosity(),
+    kwargs...
 ) = nothing
 __mtkcompile(
-        sys::__Despecialize6;
-        inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
-        outputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
-        disturbance_inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
-        sort_eqs = true, verbose::MTKVerbosity = MTKVerbosity(),
-        kwargs...
+    sys::__Despecialize6;
+    inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+    outputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+    disturbance_inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
+    sort_eqs = true, verbose::MTKVerbosity = MTKVerbosity(),
+    kwargs...
 ) = nothing
 
 simplify_sde_system(::__Despecialize4; verbose::MTKVerbosity = DEFAULT_MTK_VERBOSE, kws...) = nothing
