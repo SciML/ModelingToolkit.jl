@@ -119,6 +119,17 @@ const INTERNAL_INITIALIZEPROB_KWARGS = """
 
 const PROBLEM_INTERNAL_KWARGS = """
 - `build_initializeprob`: If `false`, avoids building the initialization problem.
+- `skip_trivial_initialization`: Only for `ODEProblem`. If `true`, the initialization problem is
+  not built when the initialization is provably trivial: every unknown has a constant initial
+  value (given in `op` or by initialization equations of the form `x ~ value`), there are no
+  other initialization equations, `Initial` parameters are not used, and the system has only
+  differential equations, constant bindings and no events, delays, inputs or discretes. This
+  greatly reduces the time to build large array systems. The problem is then built with a
+  placeholder `initialization_data` and the following operations throw an error: `remake` of
+  `u0` which changes an unknown fixed by an initialization equation or sets a variable to
+  anything other than a number, and solving after modifying an `Initial` parameter of an
+  unknown. Defaults to `false`, in which case the behaviour is unchanged. The name of this
+  keyword may change.
 - `check_length`: Whether to check the number of equations along with number of unknowns and
   length of `u0` vector for consistency. If `false`, do not check with equations. This is
   forwarded to `check_eqs_u0`.

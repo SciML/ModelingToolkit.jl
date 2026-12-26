@@ -2850,6 +2850,198 @@ end
     @test issetequal(pins, ModelingToolkitBase.unwrap.(ps))
 end
 
+@testset "`skip_trivial_initialization`" begin
+    is_skipped(prob) = prob.f.initialization_data.metadata isa
+        ModelingToolkitBase.TrivialInitializationMetadata
+    skip = (; skip_trivial_initialization = true)
+    @variables x(t) y(t)
+    @parameters k = 2.0
+    @named sys = System([D(x) ~ -k * x + y, D(y) ~ -x], t)
+    sys = mtkcompile(sys)
+
+    @testset "Default is unchanged" begin
+        prob = ODEProblem(sys, [x => 1.0, y => 0.5], (0.0, 1.0))
+        @test !is_skipped(prob)
+        @test prob.f.initialization_data.initializeprob isa NonlinearProblem
+    end
+
+    @testset "Initial values given by the operating point" begin
+        ref = ODEProblem(sys, [x => 1.0, y => 0.5], (0.0, 1.0))
+        prob = ODEProblem(sys, [x => 1.0, y => 0.5], (0.0, 1.0); skip...)
+        @test is_skipped(prob)
+        @test prob.u0 == ref.u0
+        @test prob.ps[Initial(x)] == ref.ps[Initial(x)] == 1.0
+        @test prob.ps[Initial(y)] == ref.ps[Initial(y)] == 0.5
+        sol = solve(prob, Tsit5(); reltol = 1.0e-10, abstol = 1.0e-10)
+        sol_ref = solve(ref, Tsit5(); reltol = 1.0e-10, abstol = 1.0e-10)
+        @test sol.u[end] ≈ sol_ref.u[end]
+
+        # remake which keeps the semantics is allowed
+        @test is_skipped(remake(prob; p = [k => 5.0]))
+        @test remake(prob; p = [k => 5.0]).ps[k] == 5.0
+        @test is_skipped(remake(prob; tspan = (0.0, 2.0)))
+        prob2 = remake(prob; u0 = [x => 3.0])
+        @test prob2[x] == 3.0
+        @test prob2[y] == 0.5
+        @test prob2.ps[Initial(x)] == 3.0
+        prob3 = remake(
+            prob; u0 = [isequal(v, x) ? 3.0 : 0.5 for v in unknowns(sys)]
+        )
+        @test prob3[x] == 3.0
+        @test prob3.ps[Initial(x)] == 3.0
+        @test SciMLBase.successful_retcode(solve(prob3, Tsit5()))
+        # remake which could differ from the default throws
+        @test_throws "skip_trivial_initialization" remake(prob; u0 = [x => nothing])
+        @test_throws "skip_trivial_initialization" remake(prob; u0 = [x => k])
+        @test_throws "skip_trivial_initialization" remake(prob; p = [k => nothing])
+        @test_throws "skip_trivial_initialization" remake(prob; p = [x => 2.0])
+
+        # keys outside the system are validated as in the default
+        @variables z(t)
+        @test_throws Exception ODEProblem(sys, [x => 1.0, y => 0.5, z => 3.0], (0.0, 1.0))
+        @test_throws Exception ODEProblem(sys, [x => 1.0, y => 0.5, z => 3.0], (0.0, 1.0); skip...)
+
+        # an `Initial` parameter modified before the solve is detected
+        newp = setp_oop(prob, Initial(x))(prob, 7.0)
+        @test_throws "skip_trivial_initialization" remake(prob; p = newp)
+        @test_throws "skip_trivial_initialization" begin
+            setp(prob, Initial(y))(prob, 9.0)
+            solve(prob, Tsit5())
+        end
+    end
+
+    @testset "Initial values given by initialization equations" begin
+        @named sys_ie = System(
+            [D(x) ~ -k * x + y, D(y) ~ -x], t; initialization_eqs = [x ~ 1.0, y ~ 0.5]
+        )
+        sys_ie = mtkcompile(sys_ie)
+        ref = ODEProblem(sys_ie, [], (0.0, 1.0))
+        prob = ODEProblem(sys_ie, [], (0.0, 1.0); skip...)
+        @test !is_skipped(ref)
+        @test is_skipped(prob)
+        @test prob.u0 == ref.u0
+        sol = solve(prob, Tsit5(); reltol = 1.0e-10, abstol = 1.0e-10)
+        sol_ref = solve(ref, Tsit5(); reltol = 1.0e-10, abstol = 1.0e-10)
+        @test sol.u[end] ≈ sol_ref.u[end]
+        # unchanged values, as in promotion for automatic differentiation, are fine
+        @test is_skipped(remake(prob; u0 = copy(prob.u0)))
+        @test is_skipped(remake(prob; p = [k => 5.0]))
+        # changed values, which the default silently overrides or rejects, throw
+        @test_throws "skip_trivial_initialization" remake(
+            prob; u0 = [isequal(v, x) ? 3.0 : 0.5 for v in unknowns(sys_ie)]
+        )
+        @test_throws "skip_trivial_initialization" remake(prob; u0 = [x => 3.0])
+        @test solve(remake(ref; u0 = [x => 3.0]), Tsit5()).retcode ==
+            SciMLBase.ReturnCode.InitialFailure
+    end
+
+    @testset "Systems which need the initialization problem" begin
+        @named sys_nl = System(
+            [D(x) ~ -k * x + y, D(y) ~ -x], t; initialization_eqs = [x^3 + x ~ 2, y ~ 2x]
+        )
+        sys_nl = mtkcompile(sys_nl)
+        @test !is_skipped(ODEProblem(sys_nl, [x => 1.0], (0.0, 1.0); skip...))
+        @test !is_skipped(ODEProblem(sys, [x => 1.0, y => 2k], (0.0, 1.0); skip...))
+        @variables xi(t)
+        @named isys = System([D(xi) ~ -xi / Initial(xi)], t)
+        isys = complete(isys)
+        @test !is_skipped(ODEProblem(isys, [xi => 1.0], (0.0, 1.0); skip...))
+    end
+
+    @testset "Array unknowns" begin
+        @variables xa(t)[1:2]
+        @named asys = System([D(xa) ~ -xa], t)
+        asys = mtkcompile(asys)
+        aprob = ODEProblem(asys, [xa => [1.0, 2.0]], (0.0, 1.0); skip...)
+        @test is_skipped(aprob)
+        @test aprob.ps[Initial(xa)] == [1.0, 2.0]
+    end
+
+    @testset "Array-valued observed with initial values" begin
+        @variables xo(t)[1:2] yo(t)[1:2]
+        @named osys = System([D(xo) ~ -xo, yo ~ 2xo], t)
+        osys = mtkcompile(osys)
+        op = [xo => [1.0, 2.0], yo => [6.0, 8.0]]
+        prob = ODEProblem(osys, op, (0.0, 1.0); skip...)
+        ref = ODEProblem(osys, op, (0.0, 1.0))
+        @test !is_skipped(prob)
+        @test solve(prob, Tsit5()).retcode == solve(ref, Tsit5()).retcode
+        @test !SciMLBase.successful_retcode(solve(prob, Tsit5()))
+        consistent = ODEProblem(osys, [xo => [1.0, 2.0]], (0.0, 1.0); skip...)
+        @test is_skipped(consistent)
+        @test_throws "skip_trivial_initialization" remake(consistent; p = [yo => [6.0, 8.0]])
+    end
+
+    @testset "Symbolic values in `remake` are rejected" begin
+        @variables xs(t)
+        @parameters ks = 1.0
+        @named ssys = System([D(xs) ~ -ks * xs], t)
+        ssys = mtkcompile(ssys)
+        sprob = ODEProblem(ssys, [xs => 1.0], (0.0, 1.0); skip...)
+        @test is_skipped(sprob)
+        @test_throws "skip_trivial_initialization" remake(sprob; u0 = [xs => ks])
+        @test_throws "skip_trivial_initialization" remake(sprob; u0 = [xs => 2ks])
+        @test remake(sprob; u0 = [xs => 2]).u0 == [2.0]
+    end
+
+    @testset "Unknowns fixed by initialization equations are checked at solve" begin
+        @variables xf(t)
+        @named fsys = System([D(xf) ~ -xf], t; initialization_eqs = [xf ~ 1.0])
+        fsys = mtkcompile(fsys)
+        fprob = ODEProblem(fsys, [], (0.0, 1.0); skip...)
+        fref = ODEProblem(fsys, [], (0.0, 1.0))
+        @test is_skipped(fprob)
+        @test SciMLBase.successful_retcode(solve(fprob, Tsit5()))
+        fprob.u0[1] = 3.0
+        fref.u0[1] = 3.0
+        @test solve(fref, Tsit5()).u[1] == [1.0]
+        @test_throws "skip_trivial_initialization" solve(fprob, Tsit5())
+    end
+
+    @testset "Options which change the initialization" begin
+        @variables xp(t)
+        @named psys = System([D(xp) ~ -xp], t; initialization_eqs = [xp ~ 1.0])
+        psys = mtkcompile(psys)
+        # An unknown given both by the operating point and an initialization equation
+        @test !is_skipped(ODEProblem(psys, [xp => 1.0], (0.0, 1.0); skip...))
+        # `algebraic_only` disables the initialization equations
+        @test_throws Exception ODEProblem(
+            psys, [], (0.0, 1.0); algebraic_only = true, fully_determined = true
+        )
+        @test_throws Exception ODEProblem(
+            psys, [], (0.0, 1.0); algebraic_only = true, fully_determined = true, skip...
+        )
+        # Options which change how initialization is validated or built take the normal path
+        for kw in (
+                (; algebraic_only = true), (; fully_determined = false),
+                (; fully_determined = true), (; check_initialization_units = true),
+                (; use_scc = false), (; initsys_mtkcompile_kwargs = (; simplify = true)),
+            )
+            skipped = try
+                is_skipped(ODEProblem(psys, [], (0.0, 1.0); skip..., kw...))
+            catch
+                false
+            end
+            @test !skipped
+        end
+        # Options which only change how `u0` and `p` are built agree with the default
+        for kw in (
+                (; warn_initialize_determined = false), (; tofloat = false),
+                (; time_dependent_init = true),
+                (; guesses = [xp => 5.0]),
+            )
+            prob = ODEProblem(psys, [], (0.0, 1.0); skip..., kw...)
+            ref = ODEProblem(psys, [], (0.0, 1.0); kw...)
+            @test prob.u0 == ref.u0
+            @test typeof(prob.u0) == typeof(ref.u0)
+            @test solve(prob, Tsit5()).u[end] ≈ solve(ref, Tsit5()).u[end]
+        end
+        fprob = ODEProblem{true, SciMLBase.FullSpecialize}(psys, [], (0.0, 1.0); skip...)
+        @test is_skipped(fprob)
+        @test SciMLBase.successful_retcode(solve(fprob, Tsit5()))
+    end
+end
+
 @testset "Elements of an array parameter given as `missing` raise an informative error" begin
     @variables x(t)
     @parameters u[1:2]
