@@ -3099,7 +3099,8 @@ function process_kwargs(
 
     if is_time_dependent(sys)
         if expression == Val{false} && !_skip_events
-            cbs = if _has_symbolic_events(sys)
+            cbs = if _has_symbolic_events(sys) ||
+                    any(p -> hasmetadata(p, CallbackConstructionHook), parameters(sys))
                 @invokelatest process_events(
                     sys; callback, eval_expression, eval_module, tspan, mtk_verbosity,
                     affect_transform,

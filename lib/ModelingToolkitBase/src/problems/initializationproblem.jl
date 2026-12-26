@@ -568,7 +568,7 @@ function get_initialization_problem_type(
     end
 
     # Avoid using this for underdetermined systems
-    return if isys isa System && nunknown > 0 && nunknown <= neqs && calculate_A_b(isys; throw = false) !== nothing
+    return if isys isa System && nunknown > 0 && nunknown <= neqs && is_linear_scc(isys)
         LinearInitializationProblem
     elseif neqs == nunknown
         # Square nonlinear init system: select the concrete problem type with the same

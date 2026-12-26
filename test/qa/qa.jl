@@ -85,7 +85,7 @@ const REEXPORTED_API = (
     :calculate_control_jacobian, :calculate_cost_gradient,
     :calculate_cost_hessian, :calculate_hessian, :calculate_jacobian, :calculate_massmatrix,
     :calculate_multiobjective_hessian, :calculate_multiobjective_jacobian,
-    :calculate_paramjac, :calculate_tgrad, :canonical_constraints, :CasADiCollocation,
+    :calculate_paramjac, :calculate_tgrad, :CallbackConstructionHook, :canonical_constraints, :CasADiCollocation,
     :CasADiDynamicOptProblem,
     :change_independent_variable, :change_of_variables, :check_mutable_cache,
     :check_symbolic_ad_allowed, :CheckAll, :CheckComponents, :CheckNone, :CheckUnits,
@@ -302,6 +302,8 @@ const NONPUBLIC_EXPLICIT_IMPORTS = (
 # non-public qualified accesses in ModelingToolkit itself. See the comment above
 # `NONPUBLIC_EXPLICIT_IMPORTS` for why each group is irreducible.
 const NONPUBLIC_QUALIFIED_ACCESSES = (
+    # FMIImport initialization filters implement the version-specific attribute defaults.
+    :setBeforeInitialization, :setInInitialization,
     # ModelingToolkitBase: the FMI extension's variable metadata helpers.
     :default_toterm,
     :setinput,
