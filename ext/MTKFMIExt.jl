@@ -1533,8 +1533,6 @@ function deactivate_me_history!(wrapper, history = active_me_history(wrapper))
     return nothing
 end
 
-_is_split_system(sys) = MTKBase.has_index_cache(sys) && MTKBase.get_index_cache(sys) !== nothing
-
 function _with_temp_instance(f, wrapper)
     return if wrapper.in_solve
         tmp = clone_me_wrapper(wrapper)
@@ -2051,16 +2049,20 @@ function (fp::MEFlushPending)(wrapper, history, ::Val{:pre_sibling_event}, src_p
 end
 
 
+function _advance_live_phase!(set_phase!, history, integrator)
+    set_phase! === nothing && return false
+    next_phase = history.live_phase + 1.0
+    history.live_phase = next_phase
+    _set_integrator_state!(set_phase!, integrator, next_phase)
+    SciMLBase.u_modified!(integrator, true)
+    return true
+end
+
 function (fp::MEFlushPending)(wrapper, history, ::Val{:post_sibling_event}, src_parts)
     src_parts !== nothing && !any(p -> p in src_parts, fp.observed_at.partitions) && return false
     integ = wrapper.owner === nothing ? nothing : wrapper.owner.value
     integ === nothing && return false
-    if fp.set_phase! !== nothing
-        next_phase = history.live_phase + 1.0
-        history.live_phase = next_phase
-        _set_integrator_state!(fp.set_phase!, integ, next_phase)
-        isdefined(integ, :derivative_discontinuity) || SciMLBase.u_modified!(integ, true)
-    end
+    _advance_live_phase!(fp.set_phase!, history, integ)
     uw_p = SciMLBase.unwrap_parameters(integ.p)
     history.pending_params = _snapshot_pending_params(fp.observed_at, integ.u, uw_p, integ.t)
     return true
@@ -2071,16 +2073,7 @@ struct MEInitResync{O, SD}
     set_discrete_outputs!::SD
 end
 
-function _discrete_output_notify_parts(observed_at, sol)
-    src_parts = get(observed_at.mod_partitions, :discrete_outputs, Int[])
-    if !isempty(src_parts)
-        return src_parts
-    elseif !_is_split_system(_root_system(sol.prob))
-        return nothing
-    else
-        return Int[]
-    end
-end
+_discrete_output_notify_parts(observed_at) = get(observed_at.mod_partitions, :discrete_outputs, Int[])
 
 function _write_init_discrete_outputs!(
         wrapper, integrator, observed_at, set_discrete_outputs!, do_vals, visited
@@ -2106,9 +2099,8 @@ function _write_init_discrete_outputs!(
             end
         end
     end
-    resync_parts = _discrete_output_notify_parts(observed_at, sol)
-    (resync_parts === nothing || !isempty(resync_parts)) &&
-        _notify_sibling_me_init!(wrapper, integrator, resync_parts, visited)
+    resync_parts = _discrete_output_notify_parts(observed_at)
+    isempty(resync_parts) || _notify_sibling_me_init!(wrapper, integrator, resync_parts, visited)
     return nothing
 end
 
@@ -2282,7 +2274,7 @@ function _save_me_points_loop!(
             if boundary !== nothing || cached_sample !== nothing ||
                     (i > firstindex(sol.t) && sol.t[i - 1] == time) ||
                     time == disambiguate_time
-                # Keep live integrator.u at phase 0.0 when disambiguating the current saved slot.
+                # Keep live integrator.u at its current live phase when disambiguating a saved slot.
                 if integ_u !== nothing && ismutable(sol.u[i]) && sol.u[i] === integ_u
                     sol.u[i] = copy(sol.u[i])
                 end
@@ -2480,11 +2472,7 @@ function _run_me_native_affect!(f::MENativeAffect, integrator, uw_p, args...)
             !clocks_mutated
     )
     if unrecoverable
-        if f.set_phase! !== nothing
-            next_phase = history.live_phase + 1.0
-            history.live_phase = next_phase
-            _set_integrator_state!(f.set_phase!, integrator, next_phase)
-            isdefined(integrator, :derivative_discontinuity) || SciMLBase.u_modified!(integrator, true)
+        if _advance_live_phase!(f.set_phase!, history, integrator)
             post = observed_at(integrator.u, post_uw_p, integrator.t)
         end
         history.native_affect_ran = true
@@ -2544,6 +2532,14 @@ function _run_me_init_hook!(h::MEInitHook, cb, u, t, integrator, uw_p)
         failures = Any[err]
         hist = find_sol_history(wrapper, SciMLBase.get_sol(integrator).t)
         hist !== nothing && (hist.retained_restart = false)
+        if wrapper.owner === nothing && !wrapper.in_solve && wrapper.instance !== nothing
+            try
+                deactivate_me_history!(wrapper)
+                reset_instance!(wrapper; terminate = true)
+            catch err2
+                push!(failures, err2)
+            end
+        end
         _cleanup_integrator_siblings!(wrapper, integrator, failures)
         length(failures) == 1 ? rethrow() : throw(CompositeException(failures))
     end
@@ -2747,8 +2743,8 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
     # Flush siblings before writing new discrete_outputs, then resync them immediately
     # so pending_params never goes stale if step! returns before the next MEStepDue.
     if !isempty(wrapper.discrete_outputs.groups)
-        notify_parts = _discrete_output_notify_parts(observed_at, SciMLBase.get_sol(integrator))
-        should_notify = notify_parts === nothing || !isempty(notify_parts)
+        notify_parts = _discrete_output_notify_parts(observed_at)
+        should_notify = !isempty(notify_parts)
         should_notify &&
             _notify_sibling_me_wrappers!(wrapper, integrator, Val(:pre_sibling_event), notify_parts)
         if set_discrete_outputs! !== nothing && do_vals !== nothing
@@ -2995,7 +2991,7 @@ function fmiMEInitialize!(
                     (
                     !(
                         existing.saw_save_hook || (
-                            hasfield(typeof(sol), :discretes) && sol.discretes !== nothing &&
+                            is_parameter_timeseries(sol) == Timeseries() &&
                                 isdefined(integrator, :opts) &&
                                 hasfield(typeof(integrator.opts), :save_discretes) &&
                                 integrator.opts.save_discretes
@@ -3088,9 +3084,12 @@ function fmiMEInitialize!(
         end
     end
     had_startup_change = (!retained && history !== nothing && history.eventful) ||
-        pre_init_changed || has_do ||
-        (history !== nothing && !isdefined(integrator, :derivative_discontinuity))
-    had_startup_change || SciMLBase.derivative_discontinuity!(integrator, false)
+        pre_init_changed || has_do
+    if history !== nothing && !isdefined(integrator, :derivative_discontinuity)
+        SciMLBase.u_modified!(integrator, true)
+    elseif !had_startup_change
+        SciMLBase.derivative_discontinuity!(integrator, false)
+    end
     wrapper.pending_preinit = nothing
     history === nothing && return updates
     history.tracked = tracking_states_saved(sol, integrator, set_run!, set_epoch!, set_phase!)

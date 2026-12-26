@@ -470,20 +470,30 @@ end
             ]
             @mtkcompile sys_nan = System([eqs_nan; D(z_nan) ~ 1.0], t; systems = [ports_nan])
             orig_term_nan = fmu_nan.cTerminate
+            orig_free_nan = fmu_nan.cFreeInstance
             terminated_nan = Ref(0)
+            freed_nan = Ref(0)
             function term_nan(instance)
                 terminated_nan[] += 1
                 return ccall(orig_term_nan, Cuint, (Ptr{Cvoid},), instance)
             end
+            function free_nan(instance)
+                freed_nan[] += 1
+                return ccall(orig_free_nan, Cvoid, (Ptr{Cvoid},), instance)
+            end
             term_hook_nan = @cfunction($term_nan, Cuint, (Ptr{Cvoid},))
+            free_hook_nan = @cfunction($free_nan, Cvoid, (Ptr{Cvoid},))
             fmu_nan.cTerminate = Base.unsafe_convert(Ptr{Cvoid}, term_hook_nan)
-            GC.@preserve term_hook_nan begin
+            fmu_nan.cFreeInstance = Base.unsafe_convert(Ptr{Cvoid}, free_hook_nan)
+            GC.@preserve term_hook_nan free_hook_nan begin
                 try
                     @test_throws InexactError solve(ODEProblem(sys_nan, [], (0.0, 0.2)), Tsit5())
                     @test terminated_nan[] == 0
+                    @test freed_nan[] == 1
                     @test isempty(fmu_nan.instances)
                 finally
                     fmu_nan.cTerminate = orig_term_nan
+                    fmu_nan.cFreeInstance = orig_free_nan
                 end
             end
         end
@@ -3462,7 +3472,7 @@ end
         end
     end
 
-    # Coupled sibling ME FMUs: pre-event snapshot replay at it.t == 1.0 under save_discretes = false and mutated param
+    # Coupled sibling ME FMUs: clocked-discrete-dependent output read at it.t == 1.0 under save_discretes = false throws
     it_ms_nd = init(prob_ms, Tsit5(); dt = 0.25, adaptive = false, save_discretes = false)
     step!(it_ms_nd, 1.0, true)
     i_pre_mnd = findfirst(==(1.0), it_ms_nd.sol.t)
@@ -3992,4 +4002,78 @@ end
             fmu_te.cNewDiscreteStates = orig_update_te
         end
     end
+
+    # Multistep FBDF with callback calling u_modified!(integ, false) after parameter mutation
+    fmu_fb = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_fb = MTK.FMIComponent(Val(2); fmu = fmu_fb, type = :ME)
+    @parameters p_fb = 1.0
+    @variables y_fb(t) = 0.0
+    @mtkcompile sys_fb = System(
+        [add_fb.a ~ p_fb, add_fb.b ~ 0.0, D(y_fb) ~ add_fb.out], t; systems = [add_fb]
+    )
+    prob_fb = ODEProblem(
+        sys_fb, [sys_fb.add_fb.c => 0.0, sys_fb.add_fb.value => 0.0], (0.0, 0.05)
+    )
+    cb_fb = DiscreteCallback(
+        (u, tv, integ) -> tv == 0.02,
+        integ -> begin
+            integ.ps[sys_fb.p_fb] = 5.0
+            SciMLBase.u_modified!(integ, false)
+        end
+    )
+    sol_fb = solve(
+        prob_fb, FBDF(autodiff = AutoFiniteDiff()); callback = cb_fb, tstops = [0.02]
+    )
+    @test SciMLBase.successful_retcode(sol_fb)
+    @test sol_fb[sys_fb.add_fb.out][1] ≈ 1.0
+    @test sol_fb[sys_fb.add_fb.out][end] ≈ 5.0
+    @test sol_fb[sys_fb.y_fb][end] > 0.14
+    @test isempty(fmu_fb.components)
+
+    # Single-ME-FMU throwing cb.initialize cleans up its own unowned out-of-solve instance
+    fmu_pi2 = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_pi2 = MTK.FMIComponent(Val(2); fmu = fmu_pi2, type = :ME)
+    @mtkcompile sys_pi2 = System([add_pi2.a ~ 1.0, add_pi2.b ~ 0.0], t; systems = [add_pi2])
+    prob_pi2 = ODEProblem(
+        sys_pi2, [sys_pi2.add_pi2.c => 0.0, sys_pi2.add_pi2.value => 0.0], (0.0, 0.04)
+    )
+    sol_pi2 = solve(prob_pi2, Tsit5(); dt = 0.01, adaptive = false)
+    @test SciMLBase.successful_retcode(sol_pi2)
+    @test sol_pi2(0.015; idxs = sys_pi2.add_pi2.out) ≈ 1.0
+    @test !isempty(fmu_pi2.components)
+    pi2_was_live = Ref(false)
+    cb_pi2 = DiscreteCallback(
+        (u, tv, integ) -> false, integ -> nothing;
+        initialize = (cb, u, tv, integ) -> begin
+            pi2_was_live[] = !isempty(fmu_pi2.components)
+            error("boom pre-init")
+        end
+    )
+    @test_throws ErrorException("boom pre-init") solve(
+        prob_pi2, Tsit5(); dt = 0.01, adaptive = false, callback = cb_pi2
+    )
+    @test pi2_was_live[]
+    @test isempty(fmu_pi2.components)
+
+    # Coupled sibling ME FMUs stepped to t == 1.0 under CVODE_BDF
+    fmu_st_mscv = loadFMU("Stair", "ModelicaReferenceFMUs", "0.0.39", "2.0"; type = :ME)
+    fmu_ad_mscv = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named st_mscv = MTK.FMIComponent(Val(2); fmu = fmu_st_mscv, type = :ME)
+    @named add_mscv = MTK.FMIComponent(Val(2); fmu = fmu_ad_mscv, type = :ME)
+    @mtkcompile sys_mscv = System(
+        [add_mscv.a ~ st_mscv.counter, add_mscv.b ~ 0.0], t; systems = [add_mscv, st_mscv]
+    )
+    prob_mscv = ODEProblem(
+        sys_mscv, [sys_mscv.add_mscv.c => 0.0, sys_mscv.add_mscv.value => 0.0], (0.0, 1.5)
+    )
+    it_mscv = init(prob_mscv, CVODE_BDF())
+    step!(it_mscv, 1.0, true)
+    i_pre_mscv = findfirst(==(1.0), it_mscv.sol.t)
+    i_post_mscv = findlast(==(1.0), it_mscv.sol.t)
+    @test i_pre_mscv !== nothing && i_post_mscv !== nothing && i_pre_mscv < i_post_mscv
+    @test it_mscv.sol(1.0; idxs = sys_mscv.add_mscv.out, continuity = :left) ≈ 1.0
+    @test it_mscv.sol(1.0; idxs = sys_mscv.add_mscv.out, continuity = :right) ≈ 2.0
+    @test SciMLBase.successful_retcode(solve!(it_mscv))
+    @test isempty(fmu_st_mscv.components)
+    @test isempty(fmu_ad_mscv.components)
 end
