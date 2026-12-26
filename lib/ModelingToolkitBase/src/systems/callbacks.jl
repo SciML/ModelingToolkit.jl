@@ -828,12 +828,13 @@ function (cc::CompiledCondition)(out, u, t, integ)
 end
 
 function (cc::CompiledCondition{false})(u, t, integ)
-    return if DiffEqBase.isinplace(SciMLBase.get_sol(integ).prob)
+    # Rejected-step rootfinding can supply a context that only provides parameters.
+    return if integ isa SciMLBase.DEIntegrator && DiffEqBase.isinplace(SciMLBase.get_sol(integ).prob)
         tmp, = DiffEqBase.get_tmp_cache(integ)
         cc.f(tmp, u, parameter_values(integ), t)
         tmp[1]
     else
-        cc.f(u, parameter_values(integ), t)
+        only(cc.f(u, parameter_values(integ), t))
     end
 end
 
