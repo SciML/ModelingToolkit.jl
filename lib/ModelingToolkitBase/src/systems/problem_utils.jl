@@ -1303,6 +1303,48 @@ function (recon::MTKParametersReconstructor)(
     )
 end
 
+function _contains_incompatible_discrete_duals(::Type{T}, values::AbstractArray{S}) where {T, S}
+    typeintersect(S, Union{ForwardDiff.Dual, AbstractArray}) <: T && return false
+    S <: ForwardDiff.Dual && isconcretetype(S) && return true
+    return any(value -> _is_incompatible_discrete_dual(T, value), values)
+end
+
+_is_incompatible_discrete_dual(::Type, value) = false
+_is_incompatible_discrete_dual(::Type{T}, value::ForwardDiff.Dual) where {T} = !(value isa T)
+function _is_incompatible_discrete_dual(::Type{T}, value::AbstractArray) where {T <: AbstractArray}
+    return _contains_incompatible_discrete_duals(eltype(T), value)
+end
+
+_convert_discrete_value(::Type{T}, ::Type, value) where {T} = convert(T, value)
+
+function _convert_discrete_value(::Type{T}, ::Type{D}, value::ForwardDiff.Dual{Tag}) where {T, D, Tag}
+    primal_type = D <: Real && isconcretetype(D) ? D : ForwardDiff.valtype(T)
+    primal = ForwardDiff.value(value)
+    value isa T && primal isa primal_type && return value
+    # Apply the declared conversion to the primal without discarding its partials.
+    return ForwardDiff.Dual{Tag}(
+        _convert_discrete_value(primal_type, D, primal), ForwardDiff.partials(value)
+    )
+end
+
+function _convert_discrete_value(::Type{T}, ::Type{D}, values::AbstractArray) where {T <: AbstractArray, D}
+    declared_eltype = D <: AbstractArray ? eltype(D) : eltype(T)
+    return _convert_discrete_buffer(T, declared_eltype, values)
+end
+
+function _convert_discrete_buffer(::Type{T}, ::Val{D}, values::AbstractArray) where {T, D}
+    return _convert_discrete_buffer(T, D, values)
+end
+
+function _convert_discrete_buffer(::Type{T}, ::Type{D}, values::AbstractArray) where {T, D}
+    destination_eltype = eltype(T)
+    if _contains_incompatible_discrete_duals(destination_eltype, values) ||
+            (D !== destination_eltype && _contains_incompatible_discrete_duals(D, values))
+        return _convert_discrete_value.(Ref(destination_eltype), Ref(D), values)
+    end
+    return convert(T, values)
+end
+
 function (recon::MTKParametersReconstructor)(src, dst_ps::MTKParameters)
     oldcache = dst_ps.caches
     # I don't know why but this makes it infer properly
@@ -1320,12 +1362,12 @@ function (recon::MTKParametersReconstructor)(src, dst_ps::MTKParameters)
     if !iszero(diffcache_buffer_idx)
         @set! caches[diffcache_buffer_idx] = DiffCacheAllocatorAPIWrapper{ForwardDiff.valtype(eltype(initialvals))}.(caches[diffcache_buffer_idx])
     end
-    # This `convert` exists because a `Real` discrete might get its value from an
-    # integer function of integer parameters/discretes. This ends up creating a
-    # `BlockedArray{Int, ...}` instead of a `BlockedArray{Float64, ...}`.
+    discretes = map(recon.discretes_fn(src), dst_ps.discrete) do (src_discrete, declared), dst_discrete
+        _convert_discrete_buffer(typeof(dst_discrete), declared, src_discrete)
+    end
     return MTKParameters(
         tunablevals, initialvals,
-        convert(typeof(dst_ps.discrete), recon.discretes_fn(src)),
+        discretes,
         recon.consts_fn(src), nonnumerics, caches
     )
 end
@@ -1390,11 +1432,14 @@ function MTKParametersReconstructor(
         # `Base.Fix1(...)` applies `p_constructor` to each of the arrays in the tuple
         # `Base.Fix2(...)` does `BlockedArray.(tuple_of_arrs, blockarrsizes)` returning a
         # tuple of `BlockedArray`s
-        Base.Fix2(Broadcast.BroadcastFunction(BlockedArray), blockarrsizes) ∘
+        get_discretes = Base.Fix2(Broadcast.BroadcastFunction(BlockedArray), blockarrsizes) ∘
             Base.Fix1(broadcast, p_constructor) ∘ Tuple ∘
             # This `broadcast.(collect, ...)` avoids `ReshapedArray`/`SubArray`s from
             # appearing in the result.
             CopyParamsByTemplate(srcsys, broadcast.(collect, syms[3]); kwargs...)
+        # A remade destination can have wider dual storage than the declared type.
+        discrete_types = Tuple(Val(first(bufsizes).type) for bufsizes in ic.discrete_buffer_sizes)
+        src -> map(tuple, get_discretes(src), discrete_types)
     end
     const_getter = if isempty(syms[4])
         Returns(())
