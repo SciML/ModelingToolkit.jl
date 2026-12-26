@@ -1466,12 +1466,51 @@ Extra keyword arguments are forwarded to `build_function_wrapper`.
 """
 function ReconstructInitializeprob(
         srcsys::AbstractSystem, dstsys::AbstractSystem; u0_constructor = identity, p_constructor = identity,
-        eval_expression = false, eval_module = @__MODULE__, is_steadystateprob = false, kwargs...
+        eval_expression = false, eval_module = @__MODULE__, is_steadystateprob = false,
+        missing_guess_value = default_missing_guess_value(), init_u0 = nothing, kwargs...
     )
     @assert is_initializesystem(dstsys)
+    aux_map = getmetadata(dstsys, LimitedAuxCtx, nothing)
+    dst_dvs = if aux_map === nothing
+        unknowns(dstsys)
+    else
+        ics = get_initial_conditions(dstsys)
+        gs = get_guesses(dstsys)
+        flat_dvs = init_u0 === nothing ? nothing : unwrap.(flat_unknowns(dstsys))
+        dvs = SymbolicT[]
+        for u in unknowns(dstsys)
+            u_un = unwrap(u)
+            if haskey(aux_map, u_un) && !haskey(ics, u_un) && !haskey(gs, u_un)
+                # No explicit guess was recorded for this auxiliary. Reuse the seed
+                # already chosen for the fresh initialization problem (avoiding both
+                # observed-expression amplification on `srcsys` and extra RNG draws).
+                idx = flat_dvs === nothing ? nothing : findfirst(isequal(u_un), flat_dvs)
+                val = if idx !== nothing && idx <= length(init_u0)
+                    Symbolics.SConst(init_u0[idx])
+                else
+                    Moshi.Match.@match missing_guess_value begin
+                        MissingGuessValue.Constant(c) => BSImpl.Const{VartypeT}(
+                            missing_constant(u_un, c)
+                        )
+                        MissingGuessValue.Random(rng) => Symbolics.SConst(
+                            rand(rng, guess_eltype(u_un))
+                        )
+                        MissingGuessValue.HashedRandom() => Symbolics.SConst(
+                            hashed_value(guess_eltype(u_un), hash(u_un))
+                        )
+                        MissingGuessValue.Error() => get(aux_map, u_un, u_un)
+                    end
+                end
+                push!(dvs, val)
+            else
+                push!(dvs, get(aux_map, u_un, u_un))
+            end
+        end
+        dvs
+    end
     ugetter = u0_constructor ∘
         concrete_getu(
-        srcsys, unknowns(dstsys);
+        srcsys, dst_dvs;
         eval_expression, eval_module, force_time_independent = is_steadystateprob,
         iip_config = (true, false),
         kwargs...
@@ -1615,7 +1654,7 @@ Any changes to this method should also be made to the one in ChainRulesCoreExt.
 """
 function update_initializeprob!(initprob, prob)
     pgetter = get_scimlfn(prob).initialization_data.metadata.oop_reconstruct_u0_p.pgetter
-    p = pgetter(prob, initprob)
+    p = _unwrap_dual_despecialized_params(pgetter(prob, initprob))
     return remake(initprob; p)
 end
 
@@ -2554,6 +2593,7 @@ function maybe_build_initialization_problem(
         ReconstructInitializeprob(
             sys, initsys; u0_constructor,
             p_constructor, eval_expression, eval_module, is_steadystateprob,
+            missing_guess_value, init_u0 = _u0,
             despecialize = specialize === SciMLBase.AutoDespecialize, kwargs...
         ),
         get_initial_unknowns, SetInitialUnknowns(sys), missing_guess_value

@@ -116,15 +116,19 @@ function InitializationProblem{iip, specialize}(
     end
     pareqs, resteqs = find_all_parameter_equations(isys)
     @set! isys.eqs = resteqs
+    # The compiled system stores `verbose`, so `remake` of the initialization problem
+    # also uses it. An explicit `verbose` in `initsys_mtkcompile_kwargs` wins.
+    compile_isys = s -> mtkcompile_initialization_system(
+        s, sys; fully_determined, verbose = verbosity, initsys_mtkcompile_kwargs...
+    )
     if simplify_system
-        # The compiled system stores `verbose`, so `remake` of the initialization problem
-        # also uses it. An explicit `verbose` in `initsys_mtkcompile_kwargs` wins.
-        isys = mtkcompile_initialization_system(
-            isys, sys; fully_determined, verbose = verbosity, initsys_mtkcompile_kwargs...
+        isys = compile_limited_initializesystem(
+            isys, compile_isys; disable_limiters = haskey(kwargs, :postcondition)
         )
     end
+    ir_isys = get_irstructure(isys)
     for i in eachindex(pareqs)
-        eq = pareqs[i]
+        eq = _strip_limited_equation(ir_isys, pareqs[i])
         pareqs[i] = Symbolics.COMMON_ZERO ~ (eq.rhs - eq.lhs)
     end
     @set! isys.eqs = [equations(isys); pareqs]
@@ -180,7 +184,9 @@ function InitializationProblem{iip, specialize}(
     # to work properly.
     add_observed!(sys, ModelingToolkitBase.initial_conditions(isys))
     filter!(!Base.Fix2(===, COMMON_MISSING) ∘ last, op)
-    TProb = get_initialization_problem_type(sys, isys; verbose = verbosity, use_scc)
+    TProb = get_initialization_problem_type(
+        sys, isys; verbose = verbosity, use_scc = use_scc && !haskey(kwargs, :postcondition)
+    )
     # Only forward `check_length` when the caller explicitly set it; otherwise let the
     # underlying problem type apply its own default (see the keyword's definition above).
     check_length_kw = check_length === nothing ? (;) : (; check_length)

@@ -231,7 +231,8 @@ function generate_initializesystem_timevarying(
         get!(derivative_rules, D(eq.lhs), D(eq.rhs))
         # Add as guesses
         if !has_possibly_indexed_value(guesses, eq.lhs)
-            write_possibly_indexed_array!(guesses, eq.lhs, eq.rhs, COMMON_NOTHING)
+            rhs_guess = has_limited(ir, eq.rhs) ? _strip_limited_expr(ir, eq.rhs) : eq.rhs
+            write_possibly_indexed_array!(guesses, eq.lhs, rhs_guess, COMMON_NOTHING)
         end
     end
 
@@ -849,9 +850,9 @@ function promote_with_nothing(::Type{T}, p::MTKParameters) where {T}
     return p
 end
 function promote_with_nothing(::Type{T}, p::SciMLBase.DespecializedParameters) where {T}
-    return SciMLBase.DespecializedParameters(
-        promote_with_nothing(T, SciMLBase.unwrap_parameters(p))
-    )
+    unwrapped = promote_with_nothing(T, SciMLBase.unwrap_parameters(p))
+    T <: ForwardDiff.Dual && unwrapped isa MTKParameters && return unwrapped
+    return SciMLBase.DespecializedParameters(unwrapped)
 end
 
 function promote_u0_p(u0, p, t0)

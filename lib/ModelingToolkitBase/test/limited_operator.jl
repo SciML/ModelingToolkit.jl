@@ -3,8 +3,11 @@ using ModelingToolkitBase: limited, limitnew, limitold, has_limited, has_any_lim
     lower_limited, strip_limited_system, LimitedCtx, StageLimitedCtx,
     attach_stage_limiters, bounds_limiter_specs, LIMIT_NEW, LIMIT_OLD,
     t_nounits as t, D_nounits as D
+using ForwardDiff
 using NonlinearSolve
+using Random
 import NonlinearSolveBase
+using OrdinaryDiffEqBDF
 using OrdinaryDiffEqSDIRK
 # `NonlinearSolveAlg` — the only stepper option that consumes `ODEFunction.nlstep_data` —
 # is not exported by any package that declares it.
@@ -208,6 +211,19 @@ end
     fixed = [0.9]
     post(fixed, [0.9], prob.p, nothing)
     @test fixed[1] ≈ 0.9
+
+    zero_gain = NonlinearProblem(stage, [v => 0.0, g2 => 0.0, tmp => 0.1])
+    unchanged = [3.0]
+    zero_gain.kwargs[:postcondition](unchanged, [0.0], zero_gain.p, nothing)
+    @test unchanged == [3.0]
+
+    zero_gain_dual = NonlinearProblem(
+        stage, [v => 0.0, g2 => ForwardDiff.Dual(0.0, -1.0), tmp => 0.1]
+    )
+    unchanged_dual = [ForwardDiff.Dual(3.0, 0.0)]
+    zero_gain_dual.kwargs[:postcondition](unchanged_dual, [0.0], zero_gain_dual.p, nothing)
+    @test SciMLBase.value(unchanged_dual[1]) == 3.0
+    @test !isnan(ForwardDiff.partials(unchanged_dual[1], 1))
 end
 
 # The single-state stage system for a bounded transient model, built the way
@@ -563,4 +579,1013 @@ end
     @named child = System([0 ~ limited(x, 2.0) - 1])
     @named parent = System(Equation[]; systems = [child])
     @test has_any_limited(parent)
+end
+
+@testset "time-dependent initialization applies recorded limiters" begin
+    Is_val, Vt_val, R_val, Vs_val = 1.0e-14, 0.02585, 1.0e3, 5.0
+    Vc_val = Vt_val * log(Vt_val / (sqrt(2) * Is_val))
+    diode_res(v, vd, Vs, R, Is, Vt) = (Vs - v) / R - Is * (exp(vd / Vt) - 1)
+
+    @testset "steady-state initialization of diode ODE" begin
+        @variables v(t)
+        @parameters Is = Is_val Vt = Vt_val R = R_val Vs = Vs_val vcrit = Vc_val
+        @mtkcompile s_plain = System(
+            [D(v) ~ diode_res(v, v, Vs, R, Is, Vt)], t;
+            initialization_eqs = [D(v) ~ 0], guesses = [v => 0.0]
+        )
+        @mtkcompile s_lim = System(
+            [
+                D(v) ~ diode_res(
+                    v, limited(v, pnjlim(limitnew, limitold, Vt, vcrit)), Vs, R, Is, Vt
+                ),
+            ], t;
+            initialization_eqs = [D(v) ~ 0], guesses = [v => 0.0]
+        )
+        oprob_plain = ODEProblem(s_plain, [], (0.0, 1.0))
+        oprob_lim = ODEProblem(s_lim, [], (0.0, 1.0))
+        ip_plain = oprob_plain.f.initialization_data.initializeprob
+        ip_lim = oprob_lim.f.initialization_data.initializeprob
+
+        @test !haskey(ip_plain.kwargs, :postcondition)
+        @test haskey(ip_lim.kwargs, :postcondition)
+
+        sol_plain = solve(ip_plain, NewtonRaphson(); maxiters = 1000)
+        sol_lim = solve(ip_lim, NewtonRaphson(); maxiters = 1000)
+        @test SciMLBase.successful_retcode(sol_plain)
+        @test SciMLBase.successful_retcode(sol_lim)
+        @test sol_lim[v] ≈ sol_plain[v] rtol = 1.0e-8
+        @test sol_lim.stats.nsteps < sol_plain.stats.nsteps ÷ 4
+
+        ode_sol = solve(oprob_lim, ImplicitEuler())
+        @test SciMLBase.successful_retcode(ode_sol)
+        @test ode_sol[v, 1] ≈ sol_lim[v] rtol = 1.0e-6
+    end
+
+    @testset "explicit initial condition leaves initialization untouched" begin
+        _, tsys = rc_diode_system()
+        ctsys = mtkcompile(tsys)
+        oprob = ODEProblem(ctsys, [], (0.0, 1.0e-5))
+        ip = oprob.f.initialization_data.initializeprob
+        @test !haskey(ip.kwargs, :postcondition)
+    end
+
+    @testset "algebraic DAE initialization applies limiter" begin
+        @variables x(t) v(t)
+        @parameters Is = Is_val Vt = Vt_val R = R_val Vs = Vs_val vcrit = Vc_val
+        @mtkcompile sys_plain = System(
+            [D(x) ~ -x, 0 ~ diode_res(v, v, Vs, R, Is, Vt)], t;
+            guesses = [v => 0.0]
+        )
+        @mtkcompile sys_lim = System(
+            [
+                D(x) ~ -x,
+                0 ~ diode_res(
+                    v, limited(v, pnjlim(limitnew, limitold, Vt, vcrit)), Vs, R, Is, Vt
+                ),
+            ], t;
+            guesses = [v => 0.0]
+        )
+        ip_plain = ODEProblem(sys_plain, [x => 1.0], (0.0, 1.0)).f.initialization_data.initializeprob
+        ip_lim = ODEProblem(sys_lim, [x => 1.0], (0.0, 1.0)).f.initialization_data.initializeprob
+        @test !haskey(ip_plain.kwargs, :postcondition)
+        @test haskey(ip_lim.kwargs, :postcondition)
+        sol_plain = solve(ip_plain, NewtonRaphson(); maxiters = 1000)
+        sol_lim = solve(ip_lim, NewtonRaphson(); maxiters = 1000)
+        @test SciMLBase.successful_retcode(sol_lim)
+        @test sol_lim[v] ≈ sol_plain[v] rtol = 1.0e-8
+        @test sol_lim.stats.nsteps < sol_plain.stats.nsteps ÷ 4
+    end
+
+    @testset "hierarchical component with observed voltage and bound parameter" begin
+        function TransDiode(; name, Is = Is_val, Vt = Vt_val)
+            @variables v(t) i(t)
+            ps = @parameters begin
+                (Is::Float64 = Is)
+                (Vt::Float64 = Vt)
+                (vcrit::Float64 = Vt * log(Vt / (sqrt(2) * Is)))
+            end
+            eqs = [
+                i ~ Is * (exp(limited(v, pnjlim(limitnew, limitold, Vt, vcrit)) / Vt) - 1),
+            ]
+            return System(eqs, t, [v, i], ps; name)
+        end
+        function TransResistor(; name, R = R_val)
+            @variables v(t) i(t)
+            @parameters R = R
+            return System([v ~ i * R], t, [v, i], [R]; name)
+        end
+        @named diode = TransDiode()
+        @named res = TransResistor()
+        @variables x(t)
+        @parameters Vs = Vs_val
+        # `diode.v` is eliminated into `observed` as the affine expression `Vs - res.v`
+        # when `res.v` survives as the unknown, exercising observed resolution + conjugation.
+        @named circuit = System(
+            [D(x) ~ -x, res.i ~ diode.i, Vs ~ res.v + diode.v], t, [x], [Vs];
+            systems = [diode, res],
+            guesses = [diode.v => 0.0, res.v => Vs_val, res.i => 0.0, diode.i => 0.0]
+        )
+        csys = mtkcompile(circuit)
+        ip = ODEProblem(csys, [x => 1.0], (0.0, 1.0)).f.initialization_data.initializeprob
+        @test haskey(ip.kwargs, :postcondition)
+        sol = solve(ip, NewtonRaphson(); maxiters = 1000)
+        @test SciMLBase.successful_retcode(sol)
+        vd = sol[diode.v]
+        @test diode_res(vd, vd, Vs_val, R_val, Is_val, Vt_val) ≈ 0.0 atol = 1.0e-9
+        @test sol.stats.nsteps < 40
+    end
+
+    @testset "multi-unknown actual triggers PCNR augmentation in initialization" begin
+        @variables x(t) v1(t) v2(t)
+        @parameters Is = Is_val Vt = Vt_val R = R_val Vs = Vs_val vcrit = Vc_val
+        for use_guesses in (true, false)
+            gs = use_guesses ? [v1 => 0.0, v2 => 0.0] : []
+            @mtkcompile sys_lim = System(
+                [
+                    D(x) ~ -x,
+                    0 ~ (Vs - v1) / R -
+                        Is * (
+                        exp(limited(v1 - v2, pnjlim(limitnew, limitold, Vt, vcrit)) / Vt) - 1
+                    ),
+                    0 ~ v2 + 0.1 * v2^3 - 0.1 * v1,
+                ], t;
+                guesses = gs
+            )
+            oprob = ODEProblem(sys_lim, [x => 1.0], (0.0, 1.0))
+            ip = oprob.f.initialization_data.initializeprob
+            @test haskey(ip.kwargs, :postcondition)
+            @test any(u -> occursin("limited_1", string(u)), string.(unknowns(ip.f.sys)))
+            aux = only(filter(u -> occursin("limited_1", string(u)), unknowns(ip.f.sys)))
+            u0_orig = copy(oprob.u0)
+            sol = solve(ip, NewtonRaphson(); maxiters = 1000)
+            @test SciMLBase.successful_retcode(sol)
+            sv2 = sol[v2]
+            sv1 = sol[aux] + sv2
+            @test (Vs_val - sv1) / R_val - Is_val * (exp((sv1 - sv2) / Vt_val) - 1) ≈ 0.0 atol = 1.0e-8
+            @test sv2 + 0.1 * sv2^3 - 0.1 * sv1 ≈ 0.0 atol = 1.0e-8
+            use_guesses && @test sol.stats.nsteps < 40
+
+            oprob2 = remake(oprob; p = [Vs => 6.0])
+            ip2 = oprob2.f.initialization_data.initializeprob
+            @test haskey(ip2.kwargs, :postcondition)
+            sol2 = solve(ip2, NewtonRaphson(); maxiters = 1000)
+            @test SciMLBase.successful_retcode(sol2)
+            aux2 = only(filter(u -> occursin("limited_1", string(u)), unknowns(ip2.f.sys)))
+            sv2_2 = sol2[v2]
+            sv1_2 = sol2[aux2] + sv2_2
+            @test (6.0 - sv1_2) / R_val - Is_val * (exp((sv1_2 - sv2_2) / Vt_val) - 1) ≈ 0.0 atol = 1.0e-8
+            @test sv2_2 + 0.1 * sv2_2^3 - 0.1 * sv1_2 ≈ 0.0 atol = 1.0e-8
+            @test sol2.stats.nsteps < 40
+
+            oprob_fresh = ODEProblem(sys_lim, [x => 1.0, Vs => 6.0], (0.0, 1.0))
+            sol_fresh = solve(
+                oprob_fresh.f.initialization_data.initializeprob,
+                NewtonRaphson(); maxiters = 1000
+            )
+            @test SciMLBase.successful_retcode(sol_fresh)
+            @test sol2[v2] ≈ sol_fresh[v2] rtol = 1.0e-8
+
+            @test oprob.u0 == u0_orig
+            sol_repeat = solve(ip, NewtonRaphson(); maxiters = 1000)
+            @test SciMLBase.successful_retcode(sol_repeat)
+            @test sol_repeat[v2] ≈ sv2 rtol = 1.0e-10
+        end
+    end
+
+    @testset "out-of-place InitializationProblem and remake" begin
+        @variables v(t)
+        @parameters Is = Is_val Vt = Vt_val R = R_val Vs = Vs_val vcrit = Vc_val
+        @mtkcompile s_lim = System(
+            [
+                D(v) ~ diode_res(
+                    v, limited(v, pnjlim(limitnew, limitold, Vt, vcrit)), Vs, R, Is, Vt
+                ),
+            ], t;
+            initialization_eqs = [D(v) ~ 0], guesses = [v => 0.0]
+        )
+        ip = ModelingToolkitBase.InitializationProblem{false}(s_lim, 0.0, [])
+        @test !SciMLBase.isinplace(ip)
+        @test haskey(ip.kwargs, :postcondition)
+        sol = solve(ip, NewtonRaphson(); maxiters = 1000)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.stats.nsteps < 40
+
+        oprob = ODEProblem(s_lim, [], (0.0, 1.0))
+        oprob2 = remake(oprob; p = [Vs => 6.0])
+        ip2 = oprob2.f.initialization_data.initializeprob
+        @test haskey(ip2.kwargs, :postcondition)
+        sol2 = solve(ip2, NewtonRaphson(); maxiters = 1000)
+        @test SciMLBase.successful_retcode(sol2)
+        @test sol2[v] > sol[v]
+        @test sol2.stats.nsteps < 40
+    end
+
+    @testset "underdetermined initialization NLLS carries postcondition" begin
+        @variables v(t) w(t)
+        @parameters Is = Is_val Vt = Vt_val R = R_val Vs = Vs_val vcrit = Vc_val
+        @mtkcompile s_lim = System(
+            [
+                D(v) ~ diode_res(
+                    v, limited(v, pnjlim(limitnew, limitold, Vt, vcrit)), Vs, R, Is, Vt
+                ),
+                D(w) ~ -w,
+            ], t;
+            initialization_eqs = [D(v) ~ 0], guesses = [v => 0.0, w => 1.0]
+        )
+        oprob = ODEProblem(s_lim, [], (0.0, 1.0); fully_determined = false)
+        ip = oprob.f.initialization_data.initializeprob
+        @test ip isa SciMLBase.NonlinearLeastSquaresProblem
+        @test haskey(ip.kwargs, :postcondition)
+        sol = solve(ip, GaussNewton(); maxiters = 1000)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.stats.nsteps < 40
+    end
+
+    if @isdefined(ModelingToolkit)
+        @testset "multi-SCC initialization attaches postcondition only to limited blocks" begin
+            @variables x(t) a(t) b(t)
+            @parameters Is = Is_val Vt = Vt_val R = R_val Vs = Vs_val vcrit = Vc_val
+            @mtkcompile sys_scc = System(
+                [
+                    D(x) ~ -x,
+                    0 ~ diode_res(
+                        a, limited(a, pnjlim(limitnew, limitold, Vt, vcrit)), Vs, R, Is, Vt
+                    ),
+                    0 ~ b^2 - a - 1,
+                ], t;
+                guesses = [a => 0.0, b => 1.0]
+            )
+            ip = ModelingToolkit.InitializationProblem(sys_scc, 0.0, [x => 1.0])
+            @test ip isa SciMLBase.SCCNonlinearProblem
+            @test length(ip.probs) == 2
+            npost = count(p -> haskey(p.kwargs, :postcondition), ip.probs)
+            @test npost == 1
+            sol = solve(ip; maxiters = 1000)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[b]^2 ≈ sol[a] + 1 rtol = 1.0e-8
+        end
+    end
+end
+
+@testset "initialization limiter regressions" begin
+    L = max(limitold - 0.25, min(limitold + 0.25, limitnew))
+    @variables v(t)
+    @testset "least-squares objective" begin
+        for target in (1.0, 1.01)
+            values = Float64[]
+            for use_limiter in (false, true)
+                q = use_limiter ? limited(v^2, L) : v^2
+                @mtkcompile sys = System(
+                    [D(v) ~ sin(q)], t;
+                    initialization_eqs = [exp(v^2) ~ exp(1.0), v^3 ~ target],
+                    guesses = [v => 1.0]
+                )
+                prob = ModelingToolkitBase.InitializationProblem(sys, 0.0, []; fully_determined = false)
+                sol = solve(prob, GaussNewton(); abstol = 1.0e-12, reltol = 1.0e-12)
+                @test SciMLBase.successful_retcode(sol)
+                x = sol[v]
+                gradient = 4x * exp(x^2) * (exp(x^2) - exp(1.0)) + 6x^2 * (x^3 - target)
+                @test abs(gradient) < 1.0e-8
+                push!(values, (exp(x^2) - exp(1.0))^2 + (x^3 - target)^2)
+            end
+            @test values[1] ≈ values[2] atol = 1.0e-12
+        end
+        if @isdefined(ModelingToolkit)
+            @variables w(t) z(t)
+            sol_vs = Float64[]
+            sol_fs = Float64[]
+            for use_limiter in (false, true)
+                q = use_limiter ? limited(v^2, L) : v^2
+                @mtkcompile sys_s = System(
+                    [D(v) ~ sin(q), D(w) ~ -w, D(z) ~ -z], t;
+                    initialization_eqs = [exp(v^2) ~ exp(1.0), v^3 ~ 1.01, w^2 + z^2 ~ 5.0],
+                    guesses = [v => 1.0, w => 1.0, z => 2.0]
+                )
+                prob_s = ModelingToolkitBase.InitializationProblem(
+                    sys_s, 0.0, []; fully_determined = false
+                )
+                @test prob_s isa SciMLBase.NonlinearLeastSquaresProblem
+                @test !any(u -> occursin("limited_", string(u)), string.(unknowns(prob_s.f.sys)))
+                sol_s = solve(prob_s, LevenbergMarquardt(); abstol = 1.0e-12, reltol = 1.0e-12)
+                @test SciMLBase.successful_retcode(sol_s)
+                x = sol_s[v]
+                gradient = 4x * exp(x^2) * (exp(x^2) - exp(1.0)) + 6x^2 * (x^3 - 1.01)
+                @test abs(gradient) < 1.0e-8
+                push!(sol_vs, x)
+                push!(sol_fs, (exp(x^2) - exp(1.0))^2 + (x^3 - 1.01)^2)
+            end
+            @test sol_vs[1] ≈ sol_vs[2] atol = 1.0e-10
+            @test sol_fs[1] ≈ sol_fs[2] atol = 1.0e-12
+        end
+    end
+    @testset "explicit corrector retains state layout" begin
+        @mtkcompile sys = System(
+            [D(v) ~ sin(limited(v^2, L)) + v^3 - 2], t;
+            initialization_eqs = [D(v) ~ 0], guesses = [v => 1.0]
+        )
+        calls = Ref(0)
+        function correct!(up, old, p, cache)
+            calls[] += 1
+            for i in eachindex(up, old)
+                up[i] = max(old[i] - 0.25, min(old[i] + 0.25, up[i]))
+            end
+            return nothing
+        end
+        prob = ModelingToolkitBase.InitializationProblem(sys, 0.0, []; use_scc = false, postcondition = correct!)
+        sol = solve(prob, NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol)
+        @test calls[] > 0
+        @test sol[v] ≈ 1.0382046846370843
+        @test !any(u -> occursin("limited_", string(u)), string.(unknowns(prob.f.sys)))
+        generated = ModelingToolkitBase.InitializationProblem(sys, 0.0, []; use_scc = false)
+        @test haskey(generated.kwargs, :postcondition)
+        @test length(prob.u0) < length(generated.u0)
+    end
+    @testset "zero runtime affine gain" begin
+        @variables x(t)
+        @parameters k
+        @mtkcompile sys = System(
+            [D(x) ~ 4 - x^2 - sin(limited(v - k * x, L)), D(v) ~ -v], t;
+            initialization_eqs = [D(x) ~ 0, v ~ x], guesses = [x => 1.0, v => 1.0]
+        )
+        control = ODEProblem(sys, [k => 0.5], (0.0, 0.1))
+        for prob in (control, ODEProblem(sys, [k => 1.0], (0.0, 0.1)), remake(control; p = [k => 1.0]))
+            ip = prob.f.initialization_data.initializeprob
+            sol = solve(ip, NewtonRaphson())
+            @test SciMLBase.successful_retcode(sol)
+            proposal = copy(sol.u)
+            ip.kwargs[:postcondition](proposal, sol.u, ip.p, nothing)
+            @test proposal ≈ sol.u
+            osol = solve(prob, ImplicitEuler(); dt = 0.01, adaptive = false)
+            @test SciMLBase.successful_retcode(osol)
+            @test osol[v, 1] ≈ sol[v] rtol = 1.0e-6
+        end
+        for iip in (true, false)
+            f_init = a -> begin
+                ip_ad = ModelingToolkitBase.InitializationProblem{iip}(
+                    sys, 0.0, [k => a]; use_scc = false
+                )
+                sol_ad = solve(ip_ad, NewtonRaphson(); abstol = 1.0e-12, reltol = 1.0e-12)
+                @test SciMLBase.successful_retcode(sol_ad)
+                sol_ad[v]
+            end
+            @test f_init(1.0) ≈ 2.0 rtol = 1.0e-8
+            @test ForwardDiff.derivative(f_init, 1.0) ≈ 0.5 rtol = 1.0e-5
+            @test isfinite(ForwardDiff.derivative(f_init, 0.5))
+        end
+        for use_remake in (false, true)
+            f_ode = a -> begin
+                op_ad = use_remake ? remake(control; p = [k => a]) :
+                    ODEProblem(sys, [k => a], (0.0, 0.1))
+                sol_ad = solve(
+                    op_ad, ImplicitEuler(); dt = 0.01, adaptive = false,
+                    abstol = 1.0e-12, reltol = 1.0e-12
+                )
+                @test SciMLBase.successful_retcode(sol_ad)
+                @test SciMLBase.value(sol_ad[v, 1]) ≈ 2.0 rtol = 1.0e-6
+                sol_ad[v, 1]
+            end
+            @test ForwardDiff.derivative(f_ode, 1.0) ≈ 0.5 rtol = 1.0e-4
+        end
+    end
+    @testset "bound parameter in non-affine limited quantity" begin
+        @variables v(t)
+        @parameters a = 2.0 b = 2a
+        L = max(limitold - a, min(limitold + a, limitnew))
+        @mtkcompile s = System(
+            [D(v) ~ 16 - limited(b * v^2, L)], t;
+            initialization_eqs = [D(v) ~ 0], guesses = [v => 1.0]
+        )
+        prob = ODEProblem(s, [], (0.0, 0.1))
+        ip = prob.f.initialization_data.initializeprob
+        @test getmetadata(ip.f.sys, LimitedCtx, nothing) !== nothing
+        sol = ip isa SciMLBase.SCCNonlinearProblem ? solve(ip) : solve(ip, NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[v] ≈ 2.0 rtol = 1.0e-8
+
+        prob2 = remake(prob; p = [a => 4.0])
+        ip2 = prob2.f.initialization_data.initializeprob
+        @test getmetadata(ip2.f.sys, LimitedCtx, nothing) !== nothing
+        sol2 = ip2 isa SciMLBase.SCCNonlinearProblem ? solve(ip2) :
+            solve(ip2, NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol2)
+        @test sol2[v] ≈ sqrt(2.0) rtol = 1.0e-8
+
+        @mtkcompile s_c = System(
+            [D(v) ~ 16 - limited(b * v^2, L) - v], t;
+            initialization_eqs = [D(v) ~ 0], guesses = [v => 1.0]
+        )
+        prob_c = ODEProblem(s_c, [], (0.0, 0.1))
+        ip_c = prob_c.f.initialization_data.initializeprob
+        @test ip_c isa SciMLBase.NonlinearProblem
+        @test haskey(ip_c.kwargs, :postcondition)
+        @test any(u -> occursin("limited_1", string(u)), string.(unknowns(ip_c.f.sys)))
+        sol_c = solve(ip_c, NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol_c)
+        @test 4 * sol_c[v]^2 + sol_c[v] ≈ 16 rtol = 1.0e-8
+
+        prob_c2 = remake(prob_c; p = [a => 4.0])
+        ip_c2 = prob_c2.f.initialization_data.initializeprob
+        @test haskey(ip_c2.kwargs, :postcondition)
+        sol_c2 = solve(ip_c2, NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol_c2)
+        @test 8 * sol_c2[v]^2 + sol_c2[v] ≈ 16 rtol = 1.0e-8
+    end
+    @testset "mixed affine and non-affine least-squares initialization" begin
+        @variables v(t)
+        L = max(limitold - 0.25, min(limitold + 0.25, limitnew))
+        @mtkcompile sys_mixed = System(
+            [D(v) ~ sin(limited(v^2, L)) + limited(v, L) - sin(1.0) - 1.0], t;
+            initialization_eqs = [D(v) ~ 0, v^3 ~ 1.0],
+            guesses = [v => 1.0]
+        )
+        @mtkcompile sys_plain = System(
+            [D(v) ~ sin(v^2) + v - sin(1.0) - 1.0], t;
+            initialization_eqs = [D(v) ~ 0, v^3 ~ 1.0],
+            guesses = [v => 1.0]
+        )
+        @variables vn
+        @named raw_standalone = System(
+            [
+                0 ~ sin(limited(vn^2, L)) + limited(vn, L) - sin(1.0) - 1.0,
+                0 ~ vn^3 - 1.0,
+            ]
+        )
+        sys_standalone = mtkcompile(raw_standalone; fully_determined = false)
+        prob_standalone = NonlinearLeastSquaresProblem(sys_standalone, [vn => 1.0])
+        ip_mixed = ModelingToolkitBase.InitializationProblem(
+            sys_mixed, 0.0, []; fully_determined = false
+        )
+        ip_plain = ModelingToolkitBase.InitializationProblem(
+            sys_plain, 0.0, []; fully_determined = false
+        )
+        @test ip_mixed isa SciMLBase.NonlinearLeastSquaresProblem
+        @test haskey(ip_mixed.kwargs, :postcondition)
+        @test count(u -> occursin("limited_", string(u)), string.(unknowns(ip_mixed.f.sys))) == 2
+        expected_extra = @isdefined(ModelingToolkit) ? 0 : 1
+        @test length(unknowns(ip_mixed.f.sys)) == length(unknowns(prob_standalone.f.sys)) + expected_extra
+        sol_mixed = solve(ip_mixed, GaussNewton(); abstol = 1.0e-12, reltol = 1.0e-12)
+        sol_plain = solve(ip_plain, GaussNewton(); abstol = 1.0e-12, reltol = 1.0e-12)
+        sol_standalone = solve(prob_standalone, GaussNewton(); abstol = 1.0e-12, reltol = 1.0e-12)
+        @test SciMLBase.successful_retcode(sol_mixed)
+        @test SciMLBase.successful_retcode(sol_plain)
+        @test SciMLBase.successful_retcode(sol_standalone)
+        @test sol_mixed[v] ≈ 1.0 atol = 1.0e-8
+        @test sol_mixed[v] ≈ sol_plain[v] atol = 1.0e-8
+        @test sol_mixed[v] ≈ sol_standalone[vn] atol = 1.0e-8
+    end
+    @testset "expression = Val{true} rejected for NLLS with generated limiters" begin
+        @variables x
+        @parameters p = 1.0
+        @named raw_nlls = System(
+            [
+                0 ~ limited(x^2, max(limitold - p, min(limitold + p, limitnew))) - 1,
+                0 ~ x - 1,
+            ]
+        )
+        s_nlls = mtkcompile(raw_nlls; fully_determined = false)
+        @test_throws ArgumentError NonlinearLeastSquaresProblem(
+            s_nlls, [x => 0.5]; expression = Val{true}
+        )
+    end
+    @testset "standalone HomotopyProblem attaches limited postcondition" begin
+        @variables x
+        L = max(limitold - 0.5, min(limitold + 0.5, limitnew))
+        @mtkcompile s_h = System([0 ~ homotopy(limited(x, L)^2 - 2, x - 1.4)])
+        hprob = SciMLBase.HomotopyProblem(s_h, [x => 1.0])
+        @test haskey(hprob.kwargs, :postcondition)
+        sol = solve(hprob; abstol = 1.0e-10, reltol = 1.0e-10)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x] ≈ sqrt(2) atol = 1.0e-6
+    end
+    if @isdefined(ModelingToolkit)
+        @testset "SCCNonlinearProblem rejects limiter referencing another unknown" begin
+            @variables x y
+            @mtkcompile s_bad = System([0 ~ limited(x, limitnew + y) - 1, 0 ~ y^2 - 2])
+            err = try
+                SCCNonlinearProblem(s_bad, [x => 1.0, y => 1.0])
+                nothing
+            catch e
+                e
+            end
+            @test err isa ArgumentError
+            @test occursin("unknowns", sprint(showerror, err))
+            @test occursin("y", sprint(showerror, err))
+        end
+        @testset "explicit postcondition overrides SCC splitting in multi-block initialization" begin
+            @variables x(t) a(t) b(t)
+            @mtkcompile sys_scc = System(
+                [D(x) ~ -x, 0 ~ limited(a, L)^2 - 2, 0 ~ b^2 - a], t;
+                guesses = [a => 1.5, b => 1.2]
+            )
+            for use_scc in (true, false)
+                calls = Ref(0)
+                widths = Int[]
+                function correct!(up, old, p, cache)
+                    calls[] += 1
+                    push!(widths, length(up))
+                    for i in eachindex(up, old)
+                        up[i] = max(old[i] - 0.25, min(old[i] + 0.25, up[i]))
+                    end
+                    return nothing
+                end
+                prob = ModelingToolkit.InitializationProblem(
+                    sys_scc, 0.0, [x => 1.0]; use_scc, postcondition = correct!
+                )
+                @test !(prob isa SciMLBase.SCCNonlinearProblem)
+                @test prob.kwargs[:postcondition] === correct!
+                sol = solve(prob, NewtonRaphson(); abstol = 1.0e-12, reltol = 1.0e-12)
+                @test SciMLBase.successful_retcode(sol)
+                @test calls[] > 0
+                @test all(==(2), widths)
+                @test sol[a] ≈ sqrt(2) atol = 1.0e-8
+                @test sol[b] ≈ sqrt(sqrt(2)) atol = 1.0e-8
+            end
+        end
+        @testset "SCCNonlinearProblem preserves repeated limiter composition order" begin
+            @variables a b
+            @parameters c = 1.0
+            L1 = limitold + (limitnew - limitold) / 2
+            L2 = max(0.0, min(c, limitnew))
+            @mtkcompile s_comp = System([0 ~ a^2 - 0.5, 0 ~ b^2 - a], [a, b], [c])
+            ua = ModelingToolkitBase.unwrap(a)
+            s_comp = ModelingToolkitBase.setmetadata(
+                s_comp, LimitedCtx,
+                Pair{ModelingToolkitBase.SymbolicT, ModelingToolkitBase.SymbolicT}[
+                    ua => ModelingToolkitBase.unwrap(L1),
+                    ua => ModelingToolkitBase.unwrap(L2),
+                ]
+            )
+            prob = SCCNonlinearProblem(s_comp, [a => 0.5, b => 0.5])
+            @test prob isa SciMLBase.SCCNonlinearProblem
+            @test length(prob.probs) == 2
+            post = prob.probs[1].kwargs[:postcondition]
+            # Proposing 1.6 from 0.0: L1 halves to 0.8 then L2 clamps to [0, 1] -> 0.8.
+            # Applying L2 then L1 would yield 0.5, pinning the composition order.
+            up = [1.6]
+            post(up, [0.0], prob.probs[1].p, nothing)
+            @test up[1] ≈ 0.8
+            up = [6.0]
+            post(up, [0.0], prob.probs[1].p, nothing)
+            @test up[1] ≈ 1.0
+            sol = solve(prob; abstol = 1.0e-10, reltol = 1.0e-10)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[a] ≈ sqrt(0.5) atol = 1.0e-8
+            prob2 = remake(prob; p = [c => 2.0])
+            sol2 = solve(prob2; abstol = 1.0e-10, reltol = 1.0e-10)
+            @test SciMLBase.successful_retcode(sol2)
+            @test sol2[a] ≈ sqrt(0.5) atol = 1.0e-8
+        end
+    end
+    @testset "first-pass limiter regressions" begin
+        if @isdefined(ModelingToolkit)
+            @testset "guess propagation follows eliminated variables" begin
+                @variables x(t) v1(t) v2(t)
+                @mtkcompile s_gp = System(
+                    [D(x) ~ -x, 0 ~ 5 - limited(v1^2 + v2^2, L), 0 ~ v1 - 2 * v2], t;
+                    guesses = [v1 => 2.0]
+                )
+                prob = ODEProblem(
+                    s_gp, [x => 1.0], (0.0, 0.1);
+                    missing_guess_value = ModelingToolkitBase.MissingGuessValue.Error()
+                )
+                ip = prob.f.initialization_data.initializeprob
+                sol = solve(ip, NewtonRaphson())
+                @test SciMLBase.successful_retcode(sol)
+                @test sol[v1] ≈ 2.0 rtol = 1.0e-8
+                aux = only(filter(u -> occursin("limited_1", string(u)), unknowns(ip.f.sys)))
+                @test sol[aux] ≈ 5.0 rtol = 1.0e-8
+            end
+            @testset "uninitialized state is not pulled into PCNR augmentation" begin
+                @variables y(t) v(t)
+                @mtkcompile s_uninit = System(
+                    [D(y) ~ limited(v^2 + y, L) - y, D(v) ~ -v], t;
+                    initialization_eqs = [v^2 ~ 1.0],
+                    guesses = [v => 1.0]
+                )
+                @test_throws ModelingToolkitBase.IncompleteInitializationError ODEProblem(
+                    s_uninit, [], (0.0, 0.1); allow_incomplete = false
+                )
+                ip_inc = ModelingToolkitBase.InitializationProblem(
+                    s_uninit, 0.0, [y => 0.0]; allow_incomplete = true, algebraic_only = true
+                )
+                @test !any(u -> occursin("limited_", string(u)), string.(unknowns(ip_inc.f.sys)))
+                @test SciMLBase.successful_retcode(solve(ip_inc, NewtonRaphson()))
+            end
+        end
+        @testset "eval_expression and eval_module are honored for limited problems" begin
+            @variables x
+            @parameters p = 0.5
+            @mtkcompile s_nl = System([0 ~ limited(x^2, max(limitold - p, min(limitold + p, limitnew))) - 1])
+            @named raw_ls = System([0 ~ limited(x^2, max(limitold - p, min(limitold + p, limitnew))) - 1, 0 ~ x - 1])
+            s_ls = mtkcompile(raw_ls; fully_determined = false)
+            mod = @eval module $(gensym(:TestLimitedEvalMod))
+            using ModelingToolkitBase
+            end
+            pnl = NonlinearProblem(s_nl, [x => 0.5]; eval_expression = true, eval_module = mod)
+            pls = NonlinearLeastSquaresProblem(s_ls, [x => 0.5]; eval_expression = true, eval_module = mod)
+            @test !(pnl.kwargs[:postcondition].fn isa ModelingToolkitBase.RuntimeGeneratedFunctions.RuntimeGeneratedFunction)
+            @test !(pls.kwargs[:postcondition].fn isa ModelingToolkitBase.RuntimeGeneratedFunctions.RuntimeGeneratedFunction)
+            @test Base.parentmodule(pnl.kwargs[:postcondition].fn) === mod
+            @test Base.parentmodule(pls.kwargs[:postcondition].fn) === mod
+        end
+        @testset "ReconstructInitializeprob honors missing_guess_value for auxiliaries" begin
+            @variables x(t) v1(t) v2(t)
+            @parameters Vs = 5.0
+            @mtkcompile s_mg = System(
+                [D(x) ~ -x, 0 ~ Vs - limited(v1^2 + v2^2, L) - v1, 0 ~ v2 - 0.5 * v1], t
+            )
+            for (use_scc, expect_const) in ((true, false), (false, true)),
+                    mg in (
+                        ModelingToolkitBase.MissingGuessValue.Constant(0.25),
+                        ModelingToolkitBase.MissingGuessValue.Random(MersenneTwister(42)),
+                    )
+                oprob = ODEProblem(
+                    s_mg, [x => 1.0], (0.0, 0.1); missing_guess_value = mg, use_scc
+                )
+                u0_orig = copy(oprob.u0)
+                ip = oprob.f.initialization_data.initializeprob
+                aux = only(filter(u -> occursin("limited_1", string(u)), unknowns(ip.f.sys)))
+                aux_idx = findfirst(isequal(aux), unknowns(ip.f.sys))
+                seed = ip.u0[aux_idx]
+                if expect_const &&
+                        ModelingToolkitBase.Moshi.Data.isa_variant(
+                        mg, ModelingToolkitBase.MissingGuessValue.Constant
+                    )
+                    @test seed == 0.25
+                end
+                setter = ModelingToolkitBase.SymbolicIndexingInterface.setp_oop(oprob, [Vs])
+                oprob2 = remake(oprob; p = setter(oprob, [6.0]))
+                oprob3 = remake(oprob; p = setter(oprob, [7.0]))
+                @test oprob2.f.initialization_data.initializeprob.u0[aux_idx] == seed
+                @test oprob3.f.initialization_data.initializeprob.u0[aux_idx] == seed
+                @test oprob.u0 == u0_orig
+            end
+            # Array-unknown model: `var"#limited_1"` must not inherit an expression
+            # guess referencing unguessed array unknowns, so numeric remake reuses the
+            # exact fresh auxiliary seed.
+            @variables ax(t) aw(t)[1:2]
+            @parameters aVs = 5.0
+            @mtkcompile s_arr = System(
+                [D(ax) ~ -ax, 0 ~ aVs - limited(aw[1]^2 + aw[2]^2, L) - aw[1], 0 ~ aw[2] - 0.5 * aw[1]],
+                t
+            )
+            for mg in (
+                    ModelingToolkitBase.MissingGuessValue.Constant(0.25),
+                    ModelingToolkitBase.MissingGuessValue.Random(MersenneTwister(7)),
+                )
+                oprob = ODEProblem(
+                    s_arr, [ax => 1.0], (0.0, 0.1);
+                    missing_guess_value = mg, use_scc = false
+                )
+                ip = oprob.f.initialization_data.initializeprob
+                aux = only(filter(u -> occursin("limited_1", string(u)), unknowns(ip.f.sys)))
+                aux_idx = findfirst(isequal(aux), unknowns(ip.f.sys))
+                seed = ip.u0[aux_idx]
+                if ModelingToolkitBase.Moshi.Data.isa_variant(
+                        mg, ModelingToolkitBase.MissingGuessValue.Constant
+                    )
+                    @test seed == 0.25
+                end
+                setter = ModelingToolkitBase.SymbolicIndexingInterface.setp_oop(oprob, [aVs])
+                oprob2 = remake(oprob; p = setter(oprob, [6.0]))
+                @test oprob2.f.initialization_data.initializeprob.u0[aux_idx] == seed
+            end
+        end
+        @testset "ForwardDiff through limited ODE initialization (MTKParameters IFT)" begin
+            L_half = max(limitold - 0.5, min(limitold + 0.5, limitnew))
+            @variables x(t) v1(t) v2(t)
+            @parameters Vs = 5.0
+            @mtkcompile s_h = System(
+                [D(x) ~ -x, 0 ~ Vs - limited(v1^2 + v2^2, L_half) - v1, 0 ~ v2 - 0.5 * v1],
+                t
+            )
+            v1_exact = (-1 + sqrt(26.0)) / 2.5
+            v1_neg = (-1 - sqrt(26.0)) / 2.5
+            dv1_exact = 1 / sqrt(26.0)
+            mg = ModelingToolkitBase.MissingGuessValue.Constant(0.25)
+
+            for use_scc in (false, true)
+                for init_kw in (
+                        (;),
+                        (; initializealg = SciMLBase.OverrideInit(nlsolve = NewtonRaphson())),
+                        (; postcondition = nothing),
+                    )
+                    prob_kw = haskey(init_kw, :postcondition) ?
+                        (; missing_guess_value = mg, use_scc, postcondition = nothing) :
+                        (; missing_guess_value = mg, use_scc)
+                    solve_kw = haskey(init_kw, :initializealg) ?
+                        (; abstol = 1.0e-12, reltol = 1.0e-12, initializealg = init_kw.initializealg) :
+                        (; abstol = 1.0e-12, reltol = 1.0e-12)
+                    op0 = ODEProblem(s_h, Dict(x => 1.0, Vs => 5.0), (0.0, 0.1); prob_kw...)
+                    sol0 = solve(op0, FBDF(); solve_kw...)
+                    v10 = sol0[v1][1]
+                    if @isdefined(ModelingToolkit)
+                        @test v10 ≈ v1_exact atol = 1.0e-10
+                    else
+                        @test isapprox(v10, v1_exact; atol = 1.0e-10) ||
+                            isapprox(v10, v1_neg; atol = 1.0e-10)
+                    end
+                    dv_expected = 1 / (2.5 * v10 + 1)
+                    dv = ForwardDiff.derivative(5.0) do vs_val
+                        opd = ODEProblem(
+                            s_h, Dict(x => 1.0, Vs => vs_val), (0.0, 0.1); prob_kw...
+                        )
+                        solve(opd, FBDF(); solve_kw...)[v1][1]
+                    end
+                    @test dv ≈ dv_expected atol = 1.0e-8
+                end
+            end
+
+            # Direct InitializationProblem solve across all polyalg sub-algorithms.
+            for alg in (
+                    FastShortcutNonlinearPolyalg(),
+                    Broyden(),
+                    Klement(),
+                    NewtonRaphson(),
+                    TrustRegion(),
+                    RobustMultiNewton(),
+                )
+                ip0 = ModelingToolkitBase.InitializationProblem(
+                    s_h, 0.0, Dict(x => 1.0, Vs => 5.0);
+                    missing_guess_value = mg, use_scc = false
+                )
+                sol0_ip = solve(ip0, alg; abstol = 1.0e-12, reltol = 1.0e-12)
+                if !@isdefined(ModelingToolkit) && !SciMLBase.successful_retcode(sol0_ip)
+                    continue
+                end
+                dv_expected = 1 / (2.5 * sol0_ip[v1] + 1)
+                d_ip = ForwardDiff.derivative(5.0) do vs_val
+                    ipd = ModelingToolkitBase.InitializationProblem(
+                        s_h, 0.0, Dict(x => 1.0, Vs => vs_val);
+                        missing_guess_value = mg, use_scc = false
+                    )
+                    sol_ip = solve(ipd, alg; abstol = 1.0e-12, reltol = 1.0e-12)
+                    sol_ip[v1]
+                end
+                @test d_ip ≈ dv_expected atol = 1.0e-8
+            end
+            # SimpleNewtonRaphson does not support `postcondition`; verify the
+            # MTKParameters IFT disambiguation method works when opted out.
+            d_simple = ForwardDiff.derivative(5.0) do vs_val
+                ipd = ModelingToolkitBase.InitializationProblem(
+                    s_h, 0.0, Dict(x => 1.0, Vs => vs_val);
+                    missing_guess_value = mg, use_scc = false, postcondition = nothing
+                )
+                sol_ip = solve(ipd, SimpleNewtonRaphson(); abstol = 1.0e-12, reltol = 1.0e-12)
+                sol_ip[v1]
+            end
+            @test d_simple ≈ dv1_exact atol = 1.0e-8
+
+            # Multi-parameter gradient (chunk size N = 2).
+            @variables x2(t) w1(t) w2(t)
+            @parameters p1 = 5.0 p2 = 0.5
+            @mtkcompile s_g = System(
+                [D(x2) ~ -x2, 0 ~ p1 - limited(w1^2 + w2^2, L_half) - w1, 0 ~ w2 - p2 * w1],
+                t
+            )
+            g = ForwardDiff.gradient([5.0, 0.5]) do pv
+                opd = ODEProblem(
+                    s_g, Dict(x2 => 1.0, p1 => pv[1], p2 => pv[2]), (0.0, 0.1);
+                    missing_guess_value = mg, use_scc = false
+                )
+                solve(opd, FBDF(); abstol = 1.0e-12, reltol = 1.0e-12)[w1][1]
+            end
+            # w1^2 * (1 + p2^2) + w1 - p1 = 0 => dw1/dp1 = 1/sqrt(26), dw1/dp2 = -2*p2*w1^2/sqrt(26)
+            @test g[1] ≈ dv1_exact atol = 1.0e-8
+            @test g[2] ≈ -(2 * 0.5 * v1_exact^2) / sqrt(26.0) atol = 1.0e-8
+
+            # Differential IC sensitivity (Dual in p.initials).
+            @variables xd(t) vd(t)
+            @parameters Vd = 5.0
+            @mtkcompile s_ic = System(
+                [D(xd) ~ -xd, 0 ~ Vd * xd - limited(vd^2, L_half) - vd], t
+            )
+            d_ic = ForwardDiff.derivative(1.0) do x0
+                opd = ODEProblem(
+                    s_ic, Dict(xd => x0, Vd => 5.0), (0.0, 0.1);
+                    missing_guess_value = mg, use_scc = false
+                )
+                solve(opd, FBDF(); abstol = 1.0e-12, reltol = 1.0e-12)[vd][1]
+            end
+            @test d_ic ≈ 5.0 / sqrt(21.0) atol = 1.0e-8
+
+            # Out-of-place (iip = false).
+            d_oop = ForwardDiff.derivative(5.0) do vs_val
+                opd = ODEProblem{false}(
+                    s_h, Dict(x => 1.0, Vs => vs_val), (0.0, 0.1);
+                    missing_guess_value = mg, use_scc = false
+                )
+                solve(opd, FBDF(); abstol = 1.0e-12, reltol = 1.0e-12)[v1][1]
+            end
+            @test d_oop ≈ dv1_exact atol = 1.0e-8
+
+            # Numeric remake with Dual parameter on a concretized Float64 ODEProblem.
+            op_f64 = ODEProblem(
+                s_h, Dict(x => 1.0, Vs => 5.0), (0.0, 0.1);
+                missing_guess_value = mg, use_scc = false
+            )
+            setter_vs = ModelingToolkitBase.SymbolicIndexingInterface.setp_oop(op_f64, [Vs])
+            d_remake = ForwardDiff.derivative(5.0) do vs_val
+                opd = remake(op_f64; p = setter_vs(op_f64, [vs_val]))
+                solve(opd, FBDF(); abstol = 1.0e-12, reltol = 1.0e-12)[v1][1]
+            end
+            @test d_remake ≈ dv1_exact atol = 1.0e-8
+        end
+        @testset "generate_limited_postcondition uses flat_unknowns indices" begin
+            @variables w[1:2] v
+            @named raw_flat = System([0 ~ w[1] - 1, 0 ~ w[2] - 2, 0 ~ v - 3], [w, v], [])
+            s_flat = complete(raw_flat)
+            s_flat = ModelingToolkitBase.setmetadata(
+                s_flat, LimitedCtx,
+                Pair{ModelingToolkitBase.SymbolicT, ModelingToolkitBase.SymbolicT}[
+                    ModelingToolkitBase.unwrap(v) => ModelingToolkitBase.unwrap(limitnew),
+                ]
+            )
+            post = ModelingToolkitBase.generate_limited_postcondition(s_flat, true)
+            @test post.idxs == [3]
+        end
+        @testset "exact AST preservation matches standalone nonlinear lowering" begin
+            L_ast = max(limitold - 0.5, min(limitold + 0.5, limitnew))
+            @testset "folded power limited(v^2, L)^2" begin
+                @variables x(t) v(t) vn
+                @parameters Vs = 5.0
+                @mtkcompile s_fold = System(
+                    [D(x) ~ -x, 0 ~ Vs - limited(v^2, L_ast)^2 - v], t;
+                    guesses = [v => 1.0]
+                )
+                @test !has_any_limited(s_fold)
+                @mtkcompile s_nl = System([0 ~ Vs - limited(vn^2, L_ast)^2 - vn])
+                ip = ModelingToolkitBase.InitializationProblem(
+                    s_fold, 0.0, [x => 1.0]; use_scc = false
+                )
+                p_nl = NonlinearProblem(s_nl, [vn => 1.0])
+                @test haskey(ip.kwargs, :postcondition)
+                aux = only(filter(u -> occursin("limited_1", string(u)), unknowns(ip.f.sys)))
+                # Auxiliary must be coupled into the residual equation, not decoupled.
+                res_eqs = filter(
+                    eq -> !isequal(eq.lhs, ModelingToolkitBase.unwrap(aux)),
+                    equations(ip.f.sys)
+                )
+                @test any(
+                    eq -> any(
+                        isequal(ModelingToolkitBase.unwrap(aux)),
+                        ModelingToolkitBase.unwrap.(ModelingToolkitBase.get_variables(eq.rhs - eq.lhs))
+                    ),
+                    res_eqs
+                )
+                @test length(unknowns(ip.f.sys)) == length(unknowns(p_nl.f.sys))
+                sol = solve(ip, NewtonRaphson(); abstol = 1.0e-12, reltol = 1.0e-12)
+                sol_nl = solve(p_nl, NewtonRaphson(); abstol = 1.0e-12, reltol = 1.0e-12)
+                @test SciMLBase.successful_retcode(sol)
+                @test SciMLBase.successful_retcode(sol_nl)
+                @test sol[v]^4 + sol[v] ≈ 5.0 atol = 1.0e-10
+                @test sol[v] ≈ sol_nl[vn] atol = 1.0e-10
+            end
+
+            @testset "distributed negation Vs - limited(v1^2 + v2^2, L) - v1" begin
+                @variables x(t) v1(t) v2(t) vn1 vn2
+                @parameters Vs = 5.0
+                @mtkcompile s_neg = System(
+                    [
+                        D(x) ~ -x,
+                        0 ~ Vs - limited(v1^2 + v2^2, L_ast) - v1,
+                        0 ~ v2 - 0.5 * v1,
+                    ], t;
+                    guesses = [v1 => 1.0, v2 => 0.5]
+                )
+                @test !has_any_limited(s_neg)
+                @mtkcompile s_nl = System(
+                    [
+                        0 ~ Vs - limited(vn1^2 + vn2^2, L_ast) - vn1,
+                        0 ~ vn2 - 0.5 * vn1,
+                    ]
+                )
+                ip = ModelingToolkitBase.InitializationProblem(
+                    s_neg, 0.0, [x => 1.0]; use_scc = false
+                )
+                p_nl = NonlinearProblem(s_nl, [vn1 => 1.0, vn2 => 0.5])
+                @test haskey(ip.kwargs, :postcondition)
+                aux = only(filter(u -> occursin("limited_1", string(u)), unknowns(ip.f.sys)))
+                @test length(unknowns(ip.f.sys)) == length(unknowns(p_nl.f.sys))
+                if @isdefined(ModelingToolkit)
+                    @test length(unknowns(ip.f.sys)) == 1
+                    @test any(eq -> isequal(eq.lhs, ModelingToolkitBase.unwrap(v1)), observed(ip.f.sys))
+                else
+                    @test any(
+                        eq -> any(
+                            isequal(ModelingToolkitBase.unwrap(aux)),
+                            ModelingToolkitBase.unwrap.(ModelingToolkitBase.get_variables(eq.rhs - eq.lhs))
+                        ),
+                        filter(
+                            eq -> !isequal(eq.lhs, ModelingToolkitBase.unwrap(aux)),
+                            equations(ip.f.sys)
+                        )
+                    )
+                end
+                sol = solve(ip, NewtonRaphson(); abstol = 1.0e-12, reltol = 1.0e-12)
+                sol_nl = solve(p_nl, NewtonRaphson(); abstol = 1.0e-12, reltol = 1.0e-12)
+                @test SciMLBase.successful_retcode(sol)
+                @test SciMLBase.successful_retcode(sol_nl)
+                @test 1.25 * sol[v1]^2 + sol[v1] ≈ 5.0 atol = 1.0e-10
+                @test sol[v1] ≈ sol_nl[vn1] atol = 1.0e-10
+            end
+
+            @testset "torn intermediate variable y ~ limited(v1^2 + v2^2, L)" begin
+                @variables x(t) y(t) v1(t) v2(t)
+                @parameters Vs = 5.0
+                @mtkcompile s_torn = System(
+                    [
+                        D(x) ~ -x,
+                        y ~ limited(v1^2 + v2^2, L_ast),
+                        0 ~ Vs - y - v1,
+                        0 ~ v2 - 0.5 * v1,
+                    ], t;
+                    guesses = [v1 => 1.0, v2 => 0.5]
+                )
+                @test !has_any_limited(s_torn)
+                ip = ModelingToolkitBase.InitializationProblem(
+                    s_torn, 0.0, [x => 1.0]; use_scc = false
+                )
+                @test haskey(ip.kwargs, :postcondition)
+                @test any(u -> occursin("limited_1", string(u)), string.(unknowns(ip.f.sys)))
+                sol = solve(ip, NewtonRaphson(); abstol = 1.0e-12, reltol = 1.0e-12)
+                @test SciMLBase.successful_retcode(sol)
+                @test 1.25 * sol[v1]^2 + sol[v1] ≈ 5.0 atol = 1.0e-10
+            end
+
+            @testset "overdetermined least-squares initialization lowers active non-affine limited" begin
+                @variables v(t) vn
+                @mtkcompile s_ols = System(
+                    [D(v) ~ sin(limited(v^2, L_ast)) - sin(1.0)], t;
+                    initialization_eqs = [D(v) ~ 0, v^3 ~ 1.0],
+                    guesses = [v => 1.0]
+                )
+                @named raw_ols = System(
+                    [0 ~ sin(limited(vn^2, L_ast)) - sin(1.0), 0 ~ vn^3 - 1.0]
+                )
+                s_ols_nl = mtkcompile(raw_ols; fully_determined = false)
+                ip = ModelingToolkitBase.InitializationProblem(
+                    s_ols, 0.0, []; fully_determined = false
+                )
+                p_nl = NonlinearLeastSquaresProblem(s_ols_nl, [vn => 1.0])
+                @test ip isa SciMLBase.NonlinearLeastSquaresProblem
+                @test haskey(ip.kwargs, :postcondition)
+                @test any(u -> occursin("limited_1", string(u)), string.(unknowns(ip.f.sys)))
+                expected_extra = @isdefined(ModelingToolkit) ? 0 : 1
+                @test length(unknowns(ip.f.sys)) == length(unknowns(p_nl.f.sys)) + expected_extra
+                sol = solve(ip, GaussNewton(); abstol = 1.0e-12, reltol = 1.0e-12)
+                sol_nl = solve(p_nl, GaussNewton(); abstol = 1.0e-12, reltol = 1.0e-12)
+                @test SciMLBase.successful_retcode(sol)
+                @test SciMLBase.successful_retcode(sol_nl)
+                @test sol[v] ≈ 1.0 atol = 1.0e-8
+                @test sol[v] ≈ sol_nl[vn] atol = 1.0e-8
+            end
+
+            @testset "limited directly inside initialization_eqs" begin
+                @variables v(t)
+                @mtkcompile s_ieq = System(
+                    [D(v) ~ -v], t;
+                    initialization_eqs = [0 ~ limited(v^2, L_ast)^2 + v - 5],
+                    guesses = [v => 1.0]
+                )
+                ip = ModelingToolkitBase.InitializationProblem(
+                    s_ieq, 0.0, []; use_scc = false
+                )
+                @test haskey(ip.kwargs, :postcondition)
+                @test any(u -> occursin("limited_1", string(u)), string.(unknowns(ip.f.sys)))
+                sol = solve(ip, NewtonRaphson(); abstol = 1.0e-12, reltol = 1.0e-12)
+                @test SciMLBase.successful_retcode(sol)
+                @test sol[v]^4 + sol[v] ≈ 5.0 atol = 1.0e-10
+            end
+
+            if @isdefined(ModelingToolkit)
+                @testset "high-index DAE pendulum preserves limited constraint for init" begin
+                    @variables x(t) y(t) vx(t) vy(t) T(t)
+                    @mtkcompile s_pend = System(
+                        [
+                            D(x) ~ vx,
+                            D(y) ~ vy,
+                            D(vx) ~ T * x,
+                            D(vy) ~ T * y - 9.81,
+                            0 ~ exp(limited(x^2 + y^2, L_ast) - 1) - 1,
+                        ], t;
+                        guesses = [y => 0.8, vy => -0.375, T => -1.0]
+                    )
+                    @test !has_any_limited(s_pend)
+                    ip = ModelingToolkit.InitializationProblem(
+                        s_pend, 0.0, [x => 0.6, vx => 0.5]
+                    )
+                    has_post = ip isa SciMLBase.SCCNonlinearProblem ?
+                        any(p -> haskey(p.kwargs, :postcondition), ip.probs) :
+                        haskey(ip.kwargs, :postcondition)
+                    @test has_post
+                    sol = solve(ip; abstol = 1.0e-10, reltol = 1.0e-10)
+                    @test SciMLBase.successful_retcode(sol)
+                    @test sol[x]^2 + sol[y]^2 ≈ 1.0 atol = 1.0e-8
+                    @test 0.6 * 0.5 + sol[y] * sol[vy] ≈ 0.0 atol = 1.0e-8
+                end
+            end
+        end
+    end
 end

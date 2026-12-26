@@ -168,11 +168,18 @@ function mtkcompile(
     inputs = canonicalize_io(unwrap_vars(inputs), "input")
     outputs = canonicalize_io(unwrap_vars(outputs), "output")
     disturbance_inputs = canonicalize_io(unwrap_vars(disturbance_inputs), "disturbance input")
+    parent_sys = sys
+    if is_time_dependent(sys)
+        sys = setmetadata(sys, _DeferLimitedLoweringCtx, true)
+    end
     newsys = _mtkcompile(
         sys;
         inputs, outputs, disturbance_inputs, additional_passes, verbose,
         kwargs...
     )
+    if is_time_dependent(newsys)
+        newsys = _finalize_time_dependent_limited(newsys)
+    end
     # Diagnostics that have no `verbose` keyword (passes, `remake`, ...) read this value
     # with `_system_verbosity`.
     newsys = _set_system_verbosity(newsys, verbose)
@@ -181,7 +188,7 @@ function mtkcompile(
     end
     # a pass can return a system without this metadata
     newsys = _set_system_verbosity(newsys, verbose)
-    @set! newsys.parent = toggle_namespacing(sys, false)
+    @set! newsys.parent = toggle_namespacing(parent_sys, false)
     # Record the choice so systems derived from `newsys` (initialization system, event
     # affect systems) are compiled with the same `homotopy` setting.
     if !homotopy

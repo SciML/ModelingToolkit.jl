@@ -161,6 +161,8 @@ import IntervalSets
 import NonlinearSolveBase
 # For `LinearInitializationProblem`
 import SCCNonlinearSolve
+# For resolving `CommonSolve.solve` ambiguity on `MTKParameters` ForwardDiff IFT
+import SimpleNonlinearSolve
 import Serialization
 
 export @derivatives
@@ -332,6 +334,7 @@ include("problems/daeproblem.jl")
 include("problems/sdeproblem.jl")
 include("problems/sddeproblem.jl")
 include("problems/nonlinearproblem.jl")
+include("systems/nonlinear/forwarddiff_mtkparameters.jl")
 include("problems/homotopyproblem.jl")
 include("problems/intervalnonlinearproblem.jl")
 include("problems/implicitdiscreteproblem.jl")

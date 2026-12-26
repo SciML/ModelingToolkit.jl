@@ -94,11 +94,47 @@ in the PCNR augmented form:
 
 Solving therefore requires a solver that supports `postcondition` (e.g. `NewtonRaphson`
 and the other native NonlinearSolve.jl methods); unsupported solvers throw instead of
-silently ignoring the limiter.
+silently ignoring the limiter. To disable generated limiters, pass
+`postcondition = nothing` either at problem construction (on `NonlinearProblem`,
+`NonlinearLeastSquaresProblem`, `SCCNonlinearProblem`, or `InitializationProblem`) or at
+solve time (`solve(prob; postcondition = nothing)`). With generated limiters, construct
+`NonlinearProblem` and `NonlinearLeastSquaresProblem` directly (`expression = Val{true}`
+cannot emit the runtime corrector).
 
 For **time-dependent** systems the operator is stripped to `actual` during `mtkcompile`,
 so the same component library compiles unchanged for transient simulation. The stripped
-limiters are recorded, and come back in the stage solves of an implicit step — see below.
+limiters are recorded, and come back both during **initialization** and in the stage
+solves of an implicit step — see below.
+
+## Limiting during initialization
+
+Time-dependent `mtkcompile` preserves `limited` through structural simplification and strips
+it to `actual` only afterwards for transient simulation, recording a reversible
+transformation for initialization. As a result, when a time-dependent system has an
+initialization problem that requires nonlinear solving (for example, steady-state
+initialization `initialization_eqs = [D(v) ~ 0]` or algebraic DAE equations),
+`InitializationProblem` restores the exact `limited(actual, limiter)` expressions into
+the initialization system and lowers every active limited quantity with the same PCNR
+`lower_limited` pass used for time-independent nonlinear systems:
+
+  - When every active limited quantity resolves to an affine function of a single
+    initialization unknown, the limiter is conjugated directly onto that unknown without
+    introducing auxiliary variables (avoiding tearing parameter-dependent gains into
+    divisions). Otherwise, every active limited quantity (including folded or negated
+    expressions, torn intermediates, `limited` nodes inside `initialization_eqs`, and
+    high-index DAE constraints) is lowered with the same PCNR `lower_limited` pass as a
+    standalone `NonlinearProblem` or `NonlinearLeastSquaresProblem`. When no explicit guess
+    is supplied for an auxiliary unknown, numeric `remake` reuses the initial auxiliary
+    seed chosen when building the problem.
+  - Multi-block initialization problems (`SCCNonlinearProblem`) attach the `postcondition`
+    only to the SCC blocks that contain limited unknowns, and underdetermined or
+    overdetermined initialization problems (`NonlinearLeastSquaresProblem`) receive the
+    same PCNR lowering. Passing an explicit `postcondition` to `InitializationProblem`
+    strips the generated limiters and bypasses SCC splitting so the callback sees the full
+    original initialization state vector.
+  - When a limited quantity is eliminated from the solved initialization equations (for
+    example, by explicit initial conditions or unconstrained derivatives), or when the
+    initialization system is linear, no `postcondition` or auxiliary unknown is attached.
 
 ## Limiting inside a transient solve
 
