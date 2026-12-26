@@ -938,6 +938,6 @@ function MTKBase.steady_state_sccprob(sys::System, op; kwargs...)
         # only the `Initial` values it has; its initialization system would treat the others
         # as solvable and add identities `Initial(x) ~ Initial(x)`.
         filter!(kv -> !MTKBase.isinitial(first(kv)) || is_parameter(ref[], first(kv)), op)
-        return SCCNonlinearProblem(ref[], op)
+        return SCCNonlinearProblem(ref[], op; _generated_operating_point = true)
     end
 end
