@@ -2965,7 +2965,7 @@ end
     prob = ODEProblem(sys_nl, [], (0.0, 1.0); guesses = [xn => 0.7])
     initsol = solve(prob.f.initializeprob)
     @test SciMLBase.successful_retcode(initsol)
-    @test only(initsol.u) ≈ 1.0 atol = 1.0e-8
+    @test initsol[xn] ≈ 1.0 atol = 1.0e-8
 
     prob = ODEProblem(
         sys_nl, [], (0.0, 1.0); guesses = [xn => 0.7], maxiters = 1, abstol = 1.0e-11
