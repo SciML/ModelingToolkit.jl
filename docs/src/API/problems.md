@@ -149,6 +149,7 @@ ModelingToolkit.LinearizationOpPoint
 linearize
 ModelingToolkit.linearize_symbolic
 linearize_hybrid
+has_clocked_partitions
 HybridLinearization
 ClockPartitionLinearization
 clock_boundary
