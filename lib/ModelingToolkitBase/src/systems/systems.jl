@@ -255,9 +255,9 @@ function _mtkcompile(
         return simplify_optimization_system(sys; verbose, kwargs...)::System
     end
     if !isempty(brownians(sys))
-        return simplify_sde_system(sys; verbose, kwargs...)
+        return (@invokelatest simplify_sde_system(sys; verbose, kwargs...))::System
     end
-    return __mtkcompile(sys; verbose, kwargs...)
+    return (@invokelatest __mtkcompile(sys; verbose, kwargs...))::System
 end
 
 function __mtkcompile(
