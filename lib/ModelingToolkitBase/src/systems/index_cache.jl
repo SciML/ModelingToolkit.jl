@@ -58,7 +58,12 @@ const RecordStateVector = Union{
     ArrayPartition, NamedArrayPartition, ExtendedJumpArray,
 }
 
-function Base.getindex(u::RecordStateVector, ri::RecordIndex)
+Base.getindex(u::RecordStateVector, ri::RecordIndex) = get_record(u, ri)
+# Since Julia 1.14 sparse vectors leave their own indices untyped, so they need an exact method.
+Base.getindex(u::AbstractSparseArray{<:Any, <:Any, 1}, ri::RecordIndex) = get_record(u, ri)
+
+"Assemble the record that `ri` refers to from the entries of `u`."
+function get_record(u::AbstractVector, ri::RecordIndex)
     # A plain vector, since `u[ri.idxs]` depends on how `u` allocates a slice of itself.
     leaves = eltype(u)[u[i] for i in ri.idxs]
     return record_node_value(ri.root, ri.root, leaves)
