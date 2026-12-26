@@ -529,6 +529,8 @@ reconstruct the problem to resolve metadata with new parameter values. Bounds de
 on unknowns in other blocks are rejected rather than frozen at an initial guess. Linear blocks ignore
 bounds and retain their exact linear solution, even when it lies outside the box.
 `HomotopyProblem` blocks do not currently support box bounds.
+When bounds apply, the states of every block are dense and at least `Float64`: `Float32`
+operating points are promoted and static ones are converted to `Vector`.
 """
 function SciMLBase.SCCNonlinearProblem(sys::System, op; kwargs...)
     return SCCNonlinearProblem{true}(sys, op; kwargs...)
