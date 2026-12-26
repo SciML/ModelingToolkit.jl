@@ -105,6 +105,35 @@ if @isdefined(ModelingToolkit)
 end
 @test isapprox(new_sol[x[1]][end], sol[x[1]][end], rtol = 1.0e-4)
 
+# logistic equation
+# Change of variables: w = log(x / (1 - x))
+# the exact solution is x(t) = 1 / (1 + ((1 - x0) / x0) * exp(-r*t)), and it is compared with new_sol[x] at t = 1.0
+# the substitution guarantees that x is always between 0 and 1.
+@parameters r
+@variables x(t)
+D = Differential(t)
+eqs = [D(x) ~ r * x * (1 - x)]
+
+tspan = (0.0, 1.0)
+def = [x => 0.1, r => 2]
+
+@mtkcompile sys = System(eqs, t; initial_conditions = def)
+
+@variables w(t)
+forward_subs = [log(x) - log(1 - x) => w]
+backward_subs = [x => exp(w) / (1 + exp(w))]
+new_sys = change_of_variables(sys, t, forward_subs, backward_subs)
+
+@test equations(new_sys)[1] == (D(w) ~ r)
+
+new_prob = ODEProblem(new_sys, [], tspan)
+new_sol = solve(new_prob, common_alg)
+exact = 1 / (1 + (1 - 0.1) / 0.1 * exp(-2.0 * 1.0))
+
+@test isapprox(new_sol[x][end], exact, atol = 1.0e-8)
+
+@test all(v -> 0 < v < 1, new_sol[x])
+
 # Change of variables for sde
 noise_eqs = ModelingToolkitBase.get_noise_eqs
 value = ModelingToolkitBase.value
