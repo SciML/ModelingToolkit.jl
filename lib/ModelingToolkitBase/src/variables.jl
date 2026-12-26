@@ -31,6 +31,14 @@ struct VariableIrreducible end
 """
     $TYPEDEF
 
+Symbolic metadata key storing an explicit sentinel value supplied to indirect observed
+equations when an internal bookkeeping state is omitted by a partial `save_idxs`
+projection. Direct queries of the variable still reject missing saves.
+"""
+struct VariableObservedSentinel end
+"""
+    $TYPEDEF
+
 Symbolic metadata key for storing the priority a variable has for being selected during
 state selection.
 """
@@ -57,6 +65,7 @@ Symbolics.option_to_metadata_type(::Val{:connect}) = VariableConnectType
 Symbolics.option_to_metadata_type(::Val{:input}) = VariableInput
 Symbolics.option_to_metadata_type(::Val{:output}) = VariableOutput
 Symbolics.option_to_metadata_type(::Val{:irreducible}) = VariableIrreducible
+Symbolics.option_to_metadata_type(::Val{:observed_sentinel}) = VariableObservedSentinel
 Symbolics.option_to_metadata_type(::Val{:state_priority}) = VariableStatePriority
 Symbolics.option_to_metadata_type(::Val{:misc}) = VariableMisc
 Symbolics.option_to_metadata_type(::Val{:unshifted}) = VariableUnshifted
@@ -246,6 +255,7 @@ observed variable in `mtkcompile`.
 """
 isirreducible(x) = isvarkind(VariableIrreducible, x)::Bool
 setirreducible(x, v::Bool) = setmetadata(x, VariableIrreducible, v)
+observed_sentinel(x) = safe_getmetadata(VariableObservedSentinel, x, nothing)
 state_priority(x::Union{Num, Symbolics.Arr}) = state_priority(unwrap(x))
 """
     $(TYPEDSIGNATURES)

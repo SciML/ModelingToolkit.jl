@@ -320,6 +320,23 @@ end
     sol = solve(prob, Tsit5())
     @test minimum(t -> abs(t - 1), sol.t) < 1.0e-9 # test that the solver stepped at the first root
     @test minimum(t -> abs(t - 2), sol.t) < 1.0e-9 # test that the solver stepped at the second root
+
+    # Scalar vs vector ContinuousCallback under out-of-place ODEProblem{false}
+    @named oop_scalar_sys = System([D(x) ~ 1.0], t, continuous_events = [x ~ 1])
+    oop_scalar_sys = complete(oop_scalar_sys)
+    oop_prob = ODEProblem{false}(oop_scalar_sys, [x => 0.0], (0.0, 2.0))
+    @test get_callback(oop_prob) isa ModelingToolkitBase.DiffEqCallbacks.ContinuousCallback
+    oop_sol = solve(oop_prob, Tsit5())
+    @test SciMLBase.successful_retcode(oop_sol)
+    @test minimum(ti -> abs(ti - 1.0), oop_sol.t) < 1.0e-9
+    @named oop_vec_sys = System([D(x) ~ 1.0], t, continuous_events = [x ~ 1, x ~ 2])
+    oop_vec_sys = complete(oop_vec_sys)
+    oop_vec_prob = ODEProblem{false}(oop_vec_sys, [x => 0.0], (0.0, 3.0))
+    @test get_callback(oop_vec_prob) isa ModelingToolkitBase.DiffEqCallbacks.VectorContinuousCallback
+    oop_vec_sol = solve(oop_vec_prob, Tsit5())
+    @test SciMLBase.successful_retcode(oop_vec_sol)
+    @test minimum(ti -> abs(ti - 1.0), oop_vec_sol.t) < 1.0e-9
+    @test minimum(ti -> abs(ti - 2.0), oop_vec_sol.t) < 1.0e-9
 end
 
 @testset "Bouncing Ball" begin
@@ -2717,4 +2734,538 @@ end
     @test solve_sol(1.0; idxs = sys.q) ≈ expected_q atol = 1.0e-8
     @test solve_sol(1.0; idxs = sys.x) ≈ expected_x atol = 1.0e-8
     @test solve_sol(1.0; idxs = sys.y) ≈ sqrt(expected_x + 1) atol = 1.0e-8
+end
+
+@testset "Prepared affects observe saved indices and live parameters" begin
+    @variables x(t) = 0.0 y(t) = 1.0 [irreducible = true]
+    @parameters a = 1.0
+    @discretes p(t) = 10.0
+    reader = Ref{Any}()
+    seen = Any[]
+    function prepare(f, observe, setters)
+        reader[] = observe
+        function adapt(cb)
+            push!(seen, cb)
+            return cb
+        end
+        return f, adapt
+    end
+    observer = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (;); prepare, observed = (; total = x + a + p)
+    )
+    writer = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; p = 20.0); modified = (; p)
+    )
+    events = [
+        SymbolicDiscreteCallback([0.25], writer),
+        SymbolicDiscreteCallback(y < 0, observer),
+    ]
+    @mtkcompile sys = System([D(x) ~ a + p, D(y) ~ 0.0], t, [x, y], [a, p]; discrete_events = events)
+    callback = SciMLBase.DiscreteCallback((u, t, integ) -> false, identity)
+    prob = ODEProblem(sys, [], (0.0, 0.5); callback)
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test any(cb -> cb === callback, seen)
+    @test ModelingToolkitBase.saves_observations(reader[], sol)
+
+    empty!(seen)
+    extra = SciMLBase.DiscreteCallback((u, t, integ) -> false, identity)
+    @test SciMLBase.successful_retcode(solve(prob, Tsit5(); callback = extra))
+    @test only(seen) === extra
+
+    live = copy(prob.p)
+    setp(sys, a)(live, 3.0)
+    setp(sys, p)(live, 40.0)
+    start_idx = firstindex(sol.t)
+    @test reader[](sol, start_idx; live_parameters = live).total == 43.0
+    @test reader[](sol, start_idx).total == 21.0
+
+    partial = solve(prob, Tsit5(); save_idxs = [x, p])
+    @test SciMLBase.successful_retcode(partial)
+    @test ModelingToolkitBase.saves_observations(reader[], partial)
+    @test reader[](partial, firstindex(partial.t); live_parameters = live).total == 43.0
+
+    for save_idxs in ([x], [y, p])
+        incomplete = solve(prob, Tsit5(); save_idxs)
+        @test SciMLBase.successful_retcode(incomplete)
+        @test !ModelingToolkitBase.saves_observations(reader[], incomplete)
+        @test_throws ArgumentError reader[](incomplete, 1)
+    end
+
+    @discretes (d(t))[1:2] = [1.0, 2.0]
+    arr_reader = Ref{Any}()
+    arr_affect = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (;);
+        prepare = (f, observe, setters) -> (arr_reader[] = observe; (f, identity)),
+        observed = (; d)
+    )
+    @mtkcompile arr_sys = System(
+        [D(x) ~ d[1] + d[2]], t, [x], [d];
+        discrete_events = [SymbolicDiscreteCallback([0.25], arr_affect)]
+    )
+    arr_sol = solve(ODEProblem(arr_sys, [], (0.0, 0.5)), Tsit5())
+    @test SciMLBase.successful_retcode(arr_sol)
+    @test ModelingToolkitBase.saves_observations(arr_reader[], arr_sol)
+    @test arr_reader[](arr_sol, 1).d == [1.0, 2.0]
+end
+
+@testset "Prepared affects support split=$split parameter indexing" for split in (true, false)
+    @variables x(t) = 0.0
+    @parameters a = 2.0
+    totals = Float64[]
+    obs_ref = Ref{Any}()
+    affect = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (push!(totals, o.total); (;));
+        prepare = (f, o, s) -> (obs_ref[] = o; (f, identity)),
+        observed = (; total = x + a)
+    )
+    @named raw = System(
+        [D(x) ~ a], t, [x], [a];
+        discrete_events = [SymbolicDiscreteCallback([0.25], affect)]
+    )
+    sys = mtkcompile(raw; split)
+    prob = ODEProblem(sys, [], (0.0, 0.5))
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test totals == [2.5]
+    @test sol[x][end] ≈ 1.0
+    integ = init(prob, Tsit5())
+    obs = obs_ref[]
+    uw_p = SciMLBase.unwrap_parameters(integ.p)
+    read_deps(o, u, p, ti) = ModelingToolkitBase.observation_dependencies(o, u, p, ti)
+    read_params(o, u, p, ti) = ModelingToolkitBase.observation_parameters(o, u, p, ti)
+    deps_vals = @inferred read_deps(obs, integ.u, uw_p, integ.t)
+    @test Set(deps_vals) == Set((0.0, 2.0))
+    @test (@inferred read_params(obs, integ.u, uw_p, integ.t)) == (2.0,)
+    ps = ProblemState(; u = integ.u, p = uw_p, t = integ.t)
+    alloc_reader(r, st) = (r(st); @allocated r(st))
+    @test alloc_reader(obs.deps_reader, ps) == 0
+    ModelingToolkitBase.set_observation_parameters!(obs, integ, (9.0,))
+    @test read_params(obs, integ.u, uw_p, integ.t) == (9.0,)
+    ModelingToolkitBase.set_observation_parameters!(obs, integ, (2.0,))
+end
+
+@testset "Prepared affects preserve callback order unless requested ($order)" for order in
+    (nothing, :identity, :default, :after_callbacks, :invalid)
+    @variables x(t) = 0.0
+    @discretes p(t) = 0.0 q(t) = 0.0
+    function prepare(f, observe, setters)
+        return order === :identity ? (f, identity) : (f, identity, order)
+    end
+    writer = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; p = 1.0); modified = (; p)
+    )
+    observer = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; q = o.p); modified = (; q), observed = (; p),
+        prepare = order === nothing ? nothing : prepare
+    )
+    events = [SymbolicDiscreteCallback([0.02], writer), SymbolicDiscreteCallback(t >= 0.02, observer)]
+    @mtkcompile sys = System([D(x) ~ p + q], t, [x], [p, q]; discrete_events = events)
+    if order === :invalid
+        @test_throws ArgumentError ODEProblem(sys, [], (0.0, 0.04))
+        continue
+    end
+    get_p, get_q = getp(sys, p), getp(sys, q)
+    seen = Ref((NaN, NaN))
+    callback = SciMLBase.DiscreteCallback(
+        (u, t, integ) -> t == 0.02, integ -> (seen[] = (get_p(integ), get_q(integ)))
+    )
+    prob = ODEProblem(sys, [], (0.0, 0.04))
+    sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false, callback)
+    @test SciMLBase.successful_retcode(sol)
+    @test seen[] == (1.0, order === :after_callbacks ? 0.0 : 1.0)
+    @test last(sol[q]) == 1.0
+end
+
+@testset "Prepared adapters and event order with transformed affects ($kind)" for kind in
+    (:untimed, :preset)
+    @variables x(t) = 0.0
+    trace = Symbol[]
+    wrapped = Symbol[]
+    marker(tag) = SciMLBase.DiscreteCallback(
+        (u, t, integ) -> t == 0.02, integ -> push!(trace, tag)
+    )
+    function event(tag, adapter = nothing, order = :default)
+        function prepare(f, observe, setters)
+            adapt(cb) = SciMLBase.CallbackSet(cb, marker(adapter))
+            return f, adapt, order
+        end
+        function record(m, o, ctx, integ)
+            push!(trace, tag)
+            return (;)
+        end
+        affect = ModelingToolkitBase.ImperativeAffect(
+            record; prepare = isnothing(adapter) ? nothing : prepare
+        )
+        condition = kind === :preset ? [0.02] : t >= 0.02
+        return SymbolicDiscreteCallback(condition, affect)
+    end
+    events = [event(:deferred, :first, :after_callbacks), event(:ordinary), event(:default, :second)]
+    @mtkcompile sys = System([D(x) ~ 1.0], t; discrete_events = events)
+    transforms = Ref(0)
+    function wrap(affect, cb, sys; role)
+        transforms[] += 1
+        return function (integ)
+            result = affect(integ)
+            push!(wrapped, last(trace))
+            return result
+        end
+    end
+    for transform in (nothing, wrap)
+        prob = ODEProblem(sys, [], (0.0, 0.02); callback = marker(:problem), affect_transform = transform)
+        for use_init in (false, true)
+            empty!(trace)
+            empty!(wrapped)
+            opts = (; callback = marker(:solver), dt = 0.01, adaptive = false)
+            sol = if use_init
+                SciMLBase.solve!(SciMLBase.init(prob, Tsit5(); opts...))
+            else
+                solve(prob, Tsit5(); opts...)
+            end
+            @test SciMLBase.successful_retcode(sol)
+            @test trace == [
+                :problem, :first, :second, :ordinary, :first, :second,
+                :default, :solver, :first, :second, :deferred,
+            ]
+            @test wrapped == (transform === nothing ? Symbol[] : [:ordinary, :default, :deferred])
+        end
+    end
+    @test transforms[] == length(events)
+end
+
+@testset "Prepared affect optional on_save hook receives discrete save slots" begin
+    @variables x(t) = 0.0
+    @discretes p(t) = 1.0
+    slots = Tuple{Any, Any}[]
+    function prepare(f, observe, setters)
+        on_save(integ, i, finalizing) = push!(slots, (i, finalizing))
+        return f, identity, :after_callbacks, on_save
+    end
+    observer = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (;); prepare, observed = (; x)
+    )
+    tick = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; p = 2.0); modified = (; p)
+    )
+    @mtkcompile sys = System(
+        [D(x) ~ p], t, [x], [p];
+        discrete_events = [
+            SymbolicDiscreteCallback([0.1], observer),
+            SymbolicDiscreteCallback([0.05], tick),
+        ]
+    )
+    set_p! = setu(sys, p)
+    function manual_cb(integ)
+        set_p!(integ, 3.0)
+        SciMLBase.savevalues!(integ, true)
+        return nothing
+    end
+    cb = SciMLBase.DiscreteCallback((u, t, integ) -> t == 0.05, manual_cb)
+    sol = solve(ODEProblem(sys, [], (0.0, 0.2)), Tsit5(); dt = 0.05, adaptive = false, callback = cb)
+    @test SciMLBase.successful_retcode(sol)
+    @test any(entry -> entry[1] isa Int && entry[2] === false, slots)
+
+    empty!(slots)
+    noop = SciMLBase.DiscreteCallback((u, t, integ) -> false, identity)
+    sol_vec = solve(
+        ODEProblem(sys, [], (0.0, 0.2)), Tsit5();
+        dt = 0.05, adaptive = false, callback = SciMLBase.CallbackSet((), (cb, noop)),
+        erase_callbacks = true
+    )
+    @test SciMLBase.successful_retcode(sol_vec)
+    @test any(entry -> entry[1] isa Int && entry[2] === false, slots)
+
+    # Continuation restart (erase_sol = false) notifies with (nothing, false),
+    # and endpoint/finalization save notifies with (idx, true).
+    empty!(slots)
+    it = init(ODEProblem(sys, [], (0.0, 0.04)), Tsit5(); save_everystep = false)
+    sol_fin = solve!(it)
+    @test SciMLBase.successful_retcode(sol_fin)
+    @test any(entry -> entry[1] isa Int && entry[2] === true, slots)
+    empty!(slots)
+    SciMLBase.reinit!(it, copy(it.u); t0 = 0.04, tf = 0.2, erase_sol = false)
+    @test (nothing, false) in slots
+end
+
+@testset "affect_transform preserves PreparedAffect on continuous events" begin
+    @independent_variables t
+    D = Differential(t)
+    @variables x(t) = 1.0
+    adapted_cbs = Any[]
+    extra_hits = Ref(0)
+    marker_cb = SciMLBase.DiscreteCallback((u, t, integ) -> t == 0.2, integ -> (extra_hits[] += 1))
+    disc_cb_affect = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (;);
+        prepare = (f, observe, setters) -> (
+            f,
+            cb -> begin
+                push!(adapted_cbs, cb)
+                wrapped_cb = if cb isa SciMLBase.VectorContinuousCallback &&
+                        cb.affect! === ModelingToolkitBase.EMPTY_AFFECT
+                    SciMLBase.VectorContinuousCallback(
+                        cb.condition, integ -> nothing, cb.len;
+                        initialize = cb.initialize, finalize = cb.finalize,
+                        cb.idxs, cb.rootfind, cb.interp_points,
+                        cb.save_positions, cb.dtrelax, cb.abstol, cb.reltol,
+                        cb.repeat_nudge, cb.initializealg,
+                        cb.saved_clock_partitions, cb.maybe_discontinuity,
+                        cb.initialize_save_discretes
+                    )
+                else
+                    cb
+                end
+                SciMLBase.CallbackSet(wrapped_cb, marker_cb)
+            end,
+        )
+    )
+    prep_hits = Ref(0)
+    prep_cb_affect = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (prep_hits[] += 1; (; x = o.x + 0.5));
+        modified = (; x), observed = (; x),
+        prepare = (f, observe, setters) -> (f, nothing)
+    )
+    plain_hits = Ref(0)
+    plain_cb_affect = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (plain_hits[] += 1; (;))
+    )
+    @named sys = System(
+        [D(x) ~ -1.0], t;
+        discrete_events = [SymbolicDiscreteCallback([0.2], disc_cb_affect)],
+        continuous_events = [
+            SymbolicContinuousCallback(
+                [x ~ 0.5], prep_cb_affect; rootfind = SciMLBase.RightRootFind
+            ),
+            SymbolicContinuousCallback(
+                [x ~ 0.7], plain_cb_affect; rootfind = SciMLBase.RightRootFind
+            ),
+        ]
+    )
+    sys = mtkcompile(sys)
+    wrapped_calls = Ref(0)
+    affect_transform = (compiled, cb, s; role) -> function (integ, args...)
+        wrapped_calls[] += 1
+        return compiled(integ, args...)
+    end
+    prob = ODEProblem(sys, [], (0.0, 1.0); affect_transform)
+    cbs = prob.kwargs[:callback]
+    cbs_set = cbs isa ModelingToolkitBase.PreparedCallbacks ? cbs.callbacks : cbs
+    vec_cbs = filter(c -> c isa SciMLBase.VectorContinuousCallback, cbs_set.continuous_callbacks)
+    @test length(vec_cbs) == 1
+    va = only(vec_cbs).affect!
+    @test ModelingToolkitBase.is_prepared_affect(va.affects[1])
+    @test ModelingToolkitBase.is_prepared_affect(va.affect_negs[1])
+    @test !any(c -> c isa SciMLBase.DiscreteCallback && c.affect! === va.affects[1], adapted_cbs)
+    @test any(c -> c isa SciMLBase.DiscreteCallback && c.affect! === va.affects[2], adapted_cbs)
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test wrapped_calls[] >= 2
+    @test prep_hits[] >= 1
+    @test plain_hits[] >= 1
+    @test extra_hits[] == 1
+
+    # Chained CallbackSet-returning adapter + wrapping adapter must fire extra_cb once,
+    # and an all-prepared VectorContinuousCallback with default hooks is returned unchanged.
+    chain_extra_hits = Ref(0)
+    chain_extra = SciMLBase.DiscreteCallback((u, t, integ) -> t == 0.2, integ -> (chain_extra_hits[] += 1))
+    chain_a1 = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (;);
+        prepare = (f, observe, setters) -> (f, cb -> SciMLBase.CallbackSet(cb, chain_extra))
+    )
+    chain_a2 = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (;);
+        prepare = (f, observe, setters) -> (
+            f,
+            cb -> cb isa SciMLBase.DiscreteCallback ?
+                SciMLBase.DiscreteCallback(
+                    cb.condition, cb.affect!; initialize = cb.initialize, finalize = cb.finalize
+                ) : cb,
+        )
+    )
+    @named sys_chain = System(
+        [D(x) ~ -1.0], t;
+        discrete_events = [
+            SymbolicDiscreteCallback([0.2], chain_a1),
+            SymbolicDiscreteCallback([0.2], chain_a2),
+        ],
+        continuous_events = [
+            SymbolicContinuousCallback([x ~ 0.5], plain_cb_affect; rootfind = SciMLBase.RightRootFind),
+            SymbolicContinuousCallback([x ~ 0.7], plain_cb_affect; rootfind = SciMLBase.RightRootFind),
+        ]
+    )
+    sys_chain = mtkcompile(sys_chain)
+    sol_chain = solve(ODEProblem(sys_chain, [], (0.0, 1.0)), Tsit5())
+    @test SciMLBase.successful_retcode(sol_chain)
+    @test chain_extra_hits[] == 1
+
+    all_prep_vec = SciMLBase.VectorContinuousCallback(
+        Returns(nothing),
+        ModelingToolkitBase.VectorAffect(
+            [1, 2],
+            [
+                ModelingToolkitBase.PreparedAffect(identity, nothing, false, nothing),
+                ModelingToolkitBase.PreparedAffect(identity, nothing, false, nothing),
+            ],
+            [ModelingToolkitBase.EMPTY_AFFECT, ModelingToolkitBase.EMPTY_AFFECT]
+        ),
+        2
+    )
+    @test ModelingToolkitBase.adapt_if_unprepared(all_prep_vec, (cb -> error("should not adapt"),)) ===
+        all_prep_vec
+
+    # Partial clock-partition save_idxs must report saves_observations == false
+    @variables y_part(t) = 0.0 [irreducible = true]
+    @discretes p1(t) = 1.0 p2(t) = 2.0
+    obs_part = Ref{Any}()
+    tick_part = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; p1 = o.p1 + 1.0, p2 = o.p2 + 1.0);
+        modified = (; p1, p2), observed = (; p1, p2),
+        prepare = (f, o, s) -> (obs_part[] = o; (f, identity))
+    )
+    @mtkcompile sys_part = System(
+        [D(x) ~ p1 + p2, D(y_part) ~ 0.0], t, [x, y_part], [p1, p2];
+        discrete_events = [SymbolicDiscreteCallback([0.5], tick_part)]
+    )
+    sol_part = solve(ODEProblem(sys_part, [], (0.0, 1.0)), Tsit5(); save_idxs = [sys_part.x, sys_part.p1])
+    @test !ModelingToolkitBase.saves_observations(obs_part[], sol_part)
+    @test_throws ArgumentError obs_part[](sol_part, 1)
+
+    # Mixed full (identity) + partial clock partitions in save_idxs
+    @variables y_mix(t) = 0.0 [irreducible = true]
+    @discretes q_mix(t) = 3.0
+    obs_mix = Ref{Any}()
+    tick_p12 = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; p1 = o.p1 + 1.0, p2 = o.p2 + 1.0);
+        modified = (; p1, p2), observed = (; p1, p2)
+    )
+    tick_q = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; q_mix = o.q_mix + 1.0);
+        modified = (; q_mix), observed = (; p1, q_mix),
+        prepare = (f, o, s) -> (obs_mix[] = o; (f, identity))
+    )
+    @mtkcompile sys_mix = System(
+        [D(x) ~ p1 + p2 + q_mix, D(y_mix) ~ 0.0], t, [x, y_mix], [p1, p2, q_mix];
+        discrete_events = [
+            SymbolicDiscreteCallback([0.5], tick_p12),
+            SymbolicDiscreteCallback([0.25], tick_q),
+        ]
+    )
+    prob_mix = ODEProblem(sys_mix, [], (0.0, 1.0))
+    sol_mix_ok = solve(prob_mix, Tsit5(); save_idxs = [sys_mix.x, sys_mix.p1, sys_mix.q_mix])
+    @test ModelingToolkitBase.saves_observations(obs_mix[], sol_mix_ok)
+    @test obs_mix[](sol_mix_ok, firstindex(sol_mix_ok.t)).p1 == 2.0
+    @test sol_mix_ok[sys_mix.p1][1] == 1.0
+    @test sol_mix_ok[sys_mix.p1][end] == 2.0
+    sol_mix_bad = solve(prob_mix, Tsit5(); save_idxs = [sys_mix.x, sys_mix.p2, sys_mix.q_mix])
+    @test !ModelingToolkitBase.saves_observations(obs_mix[], sol_mix_bad)
+    @test_throws ArgumentError obs_mix[](sol_mix_bad, 1)
+
+    # EMPTY_AFFECT ContinuousCallback with custom initialize hook must still be adapted
+    init_adapted = Ref(false)
+    disc_init = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (;);
+        prepare = (f, observe, setters) -> (
+            f,
+            cb -> begin
+                cb isa SciMLBase.ContinuousCallback && (init_adapted[] = true)
+                cb
+            end,
+        )
+    )
+    init_cb = ModelingToolkitBase.ImperativeAffect((m, o, ctx, integ) -> (;))
+    @named sys_init = System(
+        [D(x) ~ -1.0], t;
+        discrete_events = [SymbolicDiscreteCallback([0.2], disc_init)],
+        continuous_events = [SymbolicContinuousCallback([x ~ 0.5], nothing; initialize = init_cb)]
+    )
+    sys_init = mtkcompile(sys_init)
+    ODEProblem(sys_init, [], (0.0, 1.0))
+    @test init_adapted[]
+end
+
+
+function _sentinel_obs(x, opt)
+    isnan(opt) && return x + 10.0
+    opt == 2.0 && throw(ArgumentError("explicit inner error"))
+    return x + opt
+end
+@register_symbolic _sentinel_obs(x, opt)
+
+struct _UnsavedIdxView <: AbstractVector{Float64}
+    u::Vector{Float64}
+    missing_idx::Int
+end
+Base.size(v::_UnsavedIdxView) = size(v.u)
+Base.getindex(v::_UnsavedIdxView, i::Int) =
+    i == v.missing_idx ? throw(ArgumentError("State $i was not saved.")) : v.u[i]
+
+@testset "VariableObservedSentinel metadata and indirect observed reads" begin
+    @variables opt(t) = 1.0 [irreducible = true, observed_sentinel = NaN]
+    @test ModelingToolkitBase.observed_sentinel(opt) === NaN
+    @test isnan(ModelingToolkitBase.observed_sentinel(ModelingToolkitBase.renamespace(:sub, opt)))
+
+    @variables x(t) = 2.0 y(t) z(t) = 3.0 [irreducible = true]
+    @mtkcompile sys = System(
+        [D(x) ~ 1.0, D(opt) ~ 0.0, D(z) ~ 0.0, y ~ _sentinel_obs(x, opt)], t
+    )
+    opt_idx = findfirst(isequal(sys.opt), unknowns(sys))
+    @test ModelingToolkitBase.observed_sentinel(unknowns(sys)[opt_idx]) === NaN
+
+    prob = ODEProblem(sys, [], (0.0, 0.02))
+    sol_full = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+    @test sol_full[sys.y] ≈ [3.0, 3.01, 3.02]
+
+    # Indirect observed read uses sentinel when optional state is omitted.
+    sol_proj = solve(prob, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys.x])
+    @test sol_proj[sys.y] ≈ [12.0, 12.01, 12.02]
+    @test sol_proj(0.01; idxs = sys.y) ≈ 12.01
+
+    # Direct queries of the optional state still reject missing saves.
+    @test_throws ArgumentError sol_proj[sys.opt]
+    @test_throws ArgumentError sol_proj[sys.opt + 1.0]
+    @test_throws ArgumentError sol_proj[sys.y + sys.opt]
+
+    # Omitting a required physical state still throws even when optional state is omitted.
+    sol_z = solve(prob, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys.z])
+    @test_throws ArgumentError sol_z[sys.y]
+
+    # Inner ArgumentError when optional state IS saved is rethrown unchanged.
+    prob_err = ODEProblem(sys, [sys.opt => 2.0], (0.0, 0.02))
+    sol_err = solve(prob_err, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys.x, sys.opt])
+    @test_throws ArgumentError("explicit inner error") sol_err[sys.y]
+
+    # In-place observed call exercises OptionalStateOverlay, forwards numargs, and infers OOP
+    obs_y = SymbolicIndexingInterface.observed(sys, [sys.y])
+    @test SciMLBase.numargs(obs_y) == (3, 4)
+    @inferred obs_y(prob.u0, SciMLBase.unwrap_parameters(SciMLBase.parameter_values(sol_proj)), 0.0)
+    opt_idx = SymbolicIndexingInterface.variable_index(sys, sys.opt)
+    out_buf = [0.0]
+    obs_y(out_buf, _UnsavedIdxView(prob.u0, opt_idx), SciMLBase.parameter_values(sol_proj), 0.0)
+    @test out_buf[1] ≈ 12.0
+
+    # Array variable with observed_sentinel metadata (explicit sibling does not poison unsaved sibling)
+    @variables aopt(t)[1:2] = [1.0, 2.0] [irreducible = true, observed_sentinel = NaN]
+    @mtkcompile asys = System(
+        [D(x) ~ 1.0, D(aopt[1]) ~ 0.0, D(aopt[2]) ~ 0.0, y ~ _sentinel_obs(x, aopt[1]) + aopt[2]], t
+    )
+    aprob = ODEProblem(asys, [], (0.0, 0.01))
+    asol = solve(aprob, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [asys.x, asys.aopt[2]])
+    @test asol[asys.y] ≈ [14.0, 14.01]
+    @test asol[asys.y + asys.aopt[2]] ≈ [16.0, 16.01]
+    @test_throws ArgumentError asol[asys.aopt[1]]
+
+    # Namespaced compound expression referencing both observed and optional state still throws
+    @variables sub_x(t) = 2.0 sub_opt(t) = 1.0 [irreducible = true, observed_sentinel = NaN] sub_y(t)
+    sub_sys = System(
+        [D(sub_x) ~ 1.0, D(sub_opt) ~ 0.0, sub_y ~ _sentinel_obs(sub_x, sub_opt)], t;
+        name = :sub
+    )
+    @mtkcompile nsys = System(Equation[], t; systems = [sub_sys])
+    nprob = ODEProblem(nsys, [], (0.0, 0.01))
+    nsol = solve(nprob, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [nsys.sub.sub_x])
+    @test nsol[nsys.sub.sub_y] ≈ [12.0, 12.01]
+    @test_throws ArgumentError nsol[nsys.sub.sub_y + nsys.sub.sub_opt]
+
+    # Nested tuple queries flatten recursively for sentinel and explicit-state checks
+    @test sol_proj[(sys.y, (sys.x, sys.y))][1][1] ≈ 12.0
+    @test_throws ArgumentError sol_proj[(sys.y, (sys.opt,))]
 end

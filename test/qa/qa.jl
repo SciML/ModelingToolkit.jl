@@ -56,6 +56,24 @@ end
 
     g = build_explicit_observed_function(io_sys, [x + u * t]; inputs = [u])
     @test g([1.0], [2.0], p, 3.0) ≈ [7.0]
+
+    affect = (m, o, ctx, integ) -> (;)
+    prepare = (f, observe, setters) -> (f, nothing)
+    @test ModelingToolkit.ImperativeAffect(affect; prepare) isa ModelingToolkit.ImperativeAffect
+    @test hasmethod(
+        ModelingToolkit.saves_observations, Tuple{ModelingToolkitBase.AffectObservations, Any}
+    )
+    for fn in (
+            :saves_observations, :notify_discrete_save!, :is_prepared_affect,
+            :observation_dependencies,
+            :observation_parameters, :set_observation_parameters!,
+            :VariableObservedSentinel,
+        )
+        @static if VERSION >= v"1.11"
+            @test Base.ispublic(ModelingToolkitBase, fn)
+        end
+        @test Base.Docs.doc(getfield(ModelingToolkitBase, fn)) !== nothing
+    end
 end
 
 # The exact set of externally-owned bindings ModelingToolkit deliberately exposes as part
@@ -144,20 +162,21 @@ const REEXPORTED_API = (
     :independent_variable, :independent_variables, :InfiniteOptCollocation,
     :InfiniteOptDynamicOptProblem, :Initial, :initial_conditions, :initialization_equations,
     :InitializationProblem, :inputs, :instream, :irreducibles, :is_alg_equation, :is_bound,
-    :is_diff_equation, :iscomplete, :isdisturbance, :isinitial, :isinput, :isirreducible,
+    :is_diff_equation, :is_prepared_affect, :iscomplete, :isdisturbance, :isinitial, :isinput, :isirreducible,
     :isoutput, :isparameter, :istunable, :JuMPCollocation, :JuMPDynamicOptProblem, :jumps,
     :JumpSystem, :limited, :limitnew, :limitold, :linear_fractional_to_ordinary,
     :liouville_transform, :LocalScope,
     :maybe_zeros, :MiscSystemData, :MissingGuessValue, :ModelingToolkitBase,
     :modelingtoolkitize, :modified_unknowns!, :mtkcompile, :MTKParameters,
     :MTKVariableTypeCtx, :MTKVerbosity, :MTKVerbosityCtx, :namespace_equations,
-    :noise_to_brownians, :NonlinearSystem,
-    :observables, :observed, :ODESystem, :open_loop, :OptimizationSystem, :outputs,
+    :noise_to_brownians, :NonlinearSystem, :notify_discrete_save!,
+    :observables, :observation_dependencies, :observation_parameters, :observed, :ODESystem, :open_loop, :OptimizationSystem, :outputs,
     :parameters, :parameters_toplevel, :ParentScope, :PDESystem, :poissonians, :Pre,
     :ProblemTypeCtx,
     :PyomoCollocation, :PyomoDynamicOptProblem, :renamespace, :reorder_dimension_by_tunables,
-    :reorder_dimension_by_tunables!, :respecialize, :Sample, :SampleTime, :SDESystem,
-    :set_defaults, :setdefault, :setguess, :setnominal, :Shift, :ShiftIndex,
+    :reorder_dimension_by_tunables!, :respecialize, :Sample, :SampleTime,
+    :saves_observations, :SDESystem,
+    :set_defaults, :set_observation_parameters!, :setdefault, :setguess, :setnominal, :Shift, :ShiftIndex,
     :should_invalidate_mutable_cache_entry, :state_priorities, :state_priority,
     :stochastic_integral_transform, :store_to_mutable_cache!, :Stream, :strip_homotopy,
     :structural_simplify,
@@ -167,7 +186,8 @@ const REEXPORTED_API = (
     :unbound_inputs,
     :unbound_outputs, :unknowns, :unknowns_toplevel, :variable_dependencies, :VariableBounds,
     :VariableConnectType, :VariableDescription, :VariableInput, :VariableIrreducible,
-    :VariableMisc, :VariableOutput, :VariableStatePriority, :VariableType, :VariableUnit,
+    :VariableMisc, :VariableObservedSentinel, :VariableOutput, :VariableStatePriority,
+    :VariableType, :VariableUnit,
     :varmap_to_vars, :varvar_dependencies, :without_parameter_hooks,
     # Symbolics: the symbolic algebra layer users write models in. Reached through
     # `@reexport using Symbolics` in ModelingToolkitBase.

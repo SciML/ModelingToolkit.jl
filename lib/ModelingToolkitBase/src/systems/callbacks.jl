@@ -833,7 +833,8 @@ function (cc::CompiledCondition{false})(u, t, integ)
         cc.f(tmp, u, parameter_values(integ), t)
         tmp[1]
     else
-        cc.f(u, parameter_values(integ), t)
+        res = cc.f(u, parameter_values(integ), t)
+        res isa AbstractArray ? only(res) : res
     end
 end
 
@@ -1404,12 +1405,22 @@ Dispatches on the affect type:
 - `AffectSystem` → delegates to [`compile_equational_affect`](@ref)
 - `ImperativeAffect` → delegates to [`compile_functional_affect`](@ref)
 """
+function _preserve_prepared_affect(compiled, transformed, role::Symbol)
+    if role in (:affect, :affect_neg) && transformed !== compiled &&
+            compiled isa FunctionalAffect{<:PreparedAffect}
+        prepared = compiled.user_affect
+        return PreparedAffect(transformed, prepared.adapt, prepared.after_callbacks, prepared.on_save)
+    end
+    return transformed
+end
+
 function compile_affect(
         aff::Union{Nothing, Affect}, cb::AbstractCallback, sys::AbstractSystem;
         default = nothing, affect_transform = nothing, role::Symbol = :affect, kwargs...
     )
     compiled = _compile_affect(aff, cb, sys; default, kwargs...)
-    return transform_affect(compiled, aff, cb, sys, affect_transform, role)
+    transformed = transform_affect(compiled, aff, cb, sys, affect_transform, role)
+    return _preserve_prepared_affect(compiled, transformed, role)
 end
 
 """
@@ -1438,9 +1449,13 @@ function compile_affect_pair(cb, sys; affect_transform = nothing, kwargs...)
     compiled = _compile_affect(cb.affect, cb, sys; default = EMPTY_AFFECT, kwargs...)
     compiled_neg = cb.affect_neg === cb.affect ? compiled :
         _compile_affect(cb.affect_neg, cb, sys; default = EMPTY_AFFECT, kwargs...)
+    transformed = transform_affect(compiled, cb.affect, cb, sys, affect_transform, :affect)
+    transformed_neg = transform_affect(
+        compiled_neg, cb.affect_neg, cb, sys, affect_transform, :affect_neg
+    )
     return (
-        transform_affect(compiled, cb.affect, cb, sys, affect_transform, :affect),
-        transform_affect(compiled_neg, cb.affect_neg, cb, sys, affect_transform, :affect_neg),
+        _preserve_prepared_affect(compiled, transformed, :affect),
+        _preserve_prepared_affect(compiled_neg, transformed_neg, :affect_neg),
     )
 end
 
@@ -1724,6 +1739,203 @@ merge_cb(::Nothing, x) = merge_cb(x, nothing)
 merge_cb(x, ::Nothing) = x
 merge_cb(x, y) = CallbackSet(x, y)
 
+struct PreparedCallbacks{C, D, A} <: SciMLBase.DECallback
+    callbacks::C
+    after_callbacks::D
+    adapters::A
+end
+
+Base.isempty(::PreparedCallbacks) = false
+
+function SciMLBase.split_callbacks(cs, ds, prepared::PreparedCallbacks, supplied...)
+    cs, ds = SciMLBase.split_callbacks(cs, ds, prepared.callbacks)
+    for callback in supplied
+        callback === nothing && continue
+        for adapt in prepared.adapters
+            callback = adapt(callback)
+        end
+        cs, ds = SciMLBase.split_callbacks(cs, ds, callback)
+    end
+    return SciMLBase.split_callbacks(cs, ds, prepared.after_callbacks...)
+end
+
+"""
+    is_prepared_affect(f) -> Bool
+
+Return `true` when `f` is a compiled affect carrying `ImperativeAffect(...; prepare)`
+metadata (either directly or wrapped in a [`FunctionalAffect`](@ref)). Callback adapters
+use this predicate to avoid double-wrapping prepared affects inside mixed callbacks.
+"""
+is_prepared_affect(f) = false
+is_prepared_affect(f::FunctionalAffect) = f.user_affect isa PreparedAffect
+is_prepared_affect(f::PreparedAffect) = true
+
+@inline affect_save_hook(::Any) = nothing
+@inline affect_save_hook(fa::FunctionalAffect) = affect_save_hook(fa.user_affect)
+@inline affect_save_hook(pa::PreparedAffect) = pa.on_save
+
+@inline function _notify_save_hook(cb, integrator, i, finalizing)
+    cb isa SciMLBase.DiscreteCallback || return nothing
+    hook = affect_save_hook(cb.affect!)
+    return hook === nothing ? nothing : hook(integrator, i, finalizing)
+end
+
+@inline _notify_save_hooks(::Tuple{}, integrator, i, finalizing) = nothing
+@inline function _notify_save_hooks(cbs::Tuple, integrator, i, finalizing)
+    _notify_save_hook(first(cbs), integrator, i, finalizing)
+    return _notify_save_hooks(Base.tail(cbs), integrator, i, finalizing)
+end
+function _notify_save_hooks(cbs::AbstractVector, integrator, i, finalizing)
+    for cb in cbs
+        _notify_save_hook(cb, integrator, i, finalizing)
+    end
+    return nothing
+end
+
+"""
+    notify_discrete_save!(sys::AbstractSystem, integrator, i, finalizing)
+
+Notify compiled prepared-affect discrete save hooks registered via the optional
+`on_save` return value of `ImperativeAffect(...; prepare)` when a discrete save occurs at
+solution index `i`. `i` is the saved index, or `nothing` before callbacks restart with
+`erase_sol = false`. `finalizing` is `true` during finalization, including an automatic
+endpoint save.
+"""
+@inline function notify_discrete_save!(sys::AbstractSystem, integrator, i, finalizing)
+    isdefined(integrator, :opts) || return nothing
+    isdefined(integrator.opts, :callback) || return nothing
+    cbs = integrator.opts.callback
+    cbs isa SciMLBase.CallbackSet || return nothing
+    return _notify_save_hooks(cbs.discrete_callbacks, integrator, i, finalizing)
+end
+
+apply_callback_adapters(cb, adapters) = foldl((acc, adapt) -> adapt(acc), adapters; init = cb)
+
+adapt_if_unprepared(cb::Nothing, adapters) = nothing
+function adapt_if_unprepared(cb::SciMLBase.DiscreteCallback, adapters)
+    return is_prepared_affect(cb.affect!) ? cb : apply_callback_adapters(cb, adapters)
+end
+_is_prepared_or_empty(f) = f === nothing || f === EMPTY_AFFECT || is_prepared_affect(f)
+_has_default_hooks(cb) = cb.initialize === SciMLBase.INITIALIZE_DEFAULT &&
+    cb.finalize === SciMLBase.FINALIZE_DEFAULT
+
+function _push_unique_cb!(extras, cb)
+    any(x -> x === cb, extras) || push!(extras, cb)
+    return nothing
+end
+
+function _cb_present(cb_or_set::SciMLBase.CallbackSet, target)
+    return any(x -> x === target, cb_or_set.continuous_callbacks) ||
+        any(x -> x === target, cb_or_set.discrete_callbacks)
+end
+_cb_present(cb, target) = cb === target
+
+function adapt_if_unprepared(cb::SciMLBase.ContinuousCallback, adapters)
+    (_is_prepared_or_empty(cb.affect!) && _is_prepared_or_empty(cb.affect_neg!) && _has_default_hooks(cb)) && return cb
+    return apply_callback_adapters(cb, adapters)
+end
+function _extract_adapted_discrete_affect(cb::SciMLBase.DiscreteCallback, extras)
+    return cb.affect!
+end
+function _extract_adapted_discrete_affect(cs::SciMLBase.CallbackSet, extras)
+    main = nothing
+    for cb in cs.discrete_callbacks
+        if main === nothing && cb.condition === Returns(false)
+            main = cb.affect!
+        else
+            _push_unique_cb!(extras, cb)
+        end
+    end
+    for cb in cs.continuous_callbacks
+        _push_unique_cb!(extras, cb)
+    end
+    if main === nothing
+        main = first(extras).affect!
+        popfirst!(extras)
+    end
+    return main
+end
+
+function _adapt_vector_entry(f, adapt, extras)
+    _is_prepared_or_empty(f) && return f
+    return _extract_adapted_discrete_affect(
+        adapt(SciMLBase.DiscreteCallback(Returns(false), f)), extras
+    )
+end
+
+function _rebuild_vector_callback(cb::SciMLBase.VectorContinuousCallback, affect!)
+    return SciMLBase.VectorContinuousCallback(
+        cb.condition, affect!, cb.len;
+        initialize = cb.initialize, finalize = cb.finalize,
+        cb.idxs, cb.rootfind, cb.interp_points,
+        cb.save_positions, cb.dtrelax, cb.abstol, cb.reltol, cb.repeat_nudge,
+        cb.initializealg, cb.saved_clock_partitions, cb.maybe_discontinuity,
+        cb.initialize_save_discretes
+    )
+end
+
+function _replace_vector_callback(cb::SciMLBase.VectorContinuousCallback, new_va, orig_cond)
+    return _rebuild_vector_callback(cb, new_va)
+end
+function _replace_vector_callback(cs::SciMLBase.CallbackSet, new_va, orig_cond)
+    replaced = false
+    new_cont = map(cs.continuous_callbacks) do c
+        if !replaced && c isa SciMLBase.VectorContinuousCallback && c.condition === orig_cond
+            replaced = true
+            _rebuild_vector_callback(c, new_va)
+        else
+            c
+        end
+    end
+    @assert replaced "Could not locate placeholder VectorContinuousCallback after adaptation."
+    return SciMLBase.CallbackSet(new_cont, cs.discrete_callbacks)
+end
+
+function _adapt_vector_layer(cb::SciMLBase.VectorContinuousCallback, adapt)
+    va = cb.affect!
+    if va isa VectorAffect
+        if all(_is_prepared_or_empty, va.affects) &&
+                all(_is_prepared_or_empty, va.affect_negs) && _has_default_hooks(cb)
+            return cb
+        end
+        extras = Any[]
+        new_affects = map(f -> _adapt_vector_entry(f, adapt, extras), va.affects)
+        new_affect_negs = map(eachindex(va.affect_negs)) do i
+            f = va.affect_negs[i]
+            (i <= length(va.affects) && f === va.affects[i]) ? new_affects[i] :
+                _adapt_vector_entry(f, adapt, extras)
+        end
+        new_va = VectorAffect(va.eq2affect, new_affects, new_affect_negs)
+        # Run this adapter on a placeholder affect so initialize/finalize hooks are adapted
+        # without wrapping prepared FMU affects inside the VectorAffect.
+        adapted_shell = adapt(_rebuild_vector_callback(cb, EMPTY_AFFECT))
+        result = _replace_vector_callback(adapted_shell, new_va, cb.condition)
+        filter!(x -> !_cb_present(result, x), extras)
+        return isempty(extras) ? result : SciMLBase.CallbackSet(result, extras...)
+    end
+    return (_is_prepared_or_empty(va) && _has_default_hooks(cb)) ? cb : adapt(cb)
+end
+
+function _adapt_vector_layer(cs::SciMLBase.CallbackSet, adapt)
+    one_adapter = (adapt,)
+    new_cont = map(cs.continuous_callbacks) do c
+        c isa SciMLBase.VectorContinuousCallback ? _adapt_vector_layer(c, adapt) :
+            adapt_if_unprepared(c, one_adapter)
+    end
+    new_disc = map(d -> adapt_if_unprepared(d, one_adapter), cs.discrete_callbacks)
+    return SciMLBase.CallbackSet(new_cont..., new_disc...)
+end
+
+function adapt_if_unprepared(cb::SciMLBase.VectorContinuousCallback, adapters)
+    return foldl(_adapt_vector_layer, adapters; init = cb)
+end
+function adapt_if_unprepared(cb::SciMLBase.CallbackSet, adapters)
+    return SciMLBase.CallbackSet(
+        map(c -> adapt_if_unprepared(c, adapters), cb.continuous_callbacks),
+        map(c -> adapt_if_unprepared(c, adapters), cb.discrete_callbacks)
+    )
+end
+
 """
     process_events(sys; callback, tspan, kwargs...) -> Union{Nothing, AbstractCallback, CallbackSet}
 
@@ -1744,10 +1956,37 @@ Returns `nothing` if `sys` has no events and `callback` is `nothing`.
 # See also
 [`generate_continuous_callbacks`](@ref), [`generate_discrete_callbacks`](@ref)
 """
-function process_events(sys; callback = nothing, tspan = nothing, kwargs...)
+function process_events(sys; callback = nothing, tspan = nothing, adapt_solve_callbacks = false, kwargs...)
     contin_cbs = generate_continuous_callbacks(sys; kwargs...)
     discrete_cbs = generate_discrete_callbacks(sys; tspan, kwargs...)
+    adapters = ()
+    after = ()
+    if discrete_cbs !== nothing
+        for (i, cb) in enumerate(discrete_cbs)
+            affect = cb.affect!
+            prepared = affect isa FunctionalAffect ? affect.user_affect : affect
+            prepared isa PreparedAffect || continue
+            prepared.after_callbacks && (after = (after..., i))
+            adapt = prepared.adapt
+            adapt === nothing && continue
+            callback === nothing || (callback = adapt(callback))
+            adapters = (adapters..., adapt)
+        end
+    end
+    if !isempty(adapters)
+        contin_cbs === nothing || (contin_cbs = adapt_if_unprepared(contin_cbs, adapters))
+        if discrete_cbs !== nothing
+            for i in eachindex(discrete_cbs)
+                discrete_cbs[i] = adapt_if_unprepared(discrete_cbs[i], adapters)
+            end
+        end
+    end
     cb = merge_cb(contin_cbs, callback)
+    if adapt_solve_callbacks && (!isempty(adapters) || !isempty(after))
+        deferred = map(i -> discrete_cbs[i], after)
+        deleteat!(discrete_cbs, after)
+        return PreparedCallbacks(CallbackSet(cb, discrete_cbs...), deferred, adapters)
+    end
     return (discrete_cbs === nothing) ? cb : CallbackSet(cb, discrete_cbs...)
 end
 

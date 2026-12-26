@@ -19,9 +19,9 @@ ModelingToolkitBase = {path = "../../lib/ModelingToolkitBase"}
 
 [compat]
 Aqua = "0.8"
-FMIImport = "1"
+FMIImport = "1.4.2"
 JET = "0.9,0.10,0.11,0.12"
-ModelingToolkitBase = "1.57"
+ModelingToolkitBase = "1.87"
 ModelingToolkitTearing = "1.19.2"
 OrdinaryDiffEqBDF = "1, 2"
 OrdinaryDiffEqDefault = "1.2, 2"

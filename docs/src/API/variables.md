@@ -298,6 +298,16 @@ isirreducible
 ModelingToolkit.VariableIrreducible
 ```
 
+## Optional Bookkeeping States
+
+An internal bookkeeping unknown can carry `observed_sentinel` metadata so that indirect
+observed equations receive that explicit sentinel when a partial `save_idxs` projection
+omits it, while direct queries of the variable still reject missing saves.
+
+```@docs
+ModelingToolkit.VariableObservedSentinel
+```
+
 ## State Priority
 
 When a model is structurally simplified, the algorithm will try to ensure that the variables with higher state priority become states of the system. A variable's state priority is a number set using the `state_priority` metadata.
