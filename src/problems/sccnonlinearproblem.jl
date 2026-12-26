@@ -933,11 +933,13 @@ function MTKBase.steady_state_sccprob(sys::System, op; kwargs...)
         op = calculate_op_from_u0_p(
             prob.f.sys, state_values(prob), parameter_values(prob)
         )
-        # `Initial` parameters are generated per system: `prob.f.sys` also has `Initial(D(x))`
-        # for its derivatives, which the time-independent residual system does not. Transfer
-        # only the `Initial` values it has; its initialization system would treat the others
-        # as solvable and add identities `Initial(x) ~ Initial(x)`.
-        filter!(kv -> !MTKBase.isinitial(first(kv)) || is_parameter(ref[], first(kv)), op)
-        return SCCNonlinearProblem(ref[], op)
+        # Tearing can introduce derivative variables and caches specific to the ODE system.
+        # Transfer only symbols that the steady-state residual can initialize.
+        residual_sys = ref[]::System
+        residual_symbols = Set(
+            first(split_composite_var(sym)) for sym in SymbolicIndexingInterface.all_symbols(residual_sys)
+        )
+        filter!(kv -> first(split_composite_var(first(kv))) in residual_symbols, op)
+        return SCCNonlinearProblem(residual_sys, op)
     end
 end
