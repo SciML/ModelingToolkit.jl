@@ -101,209 +101,86 @@ function ImplicitDiscreteSystem(args...; kwargs...)
     return System(args...; kwargs...)
 end
 
-for T in [
-        :ODEProblem, :DDEProblem, :SDEProblem, :SDDEProblem, :DAEProblem,
-        :BVProblem, :DiscreteProblem, :ImplicitDiscreteProblem,
-    ]
-    for (pType, pCanonical) in [
-                (AbstractDict, :p),
-                (AbstractArray{<:Pair}, :(Dict(p))),
-                (AbstractArray, :(isempty(p) ? Dict() : Dict(parameters(sys) .=> p))),
-            ],
-            (uType, uCanonical) in [
-                (Nothing, :(Dict())),
-                (AbstractDict, :u0),
-                (AbstractArray{<:Pair}, :(Dict(u0))),
-                (AbstractArray, :(isempty(u0) ? Dict() : Dict(unknowns(sys) .=> u0))),
-            ]
-
-        @eval function SciMLBase.$T(sys::System, u0::$uType, tspan, p::$pType; kw...)
-            ctor = string($T)
-            uCan = string($(QuoteNode(uCanonical)))
-            pCan = string($(QuoteNode(pCanonical)))
-            @warn """
-            `$ctor(sys, u0, tspan, p; kw...)` is deprecated. Use
-            `$ctor(sys, merge($uCan, $pCan), tspan)` instead.
-            """
-            return SciMLBase.$T(sys, merge($uCanonical, $pCanonical), tspan; kw...)
-        end
-        @eval function SciMLBase.$T{iip}(
-                sys::System, u0::$uType, tspan, p::$pType; kw...
-            ) where {iip}
-            ctor = string($T{iip})
-            uCan = string($(QuoteNode(uCanonical)))
-            pCan = string($(QuoteNode(pCanonical)))
-            @warn """
-            `$ctor(sys, u0, tspan, p; kw...)` is deprecated. Use
-            `$ctor(sys, merge($uCan, $pCan), tspan)` instead.
-            """
-            return SciMLBase.$T{iip}(sys, merge($uCanonical, $pCanonical), tspan; kw...)
-        end
-        @eval function SciMLBase.$T{iip, spec}(
-                sys::System, u0::$uType, tspan, p::$pType; kw...
-            ) where {iip, spec}
-            ctor = string($T{iip, spec})
-            uCan = string($(QuoteNode(uCanonical)))
-            pCan = string($(QuoteNode(pCanonical)))
-            @warn """
-            `$ctor(sys, u0, tspan, p; kw...)` is deprecated. Use
-            `$ctor(sys, merge($uCan, $pCan), tspan)` instead.
-            """
-            return $T{iip, spec}(sys, merge($uCanonical, $pCanonical), tspan; kw...)
-        end
-        if T === :ODEProblem
-            @eval function SciMLBase.ODEProblem{
-                    iip, SciMLBase.FunctionWrapperSpecialize,
-                }(
-                    sys::System, u0::$uType, tspan, p::$pType; kw...
-                ) where {iip}
-                ctor = string(ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize})
-                uCan = string($(QuoteNode(uCanonical)))
-                pCan = string($(QuoteNode(pCanonical)))
-                @warn """
-                `$ctor(sys, u0, tspan, p; kw...)` is deprecated. Use
-                `$ctor(sys, merge($uCan, $pCan), tspan)` instead.
-                """
-                return ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize}(
-                    sys, merge($uCanonical, $pCanonical), tspan; kw...
-                )
-            end
-        end
-    end
-
-    for pType in [SciMLBase.NullParameters, Nothing], uType in [Any, Nothing]
-
-        @eval function SciMLBase.$T(sys::System, u0::$uType, tspan, p::$pType; kw...)
-            ctor = string($T)
-            pT = string($(QuoteNode(pType)))
-            @warn """
-            `$ctor(sys, u0, tspan, p::$pT; kw...)` is deprecated. Use
-            `$ctor(sys, u0, tspan)` instead.
-            """
-            return $T(sys, u0, tspan; kw...)
-        end
-        @eval function SciMLBase.$T{iip}(
-                sys::System, u0::$uType, tspan, p::$pType; kw...
-            ) where {iip}
-            ctor = string($T{iip})
-            pT = string($(QuoteNode(pType)))
-            @warn """
-            `$ctor(sys, u0, tspan, p::$pT; kw...)` is deprecated. Use
-            `$ctor(sys, u0, tspan)` instead.
-            """
-            return $T{iip}(sys, u0, tspan; kw...)
-        end
-        @eval function SciMLBase.$T{iip, spec}(
-                sys::System, u0::$uType, tspan, p::$pType; kw...
-            ) where {iip, spec}
-            ctor = string($T{iip, spec})
-            pT = string($(QuoteNode(pType)))
-            @warn """
-            `$ctor(sys, u0, tspan, p::$pT; kw...)` is deprecated. Use
-            `$ctor(sys, u0, tspan)` instead.
-            """
-            return $T{iip, spec}(sys, u0, tspan; kw...)
-        end
-        if T === :ODEProblem
-            @eval function SciMLBase.ODEProblem{
-                    iip, SciMLBase.FunctionWrapperSpecialize,
-                }(
-                    sys::System, u0::$uType, tspan, p::$pType; kw...
-                ) where {iip}
-                ctor = string(ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize})
-                pT = string($(QuoteNode(pType)))
-                @warn """
-                `$ctor(sys, u0, tspan, p::$pT; kw...)` is deprecated. Use
-                `$ctor(sys, u0, tspan)` instead.
-                """
-                return ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize}(
-                    sys, u0, tspan; kw...
-                )
-            end
-        end
-    end
+function _deprecated_varmap(vals, symbols, sys)
+    vals === nothing && return Dict()
+    vals isa AbstractDict && return vals
+    vals isa AbstractArray{<:Pair} && return Dict(vals)
+    return isempty(vals) ? Dict() : Dict(symbols(sys) .=> vals)
 end
 
-for T in [
-        :NonlinearProblem, :NonlinearLeastSquaresProblem,
-        :SCCNonlinearProblem, :OptimizationProblem, :SteadyStateProblem,
-    ]
-    for (pType, pCanonical) in [
-                (AbstractDict, :p),
-                (AbstractArray{<:Pair}, :(Dict(p))),
-                (AbstractArray, :(isempty(p) ? Dict() : Dict(parameters(sys) .=> p))),
-            ],
-            (uType, uCanonical) in [
-                (Nothing, :(Dict())),
-                (AbstractDict, :u0),
-                (AbstractArray{<:Pair}, :(Dict(u0))),
-                (AbstractArray, :(isempty(u0) ? Dict() : Dict(unknowns(sys) .=> u0))),
-            ]
+# `ctor` is the constructor exactly as called, so its type parameters are preserved.
+function _deprecated_problem(ctor, sys, u0, p, tspan...; kw...)
+    old = isempty(tspan) ? "sys, u0, p" : "sys, u0, tspan, p"
+    new = isempty(tspan) ? "sys, op" : "sys, op, tspan"
+    @warn """
+    `$ctor($old)` is deprecated. Use `$ctor($new)` instead and provide
+    both unknown and parameter values in the operating point `op`.
+    """
+    if p === nothing || p isa SciMLBase.NullParameters
+        return ctor(sys, u0, tspan...; kw...)
+    end
+    op = merge(
+        _deprecated_varmap(u0, unknowns, sys), _deprecated_varmap(p, parameters, sys)
+    )
+    return ctor(sys, op, tspan...; kw...)
+end
 
-        @eval function SciMLBase.$T(sys::System, u0::$uType, p::$pType; kw...)
-            ctor = string($T)
-            uCan = string($(QuoteNode(uCanonical)))
-            pCan = string($(QuoteNode(pCanonical)))
-            @warn """
-            `$ctor(sys, u0, p; kw...)` is deprecated. Use `$ctor(sys, merge($uCan, $pCan))`
-            instead.
-            """
-            return $T(sys, merge($uCanonical, $pCanonical); kw...)
-        end
-        @eval function SciMLBase.$T{iip}(
-                sys::System, u0::$uType, p::$pType; kw...
-            ) where {iip}
-            ctor = string($T{iip})
-            uCan = string($(QuoteNode(uCanonical)))
-            pCan = string($(QuoteNode(pCanonical)))
-            @warn """
-            `$ctor(sys, u0, p; kw...)` is deprecated. Use `$ctor(sys, merge($uCan, $pCan))`
-            instead.
-            """
-            return $T{iip}(sys, merge($uCanonical, $pCanonical); kw...)
-        end
-        @eval function SciMLBase.$T{iip, spec}(
-                sys::System, u0::$uType, p::$pType; kw...
-            ) where {iip, spec}
-            ctor = string($T{iip, spec})
-            uCan = string($(QuoteNode(uCanonical)))
-            pCan = string($(QuoteNode(pCanonical)))
-            @warn """
-            `$ctor(sys, u0, p; kw...)` is deprecated. Use `$ctor(sys, merge($uCan, $pCan))`
-            instead.
-            """
-            return $T{iip, spec}(sys, merge($uCanonical, $pCanonical); kw...)
+# Raw parameter storage, such as a tuple or `MTKParameters`, must match neither signature
+# so that it reaches the generic SciMLBase constructors.
+for (uType, pType) in [
+        (Union{Nothing, AbstractArray, AbstractDict}, Union{AbstractArray, AbstractDict}),
+        (Any, Union{Nothing, SciMLBase.NullParameters}),
+    ]
+    for T in [
+            :ODEProblem, :DDEProblem, :SDEProblem, :SDDEProblem, :DAEProblem,
+            :BVProblem, :DiscreteProblem, :ImplicitDiscreteProblem,
+        ]
+        @eval begin
+            function SciMLBase.$T(sys::System, u0::$uType, tspan, p::$pType; kw...)
+                return _deprecated_problem(SciMLBase.$T, sys, u0, p, tspan; kw...)
+            end
+            function SciMLBase.$T{iip}(
+                    sys::System, u0::$uType, tspan, p::$pType; kw...
+                ) where {iip}
+                return _deprecated_problem(SciMLBase.$T{iip}, sys, u0, p, tspan; kw...)
+            end
+            function SciMLBase.$T{iip, spec}(
+                    sys::System, u0::$uType, tspan, p::$pType; kw...
+                ) where {iip, spec}
+                return _deprecated_problem(
+                    SciMLBase.$T{iip, spec}, sys, u0, p, tspan; kw...
+                )
+            end
         end
     end
-    for pType in [SciMLBase.NullParameters, Nothing], uType in [Any, Nothing]
 
-        @eval function SciMLBase.$T(sys::System, u0::$uType, p::$pType; kw...)
-            ctor = string($T)
-            pT = string($(QuoteNode(pType)))
-            @warn """
-            `$ctor(sys, u0, p::$pT; kw...)` is deprecated. Use `$ctor(sys, u0)` instead
-            """
-            return $T(sys, u0; kw...)
-        end
-        @eval function SciMLBase.$T{iip}(
-                sys::System, u0::$uType, p::$pType; kw...
-            ) where {iip}
-            ctor = string($T{iip})
-            pT = string($(QuoteNode(pType)))
-            @warn """
-            `$ctor(sys, u0, p::$pT; kw...)` is deprecated. Use `$ctor(sys, u0)` instead
-            """
-            return $T{iip}(sys, u0; kw...)
-        end
-        @eval function SciMLBase.$T{iip, spec}(
-                sys::System, u0::$uType, p::$pType; kw...
-            ) where {iip, spec}
-            ctor = string($T{iip, spec})
-            pT = string($(QuoteNode(pType)))
-            @warn """
-            `$ctor(sys, u0, p::$pT; kw...)` is deprecated. Use `$ctor(sys, u0)` instead
-            """
-            return $T{iip, spec}(sys, u0; kw...)
+    # SciMLBase also defines this fixed-specialization constructor for arbitrary functions.
+    @eval function SciMLBase.ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize}(
+            sys::System, u0::$uType, tspan, p::$pType; kw...
+        ) where {iip}
+        return _deprecated_problem(
+            ODEProblem{iip, SciMLBase.FunctionWrapperSpecialize}, sys, u0, p, tspan; kw...
+        )
+    end
+
+    for T in [
+            :NonlinearProblem, :NonlinearLeastSquaresProblem,
+            :SCCNonlinearProblem, :OptimizationProblem, :SteadyStateProblem,
+        ]
+        @eval begin
+            function SciMLBase.$T(sys::System, u0::$uType, p::$pType; kw...)
+                return _deprecated_problem(SciMLBase.$T, sys, u0, p; kw...)
+            end
+            function SciMLBase.$T{iip}(
+                    sys::System, u0::$uType, p::$pType; kw...
+                ) where {iip}
+                return _deprecated_problem(SciMLBase.$T{iip}, sys, u0, p; kw...)
+            end
+            function SciMLBase.$T{iip, spec}(
+                    sys::System, u0::$uType, p::$pType; kw...
+                ) where {iip, spec}
+                return _deprecated_problem(SciMLBase.$T{iip, spec}, sys, u0, p; kw...)
+            end
         end
     end
 end
