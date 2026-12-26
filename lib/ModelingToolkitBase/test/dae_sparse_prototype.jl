@@ -59,3 +59,26 @@ end
         @test SciMLBase.successful_retcode(sol)
     end
 end
+
+# The in-place function fills the stored entries of the prototype in order, so both need the
+# same pattern, also if `dF/du + dF/du'` cancels or if a derivative simplifies to zero.
+@testset "sparse symbolic DAE Jacobian and its prototype have the same pattern" begin
+    @variables x(t) y(t)
+    systems = (
+        [D(x) ~ x + y, D(y) ~ y - x],
+        [D(x) - x - y ~ 0, D(y) - y + x ~ 0],
+        [D(x) ~ -x, y ~ sin(x)^2 + cos(x)^2],
+    )
+    du, u = [0.4, 0.3], [0.8, 1.0]
+    for eqs in systems
+        sys = complete(System(eqs, t, [x, y], []; name = :sys))
+        dense = DAEFunction(sys; jac = true, u0 = u)
+        f = DAEFunction(sys; jac = true, sparse = true, u0 = u)
+        J = copy(f.jac_prototype)
+        for gamma in (0.7, 1.0, 1.3)
+            f.jac(J, du, u, nothing, gamma, 0.0)
+            @test J ≈ dense.jac(du, u, nothing, gamma, 0.0)
+            @test J ≈ f.jac(du, u, nothing, gamma, 0.0)
+        end
+    end
+end
