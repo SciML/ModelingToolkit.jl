@@ -133,11 +133,65 @@ function AffectSystem(spec::SymbolicAffect; iv = nothing, alg_eqs = Equation[], 
     return AffectSystem(affect; iv, discrete_parameters = spec.discrete_parameters, kwargs...)
 end
 
+function conflicting_affect_values(rhs::SymbolicT, other::SymbolicT)
+    value, other_value = unwrap_const(rhs), unwrap_const(other)
+    if value isa Number && other_value isa Number
+        return !isnan(value) && !isnan(other_value) && value != other_value
+    end
+    # Canonical arithmetic cancels common terms without approximate simplification rules.
+    difference = unwrap_const(rhs - other)
+    return difference isa Number && !iszero(difference) && !isnan(difference)
+end
+
+function check_conflicting_affect_assignment!(assignments, eq::Equation)
+    (; lhs, rhs) = eq
+    isvariable(lhs) || isoperator(lhs, Differential) || return nothing
+    symtype(lhs) <: Number && symtype(rhs) <: Number || return nothing
+    target = isoperator(lhs, Differential) ? default_toterm(lhs) : lhs
+    previous = get!(Vector{Equation}, assignments, target)
+    for other in previous
+        isequal(rhs, other.rhs) && return nothing
+        if conflicting_affect_values(rhs, other.rhs)
+            throw(ArgumentError(lazy"Conflicting equations in symbolic affect: $(other) and $(eq)."))
+        end
+    end
+    push!(previous, eq)
+    return nothing
+end
+
+is_packed_affect_assignment(lhs) = iscall(lhs) && operation(lhs) === SU.array_literal
+
+function check_conflicting_affect_assignments(affect::Vector{Equation})
+    isempty(affect) && return nothing
+    if length(affect) == 1
+        (; lhs, rhs) = only(affect)
+        is_packed_affect_assignment(isconst(lhs) ? rhs : lhs) || return nothing
+    end
+    assignments = Dict{SymbolicT, Vector{Equation}}()
+    for eq in affect
+        if isconst(eq.lhs)
+            eq = Equation(eq.rhs, eq.lhs)
+        end
+        if is_array_equation(eq)
+            isvariable(eq.lhs) || isoperator(eq.lhs, Differential) || is_packed_affect_assignment(eq.lhs) || continue
+            shape = SU.shape(eq.lhs)
+            shape isa SU.ShapeVecT && isequal(shape, SU.shape(eq.rhs)) || continue
+            for index in SU.stable_eachindex(eq.lhs)
+                check_conflicting_affect_assignment!(assignments, Equation(eq.lhs[index], eq.rhs[index]))
+            end
+        else
+            check_conflicting_affect_assignment!(assignments, eq)
+        end
+    end
+    return nothing
+end
+
 function AffectSystem(
         affect::Vector{Equation}; discrete_parameters = SymbolicT[],
         iv = nothing, parent_sys, kwargs...
     )
     isempty(affect) && return nothing
+    check_conflicting_affect_assignments(affect)
     if isnothing(iv)
         iv = t_nounits
         @SciMLMessage(
