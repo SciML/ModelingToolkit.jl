@@ -161,6 +161,16 @@ noiseeqs = [
 ]
 @test !MT.validate(eqs, noiseeqs)
 
+@testset "Units of scalar diffusion rows for array drift" begin
+    @variables power(t)[1:2] [unit = u"W"]
+    @parameters ramp[1:2] [unit = u"W/s"]
+    eqs = [D(power) ~ ramp]
+    @test System(eqs, t, [power], [ramp]; name = :sde, noise_eqs = [ramp[1], ramp[2]]) isa System
+    @test_throws MT.ValidationError System(
+        eqs, t, [power], [ramp, τ]; name = :sde, noise_eqs = [ramp[1], τ]
+    )
+end
+
 # Non-trivial simplifications
 @variables V(t) [unit = u"m"^3] L(t) [unit = u"m"]
 @parameters v [unit = u"m/s"] r [unit = u"m"^3 / u"s"]
