@@ -1790,10 +1790,19 @@ function _has_saved_time(ts, t::Float64, tdir)
     return idx <= length(ts) && Float64(ts[idx]) == t
 end
 
+@inline function _snap_token(x)
+    xf = Float64(x)
+    r = round(xf)
+    return abs(xf - r) <= 1.0e-4 ? r : xf
+end
+
+@inline _same_token(a, b) = abs(Float64(a) - Float64(b)) < 0.5
+
 function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, phase)
     run_val = Float64(run_tok)
     epoch_val = Float64(epoch)
     phase_val = Float64(phase)
+    snapped_run = _snap_token(run_val)
     if !isnan(run_val) && !isfinite(run_val)
         throw(ArgumentError(lazy"FMI Model Exchange has no continuous-output snapshot at time $time. Query a saved point or include this time in saveat."))
     end
@@ -1804,11 +1813,11 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
     run_diff = abs(run_val - run_id_f)
     is_active_run = !isnan(run_val) && wrapper.in_solve && (
         run_diff == 0.0 ||
-            (run_diff < 0.5 && (run_diff <= 1.0e-10 || _in_fd_band(run_diff, max(1.0, run_id_f))))
+            (run_diff < 0.5 && (run_diff <= 1.0e-4 || _in_fd_band(run_diff, max(1.0, run_id_f))))
     )
     if isnan(run_val) || isnan(epoch_val) || isnan(phase_val)
-        history = !isnan(run_val) && isinteger(run_val) && 0.0 < run_val <= max_run ?
-            get(wrapper.archive.histories, round(Int, run_val), nothing) : nothing
+        history = !isnan(snapped_run) && isinteger(snapped_run) && 0.0 < snapped_run <= max_run ?
+            get(wrapper.archive.histories, round(Int, snapped_run), nothing) : nothing
         if (history !== nothing && has_me_output_history(history)) ||
                 (history === nothing && has_untracked_eventful_history(wrapper.archive))
             throw(ArgumentError("FMI Model Exchange output replay after events requires saving the FMU's internal tracking states in save_idxs."))
@@ -1856,7 +1865,7 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
                     is_past = phase_val <= -0.5 || stale_live_token
                 end
             end
-        elseif !isinteger(run_val)
+        elseif !isinteger(snapped_run)
             # Only treat run_val >= 0.5 as inter-run interpolation; forward FD perturbations
             # of uninitialized run_tok == 0.0 lie near 0.0 and must not hit eventful run 1.
             if 0.5 <= run_val <= max_run
@@ -1869,8 +1878,8 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
                     throw(ArgumentError(lazy"FMI Model Exchange has no continuous-output snapshot at time $time. Query a saved point or include this time in saveat."))
                 end
             end
-        elseif 0.0 < run_val <= max_run
-            run_id = round(Int, run_val)
+        elseif 0.0 < snapped_run <= max_run
+            run_id = round(Int, snapped_run)
             history = get(wrapper.archive.histories, run_id, nothing)
         end
         if history !== nothing && (!history.active || is_past)
@@ -1884,7 +1893,7 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
             end
             samples = history.samples
             if samples !== nothing
-                key = (epoch_val, Float64(time), phase_val)
+                key = (_snap_token(epoch_val), Float64(time), _snap_token(phase_val))
                 # The saved state already identifies the sample through its run id, epoch and phase.
                 sample = get(samples, key, nothing)
                 sample === nothing || return sample
@@ -1924,14 +1933,14 @@ end
 function save_me_output!(wrapper, history, time, epoch, phase, states, inputs, params; synchronize = false)
     samples = history.samples
     samples === nothing && return zeros(length(wrapper.outputs_buffer))
-    key = (Float64(epoch), Float64(time), Float64(phase))
+    key = (_snap_token(epoch), Float64(time), _snap_token(phase))
     return get!(samples, key) do
         synchronize && sync_me_point!(wrapper, as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params), time)
         get_values!(zeros(length(wrapper.outputs_buffer)), wrapper, wrapper.outputs)
     end
 end
 
-me_key(point, time) = (Float64(point.event_epoch), Float64(time), Float64(point.observation_phase))
+me_key(point, time) = (_snap_token(point.event_epoch), Float64(time), _snap_token(point.observation_phase))
 
 function _setter_state_index(setter!, n::Int)
     probe = zeros(Float64, n)
@@ -2158,7 +2167,7 @@ function (r::MEInitResync)(wrapper, integ, src_parts, visited)
                 history.next_saved == firstindex(sol.t) + 1 &&
                 !isempty(sol.t) && Float64(first(sol.t)) == t0 &&
                 MTKBase.saves_observations(r.observed_at, sol)
-            key = (Float64(o.event_epoch), t0, Float64(o.observation_phase))
+            key = (_snap_token(o.event_epoch), t0, _snap_token(o.observation_phase))
             delete!(history.samples, key)
             save_me_output!(
                 wrapper, history, t0, o.event_epoch, o.observation_phase,
@@ -2204,7 +2213,7 @@ end
 
 function save_me_points!(
         observed_at, set_phase!, history, o, integrator, before = nothing;
-        match_epoch::Bool = true, run_id = o.run_id, disambiguate_current::Bool = false,
+        match_epoch::Bool = true, run_id = history.run_id, disambiguate_current::Bool = false,
         stop_slot::Int = length(SciMLBase.get_sol(integrator).t)
     )
     sol = SciMLBase.get_sol(integrator)
@@ -2217,7 +2226,7 @@ function save_me_points!(
     uw_p = SciMLBase.unwrap_parameters(integrator.p)
     disambiguate_time = disambiguate_current ? Float64(integrator.t) : NaN
     return _save_me_points_loop!(
-        observed_at, set_phase!, history, o.wrapper, sol, uw_p, o.event_epoch, before,
+        observed_at, set_phase!, history, o.wrapper, sol, uw_p, _snap_token(o.event_epoch), before,
         match_epoch, Float64(run_id),
         SciMLBase.get_saved_subsystem(sol) === nothing && isempty(observed_at.partitions),
         stop_slot, disambiguate_time, integrator.u
@@ -2245,7 +2254,7 @@ function _save_me_points_loop!(
         end
         point = direct_slot ? observed_at(sol.u[i], uw_p, sol.t[i]) :
             observed_at(sol, i; live_parameters = uw_p)
-        if Float64(point.run_id) == run_id && (!match_epoch || point.event_epoch == event_epoch)
+        if _same_token(point.run_id, run_id) && (!match_epoch || _same_token(point.event_epoch, event_epoch))
             states = as_fmi_vector(point.state_values)
             params = as_fmi_vector(point.params)
             key = me_key(point, time)
@@ -2255,7 +2264,7 @@ function _save_me_points_loop!(
             same_epoch_prev = i > firstindex(sol.t) && sol.t[i - 1] == time && begin
                 prev_pt = direct_slot ? observed_at(sol.u[i - 1], uw_p, sol.t[i - 1]) :
                     observed_at(sol, i - 1; live_parameters = uw_p)
-                Float64(prev_pt.run_id) == run_id && prev_pt.event_epoch == point.event_epoch
+                _same_token(prev_pt.run_id, run_id) && _same_token(prev_pt.event_epoch, point.event_epoch)
             end
             cached_sample = boundary === nothing && !same_epoch_prev && history.samples !== nothing ?
                 get(history.samples, key, nothing) : nothing
@@ -2291,10 +2300,16 @@ function _save_me_points_loop!(
             end
             # Dense output approaches the first save at this time with the preceding
             # slot's phase (including across multiple saveat points in one step).
+            orig_phase = _snap_token(point.observation_phase)
             if i > firstindex(sol.t) && sol.t[i - 1] != time &&
                     (boundary === nothing || boundary === before) && history.samples !== nothing
-                get!(history.samples, (key[1], time, Float64(point.observation_phase)), sample)
+                get!(history.samples, (key[1], time, orig_phase), sample)
                 prev_neg_phase < 0.0 && get!(history.samples, (key[1], time, prev_neg_phase), sample)
+            elseif i > firstindex(sol.t) && sol.t[i - 1] == time &&
+                    orig_phase >= 0.0 && history.samples !== nothing
+                # Solvers whose dense interpolant reads pre-disambiguation `sol.k` (e.g. FBDF)
+                # approach the post-event side with its new live phase rather than `-i`.
+                get!(history.samples, (key[1], time, orig_phase), sample)
             end
         end
     end
@@ -2356,7 +2371,7 @@ function record_me_native_save!(observed_at, set_phase!, integrator, i, finalizi
     flushed = false
     if history.native_affect_depth > 0
         point = observed_at(sol, i; live_parameters = uw_p)
-        point.run_id == o.run_id && point.event_epoch == o.event_epoch || return nothing
+        _same_token(point.run_id, o.run_id) && _same_token(point.event_epoch, o.event_epoch) || return nothing
         history.manual_boundaries[i] = MENativeBoundary(
             me_key(point, saved_time), i, copy(as_fmi_vector(point.inputs))
         )
@@ -2434,7 +2449,7 @@ function _run_me_native_affect!(f::MENativeAffect, integrator, uw_p, args...)
     pre_inputs = copy(as_fmi_vector(o.inputs))
     pre_params = copy(as_fmi_vector(o.params))
     pre_states = copy(as_fmi_vector(o.state_values))
-    pre_epoch = Float64(o.event_epoch)
+    pre_epoch = _snap_token(o.event_epoch)
     pre_ord_params = _copy_param_values(
         MTKBase.observation_parameters(observed_at, integrator.u, uw_p, integrator.t)
     )
@@ -2465,7 +2480,7 @@ function _run_me_native_affect!(f::MENativeAffect, integrator, uw_p, args...)
         !isequal(pre_deps, MTKBase.observation_dependencies(observed_at, pre_u, post_uw_p, integrator.t))
     unrecoverable = !(
         isequal(pre_params, post_params) &&
-            pre_epoch == Float64(post.event_epoch) &&
+            _same_token(pre_epoch, post.event_epoch) &&
             isequal(pre_ord_params, post_ord_params) &&
             !_discrete_inputs_mutated(o.wrapper, pre_inputs, post_inputs) &&
             !clocks_mutated
@@ -2699,7 +2714,7 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
         if history.samples !== nothing
             pre_event_sample = get(
                 history.samples,
-                (Float64(o.event_epoch), time, -Float64(length(SciMLBase.get_sol(integrator).t))),
+                (_snap_token(o.event_epoch), time, -Float64(length(SciMLBase.get_sol(integrator).t))),
                 nothing
             )
             pre_event_sample === nothing &&
@@ -2715,9 +2730,9 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
     changed = leave_event_mode!(wrapper, integrator)
     if !wrapper.in_solve
         if history !== nothing && haskey(m, :epoch)
-            term_epoch = o.event_epoch + 1
+            term_epoch = _snap_token(o.event_epoch) + 1.0
             if history.samples !== nothing && pre_event_sample !== nothing
-                history.samples[(Float64(term_epoch), time, Float64(o.observation_phase))] = pre_event_sample
+                history.samples[(term_epoch, time, _snap_token(o.observation_phase))] = pre_event_sample
             end
             return (; epoch = term_epoch)
         end
@@ -2733,7 +2748,7 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
         updates = (; updates..., states = reset_states)
     end
     if history !== nothing
-        epoch = o.event_epoch + 1
+        epoch = _snap_token(o.event_epoch) + 1.0
         history.live_epoch = Float64(epoch)
         event_states = changed && haskey(m, :states) ? updates.states : states
         save_me_output!(wrapper, history, time, epoch, o.observation_phase, event_states, inputs, params)
@@ -2997,7 +3012,7 @@ function fmiMEInitialize!(
                         )
                     ) && (
                         MTKBase.saves_observations(observed_at, sol) ?
-                            Float64(observed_at(sol, firstindex(sol.t)).run_id) == Float64(existing.run_id) :
+                            _same_token(observed_at(sol, firstindex(sol.t)).run_id, existing.run_id) :
                             ismutable(sol.u[1]) && existing.finalized_u1.value === sol.u[1]
                     )
                 )
@@ -3012,7 +3027,7 @@ function fmiMEInitialize!(
     history = if haskey(m, :epoch)
         if retained
             neg_phase = haskey(m, :phase) && m.phase < 0.0
-            phase0 = (!haskey(m, :phase) || neg_phase) ? 0.0 : Float64(o.observation_phase)
+            phase0 = (!haskey(m, :phase) || neg_phase) ? 0.0 : _snap_token(o.observation_phase)
             neg_phase && _set_integrator_state!(set_phase!, integrator, 0.0)
             fresh = allocate_me_history!(wrapper, sol.t)
             fresh.eventful = true
@@ -3127,7 +3142,7 @@ function fmiMEFinalize!(m, o, ctx, integrator, observed_at, set_phase!)
                 else
                     o
                 end
-                if Float64(point.run_id) == Float64(o.run_id) && point.observation_phase >= 0
+                if _same_token(point.run_id, history.run_id) && _snap_token(point.observation_phase) >= 0
                     save_me_output!(
                         wrapper, history, integrator.t, point.event_epoch, point.observation_phase,
                         point.state_values, point.inputs, point.params; synchronize = true
