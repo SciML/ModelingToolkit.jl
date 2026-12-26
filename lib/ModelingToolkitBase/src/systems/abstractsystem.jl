@@ -2507,6 +2507,16 @@ struct ObservedFunctionCache{S, O}
     eval_module::Module
     checkbounds::Bool
     optimize::O
+    lock::ReentrantLock
+end
+
+function ObservedFunctionCache(
+        sys::S, dict, steady_state, eval_expression, eval_module, checkbounds, optimize::O
+    ) where {S, O}
+    return ObservedFunctionCache{S, O}(
+        sys, dict, steady_state, eval_expression, eval_module, checkbounds, optimize,
+        ReentrantLock()
+    )
 end
 
 # Constructors (taking a `GeneratedFunctionOptions` directly, and a backward-compatible
@@ -2517,7 +2527,8 @@ end
 # the system can hold the problem or integrator that owns this cache.
 function Base.deepcopy_internal(ofc::ObservedFunctionCache, stackdict::IdDict)
     sys = Base.deepcopy_internal(ofc.sys, stackdict)
-    dict = Base.deepcopy_internal(ofc.dict, stackdict)
+    snapshot = @lock ofc.lock copy(ofc.dict)
+    dict = Base.deepcopy_internal(snapshot, stackdict)
     steady_state = ofc.steady_state
     eval_expression = ofc.eval_expression
     eval_module = ofc.eval_module
@@ -2530,13 +2541,26 @@ function Base.deepcopy_internal(ofc::ObservedFunctionCache, stackdict::IdDict)
     return newofc
 end
 
+function get_observed_function(ofc::ObservedFunctionCache, key)
+    return @lock ofc.lock get(ofc.dict, key, nothing)
+end
+
+function insert_observed_function!(ofc::ObservedFunctionCache, key, newobs)
+    return @lock ofc.lock get!(ofc.dict, key, newobs)
+end
+
 function (ofc::ObservedFunctionCache)(obsvar, args...)
-    obs = get!(ofc.dict, value(obsvar)) do
-        SymbolicIndexingInterface.observed(
+    key = value(obsvar)
+    obs = get_observed_function(ofc, key)
+    if obs === nothing
+        # Built outside the lock, so that threads asking for different expressions do not
+        # wait on each other's code generation. The first insert wins.
+        newobs = SymbolicIndexingInterface.observed(
             ofc.sys, obsvar; eval_expression = ofc.eval_expression,
             eval_module = ofc.eval_module, checkbounds = ofc.checkbounds,
             optimize = ofc.optimize
         )
+        obs = insert_observed_function!(ofc, key, newobs)
     end
     if ofc.steady_state
         obs = let fn = obs

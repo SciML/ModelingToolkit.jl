@@ -24,6 +24,10 @@ versions = ["lts", "1", "pre"]
 [Extended]
 versions = ["lts", "1", "pre"]
 
+[Multithreading]
+versions = ["lts", "1", "pre"]
+num_threads = 2
+
 [RegressionI]
 versions = ["lts", "1", "pre"]
 
