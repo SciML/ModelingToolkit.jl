@@ -2704,7 +2704,7 @@ end
     @test all(any(isapprox(time; atol = 1.0e-12), sol.t) for time in grid)
     @test all(any(isapprox(time; atol = 1.0e-12), grid) for time in sol.t)
     @test sol(0.5; idxs = sys.x) ≈ 0.5 atol = 1.0e-8
-    @test sol(0.5; idxs = sys.q) ≈ expected_q atol = 1.0e-8
+    @test sol(0.5; idxs = sys.q, continuity = :right) ≈ expected_q atol = 1.0e-8
     @test sol(1.0; idxs = sys.q) ≈ expected_q atol = 1.0e-8
     @test sol(1.0; idxs = sys.x) ≈ expected_x atol = 1.0e-8
     @test sol(1.0; idxs = sys.y) ≈ sqrt(expected_x + 1) atol = 1.0e-8
