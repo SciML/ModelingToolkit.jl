@@ -55,7 +55,9 @@ end
 
 function InitializationProblem{iip, specialize}(
         sys::AbstractSystem, t, op, opts::SciMLProblemOptions;
-        fast_path = false, guesses = [], check_length = nothing, kwargs...
+        fast_path = false, guesses = [], check_length = nothing,
+        linear_initialization_verbosity = _selected_linear_initialization_verbosity(opts),
+        kwargs...
     ) where {iip, specialize}
     (;
         verbosity, initialization_eqs, fully_determined,
@@ -186,6 +188,9 @@ function InitializationProblem{iip, specialize}(
     check_length_kw = check_length === nothing ? (;) : (; check_length)
     problem_constructor, problem_kwargs =
         _initialization_problem_constructor(TProb, _iip, specialize)
+    if TProb === LinearInitializationProblem
+        problem_kwargs = (; linear_initialization_verbosity)
+    end
     return problem_constructor(
         isys, op; kwargs..., problem_kwargs..., check_length_kw...,
         u0_constructor, p_constructor, missing_guess_value,
@@ -193,7 +198,8 @@ function InitializationProblem{iip, specialize}(
         # The inner problem uses the toggles of `verbosity` for its own diagnostics. Its
         # problem constructor puts the `initialization_verbosity` sub-specifier in
         # `initializeprob.kwargs` (see `_solver_kwargs`), which `solve` merges at
-        # integrator initialization.
+        # integrator initialization. Affine initialization retains the solve setting
+        # in its SCC block so it is available when rebuilding the initialization.
         verbose = _initialization_problem_verbosity(verbosity),
         circular_dependency_max_cycle_length, circular_dependency_max_cycles,
         compiler_options = init_compiler_options,
@@ -479,7 +485,9 @@ end
     fn_opts = SciMLFunctionOptions(; eval_expression, eval_module)
     # The returned problem is the initialization problem, so a solver `verbose` (a
     # preset, a `Bool` or a solver specifier) is its solver verbosity.
-    verbose = _with_initialization_solver_verbosity(_route_problem_verbose(verbose), verbose)
+    if verbose !== nothing
+        verbose = _with_initialization_solver_verbosity(_route_problem_verbose(verbose), verbose)
+    end
     opts = SciMLProblemOptions(
         sys;
         fn_opts, verbose, warn_initialize_determined, initialization_eqs, fully_determined,
@@ -610,8 +618,18 @@ end
 
 struct LinearInitializationProblem{iip} end
 
+struct LinearInitializationBlock{V}
+    verbosity::V
+end
+
+(::LinearInitializationBlock)(p, sols) = nothing
+
+const LinearInitializationSCC =
+    SCCNonlinearProblem{U, I, P, <:Tuple{LinearInitializationBlock}} where {U, I, P}
+
 function LinearInitializationProblem{iip}(
-        sys::AbstractSystem, op; u0_constructor = identity, kwargs...
+        sys::AbstractSystem, op; u0_constructor = identity,
+        linear_initialization_verbosity = nothing, kwargs...
     ) where {iip}
     # check_length = false allows using this for non-square systems
     linprob = LinearProblem{iip}(sys, op; u0_constructor, check_length = false, kwargs...)
@@ -623,5 +641,8 @@ function LinearInitializationProblem{iip}(
             u0 = u0_constructor(ones(eltype(linprob.A), size(linprob.A, 2)))
         )
     end
-    return SCCNonlinearProblem((linprob,), (Returns(nothing),), parameter_values(linprob), true; sys)
+    block = LinearInitializationBlock(linear_initialization_verbosity)
+    return SCCNonlinearProblem(
+        (linprob,), (block,), parameter_values(linprob), true; sys
+    )
 end

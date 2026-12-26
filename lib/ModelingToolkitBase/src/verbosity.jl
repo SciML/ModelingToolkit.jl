@@ -319,8 +319,11 @@ Other functions that have their own `verbose` keyword (problem constructors,
   initialization `NonlinearProblem`/`SCCNonlinearProblem`. Accepts a `SciMLLogging`
   preset or a solver verbosity specifier (e.g. `NonlinearVerbosity`). Defaults to
   `Minimal()` (`None()` under the `None` preset), so inner linear-solver chatter stays
-  off during initialization. A preset also applies to a linear initialization problem;
-  a `NonlinearVerbosity` does not, and that problem uses `linear_verbosity` instead.
+  off during initialization. A preset or a LinearSolve `LinearVerbosity` also applies
+  to a linear initialization problem. When `initialization_verbosity` is a
+  `NonlinearVerbosity`, a linear initialization uses `linear_verbosity`.
+  With the default problem verbosity, LinearSolve uses summary warnings for linear
+  initialization failures.
   The ModelingToolkit diagnostics of the initialization problem use the toggles of the
   outer `MTKVerbosity`.
 
@@ -541,15 +544,19 @@ function _with_initialization_solver_verbosity(verb::MTKVerbosity{E}, solver) wh
     return MTKVerbosity{E}(vals...)
 end
 
+function _initialization_solver_verbosities(init, verb)
+    linear = init isa Union{AbstractVerbosityPreset, Bool} ? init : verb.linear_verbosity
+    return (; nonlinear = init, linear)
+end
+
 # The `verbose` of the inner initialization problem: the toggles of `verb`, with its
 # `initialization_verbosity` as the solver verbosity of the nonlinear problem types. A
 # preset or `Bool` also becomes the `linear_verbosity`; a `NonlinearVerbosity` does not,
 # because `LinearProblem` does not accept it.
 function _initialization_problem_verbosity(verb::MTKVerbosity{E}) where {E}
-    init = verb.initialization_verbosity
-    linear = init isa Union{AbstractVerbosityPreset, Bool} ? init : verb.linear_verbosity
+    (; nonlinear, linear) = _initialization_solver_verbosities(verb.initialization_verbosity, verb)
     vals = map(fieldnames(typeof(verb))) do f
-        f === :nonlinear_verbosity ? init :
+        f === :nonlinear_verbosity ? nonlinear :
             f === :linear_verbosity ? linear : getfield(verb, f)
     end
     return MTKVerbosity{E}(vals...)
