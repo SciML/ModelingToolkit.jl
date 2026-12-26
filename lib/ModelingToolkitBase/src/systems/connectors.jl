@@ -1470,22 +1470,29 @@ function expand_instream(
 end
 
 # instream runtime
-@generated function _instream_split(
+@generated function _instream_mix(
         ::Val{inner_n}, ::Val{outer_n},
         vars::NTuple{N, Any}
     ) where {inner_n, outer_n, N}
     #instream_rt(innerfvs..., innersvs..., outerfvs..., outersvs...)
-    ret = Expr(:tuple)
-    # mj.c.m_flow
-    inner_f = :(Base.@ntuple $inner_n i -> vars[i])
-    offset = inner_n
-    inner_s = :(Base.@ntuple $inner_n i -> vars[$offset + i])
-    offset += inner_n
-    # ck.m_flow
-    outer_f = :(Base.@ntuple $outer_n i -> vars[$offset + i])
-    offset += outer_n
-    outer_s = :(Base.@ntuple $outer_n i -> vars[$offset + i])
-    return Expr(:tuple, inner_f, inner_s, outer_f, outer_s)
+    body = Expr(:block, :(si = num = den = zero(float(vars[1]))))
+    mix = Expr(:block)
+    for i in 1:(inner_n + outer_n)
+        if i <= inner_n
+            # mj.c.m_flow
+            f, s = :(-vars[$i]), :(vars[$(inner_n + i)])
+        else
+            # ck.m_flow
+            f, s = :(vars[$(inner_n + i)]), :(vars[$(inner_n + outer_n + i)])
+        end
+        push!(body.args, :(si += max($f, 0)))
+        push!(mix.args, :(weight = _positivemax($f, si)))
+        push!(mix.args, :(num += weight * $s))
+        push!(mix.args, :(den += weight))
+    end
+    push!(body.args, mix)
+    push!(body.args, :(return num / den))
+    return body
 end
 
 function instream_rt(
@@ -1503,32 +1510,7 @@ function instream_rt(
 
     # inner: mj.c.m_flow
     # outer: ck.m_flow
-    inner_f, inner_s, outer_f, outer_s = _instream_split(ins, outs, vars)
-
-    T = float(first(isempty(inner_f) ? outer_f : inner_f))
-    si = zero(T)
-    num = den = zero(T)
-    for f in inner_f
-        si += max(-f, 0)
-    end
-    for f in outer_f
-        si += max(f, 0)
-    end
-    #for (f, s) in zip(inner_f, inner_s)
-    for j in 1:inner_n
-        @inbounds f = inner_f[j]
-        @inbounds s = inner_s[j]
-        num += _positivemax(-f, si) * s
-        den += _positivemax(-f, si)
-    end
-    #for (f, s) in zip(outer_f, outer_s)
-    for j in 1:outer_n
-        @inbounds f = outer_f[j]
-        @inbounds s = outer_s[j]
-        num += _positivemax(f, si) * s
-        den += _positivemax(f, si)
-    end
-    return num / den
+    return _instream_mix(ins, outs, vars)
     #=
     si = sum(max(-mj.c.m_flow,0) for j in cat(1,1:i-1, i+1:N)) +
             sum(max(ck.m_flow ,0) for k  in 1:M)
