@@ -204,6 +204,14 @@ one scalar equation per element.
 """
 is_array_equation(eq::Equation) = SU.is_array_shape(SU.shape(eq.lhs))
 
+function is_array_product(expr::SymbolicT)
+    return Moshi.Match.@match expr begin
+        BSImpl.Term(; f, args) => f === (*) &&
+            count(arg -> SU.is_array_shape(SU.shape(arg)), args) > 1
+        _ => false
+    end
+end
+
 """
     $(TYPEDSIGNATURES)
 
@@ -211,15 +219,20 @@ Expand the array equations in `eqs` into one scalar equation per element, so tha
 result has one equation per row of the generated code and of the mass matrix. Returns
 `eqs` itself when it has no array equations.
 """
-function scalarize_array_equations(eqs::Vector{Equation})
+function scalarize_array_equations(eqs::Vector{Equation}; preserve_differential_products = false)
     any(is_array_equation, eqs) || return eqs
     new_eqs = Equation[]
     sizehint!(new_eqs, count_equation_rows(eqs))
     for eq in eqs
-        if is_array_equation(eq)
-            append!(new_eqs, vec(Symbolics.scalarize(eq)))
-        else
+        if !is_array_equation(eq)
             push!(new_eqs, eq)
+        elseif preserve_differential_products && isdifferential(eq.lhs) &&
+                is_array_product(eq.rhs) && isequal(SU.shape(eq.lhs), SU.shape(eq.rhs))
+            for idx in SU.stable_eachindex(eq.lhs)
+                push!(new_eqs, eq.lhs[idx] ~ eq.rhs[idx])
+            end
+        else
+            append!(new_eqs, vec(Symbolics.scalarize(eq)))
         end
     end
     return new_eqs

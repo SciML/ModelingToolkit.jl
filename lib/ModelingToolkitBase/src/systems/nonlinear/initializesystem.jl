@@ -88,7 +88,10 @@ function generate_initializesystem_timevarying(
         _obs = topsort_equations(_sys, _obs, [eq.lhs for eq in _obs])
         @set! _sys.observed = _obs
     end
-    eqs = full_equations(_sys)
+    # Initialization can use indexed products. DDEs need expanded rows for delay detection.
+    eqs = scalarize_array_equations(
+        unscalarized_full_equations(_sys); preserve_differential_products = !is_dde(sys)
+    )
 
     # Firstly, all variables are initialization unknowns
     init_vars_set = AtomicArraySet{OrderedDict{SymbolicT, Nothing}}()
