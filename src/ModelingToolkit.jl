@@ -224,6 +224,38 @@ function FMIComponent end
 @public similarity_transform
 @public precompile_ode_problem, precompile_dae_problem
 
+"""
+    buckingham_pi(variables)
+
+Use the Buckingham π theorem to compute a basis of dimensionless monomials for a
+vector or tuple of distinct scalar symbolic variables in the configured Symbolics
+variant used by `@variables`. Duplicate variables raise an
+`ArgumentError`. These groups describe dimensionless relationships for positive-valued
+quantities. Load DynamicQuantities to enable this function and use `us"…"` for unit
+metadata. Variables without units are dimensionless.
+
+Unit exponents are supported when DynamicQuantities' unit arithmetic is exact.
+If a symbolic unit expands to different SI dimensions than its factors imply,
+`buckingham_pi` raises an `ArgumentError`. With extreme exponents, ModelingToolkit's
+unit inspection can overflow when validating a generated group, just as it can
+for the same hand-written expression.
+
+```julia
+using ModelingToolkit, DynamicQuantities
+
+variables = @variables begin
+    ρ, [unit = us"g/m^3"]
+    μ, [unit = us"g/m/s"]
+    u, [unit = us"m/s"]
+    ℓ, [unit = us"m"]
+end
+
+ModelingToolkit.buckingham_pi(variables)  # [μ / (u * ρ * ℓ)]
+```
+"""
+function buckingham_pi end
+@public buckingham_pi
+
 include("precompile.jl")
 
 function __init__()

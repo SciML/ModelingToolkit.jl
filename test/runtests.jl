@@ -37,7 +37,8 @@ run_tests(;
     qa = (;
         env = joinpath(@__DIR__, "qa"),
         parent = EnvParents,
-        body = joinpath(@__DIR__, "qa", "qa.jl"),
+        # Earlier groups can load DynamicQuantities before the package-wide import checks.
+        body = () -> run(`$(Base.julia_cmd()) --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "qa", "qa.jl"))`),
     ),
     all = [
         "InterfaceI",
