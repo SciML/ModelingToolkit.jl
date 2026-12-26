@@ -306,16 +306,35 @@ end
     init_a = value(Init()(a))
     @test check_op(init_a, init_a[iu]) == 2.0
 
-    # Slice / ArrayOp keys are rejected on both membership and substitution paths;
-    # only scalar getindex uses the symbolic-index branch.
-    for slice in (au[2:3], au[1:2], au[1:2:3])
+    for indices in (2:3, 1:2, 1:2:3)
+        slice = au[indices]
+        expected = [1.0, 2.0, 3.0][indices]
         @test_throws ArgumentError ModelingToolkitBase.get_possibly_indexed(
             dd, slice, ModelingToolkitBase.COMMON_NOTHING
         )
         @test_throws ArgumentError ModelingToolkitBase.missingvars(dd, [slice])
-        @test_throws ArgumentError get(wrapper, slice, nothing)
-        @test_throws ArgumentError subber(slice)
+        @test ModelingToolkitBase.unwrap_const(get(wrapper, slice, nothing)) == expected
+        @test ModelingToolkitBase.unwrap_const(subber(slice)) == expected
     end
+
+    @parameters m[1:3, 1:4]
+    mu = value(m)
+    dd[mu] = SU.Const{VartypeT}(reshape(1:12, 3, 4))
+    row = SU.Const{VartypeT}(Int32(2))
+    @test ModelingToolkitBase.unwrap_const(subber(mu[row, 4:-2:2])) == [11, 5]
+end
+
+@testset "Evaluate chained array slices" begin
+    @parameters a[1:5] b[1:3] c[1:2]
+    dd = ModelingToolkitBase.AtomicArrayDict{ModelingToolkitBase.SymbolicT}()
+    dd[value(a)] = SU.Const{VartypeT}([17, 19, 23, 29, 37])
+    dd[value(b)] = value(a[2:4])
+    dd[value(c)] = value(b[3:-2:1])
+
+    wrapper = ModelingToolkitBase.AtomicArrayDictSubstitutionWrapper(dd)
+    ModelingToolkitBase.evaluate_varmap!(wrapper, (c, b))
+    @test ModelingToolkitBase.unwrap_const(dd[value(c)]) == [29, 19]
+    @test ModelingToolkitBase.unwrap_const(dd[value(b)]) == [19, 23, 29]
 end
 
 @testset "`AtomicArrayDictSubstitutionWrapper` does not scan array values that are calls" begin
