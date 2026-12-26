@@ -1504,59 +1504,74 @@ end
 
 ### Parsing Components:
 
-function component_args!(a, b, varexpr, kwargs; index_name = nothing)
-    # Whenever `b` is a function call, skip the first arg aka the function name.
-    # Whenever it is a kwargs list, include it.
-    start = b.head == :call ? 2 : 1
-    for i in start:lastindex(b.args)
-        arg = b.args[i]
-        arg isa LineNumberNode && continue
-        MLStyle.@match arg begin
-            x::Symbol ||
-                Expr(:kw, x) => begin
-                varname, _varname = _rename(a, x)
-                b.args[i] = Expr(:kw, x, _varname)
-                push!(
-                    varexpr.args, :(
-                        (
-                            if $varname !== nothing
-                                $_varname = $varname
-                            elseif @isdefined $x
-                                # Allow users to define a var in `structural_parameters` and set
-                                # that as positional arg of subcomponents; it is useful for cases
-                                # where it needs to be passed to multiple subcomponents.
-                                $_varname = $x
-                            end
-                        )
-                    )
-                )
-                push!(kwargs, Expr(:kw, varname, nothing))
-                # dict[:kwargs][varname] = nothing
-            end
-            Expr(:parameters, x...) => begin
-                component_args!(a, arg, varexpr, kwargs)
-            end
-            Expr(
-                :kw,
-                x,
-                y
-            ) => begin
-                varname, _varname = _rename(a, x)
-                b.args[i] = Expr(:kw, x, _varname)
-                if isnothing(index_name)
-                    push!(varexpr.args, :($_varname = $varname === nothing ? $y : $varname))
-                else
-                    push!(
-                        varexpr.args,
-                        :($_varname = $varname === nothing ? $y : $varname[$index_name])
-                    )
+function component_arg!(a, x, varexpr, kwargs; override_name = x, default = x, shorthand = false, index_name = nothing)
+    varname, localname = _rename(a, override_name)
+    override = isnothing(index_name) ? varname : :($varname[$index_name])
+    if shorthand
+        push!(
+            varexpr.args, :(
+                if $varname !== nothing
+                    $localname = $override
+                elseif @isdefined $x
+                    $localname = $x
                 end
-                push!(kwargs, Expr(:kw, varname, nothing))
-                # dict[:kwargs][varname] = nothing
-            end
+            )
+        )
+    else
+        push!(varexpr.args, :($localname = $varname === nothing ? $default : $override))
+    end
+    push!(kwargs, Expr(:kw, varname, nothing))
+    return localname
+end
+
+# A bare symbol is keyword shorthand unless an explicit keyword already supplies its name.
+is_positional_component_arg(x, keyword_names) = x in keyword_names
+
+function component_args!(a, call, varexpr, kwargs; index_name = nothing)
+    length(call.args) == 1 && return
+    # Julia stores semicolon keywords first in the call AST. Emit them after comma keywords.
+    has_semicolon = Meta.isexpr(call.args[2], :parameters)
+    semicolon_args = has_semicolon ? call.args[2].args : ()
+    args = call.args[(has_semicolon ? 3 : 2):end]
+    keyword_names = Set{Symbol}()
+    for arg in Iterators.flatten((args, semicolon_args))
+        Meta.isexpr(arg, :kw) && push!(keyword_names, Symbol(arg.args[1]))
+    end
+    union!(keyword_names, (kw for kw in semicolon_args if kw isa Symbol))
+    reserved = union(keyword_names, (arg for arg in args if arg isa Symbol))
+
+    parameters = Expr(:parameters)
+    resize!(call.args, 1)
+    push!(call.args, parameters)
+    function add_keyword!(arg, index, defaults)
+        x, localname = MLStyle.@match arg begin
+            x::Symbol || Expr(:kw, x) => (x, component_arg!(a, x, defaults, kwargs; shorthand = true))
+            Expr(:kw, x, y) => (x, component_arg!(a, x, defaults, kwargs; default = y, index_name = index))
             _ => error("Could not parse $arg of component $a")
         end
+        push!(parameters.args, Expr(:kw, x, localname))
+        return
     end
+
+    # Evaluate semicolon defaults first, even though their keywords follow the comma keywords.
+    mixed = !isempty(args) && !isempty(semicolon_args)
+    comma_defaults = mixed ? Expr(:block) : varexpr
+    for arg in args
+        if arg isa Symbol && is_positional_component_arg(arg, keyword_names)
+            override_name = Symbol(arg, :__positional)
+            while override_name in reserved
+                override_name = Symbol(override_name, :_)
+            end
+            push!(reserved, override_name)
+            push!(call.args, component_arg!(a, arg, comma_defaults, kwargs; override_name, shorthand = true))
+        else
+            # Comma assignments index array overrides before passing the keyword.
+            add_keyword!(arg, index_name, comma_defaults)
+        end
+    end
+    # Semicolon overrides are shared by all array elements.
+    foreach(kw -> add_keyword!(kw, nothing, varexpr), semicolon_args)
+    mixed && append!(varexpr.args, comma_defaults.args)
     return
 end
 
