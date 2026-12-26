@@ -13,6 +13,48 @@ using BipartiteGraphs
 import SymbolicUtils as SU
 include("common/rc_model.jl")
 
+module ComponentConstructorFixtures
+
+    using ModelingToolkitBase: AbstractSystem, System, @component, @variables, t_nounits as t
+
+    mutable struct CustomSystem <: AbstractSystem end
+
+    @component function MetadataComponent(; name)
+        @variables x(t)
+        return System([x ~ 1], t, [x], []; name)
+    end
+
+    const res = MetadataComponent(; name = :instance)
+    @component read_module_result(; name) = res
+
+    function component end
+    function connector end
+
+end
+
+@component ComponentConstructorFixtures.component(system; name) = system
+@connector ComponentConstructorFixtures.connector(system; name) = system
+
+@testset "Component constructor results" begin
+    @component custom_component(system; name) = system
+    tagged = ComponentConstructorFixtures.res
+    @test get_component_type(tagged) == GlobalRef(ComponentConstructorFixtures, :MetadataComponent)
+
+    original = ComponentConstructorFixtures.CustomSystem()
+    @test custom_component(original; name = :custom) === original
+
+    @testset "Qualified constructors" begin
+        @test ComponentConstructorFixtures.component(original; name = :custom) === original
+        @test ComponentConstructorFixtures.connector(original; name = :custom) === original
+        @test ComponentConstructorFixtures.component(tagged; name = :tagged) === tagged
+        @test ComponentConstructorFixtures.connector(tagged; name = :tagged) === tagged
+    end
+
+    @testset "Module-level result" begin
+        @test ComponentConstructorFixtures.read_module_result(; name = :scope) === tagged
+    end
+end
+
 missing_guess_value = if @isdefined(ModelingToolkit)
     MissingGuessValue.Error()
 else
