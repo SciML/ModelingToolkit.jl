@@ -155,10 +155,10 @@ end
 """
     $TYPEDSIGNATURES
 
-Whether `p` is a known-size array parameter whose element type is safe to scalarize
-under `split = false` (`Real`, `Number`, `AbstractFloat`, or `Complex{<:AbstractFloat}`),
-leaving concretely typed non-floatable arrays (such as `Int` or `Bool`) unscalarized so
-flat-buffer `tofloat` promotion does not alter their element type.
+Whether `p` is a known-size array parameter with a `Real`, `Number`, `AbstractFloat` or
+`Complex{<:AbstractFloat}` element type, which `split = false` replaces by its elements.
+Other element types (such as `Int` or `Bool`) keep their parent storage so that `tofloat`
+does not alter them.
 """
 function is_scalarizable_array_parameter(p::SymbolicT)
     SU.is_array_shape(SU.shape(p)) && symbolic_has_known_size(p) || return false
@@ -173,53 +173,42 @@ end
     $TYPEDSIGNATURES
 
 If every element of the sized array `arr` (or the array parameter named `name`, or
-`nameof(sys)₊name` for a subsystem's) appears in `parameter_symbols(sys)`, return an
-array of their positions with the shape of the array. Otherwise return `nothing`. This is
-how scalarized array parameters are addressed in a system completed with `split = false`.
+`nameof(sys)₊name`) is in `parameter_symbols(sys)`, return the array of their positions.
+Otherwise return `nothing`. This addresses array parameters under `split = false`.
 """
 function scalarized_parameter_index end
 
 function scalarized_parameter_index(
-        sys::AbstractSystem, arr::SymbolicT, ps = parameter_symbols(sys)
+        sys::AbstractSystem, arr::SymbolicT
     )::Union{Nothing, Array{Int}}
     is_scalarizable_array_parameter(arr) || return nothing
-    sh = SU.shape(arr)::SU.ShapeVecT
-    n = prod(length, sh; init = 1)
-    n == 0 && return nothing
-    pos = Dict{SymbolicT, Int}()
-    sizehint!(pos, length(ps))
-    for (i, p) in enumerate(ps)
-        get!(pos, p, i)
+    idxs = Array{Int}(undef, map(length, SU.shape(arr)::SU.ShapeVecT)...)
+    isempty(idxs) && return nothing
+    pos = Dict{SymbolicT, Int}(p => i for (i, p) in enumerate(parameter_symbols(sys)))
+    for (k, i) in enumerate(SU.stable_eachindex(arr))
+        idxs[k] = get(pos, arr[i], 0)
+        idxs[k] == 0 && return nothing
     end
-    idxs = Vector{Int}(undef, n)
-    k = 1
-    for i in SU.stable_eachindex(arr)
-        idx = get(pos, arr[i], 0)
-        idx == 0 && return nothing
-        idxs[k] = idx
-        k += 1
-    end
-    return reshape(idxs, map(length, sh)...)
+    return idxs
 end
 
 function scalarized_parameter_index(
-        sys::AbstractSystem, name::Symbol, ps = parameter_symbols(sys)
+        sys::AbstractSystem, name::Symbol
     )::Union{Nothing, Array{Int}}
     namespaced = count(NAMESPACE_SEPARATOR, string(name)) == 1
-    for p in ps
+    for p in parameter_symbols(sys)
         arr, isarr = split_indexed_var(p)
         isarr && hasname(arr) || continue
         arrname = getname(arr)
         if isequal(arrname, name) ||
                 namespaced && isequal(name, Symbol(nameof(sys), NAMESPACE_SEPARATOR_SYMBOL, arrname))
-            return scalarized_parameter_index(sys, arr, ps)
+            return scalarized_parameter_index(sys, arr)
         end
     end
     return nothing
 end
 
 scalarized_parameter_index(::AbstractSystem, _) = nothing
-scalarized_parameter_index(::AbstractSystem, _, _) = nothing
 
 function SymbolicIndexingInterface.is_parameter(sys::AbstractSystem, sym::Int)
     return !is_split(sys) && sym in 1:length(parameter_symbols(sys))
@@ -299,7 +288,7 @@ function SymbolicIndexingInterface.parameter_index(sys::AbstractSystem, sym)
         idx = parameter_index(sys, getname(sym))
     end
     if idx === nothing
-        idx = scalarized_parameter_index(sys, sym, ps)
+        idx = scalarized_parameter_index(sys, sym)
     end
     return idx
 end
@@ -328,7 +317,7 @@ function SymbolicIndexingInterface.parameter_index(sys::AbstractSystem, sym::Sym
         end
     end
     ns_idx === nothing || return ns_idx
-    return scalarized_parameter_index(sys, sym, ps)
+    return scalarized_parameter_index(sys, sym)
 end
 
 function SymbolicIndexingInterface.is_timeseries_parameter(sys::AbstractSystem, sym)
