@@ -45,11 +45,31 @@ Base.hash(ri::RecordIndex, h::UInt) = hash(ri.idxs, hash(ri.root, h))
 Base.isequal(a::RecordIndex, b::RecordIndex) = isequal(a.root, b.root) && a.idxs == b.idxs
 Base.:(==)(a::RecordIndex, b::RecordIndex) = isequal(a, b)
 
-function Base.getindex(u::AbstractVector, ri::RecordIndex)
-    return record_node_value(ri.root, ri.root, u[ri.idxs])
+"""
+    RecordStateVector
+
+The vector types that hold a system's unknowns and can be indexed by a [`RecordIndex`](@ref).
+They are listed because a method on `AbstractVector` is ambiguous with every vector type
+that leaves the index arguments of its own `getindex` or `setindex!` untyped.
+"""
+const RecordStateVector = Union{
+    DenseVector, SubArray{<:Any, 1}, Base.ReshapedArray{<:Any, 1},
+    Base.ReinterpretArray{<:Any, 1}, StaticVector, AbstractSparseArray{<:Any, <:Any, 1},
+    ArrayPartition, NamedArrayPartition, ExtendedJumpArray,
+}
+
+function Base.getindex(u::RecordStateVector, ri::RecordIndex)
+    # A plain vector, since `u[ri.idxs]` depends on how `u` allocates a slice of itself.
+    leaves = eltype(u)[u[i] for i in ri.idxs]
+    return record_node_value(ri.root, ri.root, leaves)
 end
 
-function Base.setindex!(u::AbstractVector, val, ri::RecordIndex)
+Base.setindex!(u::RecordStateVector, val, ri::RecordIndex) = set_record!(u, val, ri)
+# `ExtendedJumpArray` leaves its own indices untyped, so it needs an exact method.
+Base.setindex!(u::ExtendedJumpArray, val, ri::RecordIndex) = set_record!(u, val, ri)
+
+"Scatter the fields of the record `val` over the entries of `u` that `ri` refers to."
+function set_record!(u::AbstractVector, val, ri::RecordIndex)
     cval = BSImpl.Const{VartypeT}(val)
     for (i, leaf) in enumerate(record_leaves(ri.root))
         u[ri.idxs[i]] = unwrap_const(record_leaf_entry(leaf, ri.root, cval))

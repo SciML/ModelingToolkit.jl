@@ -4,6 +4,10 @@ using Symbolics
 using OrdinaryDiffEq
 using SymbolicIndexingInterface
 using SciMLBase
+using JumpProcesses: ExtendedJumpArray
+using RecursiveArrayTools: ArrayPartition, NamedArrayPartition
+using SparseArrays: sparse
+using StaticArrays: MVector, SVector
 using LinearAlgebra
 using Test
 
@@ -346,6 +350,35 @@ end
     prob[n.f] = Pair2(10.0, 11.0)
     @test prob[n.x] == 7.0
     @test prob[n.f.x] == 10.0 && prob[n.f.y] == 11.0
+end
+
+@testset "a record indexes every kind of state vector" begin
+    @variables z(t) r(t)::Pair2
+    sys = mtkcompile(
+        System([D(z) ~ -z, D(r.x) ~ -r.x, D(r.y) ~ r.x], t, [z, r], []; name = :states)
+    )
+    idx = variable_index(sys, r)
+    xidx, yidx = variable_index(sys, r.x), variable_index(sys, r.y)
+
+    @testset "$name" for (name, u) in [
+            "Vector" => [1.0, 2.0, 3.0],
+            "strided view" => view(collect(1.0:6.0), 1:2:5),
+            "non-strided view" => view(collect(1.0:6.0), [1, 3, 6]),
+            "reshaped view" => reshape(view([1.0 2.0 3.0], 1, :), 3),
+            "reinterpreted" => reinterpret(Float64, reinterpret(Int, [1.0, 2.0, 3.0])),
+            "MVector" => MVector(1.0, 2.0, 3.0),
+            "SparseVector" => sparse([1.0, 2.0, 3.0]),
+            "ArrayPartition" => ArrayPartition([1.0], [2.0, 3.0]),
+            "NamedArrayPartition" => NamedArrayPartition(a = [1.0], b = [2.0, 3.0]),
+            "ExtendedJumpArray" => ExtendedJumpArray([1.0, 2.0, 3.0], [0.0]),
+        ]
+        @test u[idx] == Pair2(u[xidx], u[yidx])
+        u[idx] = Pair2(8.0, 9.0)
+        @test u[xidx] == 8.0 && u[yidx] == 9.0
+        @test u[idx] == Pair2(8.0, 9.0)
+    end
+
+    @test SVector(1.0, 2.0, 3.0)[idx] isa Pair2
 end
 
 @testset "a record root with array fields round-trips" begin
