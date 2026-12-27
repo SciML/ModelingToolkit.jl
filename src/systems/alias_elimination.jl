@@ -408,7 +408,12 @@ function find_perfect_aliases!(
                 end
                 push!(vars_to_rm, dv)
 
-                subs[fullvars[dv]] = signed_sym(s, fullvars[dtarget])
+                rhs_sym = signed_sym(s, fullvars[dtarget])
+                subs[fullvars[dv]] = rhs_sym
+                if StateSelection.is_only_discrete(structure)
+                    # Each eliminated shift can be named in the initial history.
+                    push!(state.additional_observed, fullvars[dv] ~ rhs_sym)
+                end
                 aliases[dv] = dtarget
 
                 for e in copy(𝑑neighbors(graph, dv))
