@@ -1272,11 +1272,12 @@ struct MTKParametersReconstructor{T, I, D, C, N}
     diffcache_buffer_idx::Int
 end
 
-function _unwrap_initial_symbols!(initsyms, srcsys)
-    allsyms = Set{SymbolicT}(variable_symbols(srcsys))
-    for i in eachindex(initsyms)
-        sym = initsyms[i]
+function _unwrap_initial_symbols!(syms, srcsys)
+    allsyms = Set{SymbolicT}(all_variable_symbols(srcsys))
+    for i in eachindex(syms)
+        sym = syms[i]
         arr, isarr = split_indexed_var(sym)
+        isinitial(arr) || continue
         innersym = if isarr
             sidx = get_stable_index(sym)
             first(arguments(arr))[sidx]
@@ -1284,10 +1285,10 @@ function _unwrap_initial_symbols!(initsyms, srcsys)
             first(arguments(arr))
         end
         if innersym in allsyms
-            initsyms[i] = innersym
+            syms[i] = innersym
         end
     end
-    return initsyms
+    return syms
 end
 
 # TODO: make this infer when the nonnumerics are non-trivial
@@ -1580,9 +1581,9 @@ function construct_initializeprobpmap(
             end
         end
     else
+        syms = _unwrap_initial_symbols!(parameters(sys; initial_parameters = true), initsys)
         return let getter = concrete_getu(
-                initsys, parameters(sys; initial_parameters = true);
-                eval_expression, eval_module, kwargs...
+                initsys, syms; eval_expression, eval_module, kwargs...
             ), p_constructor = p_constructor
 
             function initprobpmap_nosplit(prob, initsol)
@@ -1978,7 +1979,7 @@ function _construct_fullspecialize_initializeprobpmap(
             push!(groups, grouped[i]::Vector{Vector{SymbolicT}})
         end
     else
-        push!(groups, Vector{SymbolicT}[ps])
+        push!(groups, Vector{SymbolicT}[_unwrap_initial_symbols!(ps, initsys)])
     end
     flat_syms = SymbolicT[]
     for group in groups, buffer in group
