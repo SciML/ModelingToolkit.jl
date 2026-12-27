@@ -251,3 +251,34 @@ end
     @test getfield.(dia_symbol.γ.branch, :param) ≈ getfield.(dia_sym.γ.branch, :param)
     @test dia_symbol.γ.specialpoint[1].param ≈ dia_sym.γ.specialpoint[1].param
 end
+
+@testset "Initialize conservation parameter" begin
+    @variables X1(t) X2(t)
+    @parameters k1 k2 Γ = missing [guess = 1.0]
+    eqs = [
+        0 ~ -k1 * X1 + k2 * (-X1 + Γ)
+        0 ~ X2 + X1 - Γ
+    ]
+    @mtkcompile sys = System(eqs)
+
+    prob = BifurcationProblem(sys, [X1 => 1.0, X2 => 1.0], [k1 => 1.0, k2 => 1.0], k1)
+    @test BifurcationKit.getparam(prob) == 1.0
+    @test prob.params[findfirst(isequal(Γ), parameters(sys))] ≈ 2.0
+end
+
+@testset "Initialize conservation parameter from a supplied observable" begin
+    @variables X1(t) X2(t)
+    @parameters k1 k2 Γ
+    @named sys = System(
+        [D(X1) ~ -k1 * X1 + k2 * (Γ - X1)], t, [X1], [k1, k2, Γ];
+        observed = [X2 ~ Γ - X1], bindings = [Γ => missing], guesses = [Γ => 1.0]
+    )
+    sys = complete(sys)
+
+    prob = BifurcationProblem(
+        sys, [X1 => 1.0, X2 => 2.0], [k1 => 2.0, k2 => 1.0], k1; plot_var = X2
+    )
+    u0 = BifurcationKit.getu0(prob)
+    @test BifurcationKit.residual(prob, u0, BifurcationKit.getparams(prob)) ≈ [0.0]
+    @test BifurcationKit.record_from_solution(prob)(u0, 2.0) ≈ 2.0
+end

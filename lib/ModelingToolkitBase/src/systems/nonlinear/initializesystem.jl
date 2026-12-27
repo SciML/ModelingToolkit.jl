@@ -119,7 +119,10 @@ function generate_initializesystem_timevarying(
             # Intentionally no fallback case. All other inputs are originally variables.
         end
     end
-    push!(init_ps, get_iv(sys)::SymbolicT)
+    iv = get_iv(sys)
+    if iv !== nothing
+        push!(init_ps, iv)
+    end
     initsys_sort_system_parameters!(init_vars_set, init_ps, ps)
 
     guesses = as_atomic_dict_with_defaults(Dict{SymbolicT, SymbolicT}(guesses), COMMON_NOTHING)
@@ -223,12 +226,13 @@ function generate_initializesystem_timevarying(
             end
         end
     end
-    D = Differential(get_iv(sys))
-    ir = get_irstructure(_sys)
+    D = iv === nothing ? nothing : Differential(iv)
     for eq in observed(_sys)
         # Observed derivatives aren't added the same way as dummy_sub/diffeqs because
         # doing so would require all observed equations to be symbolically differentiable.
-        get!(derivative_rules, D(eq.lhs), D(eq.rhs))
+        if D !== nothing
+            get!(derivative_rules, D(eq.lhs), D(eq.rhs))
+        end
         # Add as guesses
         if !has_possibly_indexed_value(guesses, eq.lhs)
             write_possibly_indexed_array!(guesses, eq.lhs, eq.rhs, COMMON_NOTHING)
