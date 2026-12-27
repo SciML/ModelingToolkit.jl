@@ -505,11 +505,15 @@ for (Portion, field, recurse) in [
     end
 end
 
+_copy_buffer(buf) = eltype(buf) <: Real ? copy(buf) : copy.(buf)
+
 function Base.copy(p::MTKParameters)
     tunable = copy(p.tunable)
     initials = copy(p.initials)
-    discrete = Tuple(eltype(buf) <: Real ? copy(buf) : copy.(buf) for buf in p.discrete)
-    constant = Tuple(eltype(buf) <: Real ? copy(buf) : copy.(buf) for buf in p.constant)
+    # `map` over the tuple keeps the type of every buffer; a `Tuple` of a generator is only
+    # inferred as `Tuple`.
+    discrete = map(_copy_buffer, p.discrete)
+    constant = map(_copy_buffer, p.constant)
     nonnumeric = isempty(p.nonnumeric) ? p.nonnumeric : copy.(p.nonnumeric)
     caches = isempty(p.caches) ? p.caches : copy.(p.caches)
     return MTKParameters(
@@ -873,6 +877,45 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
     return newbuf
 end
 
+# Tuple setters read by position. Array setters pair values by iteration.
+parameter_update_pairs(idxs::Tuple, vals) = ((idxs[i], vals[i]) for i in eachindex(idxs))
+parameter_update_pairs(idxs::AbstractArray, vals) = zip(idxs, vals)
+
+function check_scalar_bigfloat_updates(indp::AbstractSystem, oldbuf::MTKParameters, updates)
+    has_index_cache(indp) || return nothing
+    ic = get_index_cache(indp)
+    ic isa IndexCache || return nothing
+
+    lossy = nothing
+    for (idx, val) in updates
+        (val isa BigFloat || lossy !== nothing) && idx.idx isa Tuple{Int, Int} || continue
+        discrete = idx.portion isa SciMLStructures.Discrete
+        discrete || idx.portion isa SciMLStructures.Constants || continue
+        buffer, slot = idx.idx
+        key = (discrete, buffer, slot)
+        # Any later write supersedes the earlier one, even when it is not a BigFloat.
+        lossy === nothing || delete!(lossy, key)
+        val isa BigFloat || continue
+        get_buffer_template(ic, idx).type === Real || continue
+        buffers = discrete ? oldbuf.discrete : oldbuf.constant
+        T = eltype(buffers[buffer])
+        T <: Union{Float16, Float32, Float64} || continue
+        isequal(convert(T, val), val) && continue
+
+        if lossy === nothing
+            lossy = OrderedDict{Tuple{Bool, Int, Int}, BigFloat}()
+        end
+        lossy[key] = val
+    end
+    if lossy !== nothing && !isempty(lossy)
+        (discrete, buffer, _), val = first(lossy)
+        buffers = discrete ? oldbuf.discrete : oldbuf.constant
+        T = eltype(buffers[buffer])
+        throw(InexactError(:setp_oop, T, val))
+    end
+    return nothing
+end
+
 # Element writes need independent backing even when the entry came from a
 # preceding whole-array replacement.
 @inline _own_entry!(newbufs::Tuple{}, oldbufs::Tuple{}, i::Int, j, supplied) = throw(BoundsError(newbufs, i))
@@ -1046,7 +1089,23 @@ end
         bufT
     end
 
+    scalar_indices = Union{
+        ParameterIndex{SciMLStructures.Constants, Tuple{Int, Int}},
+        ParameterIndex{SciMLStructures.Discrete, Tuple{Int, Int}},
+    }
+    check_bigfloat = indp <: AbstractSystem &&
+        any(idxT -> typeintersect(idxT, scalar_indices) !== Union{}, idxtypes) &&
+        (vals <: AbstractArray ? eltype(vals) === BigFloat : any(T -> BigFloat <: T, fieldtypes(vals)))
+    cache_updates = check_bigfloat && !(idxs <: Union{Array, Tuple} && vals <: Union{Array, Tuple})
     expr = quote
+        if $check_bigfloat
+            updates = $parameter_update_pairs(idxs, vals)
+            if $cache_updates
+                # Collect by iteration to reuse validated values from arrays with custom indexing.
+                updates = collect(Iterators.filter(Returns(true), updates))
+            end
+            $check_scalar_bigfloat_updates(indp, oldbuf, updates)
+        end
         tunables = $similar(oldbuf.tunable, $tunablesT)
         copyto!(tunables, oldbuf.tunable)
         initials = $similar(oldbuf.initials, $initialsT)
@@ -1103,10 +1162,11 @@ end
     end
     push!(expr.args, :(track_replacements = $_tracks_array_replacements(idxs)))
     push!(expr.args, :(replacements = nothing))
-    if idxs <: AbstractArray
+    if idxs <: AbstractArray || cache_updates
+        writes = cache_updates ? :updates : :(zip(idxs, vals))
         push!(
             expr.args, :(
-                for (idx, val) in zip(idxs, vals)
+                for (idx, val) in $writes
                     replacements = $_remake_setindex!(
                         newbuf, oldbuf, val, idx, replacements, track_replacements
                     )
@@ -1221,21 +1281,23 @@ function SymbolicIndexingInterface.with_updated_parameter_timeseries_values(
     return ps
 end
 
+# Type parameters, because Julia 1.10 doesn't infer a closure that captures a type.
+function _empty_partitions(::Type{U}, ::Type{T}, n) where {U, T}
+    return [DiffEqArray(U[], T[], (1, 1)) for _ in 1:n]
+end
+
 function SciMLBase.create_parameter_timeseries_collection(
         sys::AbstractSystem, ps::MTKParameters, tspan
     )
     ic = get_index_cache(sys) # this exists because the parameters are `MTKParameters`
     isempty(ps.discrete) && return nothing
     num_discretes = only(blocksize(ps.discrete[1]))
-    buffers = []
     partition_type = typeof(SciMLBase.get_saveable_values(sys, ps, 1))
-    for i in 1:num_discretes
-        ts = eltype(tspan)[]
-        us = partition_type[]
-        push!(buffers, DiffEqArray(us, ts, (1, 1)))
-    end
+    # The number of partitions is a value, not a type. All of them store the same type, so
+    # a vector of them (unlike a tuple) lets `init` and `reinit!` infer the collection.
+    buffers = _empty_partitions(partition_type, eltype(tspan), num_discretes)
 
-    return ParameterTimeseriesCollection(Tuple(buffers), copy(ps))
+    return ParameterTimeseriesCollection(buffers, copy(ps))
 end
 
 function SciMLBase.create_parameter_timeseries_collection(
