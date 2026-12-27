@@ -2055,8 +2055,8 @@ function float_type_from_varmap(varmap, floatT = Bool)
     for (k, v) in varmap
         is_variable_floatingpoint(k) || continue
         SU.isconst(v) || symbolic_type(v) isa NotSymbolic || continue
-        is_array_of_symbolics(v) && continue
         v = unwrap_const(v)
+        is_array_of_symbolics(v) && continue
         if v isa AbstractArray
             floatT = promote_type(floatT, typeintersect(eltype(v), Number))
         elseif v isa Number

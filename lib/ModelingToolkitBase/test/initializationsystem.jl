@@ -1850,6 +1850,20 @@ end
     @test ForwardDiff.derivative(final_x, 0.3) ≈ 1.0
 end
 
+@testset "Remake with a dual-valued parameter array" begin
+    @variables y(t) = 0
+    @parameters k[1:1] = [1]
+    @mtkcompile sys = System([D(y) ~ k[1]], t)
+    prob = ODEProblem(sys, [], (0.0, 1.0))
+
+    derivative = ForwardDiff.derivative(0) do value
+        updated = remake(prob; p = [k => [value]])
+        sol = solve(updated, Tsit5())
+        return sol(1.0; idxs = y)
+    end
+    @test derivative ≈ 1.0
+end
+
 @testset "Issue#3330: Initialization for unsimplified systems" begin
     @variables x(t) [guess = 1.0]
     @mtkcompile sys = System(D(x) ~ x, t; initialization_eqs = [x^2 ~ 4])
