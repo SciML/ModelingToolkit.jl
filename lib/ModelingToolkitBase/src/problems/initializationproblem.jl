@@ -612,90 +612,36 @@ struct LinearInitializationProblem{iip} end
 """
     $(TYPEDSIGNATURES)
 
-Convert a parameter-only initialization equation to residual form `0 ~ rhs - lhs`.
-Non-numeric sides cannot be subtracted (SymbolicUtils leaves `-(::BasicSymbolic,
-::BasicSymbolic)` unimplemented for non-numeric symtypes); throw an `ArgumentError`
-that names the involved parameter when possible.
+Convert a parameter-only initialization equation to residual form `0 ~ rhs - lhs`,
+throwing a descriptive `ArgumentError` if either side is non-numeric.
 """
 function parameter_equation_to_residual(eq::Equation)
-    lhs = eq.lhs
-    rhs = eq.rhs
-    if is_variable_numeric(lhs) && is_variable_numeric(rhs)
-        return 0 ~ (rhs - lhs)
-    end
-    throw(ArgumentError(nonnumeric_parameter_equation_message(eq)))
-end
-
-"""
-    $(TYPEDSIGNATURES)
-
-True when `eq` has the operating-point shape `p ~ Initial(p)` (either orientation).
-"""
-function is_operating_point_parameter_equation(eq::Equation)
-    return is_initial_of(eq.lhs, eq.rhs) || is_initial_of(eq.rhs, eq.lhs)
-end
-
-function is_initial_of(maybe_init, other)
-    iscall(maybe_init) || return false
-    operation(maybe_init) isa Initial || return false
-    args = arguments(maybe_init)
-    length(args) == 1 || return false
-    return isequal(args[1], other)
-end
-
-function nonnumeric_parameter_equation_message(eq::Equation)
-    pname = parameter_equation_display_name(eq)
-    if is_operating_point_parameter_equation(eq)
-        if is_array_equation(eq)
-            return """
-            Cannot enforce non-numeric parameter equation `$eq` during initialization \
-            because symbolic subtraction is not defined for this type. To supply the \
-            parameter in the operating point, look up the current whole-array symbol \
-            by name in `parameters(sys)` and use it as the key. Pass a complete array \
-            of the expected shape, including values for any indices you want to keep.
-            """
-        end
-        if pname === nothing
-            return """
-            Cannot enforce non-numeric parameter equation `$eq` during initialization \
-            because symbolic subtraction is not defined for this type. Non-numeric \
-            parameters cannot be supplied this way in the operating point. Remove the \
-            entry from the operating point to use the default, or look the parameter up \
-            by name in `parameters(sys)` and use that symbol as the key.
-            """
-        end
-        return """
-        Cannot enforce non-numeric parameter equation `$eq` during initialization \
-        because symbolic subtraction is not defined for this type. Parameter \
-        `$pname` cannot be supplied this way in the operating point. Remove it \
-        from the operating point to use the default, or look the parameter up by \
-        name in `parameters(sys)` and use that symbol as the key (property access \
-        such as `sys.$pname` may still return a pre-respecialize symbol).
+    lhs, rhs = eq.lhs, eq.rhs
+    is_variable_numeric(lhs) && is_variable_numeric(rhs) && return 0 ~ (rhs - lhs)
+    is_op = (iscall(rhs) && operation(rhs) isa Initial && isequal(only(arguments(rhs)), lhs)) ||
+        (iscall(lhs) && operation(lhs) isa Initial && isequal(only(arguments(lhs)), rhs))
+    sides = (lhs, rhs)
+    idx = findfirst(s -> !is_variable_numeric(s) && !SU.isconst(s) && hasname(s), sides)
+    pname = idx === nothing ? nothing : getname(sides[idx])
+    detail = if !is_op
+        "both sides of initialization equations must be numeric-valued." *
+            (pname === nothing ? "" : " Non-numeric parameter `$pname` cannot appear as an equation side.")
+    elseif is_array_equation(eq)
         """
-    end
-    if pname === nothing
-        return """
-        Cannot enforce non-numeric parameter equation `$eq` during initialization \
-        because both sides of initialization equations must be numeric-valued.
+        symbolic subtraction is not defined for this type. To supply the \
+        parameter in the operating point, look up the current whole-array symbol \
+        by name in `parameters(sys)` and use it as the key. Pass a complete array \
+        of the expected shape, including values for any indices you want to keep."""
+    else
+        subject = pname === nothing ? "Non-numeric parameters" : "Parameter `$pname`"
+        note = pname === nothing ? "" : " (property access such as `sys.$pname` may still return a pre-respecialize symbol)"
         """
+        symbolic subtraction is not defined for this type. $subject cannot be \
+        supplied this way in the operating point. Remove the entry from the \
+        operating point to use the default, or look the parameter up by name in \
+        `parameters(sys)` and use that symbol as the key$note."""
     end
-    return """
-    Cannot enforce non-numeric parameter equation `$eq` during initialization \
-    because both sides of initialization equations must be numeric-valued. \
-    Non-numeric parameter `$pname` cannot appear as an equation side.
-    """
-end
-
-function parameter_equation_display_name(eq::Equation)
-    for side in (eq.lhs, eq.rhs)
-        (is_variable_numeric(side) || SU.isconst(side)) && continue
-        hasname(side) && return getname(side)
-        if iscall(side) && operation(side) === getindex
-            arr = arguments(side)[1]
-            hasname(arr) && return getname(arr)
-        end
-    end
-    return nothing
+    throw(ArgumentError("Cannot enforce non-numeric parameter equation `$eq` during initialization because $detail"))
 end
 
 function LinearInitializationProblem{iip}(
