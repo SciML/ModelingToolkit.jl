@@ -1381,6 +1381,22 @@ end
     @test_nowarn solve(prob, Tsit5(), tstops = [1.0])
 end
 
+@testset "Scalar parameter update with a matrix parameter" begin
+    @variables x(t)
+    @parameters p A[1:2, 1:2]
+    affect = ModelingToolkitBase.ImperativeAffect(; modified = (; p)) do m, o, ctx, integ
+        return (; p = 2.0)
+    end
+    callback = SymbolicDiscreteCallback([1.0], affect)
+    @mtkcompile sys = System(
+        [D(x) ~ p * A[1, 1]], t, [x], [p, A]; discrete_events = [callback]
+    )
+    prob = ODEProblem(sys, [x => 0.0, p => 1.0, A => [1.0 2.0; 3.0 4.0]], (0.0, 2.0))
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[x][end] ≈ 3.0
+end
+
 @testset "Array parameter updates in ImperativeAffect" begin
     function weird1(max_time; name)
         params = @discretes begin
