@@ -882,6 +882,11 @@ function collect_scoped_vars!(unknowns::OrderedSet{SymbolicT}, parameters::Order
             collect_vars!(unknowns, parameters, eq, iv, op; depth)
         end
     end
+    if has_poissonian_rates(sys)
+        for rate in values(poissonian_rates(sys))
+            collect_vars!(unknowns, parameters, rate, iv, op; depth)
+        end
+    end
     return if has_constraints(sys)
         for eq in constraints(sys)
             eqtype_supports_collect_vars(eq) || continue

@@ -27,8 +27,15 @@ struct PoissonianRateCtx end
 """
     getpoissonianrate(x)
 
-Get the rate expression associated with poissonian variable `x`. Returns `nothing`
-if `x` is not a poissonian or has no rate.
+Get the rate expression stored in the metadata of the poissonian variable `x`, as declared
+with `@poissonians` or `topoissonian`. Returns `nothing` if `x` is not a poissonian or has
+no rate.
+
+This is the declared rate, and is not namespaced: for a poissonian of a subsystem, as it
+appears in `poissonians(sys)` or `equations(sys)`, it still refers to the subsystem's own
+variables and parameters. It also does not reflect a rate given in the `poissonian_rates`
+keyword argument of the `System` constructor. Use `getpoissonianrate(sys, dN)` or
+`poissonian_rates(sys)` to get the rates of the poissonians of a system `sys`.
 """
 getpoissonianrate(x::Union{Num, Symbolics.Arr}) = getpoissonianrate(Symbolics.unwrap(x))
 function getpoissonianrate(x)

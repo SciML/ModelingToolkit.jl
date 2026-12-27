@@ -351,7 +351,10 @@ ModelingToolkitBase.topoissonian
 ```
 
 A poissonian also stores its rate expression as metadata, which can be queried with
-`getpoissonianrate`.
+`getpoissonianrate`. When a system is constructed, the rates of its poissonians are stored in
+the system, where they are namespaced along with the poissonians when the system is used as a
+subsystem. `getpoissonianrate(sys, dN)` and `poissonian_rates(sys)` return the rates of a
+system.
 
 ```@docs
 ModelingToolkitBase.getpoissonianrate

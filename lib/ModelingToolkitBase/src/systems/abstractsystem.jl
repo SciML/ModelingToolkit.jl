@@ -939,6 +939,7 @@ const SYS_PROPS = [
     :tspan
     :brownians
     :poissonians
+    :poissonian_rates
     :jumps
     :name
     :description
@@ -2340,6 +2341,43 @@ end
 """
     $(TYPEDSIGNATURES)
 
+Get the rates of all of the poissonians involved in the system `sys` and all subsystems, as
+a map from each poissonian in `poissonians(sys)` to its rate expression, appropriately
+namespaced. For a poissonian of a subsystem, both the poissonian and its rate are
+namespaced, so that the rate refers to the namespaced variables and parameters.
+
+See also `getpoissonianrate` and [`ModelingToolkitBase.get_poissonian_rates`](@ref).
+"""
+function poissonian_rates(sys::AbstractSystem)
+    rates = get_poissonian_rates(sys)
+    systems = get_systems(sys)
+    isempty(systems) && return rates
+    rates = copy(rates)
+    for subsys in systems
+        left_merge!(rates, namespace_expr(poissonian_rates(subsys), subsys))
+    end
+    return rates
+end
+
+"""
+    getpoissonianrate(sys::AbstractSystem, dN)
+
+Get the rate of the poissonian `dN` of the system `sys`, as given by
+`poissonian_rates(sys)`. `dN` can be a poissonian of a subsystem, namespaced as in
+`poissonians(sys)`, in which case the returned rate is namespaced too. Throws an
+`ArgumentError` if `dN` is not a poissonian of `sys`.
+"""
+function getpoissonianrate(sys::AbstractSystem, dN)
+    rate = get(poissonian_rates(sys), unwrap(dN), nothing)
+    if rate === nothing
+        throw(ArgumentError("$dN is not a poissonian of the system $(nameof(sys))."))
+    end
+    return rate
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
 Recursively consolidate the cost vector of `sys` and all subsystems of `sys`, returning the
 final scalar cost function.
 """
@@ -3478,6 +3516,10 @@ function extend(
         kwargs = merge(
             kwargs, (; assertions = merge(get_assertions(basesys), get_assertions(sys)))
         )
+    end
+    if has_poissonian_rates(basesys)
+        rates = merge(get_poissonian_rates(basesys), get_poissonian_rates(sys)) # prefer `sys`
+        kwargs = merge(kwargs, (; poissonian_rates = rates))
     end
     if has_constraints(basesys)
         kwargs = merge(

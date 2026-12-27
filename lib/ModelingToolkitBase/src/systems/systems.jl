@@ -788,19 +788,21 @@ function extract_brownians_to_noise_eqs(sys::AbstractSystem)
 end
 
 """
-    _poissonians_to_jumps(eqs::Vector{Equation}, poisson_vars::Vector, iv, sys_unknowns; save_positions)
+    _poissonians_to_jumps(eqs::Vector{Equation}, poisson_vars::Vector, rates, iv, sys_unknowns; save_positions)
 
 Extract poissonian coefficients from equations and return (new_eqs, jumps, eqs_to_remove).
 Each poissonian is converted to a Jump (ConstantRateJump or VariableRateJump) with affects
 collected from all equations where it appears. Equations that become `D(X) ~ 0` after
 extraction are marked for removal.
 
+The rate of each poissonian is taken from `rates`, a map from poissonian to rate expression.
+
 The `save_positions` kwarg is forwarded to VariableRateJumps created from poissonians.
 
 This is a helper function used by `extract_poissonians_to_jumps`.
 """
 function _poissonians_to_jumps(
-        eqs::Vector{Equation}, poisson_vars::Vector, iv, sys_unknowns;
+        eqs::Vector{Equation}, poisson_vars::Vector, rates, iv, sys_unknowns;
         save_positions = (false, true)
     )
     new_eqs = copy(eqs)
@@ -814,7 +816,7 @@ function _poissonians_to_jumps(
     rate_vars_set = Set{SymbolicT}()
 
     for dN in poisson_vars
-        rate = getpoissonianrate(dN)
+        rate = get(rates, dN, nothing)
         rate === nothing && continue
 
         affects = Equation[]
@@ -916,7 +918,7 @@ Returns a modified system with:
 - Poissonian terms removed from equations
 - Pure-jump equations (D(X) ~ 0) removed
 - Generated jumps merged with any existing jumps
-- Poissonians list cleared
+- Poissonians list and their rates cleared
 
 The `save_positions` kwarg is forwarded to VariableRateJumps created from poissonians.
 """
@@ -929,7 +931,7 @@ function extract_poissonians_to_jumps(sys::AbstractSystem; save_positions = (fal
     existing_jumps = jumps(sys)
 
     new_eqs, generated_jumps, eqs_to_remove = _poissonians_to_jumps(
-        equations(sys), poisson_vars, iv_sym, sys_unknowns; save_positions
+        equations(sys), poisson_vars, poissonian_rates(sys), iv_sym, sys_unknowns; save_positions
     )
 
     # Remove pure-jump equations
@@ -941,6 +943,7 @@ function extract_poissonians_to_jumps(sys::AbstractSystem; save_positions = (fal
     @set! sys.eqs = final_eqs
     @set! sys.jumps = all_jumps
     @set! sys.poissonians = SymbolicT[]
+    @set! sys.poissonian_rates = Dict{SymbolicT, SymbolicT}()
 
     return sys
 end

@@ -48,6 +48,9 @@ brownians
 ModelingToolkit.has_poissonians
 ModelingToolkit.get_poissonians
 poissonians
+ModelingToolkitBase.has_poissonian_rates
+ModelingToolkitBase.get_poissonian_rates
+ModelingToolkitBase.poissonian_rates
 ModelingToolkit.has_iv
 ModelingToolkit.get_iv
 ModelingToolkitBase.independent_variable
