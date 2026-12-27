@@ -200,6 +200,12 @@ end
 # The helper calls anywhere in `ex`.
 count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(count_helpers_nested, ex.args; init = 0) : 0
 
+# `==` on `Expr`s compares embedded objects such as sparse matrices by identity since Julia 1.13.
+function same_expr(a, b)
+    a isa Expr && b isa Expr || return isequal(a, b)
+    return a.head === b.head && length(a.args) == length(b.args) && all(splat(same_expr), zip(a.args, b.args))
+end
+
 @testset "sparse Jacobian" begin
     jac_exprs(; kwargs...) = MTKB.generate_jacobian(sys; sparse = true, expression = Val{true}, kwargs...)
     oop_ref, iip_ref = jac_exprs(; chunk_size = 0)
@@ -213,7 +219,7 @@ count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(co
     oop, iip = jac_exprs(; chunk_size = 300)
     @test count_helpers_nested(iip) > 1
     repeated_oop, repeated_iip = jac_exprs(; chunk_size = 300)
-    @test (oop, iip) == (repeated_oop, repeated_iip)
+    @test same_expr(oop, repeated_oop) && same_expr(iip, repeated_iip)
     compiled = MTKB.generate_jacobian(sys; sparse = true, expression = Val{false}, chunk_size = 300)
     repeated_compiled = MTKB.generate_jacobian(sys; sparse = true, expression = Val{false}, chunk_size = 300)
     @test typeof(compiled[2]) === typeof(repeated_compiled[2])
@@ -223,7 +229,7 @@ count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(co
     @test J == Jref
     @test rowvals(J) == rowvals(Jref) && J.colptr == Jref.colptr
     # The out-of-place function is not chunked.
-    @test oop == oop_ref
+    @test same_expr(oop, oop_ref)
     @test run_expr(oop, u, p, 0.0) == Jref
 
     # A Jacobian of this size is not split automatically.
