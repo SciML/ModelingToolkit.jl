@@ -2265,7 +2265,7 @@ function left_merge!(a::AtomicArrayDict{SymbolicT}, b::AtomicArrayDict{SymbolicT
                     if raw_b isa Array && size(raw_a) == size(raw_b) &&
                             typeintersect(eltype(raw_b), SU.BasicSymbolic) === Union{}
                         any(isnothing, raw_a) || continue
-                        T_out = Base.promote_typejoin(T_a, eltype(raw_b))
+                        T_out = Union{T_a, eltype(raw_b)}
                         new_v = Array{T_out}(undef, size(raw_a))
                         @inbounds for i in eachindex(raw_a, raw_b)
                             xa = raw_a[i]

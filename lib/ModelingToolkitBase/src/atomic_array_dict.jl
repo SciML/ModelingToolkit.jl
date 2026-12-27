@@ -204,7 +204,7 @@ function as_atomic_dict_with_defaults(dict::AbstractDict{SymbolicT, SymbolicT}, 
             defval = unwrap_const(default)
             T = typeof(defval)
             for (_, v) in writes
-                T = Base.promote_typejoin(T, typeof(unwrap_const(v)))
+                T = Union{T, typeof(unwrap_const(v))}
             end
             raw = Array{T}(undef, sz)
             fill!(raw, defval)
