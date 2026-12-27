@@ -112,6 +112,10 @@ function change_of_variables(
         neqs = ones(1, length(old_eqs))
     elseif neqs !== nothing
         isSDE = true
+        if neqs isa Vector
+            # diagonal noise: each equation has its own Brownian
+            neqs = Diagonal(neqs)
+        end
         neqs = [neqs[i, :] for i in 1:size(neqs, 1)]
 
         brownvars = map([Symbol(:B, :_, i) for i in 1:length(neqs[1])]) do name

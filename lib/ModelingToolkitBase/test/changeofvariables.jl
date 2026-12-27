@@ -124,6 +124,28 @@ new_sys = change_of_variables(sys, t, forward_subs, backward_subs)
 @test equations(new_sys)[1] == (D(y) ~ μ - 1 / 2 * σ^2)
 @test noise_eqs(new_sys)[1] === value(σ)
 
+# Independent noises in a compiled system must stay independent
+@testset "Separate noises in a compiled system" begin
+    @brownians Bx By B
+    @parameters σ1 σ2
+    @variables p(t) q(t)
+    row(s, v) = findfirst(eq -> isequal(eq.lhs, unwrap(D(v))), equations(s))
+    forward, backward = [2x => p, 3y => q], [x => p / 2, y => q / 3]
+
+    # two Brownians: the compiled noise is a vector
+    @mtkcompile separate = System([D(x) ~ σ1 * Bx, D(y) ~ σ2 * By], t)
+    @test length(brownians(change_of_variables(separate, t, forward, backward; simplify = false))) == 2
+    new_separate = change_of_variables(separate, t, forward, backward)
+    @test noise_eqs(new_separate) isa Vector
+    @test isequal(noise_eqs(new_separate)[row(new_separate, p)], unwrap(2σ1))
+    @test isequal(noise_eqs(new_separate)[row(new_separate, q)], unwrap(3σ2))
+
+    # one shared Brownian: still one column
+    @mtkcompile shared = System([D(x) ~ σ1 * B, D(y) ~ σ2 * B], t)
+    new_shared = change_of_variables(shared, t, forward, backward)
+    @test size(noise_eqs(new_shared)) == (2, 1)
+end
+
 #Multiple Brownian and equations
 @independent_variables t
 @brownians Bx By
