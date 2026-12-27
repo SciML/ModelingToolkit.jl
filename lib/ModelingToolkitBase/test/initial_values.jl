@@ -10,6 +10,29 @@ using SparseArrays, LinearAlgebra
 import SymbolicUtils as SU
 using Test
 
+@testset "Remake preserves omitted values with dependent initial conditions" begin
+    @parameters a b
+    @variables x(t)
+    @named model = System([D(x) ~ a * x + b], t; initial_conditions = [x => a, b => 2x])
+    sys = complete(model)
+    prob = ODEProblem(sys, [a => 1.0], (0.0, 1.0))
+    @test prob[x] == 1.0
+    @test prob.ps[b] == 2.0
+    for use_defaults in (false, true)
+        p_only = remake(prob; p = [a => 2.0], use_defaults)
+        @test p_only[x] == 1.0
+        @test p_only.ps[a] == 2.0
+        u0_only = remake(prob; u0 = [x => 3.0], use_defaults)
+        @test u0_only[x] == 3.0
+        @test u0_only.ps[b] == 2.0
+        both = remake(p_only; u0 = Dict(), p = [a => 2.0], use_defaults)
+        @test both[x] == 2.0
+        explicit = remake(prob; u0 = [x => 3.0], p = [a => 2.0, b => 5.0], use_defaults)
+        @test explicit[x] == 3.0
+        @test explicit.ps[b] == 5.0
+    end
+end
+
 missing_guess_value = if @isdefined(ModelingToolkit)
     MissingGuessValue.Error()
 else

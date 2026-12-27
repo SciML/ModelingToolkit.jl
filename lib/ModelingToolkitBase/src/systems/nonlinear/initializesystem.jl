@@ -746,6 +746,7 @@ function _remake_initialization_data_impl(
 
     dvs = flat_unknowns(sys)
     ps = parameters(sys)
+    preserve_u0 = u0 === missing && newu0 !== nothing
     if eltype(u0) <: Pair
         if u0 isa Union{AbstractArray, Tuple}
             u0 = Dict(u0)
@@ -779,6 +780,18 @@ function _remake_initialization_data_impl(
 
     left_merge!(op, meta.op)
     filter!(Base.Fix2(!==, COMMON_NOTHING) ∘ last, op)
+    initialization_op = op
+    if preserve_u0
+        retained = Dict{SymbolicT, SymbolicT}()
+        for (var, val) in zip(dvs, newu0)
+            SU.isconst(get_possibly_indexed(op, var, COMMON_NOTHING)) && continue
+            retained[var] = SConst(val)
+        end
+        if !isempty(retained)
+            initialization_op = as_atomic_dict_with_defaults(retained, COMMON_NOTHING)
+            left_merge!(initialization_op, op)
+        end
+    end
     merge!(guesses, meta.guesses)
     use_scc = meta.use_scc
     initialization_eqs = meta.additional_initialization_eqs
@@ -801,9 +814,13 @@ function _remake_initialization_data_impl(
         circular_dependency_max_cycle_length = length(all_symbols(sys)),
     )
     kws = maybe_build_initialization_problem(
-        sys, SciMLBase.isinplace(odefn), op, t0, guesses, opts;
+        sys, SciMLBase.isinplace(odefn), initialization_op, t0, guesses, opts;
         specialize = initialization_specialization(SciMLBase.specialization(typeof(odefn)))
     )
+    if initialization_op !== op
+        # Keep the symbolic conditions available to later remakes with explicit u0.
+        @set! kws.initialization_data.metadata.op = op
+    end
 
     odefn = remake(odefn; kws...)
     return SciMLBase.remake_initialization_data(sys, odefn, newu0, t0, newp, newu0, newp)
