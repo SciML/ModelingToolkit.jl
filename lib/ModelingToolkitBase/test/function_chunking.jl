@@ -247,6 +247,17 @@ count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(co
     @test MTKB.chunked_jacobian_destination(nonzeros(Jalias), ualias, p, 0.0) !== nonzeros(Jalias)
     @test (@allocated MTKB.chunked_jacobian_destination(nonzeros(Jalias), u, p, 0.0)) == 0
 
+    # The same through a wrapper that hides the shared storage from `Base.mightalias`.
+    Jro = copy(pattern)
+    uro = MTKB.ReadOnlyVector(view(nonzeros(Jro), 1:n))
+    parent(uro) .= u
+    @test !Base.mightalias(nonzeros(Jro), uro)
+    @test MTKB.chunked_jacobian_destination(nonzeros(Jro), uro, p, 0.0) !== nonzeros(Jro)
+    @test run_expr(iip, Jro, uro, p, 0.0) === Jro
+    @test Jro == Jref
+    Jdisjoint = copy(pattern)
+    @test MTKB.chunked_jacobian_destination(nonzeros(Jdisjoint), MTKB.ReadOnlyVector(copy(u)), p, 0.0) === nonzeros(Jdisjoint)
+
     # Optimization rules of the caller are given the sparse matrix, so nothing is split.
     @test count_helpers_nested(jac_exprs(; chunk_size = 300, optimize = Any[])[2]) == 0
 

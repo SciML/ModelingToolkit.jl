@@ -696,12 +696,19 @@ function any_may_share_memory(dest::AbstractVector, x, rest::Vararg{Any, N}) whe
     return may_share_memory(dest, x) || any_may_share_memory(dest, rest...)
 end
 
-may_share_memory(dest::AbstractVector, x::AbstractArray) = Base.mightalias(dest, x)
+function may_share_memory(dest::AbstractVector, x::AbstractArray)
+    return Base.mightalias(dest, x) || parent_may_share_memory(dest, x)
+end
 function may_share_memory(dest::AbstractVector, x::AbstractArray{<:AbstractArray})
     for el in x
         may_share_memory(dest, el) && return true
     end
-    return false
+    return parent_may_share_memory(dest, x)
+end
+# `Base.mightalias` does not see through wrappers such as `ReadOnlyVector`.
+function parent_may_share_memory(dest::AbstractVector, x::AbstractArray)
+    p = parent(x)
+    return p !== x && may_share_memory(dest, p)
 end
 may_share_memory(dest::AbstractVector, x::Tuple) = any_may_share_memory(dest, x...)
 function may_share_memory(dest::AbstractVector, p::MTKParameters)
