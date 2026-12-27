@@ -1,6 +1,8 @@
 using ModelingToolkitBase
 using Sundials, Test, SparseArrays
+import SciMLBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
+using SymbolicIndexingInterface: all_symbols
 
 # Comparing solution obtained by defining explicit Jacobian function with solution obtained from
 # symbolically generated Jacobian
@@ -62,3 +64,23 @@ prob = DAEProblem(complete(sys), [du0; p], tspan, jac = true, sparse = true, mis
 sol = solve(prob, IDA(linear_solver = :KLU))
 
 @test maximum(sol - sol1) < 2.0e-12
+
+@testset "`DAEProblem` from `SciMLProblemOptions` with default flags" begin
+    @variables x(t) = 1.0
+    @parameters k = 2.0
+    @mtkcompile dsys = System([D(x) ~ -k * x], t; name = :dae_opts)
+    opts = ModelingToolkitBase.SciMLProblemOptions(
+        dsys; fn_opts = ModelingToolkitBase.SciMLFunctionOptions(; t = 0.0),
+        build_initializeprob = true, time_dependent_init = true,
+        circular_dependency_max_cycle_length = length(all_symbols(dsys))
+    )
+    @test !opts.implicit_dae
+    optprob = DAEProblem{true, SciMLBase.AutoSpecialize}(dsys, [], (0.0, 1.0), opts)
+    kwprob = DAEProblem(dsys, [], (0.0, 1.0))
+    @test optprob.u0 == kwprob.u0 == [1.0]
+    @test optprob.du0 ≈ kwprob.du0 ≈ [-2.0]
+    @test optprob.differential_vars == kwprob.differential_vars == [true]
+    @test !opts.implicit_dae
+    sol = solve(optprob, IDA(); reltol = 1.0e-10, abstol = 1.0e-10)
+    @test sol(1.0)[1] ≈ exp(-2.0) rtol = 1.0e-6
+end

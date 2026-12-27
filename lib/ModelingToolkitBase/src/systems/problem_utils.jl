@@ -2346,6 +2346,11 @@ Like `SciMLFunctionOptions`, this struct does not attempt to hold every keyword 
 `*Function` constructor might recognize (e.g. `jac`, `steady_state`, or any other
 constructor-specific extra) — `__process_SciMLProblem` still takes a trailing `kwargs...`
 for those, forwarded blindly to `constructor` exactly as before.
+
+The keyword constructor takes (and drops) a trailing `kwargs...`, matching
+`SciMLFunctionOptions`: this lets a `*Problem` constructor's own kwargs wrapper splat its
+full keyword bag in here to pick up any recognized override, without erroring on the
+constructor-specific extras that live outside this struct.
 """
 struct SciMLProblemOptions{expression}
     fn_opts::SciMLFunctionOptions{expression}
@@ -2379,6 +2384,25 @@ struct SciMLProblemOptions{expression}
     init_compiler_options::CompilerOptions
 end
 
+"""
+    $TYPEDSIGNATURES
+
+Every field name of `SciMLProblemOptions`/`SciMLFunctionOptions`/
+`GeneratedFunctionOptions`/`Symbolics.CodegenFunctionOptions`, plus `:ddvs`. Used by
+`__process_SciMLProblem` to strip redundant option-struct keywords out of a `*Problem`
+constructor's residual `kwargs` before calling a `*Function`'s opts-accepting method
+directly (which, unlike its keyword-based wrapper, has no generic `kwargs...` sink to
+silently absorb them). This situation arises because `*Problem` constructors reachable as
+`InitializationProblem`'s `TProb` (e.g. `NonlinearProblem`) receive a `kwargs` bag that
+legitimately carries these names for their own opts construction, which then becomes
+redundant baggage once `opts` itself is built and passed along.
+"""
+const SCIML_FN_OPTS_KWARG_NAMES = (
+    fieldnames(SciMLProblemOptions)..., fieldnames(SciMLFunctionOptions)...,
+    fieldnames(GeneratedFunctionOptions)..., fieldnames(Symbolics.CodegenFunctionOptions)...,
+    :ddvs,
+)
+
 function SciMLProblemOptions(
         sys::AbstractSystem;
         fn_opts::SciMLFunctionOptions{E},
@@ -2401,6 +2425,7 @@ function SciMLProblemOptions(
         allow_incomplete::Bool = false, is_initializeprob::Bool = false,
         is_steadystateprob::Bool = false, return_operating_point::Bool = false,
         init_compiler_options::CompilerOptions = CompilerOptions(),
+        kwargs...
     ) where {E}
     if !(guesses isa SymmapT)
         guesses = anydict(guesses)
@@ -2433,6 +2458,42 @@ end
 """
     $(TYPEDSIGNATURES)
 
+Return `opts` with `opts.fn_opts.t` derived from `tspan[1]` (or `tspan` itself, when it is
+`nothing`) if it isn't already set. The keyword-based `*Problem` constructors always set
+`t` explicitly when building `opts` from `tspan`, so this only matters for a caller that
+builds `opts` directly and calls the `(sys, op, tspan, opts::SciMLProblemOptions)` method;
+it lets that caller skip `t` and still get the same defaulting.
+"""
+function maybe_derive_t_from_tspan(opts::SciMLProblemOptions, tspan)
+    opts.fn_opts.t === nothing || return opts
+    t = tspan !== nothing ? tspan[1] : tspan
+    return setproperties(opts; fn_opts = setproperties(opts.fn_opts; t))
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Return the `constant_lags` to forward to the final `DDEProblem`/`SDDEProblem`, or `missing`
+if none should be forwarded. `missing` (not supplied) and `nothing` both mean "no lags".
+A collection of plain numbers is forwarded unchanged.
+
+A collection containing any symbolic entry (e.g. a reference to a parameter of `sys`) is
+not forwarded. The problem stores `constant_lags` as a numeric snapshot, and
+`remake(prob; p = ...)` replaces `p` but retains that snapshot, so a lag resolved from `p`
+here would go stale (and `MethodOfSteps(...; constrained = true)` would then cap the step
+at an obsolete lag). Pass the numeric lags explicitly, and again to `remake` when
+parameters change, to have them honored.
+"""
+function resolve_constant_lags(constant_lags)
+    (constant_lags === missing || constant_lags === nothing) && return missing
+    constant_lags isa Union{Tuple, AbstractArray, AbstractSet} || return constant_lags
+    any(cl -> symbolic_type(cl) != NotSymbolic(), constant_lags) && return missing
+    return constant_lags
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
 Code-generation options for the `FullSpecialize` initialization maps. Reuses the
 problem's own codegen settings so the maps see the same `checkbounds`/`cse`/... the
 rest of the problem was built with, but emits an `Expr` and compiles it under the
@@ -2456,8 +2517,11 @@ to the `SciMLFunction` constructor. Requires the system `sys`, whether the resul
 user-provided `guesses`. `opts.implicit_dae` denotes whether the `SciMLProblem` being
 constructed is in implicit DAE form (`DAEProblem`). `opts.check_initialization_units` and
 `opts.init_compiler_options` are forwarded to `InitializationProblem` as `check_units` and
-`compiler_options` respectively. All other keyword arguments are forwarded as-is to
-`InitializationProblem`.
+`compiler_options` respectively, together with the `jac`, `sparse`, `sparsity` and
+`simplify` function options. The problem's `checkbounds`, `nanmath`, `sort_addmul` and
+`optimize` code-generation options, as stored in `opts.fn_opts.codegen`, are forwarded to
+`InitializationProblem` and to the getters that read the initialization solution. Other
+keyword arguments are solver keywords, forwarded as-is to `InitializationProblem`.
 """
 function maybe_build_initialization_problem(
         sys::AbstractSystem, iip::Bool, op::SymmapT, t, guesses,
@@ -2484,10 +2548,12 @@ function maybe_build_initialization_problem(
     end
 
     orig_op = copy(op)
-    # The outer problem constructor already warns about these keywords.
-    init_kwargs = (; (k => v for (k, v) in kwargs if !haskey(STRUCTURAL_KWARGS, k))...)
+    (; jac, sparse, sparsity, simplify) = opts.fn_opts
+    (; checkbounds, nanmath, sort_addmul, optimize) = opts.fn_opts.codegen.codegen
+    codegen_kwargs = (; checkbounds, nanmath, sort_addmul, optimize)
     initializeprob = ModelingToolkitBase.InitializationProblem{iip, specialize}(
-        sys, t, op, opts; guesses, fast_path = true, init_kwargs...
+        sys, t, op, opts; guesses, fast_path = true, jac, sparse, sparsity, simplify,
+        codegen_kwargs..., kwargs...
     )
     initsys = initializeprob.f.sys::System
     needs_remake = false
@@ -2541,7 +2607,7 @@ function maybe_build_initialization_problem(
     get_initial_unknowns = if time_dependent_init
         GetUpdatedU0(
             sys, initsys, op; eval_expression, eval_module,
-            despecialize = specialize === SciMLBase.AutoDespecialize, kwargs...
+            despecialize = specialize === SciMLBase.AutoDespecialize, codegen_kwargs...
         )
     else
         nothing
@@ -2554,7 +2620,7 @@ function maybe_build_initialization_problem(
         ReconstructInitializeprob(
             sys, initsys; u0_constructor,
             p_constructor, eval_expression, eval_module, is_steadystateprob,
-            despecialize = specialize === SciMLBase.AutoDespecialize, kwargs...
+            despecialize = specialize === SciMLBase.AutoDespecialize, codegen_kwargs...
         ),
         get_initial_unknowns, SetInitialUnknowns(sys), missing_guess_value
     )
@@ -2576,7 +2642,8 @@ function maybe_build_initialization_problem(
                     CopyParamsByTemplate(
                         initializeprob.f.sys, solved_unknowns;
                         eval_expression, eval_module,
-                        despecialize = map_specialize === SciMLBase.AutoDespecialize, kwargs...
+                        despecialize = map_specialize === SciMLBase.AutoDespecialize,
+                        codegen_kwargs...
                     ),
                     floatT
                 )
@@ -2600,7 +2667,7 @@ function maybe_build_initialization_problem(
     else
         initializeprobpmap = construct_initializeprobpmap(
             sys, initsys; p_constructor, eval_expression, eval_module,
-            despecialize = map_specialize === SciMLBase.AutoDespecialize, kwargs...
+            despecialize = map_specialize === SciMLBase.AutoDespecialize, codegen_kwargs...
         )
     end
 
@@ -2804,7 +2871,7 @@ end
 
 function __process_SciMLProblem(
         @nospecialize(constructor), sys::AbstractSystem, op::AnyDict,
-        opts::SciMLProblemOptions; kwargs...
+        opts::SciMLProblemOptions; options_struct = Val(false), kwargs...
     )
     (;
         fn_opts, floatT, u0Type, u0_eltype, build_initializeprob, implicit_dae, guesses,
@@ -2850,12 +2917,22 @@ function __process_SciMLProblem(
     end
 
     if build_initializeprob
+        # Only the solver keywords (`maxiters`, `abstol`, ...) are forwarded; the rest of
+        # `kwargs` is bespoke, `constructor`-specific extras (e.g. `steady_state`,
+        # `resid_prototype`) that are meaningless or an error for the `*Function` built for
+        # the initialization sub-problem. Everything else it needs is captured by `opts`.
+        init_kwargs = (;
+            (
+                k => v for (k, v) in pairs(kwargs)
+                    if k in SciMLBase.allowedkeywords && !haskey(STRUCTURAL_KWARGS, k)
+            )...,
+        )
         problem_specialize = SciMLBase.specialization(constructor)
         kws = maybe_build_initialization_problem(
             sys, constructor <: SciMLBase.AbstractSciMLFunction{true},
             op, t, guesses, opts;
             specialize = initialization_specialization(problem_specialize),
-            map_specialize = problem_specialize, kwargs...
+            map_specialize = problem_specialize, init_kwargs...
         )
 
         kwargs = merge(kwargs, kws)
@@ -2963,13 +3040,38 @@ function __process_SciMLProblem(
         end
     end
 
-    f = constructor(
-        sys; u0 = u0, p = p, t = t,
-        eval_expression = eval_expression,
-        eval_module = eval_module,
-        compiler_options,
-        kwargs...
-    )
+    if options_struct === Val(true)
+        # Call the `*Function`'s own opts-accepting method directly with `fn_opts`, rather
+        # than its keyword-based wrapper: `fn_opts` already holds every `SciMLFunctionOptions`
+        # field correctly, sidestepping the fragile "re-derive and re-forward each field by
+        # keyword" approach entirely. `u0`/`p`/`t` must be refreshed since `fn_opts.u0` etc.
+        # still hold the original, pre-processing request values; `initialization_data`
+        # (freshly computed by `maybe_build_initialization_problem` above, if it ran) must be
+        # injected the same way, since — unlike the keyword-based wrappers — the
+        # opts-accepting methods have no generic `kwargs...` sink to catch it as a loose
+        # keyword. The rest of `kwargs` keeps only the bespoke extras (`resid_prototype`,
+        # `steady_state`, `nlstep`, ...) that the opts-accepting method declares.
+        # Option-struct fields (see `SCIML_FN_OPTS_KWARG_NAMES`) are already in `fn_opts`,
+        # `SciMLBase.allowedkeywords` are solve-time keywords stored on the problem, and
+        # any other keyword is ignored, as the keyword-based wrappers ignore it.
+        initialization_data = get(kwargs, :initialization_data, fn_opts.initialization_data)
+        fn_opts = setproperties(fn_opts; u0, p, t, initialization_data)
+        fn_sig = Tuple{typeof(sys), typeof(fn_opts)}
+        kwargs = NamedTuple(
+            k => v for (k, v) in pairs(kwargs)
+                if !(k in SCIML_FN_OPTS_KWARG_NAMES || k in SciMLBase.allowedkeywords) &&
+                hasmethod(constructor, fn_sig, (k,))
+        )
+        f = constructor(sys, fn_opts; kwargs...)
+    else
+        f = constructor(
+            sys; u0 = u0, p = p, t = t,
+            eval_expression = eval_expression,
+            eval_module = eval_module,
+            compiler_options,
+            kwargs...
+        )
+    end
     if return_operating_point
         return implicit_dae ? (f, du0, u0, p, op) : (f, u0, p, op)
     else

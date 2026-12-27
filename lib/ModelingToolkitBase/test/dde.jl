@@ -4,6 +4,7 @@ using SymbolicIndexingInterface: current_time, get_history_function, is_markovia
     parameter_values, state_values
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 using Setfield: @set!
+import SciMLBase
 
 p0 = 0.2;
 q0 = 0.3;
@@ -151,6 +152,23 @@ prob_sa = SDDEProblem(
 )
 @test prob_sa.u0 isa SVector{1, Float64}
 
+@parameters τp = 1.0
+@mtkcompile sys = System(
+    [D(x(t)) ~ a * x(t) + b * x(t - τp) + c + (α * x(t) + γ) * η], t
+)
+prob = SDDEProblem(sys, [x(t) => 1.0 + t], tspan; constant_lags = [τp])
+@test isempty(prob.constant_lags)
+prob = SDDEProblem(sys, [x(t) => 1.0 + t], tspan; constant_lags = [1.0])
+@test prob.constant_lags == [1.0]
+prob = SDDEProblem(sys, [x(t) => 1.0 + t], tspan; constant_lags = Set([τp]))
+@test isempty(prob.constant_lags)
+prob = SDDEProblem(sys, [x(t) => 1.0 + t], tspan; constant_lags = Set([1.0]))
+@test collect(prob.constant_lags) == [1.0]
+prob = SDDEProblem(sys, [x(t) => 1.0 + t], tspan; constant_lags = nothing)
+@test isempty(prob.constant_lags)
+prob = SDDEProblem(sys, [x(t) => 1.0 + t], tspan)
+@test isempty(prob.constant_lags)
+
 @parameters x(..) a
 
 function oscillator(; name, k = 1.0, τ = 0.01)
@@ -188,6 +206,9 @@ if @isdefined(ModelingToolkit)
 end
 sys = mtkcompile(coupledOsc)
 prob = DDEProblem(sys, [], (0.0, 10.0); constant_lags = [sys.osc1.τ, sys.osc2.τ])
+@test isempty(prob.constant_lags)
+prob_lags = DDEProblem(sys, [], (0.0, 10.0); constant_lags = [0.01, 0.04])
+@test prob_lags.constant_lags == [0.01, 0.04]
 sol = solve(prob, MethodOfSteps(@isdefined(ModelingToolkit) ? Tsit5() : Rodas5P()))
 obsfn = ModelingToolkitBase.build_explicit_observed_function(
     sys, [sys.osc1.delx, sys.osc2.delx]
@@ -287,4 +308,57 @@ end
     prob = DDEProblem(sys, [y(t) => 1.0], (0.0, 1.0); h = (p, t) -> 1.0)
     sol = solve(prob, MethodOfSteps(Tsit5()); reltol = 1.0e-10, abstol = 1.0e-10)
     @test sol[y(t)][end] ≈ 0.125 rtol = 1.0e-6
+end
+
+@testset "constant_lags" begin
+    @variables y(..)
+    @parameters τ = 0.0005
+    @named sys = System([D(y(t)) ~ -y(t - τ)], t, [y(t)], [τ])
+    sys = mtkcompile(sys)
+    tspan = (0.0, 1.0)
+    alg = MethodOfSteps(Tsit5(); constrained = true)
+    # `constrained = true` needs lags to constrain the step to; without them it fails
+    # in the oldest supported DelayDiffEq
+    alg_unconstrained = MethodOfSteps(Tsit5())
+
+    @testset "nothing means no lags" begin
+        prob = DDEProblem(sys, [y(t) => 1.0], tspan; constant_lags = nothing)
+        @test isempty(prob.constant_lags)
+        @test SciMLBase.successful_retcode(solve(prob, alg_unconstrained))
+    end
+
+    @testset "numeric lags are forwarded" begin
+        prob = DDEProblem(sys, [y(t) => 1.0, τ => 0.5], tspan; constant_lags = [0.5])
+        @test prob.constant_lags == [0.5]
+        sol = solve(prob, alg; reltol = 1.0e-10, abstol = 1.0e-10)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[y(t)][end] ≈ 0.125 rtol = 1.0e-6
+    end
+
+    @testset "symbolic lags are not snapshotted, so remake cannot leave them stale" begin
+        prob = DDEProblem(sys, [y(t) => 1.0], tspan; constant_lags = [τ])
+        @test isempty(prob.constant_lags)
+        remade = remake(prob; p = [τ => 0.5])
+        fresh = DDEProblem(sys, [y(t) => 1.0, τ => 0.5], tspan; constant_lags = [0.5])
+        @test remade.constant_lags == ()
+        @test fresh.constant_lags == [0.5]
+        sol_remade = solve(remade, alg_unconstrained; maxiters = 1000, reltol = 1.0e-10, abstol = 1.0e-10)
+        sol_fresh = solve(fresh, alg; maxiters = 1000, reltol = 1.0e-10, abstol = 1.0e-10)
+        @test SciMLBase.successful_retcode(sol_remade)
+        @test SciMLBase.successful_retcode(sol_fresh)
+        @test sol_remade[y(t)][end] ≈ 0.125 rtol = 1.0e-6
+        @test sol_fresh[y(t)][end] ≈ 0.125 rtol = 1.0e-6
+    end
+
+    @testset "lag sets" begin
+        prob = DDEProblem(sys, [y(t) => 1.0], tspan; constant_lags = Set([τ]))
+        @test isempty(prob.constant_lags)
+        remade = remake(prob; p = [τ => 0.5])
+        sol = solve(remade, alg_unconstrained; reltol = 1.0e-10, abstol = 1.0e-10)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[y(t)][end] ≈ 0.125 rtol = 1.0e-6
+
+        prob = DDEProblem(sys, [y(t) => 1.0, τ => 0.5], tspan; constant_lags = Set([0.5]))
+        @test collect(prob.constant_lags) == [0.5]
+    end
 end
