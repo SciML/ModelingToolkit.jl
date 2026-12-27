@@ -1062,6 +1062,22 @@ end
     @test tosymbol.(parameters(multiple_extend)) == [:b, :inmodel_b₊p, :inmodel₊p]
 end
 
+@mtkmodel NestedExtend begin
+    @extend MultipleExtend()
+    @equations begin
+        inmodel.p ~ b
+    end
+end
+
+@testset "Nested implicit extend" begin
+    @named nested_extend = NestedExtend(b = 2)
+    @test Set(nameof.(get_systems(nested_extend))) == Set([:inmodel, :inmodel_b])
+    b = @nonamespace nested_extend.b
+    inmodel = @nonamespace nested_extend.inmodel
+    @test getdefault(b) == 2
+    @test isequal(only(equations(nested_extend)), inmodel.p ~ b)
+end
+
 struct CustomStruct end
 @testset "Nonnumeric parameters" begin
     @mtkmodel MyModel begin
