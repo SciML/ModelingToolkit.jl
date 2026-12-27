@@ -37,7 +37,7 @@ a limited nonlinear solve it is simply `actual`. The limiters come back in two p
   - **Initialization:** [`InitializationProblem`](@ref) restores the recorded `limited`
     nodes into the generated initialization system. Active single-unknown affine limiters
     are conjugated directly onto the unknown, while general (non-affine or multi-unknown)
-    active limiters are lowered with the same PCNR [`lower_limited`](@ref) pass used for
+    active limiters are lowered with the same PCNR `lower_limited` pass used for
     time-independent systems (including per-block for `SCCNonlinearProblem` and for
     least-squares initialization), attaching the resulting `postcondition` hook to the
     initialization problem. Passing an explicit `postcondition` strips the limiters and
