@@ -42,6 +42,17 @@ and `SciMLBase.DespecializedParameters`:
 
 Any other behavior of these types is an undocumented internal and should not be relied upon.
 
+## Why did my rational parameter acquire a large denominator?
+
+When you build a vector of pairs such as `[x => 0.5, a => 1 // 5]`, Julia
+promotes the values to a common type. Here, `1 // 5` becomes the floating-point
+value `0.2` before the problem constructor receives it. For a parameter declared
+as `Rational{Int}`, converting that float back to a rational gives the exact
+fraction for the stored binary value, which differs from `1 // 5`.
+
+Use a typed vector such as `Pair{Num, Any}[x => 0.5, a => 1 // 5]` to
+preserve the original values when constructing the problem.
+
 ## How do I use non-numeric/array-valued parameters?
 
 In ModelingToolkit.jl version 9, parameters are required to have a `symtype` matching
