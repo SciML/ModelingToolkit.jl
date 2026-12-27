@@ -155,9 +155,9 @@ end
 """
     $TYPEDSIGNATURES
 
-Whether `p` is a known-size array parameter with a `Real`, `Number`, `AbstractFloat` or
+Whether `p` is a known-size array parameter with a `Real`, `AbstractFloat` or
 `Complex{<:AbstractFloat}` element type, which `split = false` replaces by its elements.
-Other element types (such as `Int` or `Bool`) keep their parent storage so that `tofloat`
+Other element types (such as `Number`, `Int` or `Bool`) keep their parent storage so that `tofloat`
 does not alter them.
 """
 function is_scalarizable_array_parameter(p::SymbolicT)
@@ -165,8 +165,7 @@ function is_scalarizable_array_parameter(p::SymbolicT)
     T = symtype(p)
     T <: AbstractArray{<:Number} || return false
     E = eltype(T)
-    return E === Real || E === Number || E <: AbstractFloat ||
-        E <: Complex{<:AbstractFloat}
+    return E === Real || E <: AbstractFloat || E <: Complex{<:AbstractFloat}
 end
 
 """
@@ -211,14 +210,14 @@ end
 scalarized_parameter_index(::AbstractSystem, _) = nothing
 
 function SymbolicIndexingInterface.is_parameter(sys::AbstractSystem, sym::Int)
-    return !is_split(sys) && sym in 1:length(parameter_symbols(sys))
+    return !is_split(sys) && 1 <= sym <= parameter_symbol_count(sys)
 end
 
 function SymbolicIndexingInterface.is_parameter(
         sys::AbstractSystem, sym::AbstractArray{Int}
     )
     (is_split(sys) || isempty(sym)) && return false
-    n = length(parameter_symbols(sys))
+    n = parameter_symbol_count(sys)
     return all(i -> 1 <= i <= n, sym)
 end
 
@@ -1779,6 +1778,14 @@ end
 
 struct CachedSystemParameters
     value::Vector{SymbolicT}
+end
+
+function parameter_symbol_count(sys::AbstractSystem)
+    if sys isa System && iscomplete(sys)
+        cached = check_mutable_cache(sys, CachedSystemParameters, CachedSystemParameters, nothing)
+        cached === nothing || return length(cached.value)
+    end
+    return length(parameter_symbols(sys))
 end
 
 function should_invalidate_mutable_cache_entry(::Type{CachedSystemParameters}, patch::NamedTuple)

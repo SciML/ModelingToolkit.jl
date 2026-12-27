@@ -437,6 +437,39 @@ end
     @test ODEProblem(sys_fn, [], (0.0, 1.0); build_initializeprob = false) isa ODEProblem
 end
 
+@testset "Declared Number array parameter element types" begin
+    @variables x(t) = 1.0
+    @parameters A[1:2]::Number = [5, 7]
+    integer_array_rhs(a::Integer) = a + 1.5
+    array_element_type_tag(a) = a isa Integer ? 100.0 : 200.0
+    @register_symbolic integer_array_rhs(a::Number)::Real
+    @register_symbolic array_element_type_tag(a::Number)::Real
+
+    for (rhs, expected) in ((integer_array_rhs(A[1]) + A[2], 12.5), (array_element_type_tag(A[1]), 99.0))
+        @named sys = System([D(x) ~ rhs - x], t, [x], [A])
+        for split in (true, false)
+            csys = complete(sys; split, add_initial_parameters = false)
+            prob = ODEProblem(csys, [], (0.0, 1.0); build_initializeprob = false)
+            @test prob.f(prob.u0, prob.p, 0.0) == [expected]
+        end
+    end
+end
+
+@testset "Whole array parameter updates allocate linearly" begin
+    @variables x(t) = 1.0
+    n = 3000
+    @parameters A[1:n] = ones(n)
+    @named sys = System([D(x) ~ A[end] - x], t, [x], [A])
+    csys = complete(sys; split = false, add_initial_parameters = false)
+    prob = ODEProblem(csys, [], (0.0, 1.0); build_initializeprob = false)
+    replacement = fill(2.0, n)
+    for (setter, values) in ((setp_oop(csys, :A), replacement), (setp_oop(csys, [:A]), (replacement,)))
+        @test setter(prob, values) == replacement
+        @test (@allocated setter(prob, values)) < 2^20
+    end
+    @test prob.p == ones(n)
+end
+
 @testset "Temporary values for solved variables are guesses" begin
     @parameters σ ρ β = missing [guess = 8 / 3]
     @variables x(t) y(t) z(t) w(t) w2(t)
