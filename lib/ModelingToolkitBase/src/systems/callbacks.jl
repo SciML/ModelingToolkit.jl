@@ -880,28 +880,18 @@ True when the integrator's state/parameter containers can be updated in-place.
 Preference order:
 1. An immutable integrator wrapper (e.g. SciMLSensitivity's `FakeIntegrator`)
    must mutate its wrapped buffers in place.
-2. Use the integrator's state buffer via `state_values`:
+2. Providers without `state_values` use the generated in-place writeback.
+3. Use the integrator's state buffer via `state_values`:
    - `u === nothing` → out-of-place
    - immutable `u` (e.g. `SVector`) → out-of-place
    - mutable `u` → continue
-3. Otherwise, when `get_sol(integ).prob` is available, use `isinplace(prob)` so
+4. Otherwise, when `get_sol(integ).prob` is available, use `isinplace(prob)` so
    torn `ODEProblem{false}` systems (empty mutable `Float64[]` state with
    immutable `SVector` discrete buffers) still take the OOP path.
-4. When `state_values` is not applicable (e.g. Catalyst `(u, p, t)`
-   `NamedTuple`), fall back to `isinplace(get_sol(integ).prob)` if available,
-   otherwise in-place.
 """
 function _affect_inplace(integ)
     !ismutable(integ) && return true
-    if !applicable(state_values, integ)
-        if hasmethod(SciMLBase.get_sol, Tuple{typeof(integ)})
-            try
-                return SciMLBase.isinplace(SciMLBase.get_sol(integ).prob)
-            catch
-            end
-        end
-        return true
-    end
+    !applicable(state_values, integ) && return true
     u = state_values(integ)
     u === nothing && return false
     ArrayInterface.ismutable(u) || return false

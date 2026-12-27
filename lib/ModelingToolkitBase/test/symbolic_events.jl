@@ -2370,7 +2370,7 @@ end
     end
 end
 
-@testset "ExplicitAffect on NamedTuple without state_values" begin
+@testset "ExplicitAffect on providers without state_values" begin
     # Catalyst (and similar) call compiled affects on `(; u, p, t)` NamedTuples
     # that are not SymbolicIndexingInterface value providers.
     @variables x(t)
@@ -2389,6 +2389,25 @@ end
     aff(nt)
     @test nt.u[1] ≈ 1.0
     @test getp(prob, on)(nt.p) ≈ 0.0
+
+    @testset "Mutable direct-field provider with an out-of-place problem" begin
+        mutable struct DirectFieldOOPIntegrator{U, P, S}
+            u::U
+            p::P
+            t::Float64
+            sol::S
+        end
+        SciMLBase.get_sol(integ::DirectFieldOOPIntegrator) = integ.sol
+
+        oop_prob = ODEProblem{false}(sys, [x => 0.0], (0.0, 1.0))
+        u, p = copy(prob.u0), deepcopy(prob.p)
+        integ = DirectFieldOOPIntegrator(u, p, 0.5, (; prob = oop_prob))
+        aff(integ)
+        @test integ.u === u
+        @test integ.p === p
+        @test u == [1.0]
+        @test getp(prob, on)(p) ≈ 0.0
+    end
 end
 
 @testset "Immutable integrator mutates wrapped buffers in place" begin
