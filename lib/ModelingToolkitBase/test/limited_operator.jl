@@ -44,6 +44,28 @@ end
     @test isequal(Symbolics.derivative(limited(a^2, b), b), 0)
 end
 
+@testset "ForwardDiff through sparse nonlinear solves" begin
+    @variables u1 u2
+    @parameters sp = 5.0
+    @mtkcompile sys_sparse = System([0 ~ sp - u1^2 - u2^2 - u1, 0 ~ u2 - 0.5 * u1])
+    for (alg, sparse, jac) in (
+            (NewtonRaphson(), true, false),
+            (NewtonRaphson(), true, true),
+            (NewtonRaphson(), false, false),
+            (FastShortcutNonlinearPolyalg(), true, false),
+        )
+        @testset "$(nameof(typeof(alg))), sparse=$sparse, jac=$jac" begin
+            dv = ForwardDiff.derivative(5.0) do pv
+                prob = NonlinearProblem(sys_sparse, [u1 => 1.0, u2 => 0.5, sp => pv]; sparse, jac)
+                sol = solve(prob, alg; abstol = 1.0e-12, reltol = 1.0e-12)
+                @test SciMLBase.successful_retcode(sol)
+                sol[u1]
+            end
+            @test dv ≈ 1 / sqrt(26.0) atol = 1.0e-8
+        end
+    end
+end
+
 @testset "lowering: augmentation, irreducibility, guesses, registry" begin
     @variables v
     @parameters Vs R Is Vt vcrit

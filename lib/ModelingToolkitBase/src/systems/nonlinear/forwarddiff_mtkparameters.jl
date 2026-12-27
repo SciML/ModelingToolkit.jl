@@ -76,6 +76,17 @@ end
 _strip_dual(::Type{Tag}, x::Tuple) where {Tag} = map(xi -> _strip_dual(Tag, xi), x)
 _strip_dual(::Type{Tag}, x) where {Tag} = x
 
+function _strip_dual(::Type{Tag}, x::SparseMatrixCSC{ForwardDiff.Dual{Tag, V, N}}) where {Tag, V, N}
+    values = similar(x, V)
+    map!(ForwardDiff.value, nonzeros(values), nonzeros(x))
+    return values
+end
+
+function _primal_prototype(::Type{Tag}, x::AbstractArray{ForwardDiff.Dual{Tag, V, N}}) where {Tag, V, N}
+    return similar(x, V)
+end
+_primal_prototype(::Type, x) = x
+
 function _strip_dual_mtkp(::Type{Tag}, p::MTKParameters) where {Tag}
     return MTKParameters(
         _strip_dual(Tag, p.tunable),
@@ -133,12 +144,14 @@ function _solve_dual_mtk_nonlinear(prob::_DualMTKNonlinearProblem, args; kwargs.
 
     u0_val = _strip_dual(Tag, u0_eff)
     p_val = _strip_dual_mtkp(Tag, p_eff)
-    primal_f = if prob.f.resid_prototype === nothing
-        prob.f
-    else
-        remake(prob.f; resid_prototype = _strip_dual(Tag, prob.f.resid_prototype))
+    f = prob.f
+    jac_prototype = _primal_prototype(Tag, f.jac_prototype)
+    resid_prototype = _primal_prototype(Tag, f.resid_prototype)
+    sparsity = f.sparsity === f.jac_prototype ? jac_prototype : _strip_dual(Tag, f.sparsity)
+    if jac_prototype !== f.jac_prototype || resid_prototype !== f.resid_prototype || sparsity !== f.sparsity
+        f = remake(f; jac_prototype, resid_prototype, sparsity)
     end
-    primal_prob = remake(prob; f = primal_f, u0 = u0_val, p = p_val)
+    primal_prob = remake(prob; f, u0 = u0_val, p = p_val)
     primal_kwargs = _drop_u0_p(kwargs)
     sol = CommonSolve.solve(primal_prob, args...; primal_kwargs...)
 
