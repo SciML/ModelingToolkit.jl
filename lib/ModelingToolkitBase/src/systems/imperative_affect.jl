@@ -255,7 +255,10 @@ function solution_index_parameter_values(sol, i, partitions = nothing)
             j -= 1
         end
 
-        val = if (snapshot = get(storage.slot_values, (i, ts_idx), nothing)) !== nothing
+        finalizer_value = finalizer_saved_value(storage, ts_idx, time, i)
+        val = if finalizer_value !== nothing
+            finalizer_value
+        elseif (snapshot = get(storage.slot_values, (i, ts_idx), nothing)) !== nothing
             snapshot
         elseif j >= firstindex(times)
             state_values(partition, j)
@@ -371,7 +374,9 @@ end
     upd_vals = fa.user_affect(upd_component_array, obs_component_array, fa.ctx, integ)
     # Write back any returned values
     if !isnothing(upd_vals)
+        position = finalizer_write_position(integ, fa.mod_partitions)
         _generated_writeback(integ, fa.upd_funs, upd_vals)
+        record_finalizer_write!(position, integ, fa.mod_partitions)
     end
     return fa.reset_jumps && reset_aggregated_jumps!(integ)
 end

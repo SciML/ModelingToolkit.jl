@@ -2863,23 +2863,57 @@ end
         return affect isa ModelingToolkitBase.FunctionalAffect ?
             ModelingToolkitBase.without_parameter_hooks(affect) : affect
     end
-    function save_final(affect, cb, sys; role)
-        role === :finalize || return affect
-        return function (integ)
-            affect(integ)
-            SciMLBase.savevalues!(integ, true)
-            return
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    function save_final(save_before, save_after)
+        return function (affect, cb, sys; role)
+            role === :finalize || return affect
+            return function (integ)
+                save_before && SciMLBase.savevalues!(integ, true)
+                affect(integ)
+                save_after && SciMLBase.savevalues!(integ, true)
+                return
+            end
         end
     end
-    get_p = SymbolicIndexingInterface.getp(sys, p)
-    for transform in (nothing, strip_hooks, save_final)
+    for (transform, expected) in (
+            (nothing, [(4.0, 4.0)]),
+            (strip_hooks, [(4.0, 4.0)]),
+            (save_final(true, false), [(1.0, 3.0)]),
+            (save_final(false, true), [(4.0, 4.0)]),
+            (save_final(true, true), [(1.0, 3.0), (4.0, 4.0)]),
+        )
         prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = transform)
         sol = solve(prob, Tsit5(); save_everystep = false, save_start = true, save_end = true)
         @test SciMLBase.successful_retcode(sol)
         saved = [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in eachindex(sol.t)]
         @test first(saved) == 1.0
         @test saved[findall(==(0.25), sol.t)] == [2.0, 3.0]
-        @test (last(sol[x]), last(saved)) == (4.0, 4.0)
+        endpoint = findall(==(0.5), sol.t)
+        @test collect(zip(sol[x][endpoint], saved[endpoint])) == expected
+    end
+end
+
+@testset "`affect_transform` can omit a grouped continuous finalizer" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    final = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; p = 4.0); modified = (; p)
+    )
+    roots = SymbolicContinuousCallback(
+        [t ~ 0.125, t ~ 0.375]; finalize = final, reinitializealg = SciMLBase.NoInit()
+    )
+    tick = SymbolicDiscreteCallback(
+        [0.25], [p ~ 2.0]; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System(
+        [D(x) ~ p], t, [x], [p]; continuous_events = [roots], discrete_events = [tick]
+    )
+    omit_finalizer(affect, cb, sys; role) = role === :finalize ? nothing : affect
+    for save_discretes in (true, false)
+        prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = omit_finalizer, save_discretes)
+        sol = solve(prob, Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+        @test getp(sys, p)(parameter_values(sol)) == 2.0
     end
 end
 

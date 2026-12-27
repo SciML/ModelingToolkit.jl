@@ -1109,13 +1109,16 @@ mutable struct TrackedDiscreteStorage{T, S, V, Time}
     positions::Vector{Vector{Int}}
     slot_values::Dict{Tuple{Int, Int}, V}
     initial_values::S
+    finalizer_writes::Dict{Int, Vector{Tuple{Int, Time, V}}}
+    finalizing::Bool
 
     function TrackedDiscreteStorage(
             buffers::T, initial_values::S, ::Type{V}, ::Type{Time}
         ) where {T, S, V, Time}
         return new{T, S, V, Time}(
             buffers, nothing, [Int[] for _ in eachindex(buffers)],
-            Dict{Tuple{Int, Int}, V}(), initial_values
+            Dict{Tuple{Int, Int}, V}(), initial_values,
+            Dict{Int, Vector{Tuple{Int, Time, V}}}(), false
         )
     end
 end
@@ -1148,32 +1151,30 @@ function track_discrete_save_times!(storage::TrackedDiscreteStorage{T, S, V, Tim
     return storage.save_times === times
 end
 
-# Value providers other than integrators have no discrete saves to precede
-capture_discrete_values!(provider, partitions, endpoint = nothing) = nothing
-
-function capture_discrete_values!(integ::SciMLBase.DEIntegrator, partitions, endpoint = nothing)
-    isempty(partitions) && return
+function discrete_saving_enabled(integ)
     if hasproperty(integ, :opts)
         opts = integ.opts
-        hasproperty(opts, :save_discretes) && !opts.save_discretes && return
+        hasproperty(opts, :save_discretes) && return opts.save_discretes
     end
+    return true
+end
+
+# Value providers other than integrators have no discrete saves to precede
+capture_discrete_values!(provider, partitions) = nothing
+
+function capture_discrete_values!(integ::SciMLBase.DEIntegrator, partitions)
+    isempty(partitions) && return
+    discrete_saving_enabled(integ) || return
     sol = SciMLBase.get_sol(integ)
     storage = discrete_save_storage(sol)
     storage === nothing && return
     times = current_time(sol)
     time = current_time(integ)
-    endpoint !== nothing || (!isempty(times) && last(times) == time) || return
+    (!isempty(times) && last(times) == time) || return
     track_discrete_save_times!(storage, times) || return
     ps = parameter_values(integ)
     for ts_idx in partitions
         is_full_discrete_partition(storage[ts_idx]) || continue
-        if endpoint !== nothing
-            # A transformed finalizer can save the endpoint itself before the solver does.
-            slot = max(endpoint, lastindex(times))
-            val = SciMLBase.get_saveable_values(sol, ps, ts_idx)
-            val === nothing || (storage.slot_values[(slot, ts_idx)] = val)
-            continue
-        end
         isempty(current_time(storage[ts_idx])) || continue
         val = nothing
         j = lastindex(times)
@@ -1188,6 +1189,42 @@ function capture_discrete_values!(integ::SciMLBase.DEIntegrator, partitions, end
         end
     end
     return
+end
+
+finalizer_write_position(provider, partitions) = nothing
+
+function finalizer_write_position(integ::SciMLBase.DEIntegrator, partitions)
+    isempty(partitions) && return nothing
+    sol = SciMLBase.get_sol(integ)
+    storage = discrete_save_storage(sol)
+    (storage === nothing || !storage.finalizing) && return nothing
+    return (storage, sol, lastindex(current_time(sol)) + 1)
+end
+
+record_finalizer_write!(::Nothing, integ, partitions) = nothing
+
+function record_finalizer_write!(position, integ, partitions)
+    storage, sol, slot = position
+    writes = storage.finalizer_writes
+    time = current_time(integ)
+    ps = parameter_values(integ)
+    for ts_idx in partitions
+        is_full_discrete_partition(storage[ts_idx]) || continue
+        value = SciMLBase.get_saveable_values(sol, ps, ts_idx)
+        value === nothing && continue
+        snapshots = get!(valtype(typeof(writes)), writes, ts_idx)
+        push!(snapshots, (slot, time, value))
+    end
+    return
+end
+
+function finalizer_saved_value(storage, ts_idx, time, slot)
+    writes = get(storage.finalizer_writes, ts_idx, nothing)
+    writes === nothing && return nothing
+    for (first_slot, write_time, value) in Iterators.reverse(writes)
+        first_slot <= slot && write_time == time && return value
+    end
+    return nothing
 end
 
 function SciMLBase.save_discretes!(

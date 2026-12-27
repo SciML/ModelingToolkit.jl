@@ -871,7 +871,11 @@ end
 function (ea::ExplicitAffect)(integ)
     capture_discrete_values!(integ, ea.mod_partitions)
     isempty(ea.dvs_to_update) || ea.u_up!(integ)
-    isempty(ea.ps_to_update) || ea.p_up!(integ)
+    if !isempty(ea.ps_to_update)
+        position = finalizer_write_position(integ, ea.mod_partitions)
+        ea.p_up!(integ)
+        record_finalizer_write!(position, integ, ea.mod_partitions)
+    end
     return ea.reset_jumps && reset_aggregated_jumps!(integ)
 end
 
@@ -973,7 +977,9 @@ function (ia::ImplicitAffect)(integ)
         throw(UnsolvableCallbackError(all_equations(ia.aff)))
     capture_discrete_values!(integ, ia.mod_partitions)
     ia.u_setter!(integ, ia.u_getter(affsol))
+    position = finalizer_write_position(integ, ia.mod_partitions)
     ia.p_setter!(integ, ia.p_getter(affsol))
+    record_finalizer_write!(position, integ, ia.mod_partitions)
     return ia.reset_jumps && reset_aggregated_jumps!(integ)
 end
 
@@ -1412,24 +1418,33 @@ function compile_affect(
     )
     compiled = _compile_affect(aff, cb, sys; default, kwargs...)
     transformed = transform_affect(compiled, aff, cb, sys, affect_transform, role)
+    transformed === nothing && return nothing
     if role === :finalize && aff !== nothing && !isempty(compiled.mod_partitions)
-        return FinalizeDiscreteAffect(transformed, compiled.mod_partitions)
+        return FinalizeDiscreteAffect(transformed)
     end
     return transformed
 end
 
-struct FinalizeDiscreteAffect{F, P}
+struct FinalizeDiscreteAffect{F}
     affect::F
-    partitions::P
 end
 
 function (finalize::FinalizeDiscreteAffect)(integ)
-    endpoint = if integ isa SciMLBase.DEIntegrator
-        lastindex(current_time(SciMLBase.get_sol(integ))) + 1
+    if !(integ isa SciMLBase.DEIntegrator) || !discrete_saving_enabled(integ)
+        return finalize.affect(integ)
     end
-    result = finalize.affect(integ)
-    capture_discrete_values!(integ, finalize.partitions, endpoint)
-    return result
+    sol = SciMLBase.get_sol(integ)
+    storage = discrete_save_storage(sol)
+    if storage === nothing || !track_discrete_save_times!(storage, current_time(sol))
+        return finalize.affect(integ)
+    end
+    was_finalizing = storage.finalizing
+    storage.finalizing = true
+    try
+        return finalize.affect(integ)
+    finally
+        storage.finalizing = was_finalizing
+    end
 end
 
 """
