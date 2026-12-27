@@ -299,3 +299,27 @@ end
     @test SciMLBase.successful_retcode(sol)
     @test sol[x][end] ≈ 1.5
 end
+
+@testset "Constant history in delay initialization equations" begin
+    @parameters τ = 0.5
+    @variables x(..)
+    @variables y(t) [guess = 0.0]
+    @named raw = System(
+        [D(x(t)) ~ x(t - τ) - x(t), D(y) ~ x(t - τ)], t;
+        initialization_eqs = [y ~ 2 * x(t - τ)]
+    )
+    sys = mtkcompile(raw)
+    prob = DDEProblem(
+        sys, [x(t) => 3.0], (0.0, 0.25);
+        build_initializeprob = true, constant_initialization_history = true
+    )
+    sol = solve(prob, MethodOfSteps(Tsit5()))
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[y][1] ≈ 6.0
+    @test sol[y][end] ≈ 6.75
+
+    remade = remake(prob; u0 = [x(t) => 4.0])
+    remade_sol = solve(remade, MethodOfSteps(Tsit5()))
+    @test SciMLBase.successful_retcode(remade_sol)
+    @test remade_sol[y][1] ≈ 8.0
+end

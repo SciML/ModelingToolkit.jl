@@ -1643,6 +1643,8 @@ struct InitializationMetadata{R <: ReconstructInitializeprob, GUU, SIU}
     the initialization.
     """
     additional_initialization_eqs::Vector{Equation}
+    "Whether to use the initial state for delays in explicit initialization equations."
+    constant_initialization_history::Bool
     """
     Whether to use `SCCNonlinearProblem` if possible.
     """
@@ -2357,6 +2359,7 @@ struct SciMLProblemOptions{expression}
     guesses::SymmapT
     verbosity::MTKVerbosity
     initialization_eqs::Vector{Equation}
+    constant_initialization_history::Bool
     fully_determined::Union{Nothing, Bool}
     check_initialization_units::Bool
     tofloat::Bool
@@ -2390,7 +2393,7 @@ function SciMLProblemOptions(
         floatT = Float64, u0Type = Nothing, u0_eltype = nothing,
         build_initializeprob::Bool = false, implicit_dae::Bool = false, guesses = AnyDict(),
         verbose = nothing, warn_initialize_determined = nothing,
-        initialization_eqs = Equation[],
+        initialization_eqs = Equation[], constant_initialization_history::Bool = false,
         fully_determined = nothing, check_initialization_units::Bool = false,
         tofloat::Bool = true, u0_constructor = identity, p_constructor = identity,
         check_length::Bool = true, symbolic_u0::Bool = false,
@@ -2421,7 +2424,7 @@ function SciMLProblemOptions(
     )
     return SciMLProblemOptions{E}(
         fn_opts, floatT, u0Type, u0_eltype, build_initializeprob, implicit_dae, guesses,
-        verbosity, initialization_eqs, fully_determined,
+        verbosity, initialization_eqs, constant_initialization_history, fully_determined,
         check_initialization_units, tofloat, u0_constructor, p_constructor, check_length,
         symbolic_u0, circular_dependency_max_cycle_length,
         circular_dependency_max_cycles, initsys_mtkcompile_kwargs, substitution_limit,
@@ -2468,7 +2471,7 @@ function maybe_build_initialization_problem(
         expression = Val{false}, kwargs...
     )
     (;
-        floatT, implicit_dae, initialization_eqs,
+        floatT, implicit_dae, initialization_eqs, constant_initialization_history,
         fully_determined, check_initialization_units, u0_constructor, p_constructor,
         circular_dependency_max_cycle_length,
         circular_dependency_max_cycles, initsys_mtkcompile_kwargs, use_scc,
@@ -2549,7 +2552,7 @@ function maybe_build_initialization_problem(
     meta = InitializationMetadata(
         orig_op,
         as_atomic_dict_with_defaults(Dict{SymbolicT, SymbolicT}(guesses), COMMON_NOTHING),
-        Vector{Equation}(initialization_eqs),
+        Vector{Equation}(initialization_eqs), constant_initialization_history,
         use_scc, time_dependent_init,
         ReconstructInitializeprob(
             sys, initsys; u0_constructor,
@@ -2744,6 +2747,7 @@ function _scimlproblem_options(
         build_initializeprob = supports_initialization(sys),
         implicit_dae = false, t = nothing, guesses = AnyDict(),
         verbose = nothing, warn_initialize_determined = nothing, initialization_eqs = [],
+        constant_initialization_history = false,
         eval_expression = false, eval_module = @__MODULE__, fully_determined = nothing,
         check_initialization_units = false, tofloat = true,
         check_length = true, warn_cyclic_dependency = nothing,
@@ -2761,7 +2765,8 @@ function _scimlproblem_options(
     opts = SciMLProblemOptions(
         sys;
         fn_opts, u0_eltype, build_initializeprob, implicit_dae, guesses,
-        verbose, warn_initialize_determined, initialization_eqs, fully_determined,
+        verbose, warn_initialize_determined, initialization_eqs, constant_initialization_history,
+        fully_determined,
         check_initialization_units, tofloat, u0_constructor, p_constructor, check_length,
         symbolic_u0, warn_cyclic_dependency, circular_dependency_max_cycle_length,
         circular_dependency_max_cycles, initsys_mtkcompile_kwargs, substitution_limit,
