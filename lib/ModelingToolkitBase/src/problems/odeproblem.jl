@@ -306,5 +306,16 @@ function check_compatible_system(
     check_no_constraints(sys, T)
     check_no_jumps(sys, T)
     check_no_noise(sys, T)
-    return check_is_continuous(sys, T)
+    check_is_continuous(sys, T)
+    return if (T === ODEProblem || T === ODEFunction) &&
+            !has_some_equations(sys) && !isempty(assertions(sys))
+        throw(
+            SystemCompatibilityError(
+                """
+                `$T` cannot evaluate assertions in `$(nameof(sys))` because the system has no equations.
+                Use a callback to check the conditions in an equation-free model.
+                """
+            )
+        )
+    end
 end
