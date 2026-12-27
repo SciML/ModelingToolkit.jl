@@ -10,6 +10,12 @@ Time-dependent initialization systems solve for the initial values of unknowns a
 the values of solvable parameters of the system. Time-independent initialization systems
 only solve for solvable parameters of the system.
 
+Time-dependent initialization turns variable initial conditions into equations.
+Entries in `op` override the corresponding initial conditions stored on `sys`.
+The generated system can substitute observables with their defining expressions.
+To build a numerical problem for a separate initialization solve, pass `sys` and
+the same operating point to [`InitializationProblem`](@ref).
+
 # Keyword arguments
 
 - `time_dependent_init`: Whether to create an initialization system for a time-dependent

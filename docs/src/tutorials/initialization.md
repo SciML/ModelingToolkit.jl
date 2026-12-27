@@ -500,9 +500,10 @@ corresponding equations) are also present in the initialization system.
 ## Diving Deeper: Constructing the Initialization System
 
 To get a better sense of the initialization system and to help debug it, you can construct
-the initialization system directly. The initialization system is a NonlinearSystem
-which requires the system-level information and the additional nonlinear equations being
-tagged to the system.
+the symbolic initialization system directly. As in `ODEProblem` construction, the initial
+conditions stored on the system are applied automatically, with entries in `op` taking
+precedence. Use [`InitializationProblem`](@ref) with the same system and operating point
+to build a numerical initialization problem that you can solve separately.
 
 ```@example init
 isys = generate_initializesystem(pend; op = [x => 1.0, y => 0.0], guesses = [λ => 1])
@@ -518,9 +519,9 @@ equations(isys)
 unknowns(isys)
 ```
 
-Notice that all initial conditions are treated as initial equations. Additionally, for systems
-with observables, those observables are too treated as initial equations. We can see the
-resulting simplified system via the command:
+A numeric initial condition for `x` appears as the equation `x ~ Initial(x)`.
+The initialization system can substitute observables with their defining expressions.
+Use `mtkcompile` to inspect the simplified system.
 
 ```@example init
 isys = mtkcompile(isys; fully_determined = false)
@@ -575,6 +576,9 @@ we can recreate the initialization solve directly:
 using NonlinearSolve
 sol = solve(iprob)
 ```
+
+The standalone solution exposes symbols from the initialization system. To evaluate
+an eliminated observable, use its defining expression from the original system.
 
 !!! note
 
