@@ -41,3 +41,16 @@ end
     sssol = solve(ssprob, DynamicSS(Rosenbrock23()); abstol = 1.0e-8, reltol = 1.0e-8)
     @test SciMLBase.successful_retcode(sssol)
 end
+
+@testset "Steady-state initialization infers a missing parameter" begin
+    @variables X1(t) X2(t)
+    @parameters k1 k2 Γ = missing [guess = 1.0]
+    eqs = [D(X1) ~ -k1 * X1 + k2 * (-X1 + Γ), X2 ~ -X1 + Γ]
+    @mtkcompile sys = System(eqs, t)
+    op = [X1 => 0.1, X2 => 3.9, k1 => 0.25, k2 => 0.75]
+    prob = SteadyStateProblem(sys, op)
+    sol = solve(prob, SSRootfind())
+    @test SciMLBase.successful_retcode(sol)
+    # The initial conditions give Γ = X1 + X2 = 4, so steady-state X1 = 3.
+    @test sol[X1] ≈ 3.0
+end
