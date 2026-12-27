@@ -76,7 +76,6 @@ end
 struct IsBoundValidator
     eqs_vars::Vector{Set{SymbolicT}}
     obs_vars::Vector{Set{SymbolicT}}
-    stack::OrderedSet{SymbolicT}
 end
 
 function IsBoundValidator(sys::System)
@@ -94,22 +93,12 @@ function IsBoundValidator(sys::System)
         SU.search_variables!(vars, eq.lhs; is_atomic = _is_atomic_inside_operator)
         push!(obs_vars, vars)
     end
-    return IsBoundValidator(eqs_vars, obs_vars, OrderedSet{SymbolicT}())
+    return IsBoundValidator(eqs_vars, obs_vars)
 end
 
-function (ibv::IsBoundValidator)(u::SymbolicT)
-    #=
-    For observed quantities, we check if a variable is connected to something that is bound to something further out.
-    In the following scenario
-    julia> observed(syss)
-        2-element Vector{Equation}:
-        sys₊y(tv) ~ sys₊x(tv)
-        y(tv) ~ sys₊x(tv)
-    sys₊y(t) is bound to the outer y(t) through the variable sys₊x(t) and should thus return is_bound(sys₊y(t)) = true.
-    When asking is_bound(sys₊y(t)), we know that we are looking through observed equations and can thus ask
-    if var is bound, if it is, then sys₊y(t) is also bound. This can lead to an infinite recursion, so we maintain a stack of variables we have previously asked about to be able to break cycles
-    =#
-    u in ibv.stack && return false # Cycle detected
+function (ibv::IsBoundValidator)(u::SymbolicT, visited::Set{SymbolicT} = Set{SymbolicT}())
+    u in visited && return false
+    push!(visited, u)
     for vars in ibv.eqs_vars
         u in vars || continue
         for var in vars
@@ -122,12 +111,9 @@ function (ibv::IsBoundValidator)(u::SymbolicT)
         for var in vars
             var === u && continue
             same_or_inner_namespace(u, var) || return true
-            push!(ibv.stack, u)
-            isbound = ibv(var)
-            pop!(ibv.stack)
-            # The variable we are comparing to can not come from an inner namespace,
-            # binding only counts outwards
-            isbound && !inner_namespace(u, var) && return true
+            # Only connections within the same namespace can propagate a binding.
+            inner_namespace(u, var) && continue
+            ibv(var, visited) && return true
         end
     end
     return false
