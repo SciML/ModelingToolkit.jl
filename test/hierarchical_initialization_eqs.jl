@@ -181,7 +181,7 @@ sol = solve(prob, Rodas5P())
     )
 
     u = model.delay.u
-    prob = DiscreteProblem(model, [u(k - 3) => 0.0, u(k - 2) => 0.0, u(k - 1) => 0.0], (0, 10))
-    @test prob[model.delay.y] == 0.0
-    @test prob[model.plant.x] == 0.0
+    prob = DiscreteProblem(model, [u(k - 3) => 2.0, u(k - 2) => 2.0, u(k - 1) => 2.0], (0, 10))
+    @test prob[model.delay.y] == 2.0
+    @test prob[model.plant.x] == 2.0
 end
