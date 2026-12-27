@@ -556,6 +556,33 @@ using ModelingToolkitBase: D_nounits
     @test isequal(sol[model.d][end], 1.0)
 end
 
+@testset "Continuous event updates a time-dependent parameter" begin
+    @mtkmodel SaturatedIntegrator begin
+        @parameters begin
+            limit = 1.0
+            saturated(t) = 0.0
+        end
+        @variables begin
+            output(t) = 0.0
+            forcing(t)
+        end
+        @equations begin
+            forcing ~ 2.0
+            D_nounits(output) ~ (1 - saturated) * forcing
+        end
+        @continuous_events begin
+            [output ~ limit] => [saturated ~ 1.0]
+        end
+    end
+
+    @mtkcompile sys = SaturatedIntegrator()
+    prob = ODEProblem(sys, [], (0.0, 2.0))
+    sol = solve(prob, Tsit5())
+
+    @test sol.t[end] == 2.0
+    @test sol[sys.output][end] ≈ 1.0
+end
+
 # Ensure that modules consisting MTKModels with component arrays and icons of
 # `Expr` type and `unit` metadata can be precompiled.
 module PrecompilationTest

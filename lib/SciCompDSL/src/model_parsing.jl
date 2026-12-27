@@ -143,11 +143,18 @@ function _model_macro(mod, fullname::Union{Expr, Symbol}, expr, isconnector)
         Ref(dict), [:defaults, :kwargs, :structural_parameters]
     )
 
+    continuous_events = Expr(:vect)
+    append!(continuous_events.args, c_evts)
+    if !isempty(c_evts)
+        continuous_events = :(
+            $(MTKBase.SymbolicContinuousCallback).($continuous_events; infer_discrete_parameters_for = $iv)
+        )
+    end
     sys = :(
         $type(
             $(_flatten_equations)(equations), $iv, variables, parameters;
             name, description = $description, systems, gui_metadata = $gui_metadata,
-            continuous_events = [$(c_evts...)], discrete_events = [$(d_evts...)],
+            continuous_events = $continuous_events, discrete_events = [$(d_evts...)],
             __legacy_defaults__ = defaults, costs = [$(costs...)], constraints = [$(cons...)], consolidate = $consolidate
         )
     )
