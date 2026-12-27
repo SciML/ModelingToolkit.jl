@@ -381,6 +381,9 @@ function __mtkcompile(
     if has_derivatives
         D = Differential(iv)
 
+        if any(eq -> !isdiffeq(eq) && hasderiv(eq.lhs), eqs)
+            isolate_linear_derivatives!(sys, eqs)
+        end
         diffeq_idxs = isdiffeq.(eqs)
         diffeqs = eqs[diffeq_idxs]
         alg_eqs = eqs[.!diffeq_idxs]
@@ -540,6 +543,44 @@ function __mtkcompile(
     @set! sys.bindings = new_binds
     @set! sys.initial_conditions = new_ics
     return sys
+end
+
+function isolate_linear_derivatives!(sys::System, eqs::Vector{Equation})
+    vars = SU.IRStructureSearchBuffer(get_irstructure(sys), Set{SymbolicT}())
+    candidates = Dict{SymbolicT, Tuple{Int, SymbolicT}}()
+    for (i, eq) in enumerate(eqs)
+        deriv = eq.lhs
+        explicit = isdifferential(deriv)
+        if !explicit
+            hasderiv(eq.lhs) || continue
+            empty!(vars)
+            SU.search_variables!(vars, eq.lhs; is_atomic = OperatorIsAtomic{SU.Operator}())
+            length(vars) == 1 || continue
+            deriv = only(vars)
+            isdifferential(deriv) || continue
+            SU.is_array_shape(SU.shape(deriv)) && continue
+        end
+        var = only(arguments(deriv))
+        # Keep residual equations when a derivative is already defined or has multiple candidates.
+        if explicit || haskey(candidates, var)
+            candidates[var] = (0, deriv)
+        else
+            candidates[var] = (i, deriv)
+        end
+    end
+
+    for (i, deriv) in values(candidates)
+        iszero(i) && continue
+        eq = eqs[i]
+        order = (operation(deriv)::Differential).order
+        empty!(vars)
+        SU.search_variables!(vars, eq.rhs; is_atomic = OnlyOperatorIsAtomic{Differential}())
+        any(v -> (operation(v)::Differential).order >= order, vars) && continue
+        coeff, offset, islinear = get_linear_expander_for!(sys, deriv, true)(eq.lhs)
+        islinear && !_iszero(coeff) || continue
+        eqs[i] = deriv ~ (eq.rhs - offset) / coeff
+    end
+    return eqs
 end
 
 """

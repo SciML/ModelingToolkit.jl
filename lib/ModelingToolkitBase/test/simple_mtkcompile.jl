@@ -19,3 +19,29 @@ using ModelingToolkitBase: t_nounits as t, D_nounits as D
         @test isequal(only(observed(sys)), X3 ~ Γ[1] - X1 - X2)
     end
 end
+
+@testset "Isolate a linear derivative on the left-hand side" begin
+    @variables x(t) y(t)
+    @parameters p d
+
+    @mtkcompile sys = System([D(x) / 2 ~ p - d * x], t)
+    @test isequal(only(equations(sys)), D(x) ~ (p - d * x) / (1 // 2))
+
+    D2 = Differential(t, 2)
+    @mtkcompile scaled = System([D2(x) / 2 ~ p - D(x)], t)
+    @mtkcompile explicit = System([D2(x) ~ (p - D(x)) / (1 // 2)], t)
+    @test isequal(equations(scaled), equations(explicit))
+
+    @named nonlinear = System([D(x)^2 ~ p], t)
+    @test_throws ArgumentError mtkcompile(nonlinear)
+
+    @named coupled = System([D(x) + D(y) ~ p, y ~ x], t)
+    @test_throws ArgumentError mtkcompile(coupled)
+
+    @named repeated = System([D(x) / 2 ~ D(x) + p], t)
+    @test_throws ArgumentError mtkcompile(repeated)
+
+    @mtkcompile residual = System([D(x) ~ p, D(x) / 2 ~ y], t)
+    @test isequal(first(equations(residual)), D(x) ~ p)
+    @test isequal(last(equations(residual)), 0 ~ y - p / 2)
+end
