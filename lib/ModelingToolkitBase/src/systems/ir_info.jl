@@ -1,4 +1,19 @@
-const ObsSubberT = typeof(SU.IRSubstituter{false}(IRStructure{VartypeT}(), Dict{SymbolicT, SymbolicT}()))
+function filter_observed_substitution(aliases, expr::SymbolicT)
+    SU.default_substitute_filter(expr) && return true
+    isempty(aliases) && return false
+    return Moshi.Match.@match expr begin
+        BSImpl.Term(; f) && if f isa SymbolicT end => haskey(aliases, f)
+        _ => false
+    end
+end
+
+const NO_DELAYED_ALIASES = Dict{SymbolicT, SymbolicT}()
+const ObsSubberT = typeof(
+    SU.IRSubstituter{false}(
+        IRStructure{VartypeT}(), Dict{SymbolicT, SymbolicT}();
+        filterer = Base.Fix1(filter_observed_substitution, NO_DELAYED_ALIASES)
+    )
+)
 
 struct IRInfo
     bound_ps_idxs::Vector{Int}
@@ -13,7 +28,32 @@ end
 
 function should_invalidate_mutable_cache_entry(::Type{IRInfo}, patch::NamedTuple)
     return haskey(patch, :eqs) || haskey(patch, :bindings) || haskey(patch, :parameter_bindings_graph) ||
-        haskey(patch, :observed) || haskey(patch, :schedule) || haskey(patch, :irstructure)
+        haskey(patch, :observed) || haskey(patch, :schedule) || haskey(patch, :irstructure) ||
+        haskey(patch, :unknowns) || haskey(patch, :is_dde) || haskey(patch, :iv)
+end
+
+function delayed_aliases(sys::System, obs)
+    iv = get_iv(sys)::SymbolicT
+    states = Set(unknowns(sys))
+    aliases = Dict{SymbolicT, SymbolicT}()
+    # Resolve function symbols so calls at shifted times follow the same alias.
+    for eq in obs
+        Moshi.Match.@match (eq.lhs, eq.rhs) begin
+            (BSImpl.Term(f, args), BSImpl.Term(g, rhs_args)) &&
+                if f isa SymbolicT && g isa SymbolicT &&
+                    length(args) == length(rhs_args) == 1 &&
+                    isequal(args[1], iv) && isequal(rhs_args[1], iv)
+            end => begin
+                if eq.rhs in states
+                    aliases[f] = g
+                elseif haskey(aliases, g)
+                    aliases[f] = aliases[g]
+                end
+            end
+            _ => nothing
+        end
+    end
+    return aliases
 end
 
 function get_ir_info(sys::System)
@@ -22,10 +62,12 @@ function get_ir_info(sys::System)
         return info
     end
     ir = get_irstructure(sys)
-    sizehint!(ir, 50 * length(observed(sys)) + 10 * length(equations(sys)))
+    obs = observed(sys)
+    sizehint!(ir, 50 * length(obs) + 10 * length(equations(sys)))
 
-    subrules = Dict{SymbolicT, SymbolicT}()
-    subber = SU.IRSubstituter{false}(ir, subrules)
+    aliases = is_dde(sys) && !isempty(obs) ? delayed_aliases(sys, obs) : NO_DELAYED_ALIASES
+    subrules = copy(aliases)
+    subber = SU.IRSubstituter{false}(ir, subrules; filterer = Base.Fix1(filter_observed_substitution, aliases))
 
     pbg = get_parameter_bindings_graph(sys)
     if pbg === nothing
@@ -44,7 +86,6 @@ function get_ir_info(sys::System)
         subrules[par] = newsym
     end
 
-    obs = observed(sys)
     obs_vars_idxs = Int[]
     obs_idxs = Int[]
     sizehint!(obs_vars_idxs, length(obs))

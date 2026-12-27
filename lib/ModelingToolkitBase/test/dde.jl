@@ -1,7 +1,7 @@
 using ModelingToolkitBase, DelayDiffEq, OrdinaryDiffEq, StaticArrays, Test
 import DiffEqNoiseProcess
 using SymbolicIndexingInterface: current_time, get_history_function, is_markovian,
-    parameter_values, state_values
+    is_variable, parameter_values, state_values, variable_index
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 using Setfield: @set!
 
@@ -150,6 +150,24 @@ prob_sa = SDDEProblem(
     sys, [x(t) => 1.0 + t], tspan; constant_lags = (τ,), u0_constructor = SVector{1}
 )
 @test prob_sa.u0 isa SVector{1, Float64}
+
+if @isdefined(ModelingToolkit)
+    @testset "SDDE history through a connected alias" begin
+        @variables x(t) = 3.0 + t z(t) = 0.0 signal(..)
+        @parameters lag = 2.0
+        @brownians noise
+        @named source = System([D(x) ~ -x], t)
+        @named sink = System([D(z) ~ signal(t - lag) + noise], t)
+        @named connected = System([sink.signal ~ source.x], t; systems = [source, sink])
+        sys = mtkcompile(connected)
+
+        @test !is_variable(sys, sys.sink.signal)
+        prob = SDDEProblem(sys, [], (0.0, 1.0))
+        drift = similar(prob.u0)
+        prob.f(drift, prob.u0, prob.h, prob.p, 0.0)
+        @test drift[variable_index(sys, sys.sink.z)] == 1.0
+    end
+end
 
 @parameters x(..) a
 
