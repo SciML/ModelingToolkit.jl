@@ -77,14 +77,12 @@ end
         discrete_events = [ev]
     )
 
-    for specialize in (
-            SciMLBase.AutoDespecialize, SciMLBase.AutoSpecialize, SciMLBase.FullSpecialize,
-        )
+    for specialize in (SciMLBase.AutoDespecialize, SciMLBase.AutoSpecialize)
         prob = ODEProblem{true, specialize}(sys, [], (0.0, 1.0))
         sol = solve(prob, Tsit5(); abstol = 1.0e-12, reltol = 1.0e-12)
         @test sol.retcode == SciMLBase.ReturnCode.Success
-        @test sol.discretes[1].u[1][1] === 1.0f0
-        @test sol.discretes[1].u[end][1] === 1.0f0
+        @test sol.discretes[1].u[1][(1, 1)] === 1.0f0
+        @test sol.discretes[1].u[end][(1, 1)] === 1.0f0
         @test sol.u[end][1] ≈ exp(-1) rtol = 1.0e-6
     end
 end

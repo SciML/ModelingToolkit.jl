@@ -517,7 +517,7 @@ if !@isdefined(ModelingToolkit)
         )
         sol32 = solve(prob32, Tsit5(); abstol = 1.0e-12, reltol = 1.0e-12)
         @test sol32.retcode == SciMLBase.ReturnCode.Success
-        @test eltype(sol32.discretes[1].u[1]) === Float32
+        @test typeof(sol32.discretes[1].u[1][(1, 1)]) === Float32
         @test sol32[x][end] ≈ 3.5 + sqrt(2) rtol = 1.0e-6
 
         @discretes d64(t)::Float64
@@ -535,7 +535,7 @@ if !@isdefined(ModelingToolkit)
         )
         sol64 = solve(prob64, Tsit5(); abstol = 1.0e-12, reltol = 1.0e-12)
         @test sol64.retcode == SciMLBase.ReturnCode.Success
-        @test eltype(sol64.discretes[1].u[1]) === Float64
+        @test typeof(sol64.discretes[1].u[1][(1, 1)]) === Float64
         @test sol64[x][end] ≈ 4.5 rtol = 1.0e-6
     end
 
