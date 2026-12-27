@@ -1,7 +1,7 @@
 using ModelingToolkitBase, OrdinaryDiffEq, NonlinearSolve, Test
 using OrdinaryDiffEqBDF
 using StochasticDiffEq, DelayDiffEq, JumpProcesses
-using ForwardDiff, StaticArrays
+using ForwardDiff, StaticArrays, Random
 using RuntimeGeneratedFunctions: RuntimeGeneratedFunction
 using SymbolicIndexingInterface, SciMLStructures
 using SciMLStructures: Tunable
@@ -24,7 +24,7 @@ end
 @parameters g
 @variables x(t) y(t) [state_priority = 10] λ(t) yˍt(t) xˍt(t) xˍtt(t)
 # Manually do index reduction to allow testing with MTKBase
-function index_reduced_pend(; name, inline_linear_sccs = true, kwargs...)
+function index_reduced_pend(; name, inline_linear_sccs = true, initialization_eqs = Equation[], kwargs...)
     @parameters g
     @variables x(t) y(t) [state_priority = 10] λ(t) yˍt(t) xˍt(t) xˍtt(t)
     return if @isdefined(ModelingToolkit)
@@ -34,7 +34,7 @@ function index_reduced_pend(; name, inline_linear_sccs = true, kwargs...)
             x^2 + y^2 ~ 1
         ]
         mtkcompile(
-            System(eqs, t; name);
+            System(eqs, t; name, initialization_eqs);
             reassemble_alg = StructuralTransformations.DefaultReassembleAlgorithm(;
                 inline_linear_sccs
             ), kwargs...
@@ -49,7 +49,10 @@ function index_reduced_pend(; name, inline_linear_sccs = true, kwargs...)
             D(yˍt) ~ -g + y * λ
             0 ~ -2yˍt^2 - 2xˍt^2 - 2x * xˍtt - 2y * (-g + y * λ)
         ]
-        System(eqs, t, [xˍt, y, x, yˍt, λ], [g]; observed = [xˍtt ~ λ * x], name)
+        System(
+            eqs, t, [xˍt, y, x, yˍt, λ], [g];
+            observed = [xˍtt ~ λ * x], name, initialization_eqs
+        )
     end
 end
 @named pend = index_reduced_pend()
@@ -240,6 +243,80 @@ end
     @test ModelingToolkitBase.initialization_deficit_message(
         :ExtraVariablesSystemException, (3, 3)
     ) === nothing
+end
+
+@testset "Underdetermined init message names parameters with missing value" begin
+    @parameters pm
+    msg = ModelingToolkitBase.initialization_structure_error_message(
+        :ExtraVariablesSystemException, "The system is unbalanced.", (1, 2), ["pm"]
+    )
+    @test occursin("`pm` has a value of `missing`", msg)
+    # The example value is a placeholder, so it is valid for array parameters too
+    @test occursin("pm => value", msg)
+    @test !occursin("pm => 1.0", msg)
+
+    msg = ModelingToolkitBase.initialization_structure_error_message(
+        :ExtraVariablesSystemException, "The system is unbalanced.", (1, 2)
+    )
+    @test !occursin("`missing`", msg)
+
+    old = ModelingToolkitBase.show_api_guidance!(false)
+    try
+        msg = ModelingToolkitBase.initialization_structure_error_message(
+            :ExtraVariablesSystemException, "The system is unbalanced.", (1, 2), ["pm"]
+        )
+        # The name stays; only the guidance naming ModelingToolkit API is left out
+        @test occursin("`pm` has a value of `missing`", msg)
+        @test !occursin("ODEProblem", msg)
+        @test !occursin("initialization_eqs", msg)
+    finally
+        ModelingToolkitBase.show_api_guidance!(old)
+    end
+end
+
+@testset "Issue #5405" begin
+    @variables x(t) = 0
+    @parameters p = missing [guess = 0.0]
+    @named sys = System([D(x) ~ ifelse(p > 0.5, 1.0, 0.0)], t)
+    ssys = mtkcompile(sys)
+    err = try
+        ODEProblem(ssys, [], (0.0, 1.0); fully_determined = true)
+        nothing
+    catch e
+        e
+    end
+    @test err isa ERRMOD.ExtraVariablesSystemException
+    @test occursin("`p` has a value of `missing`", sprint(showerror, err))
+end
+
+@testset "Hint does not single out a parameter already set by initialization_eqs" begin
+    @variables x(t) = 0
+    @parameters p = missing [guess = 0.0] q = missing [guess = 0.0]
+    @named sys = System([D(x) ~ p + q], t)
+    ssys = mtkcompile(sys)
+    err = try
+        ODEProblem(
+            ssys, [], (0.0, 1.0);
+            initialization_eqs = [p ~ 4.0], fully_determined = true
+        )
+        nothing
+    catch e
+        e
+    end
+    @test err isa ERRMOD.ExtraVariablesSystemException
+    msg = sprint(showerror, err)
+    # Both bindings are listed, but the example doesn't name one of them
+    @test occursin("`p`", msg)
+    @test occursin("`q`", msg)
+    @test occursin("name => value", msg)
+    @test !occursin("p => value", msg)
+    # Supplying only the undetermined one is enough
+    prob = ODEProblem(
+        ssys, [q => 2.0], (0.0, 1.0);
+        initialization_eqs = [p ~ 4.0], fully_determined = true
+    )
+    @test prob.ps[p] == 4.0
+    @test prob.ps[q] == 2.0
 end
 
 @connector function Port(; name, p = nothing, dm = 0)
@@ -823,6 +900,45 @@ end
     ) |>
         mtkcompile
     @test_nowarn ODEProblem(sys, [D(x) => 1.0], (0.0, 1.0))
+end
+
+@testset "Composite derivative in pendulum initialization" begin
+    @named pend = index_reduced_pend(; initialization_eqs = [D((1 + y)^2) ~ 2])
+    pend = complete(pend)
+    prob = ODEProblem(
+        pend, [y => 0.0, g => 1.0], (0.0, 1.0);
+        guesses = [x => 0.9, λ => 0.0], missing_guess_value
+    )
+    initsys = prob.f.initialization_data.initializeprob.f.sys
+    @test !any(
+        eq -> ModelingToolkitBase.recursive_hasoperator(Differential, eq.lhs) ||
+            ModelingToolkitBase.recursive_hasoperator(Differential, eq.rhs),
+        Iterators.flatten((equations(initsys), observed(initsys)))
+    )
+    integ = init(prob, Rodas5P(); abstol = 1.0e-12, reltol = 1.0e-12)
+    @test SciMLBase.successful_retcode(SciMLBase.check_error(integ))
+
+    # At y = 0 the unit circle gives x = ±1.
+    # The chain rule gives 2(1 + y)y′ = 2, so y′ = 1.
+    # Differentiating the circle once gives x′ = 0. Differentiating again
+    # gives 0 = x′^2 + y′^2 + x*x″ + y*y″ = 1 + λ on either branch.
+    x0, y0 = integ[x], integ[y]
+    @test abs(x0) ≈ 1.0
+    @test y0 ≈ 0.0 atol = 1.0e-10
+    @test 2 * (1 + y0) * integ[D(y)] ≈ 2.0
+    @test integ[λ] ≈ -1.0
+    @test x0^2 + y0^2 ≈ 1.0
+end
+
+@testset "Whole-array derivative in initialization equations" begin
+    @variables u(t)[1:2]
+    eqs = [0 ~ D(u[i]) + u[i] for i in 1:2]
+    sys = complete(System(eqs, t, [u], []; name = :sys, initialization_eqs = [D(u) ~ [1.0, 2.0]]))
+    prob = DAEProblem(sys, [], (0.0, 1.0); build_initializeprob = true, guesses = [u => zeros(2)])
+    integ = init(prob, DFBDF())
+    @test SciMLBase.successful_retcode(SciMLBase.check_error(integ))
+    @test integ.du ≈ [1.0, 2.0]
+    @test integ[u] ≈ [-1.0, -2.0]
 end
 
 # https://github.com/SciML/ModelingToolkit.jl/issues/3049
@@ -2178,6 +2294,38 @@ end
     end
 end
 
+@testset "Issue#5310: `NoInit` starts at the given `u0`" begin
+    @variables x(t) y(t)
+    @parameters k = 1.0 x_init = 1.0
+    @mtkcompile sys = System(
+        [D(x) ~ -k * x + y, 0 ~ y^3 + y - x], t, [x, y], [k, x_init];
+        initialization_eqs = [x ~ x_init], guesses = [y => 0.5]
+    )
+    prob = ODEProblem(sys, [], (0.0, 1.0))
+    # A consistent state other than the one the initialization equations give
+    new_u0 = similar(prob.u0)
+    new_u0[variable_index(sys, x)] = 2.0
+    new_u0[variable_index(sys, y)] = 1.0
+    noinit = SciMLBase.NoInit()
+
+    prob2 = remake(prob; u0 = new_u0)
+    @test init(prob2, Rodas5P(); initializealg = noinit).u == new_u0
+    sol = solve(prob2, Rodas5P(); initializealg = noinit)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u[1] == new_u0
+
+    prob3 = ODEProblem(prob.f, copy(new_u0), prob.tspan, prob.p)
+    @test init(prob3, Rodas5P(); initializealg = noinit).u == new_u0
+
+    prob4 = remake(prob; u0 = new_u0, initializealg = noinit)
+    @test init(prob4, Rodas5P()).u == new_u0
+
+    # Initialization still runs by default and gives `x ~ x_init`
+    integ = init(prob2, Rodas5P())
+    @test integ[x] ≈ 1.0
+    @test integ[y]^3 + integ[y] ≈ integ[x] atol = 1.0e-6
+end
+
 @testset "Initialization copies solved `u0` to `p`" begin
     @parameters σ ρ β A[1:3]
     @variables x(t) y(t) z(t) w(t) w2(t)
@@ -2725,4 +2873,40 @@ end
             sys, op, (0.0, 1.0); guesses = [u => [0.0, 0.0]]
         )
     end
+end
+
+@testset "Missing values for variables of integer type are integers of that type" begin
+    @variables x(t)
+    @parameters b::Bool n::Int
+    # `b` and `n` only appear in conditions, so the initialization system cannot solve for
+    # them through an equation and they remain unknowns that need a value or guess
+    @mtkcompile sys = System([D(x) ~ ifelse(b, -x, x) + ifelse(n > 0, 1, 0)], t)
+    op = [x => 0.0, b => missing, n => missing]
+
+    prob = ODEProblem(sys, op, (0.0, 1.0); missing_guess_value = MissingGuessValue.Constant(1.0))
+    @test prob.ps[b] === true
+    @test prob.ps[n] === 1
+    @test_throws "in the `missing_guess_value` cannot be converted to its declared type" ODEProblem(
+        sys, op, (0.0, 1.0); missing_guess_value = MissingGuessValue.Constant(0.5)
+    )
+
+    for missing_guess_value in (
+            MissingGuessValue.HashedRandom(), MissingGuessValue.Random(Random.Xoshiro(1)),
+        )
+        prob = ODEProblem(sys, op, (0.0, 1.0); missing_guess_value)
+        @test prob.ps[b] isa Bool
+        @test prob.ps[n] isa Int
+    end
+
+    @test_throws ModelingToolkitBase.MissingGuessError ODEProblem(
+        sys, op, (0.0, 1.0); missing_guess_value = MissingGuessValue.Error()
+    )
+
+    # a guess takes precedence
+    prob = ODEProblem(
+        sys, op, (0.0, 1.0); guesses = [b => true, n => 2],
+        missing_guess_value = MissingGuessValue.Constant(0.0)
+    )
+    @test prob.ps[b] === true
+    @test prob.ps[n] === 2
 end

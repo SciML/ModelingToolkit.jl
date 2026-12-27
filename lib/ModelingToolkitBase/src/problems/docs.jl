@@ -76,6 +76,29 @@ an error.
 const TIME_DEPENDENT_PROBLEM_KWARGS = """
 - `callback`: An extra callback or `CallbackSet` to add to the problem, in addition to the
   ones defined symbolically in the system.
+- `affect_transform`: A function `(affect, event, sys; role) -> affect` applied to every
+  compiled affect of the system's symbolic events before it is put in its callback, for
+  packages that run affects somewhere other than the integrator they were compiled for
+  (e.g. a GPU kernel). `affect` is the compiled callable, called with the integrator, and
+  `role` is the slot it fills: one of `:affect`, `:affect_neg`, `:initialize` and
+  `:finalize`. `event` is the `SymbolicContinuousCallback` or `SymbolicDiscreteCallback`.
+  The transform runs once per slot, also when an event uses one affect for both edges, and
+  only for slots the event defines: a slot without an affect keeps the placeholder the
+  callback uses for it (`EMPTY_AFFECT`, `SciMLBase.INITIALIZE_DEFAULT` or `nothing`). The
+  callbacks themselves (event timing, root finding, reinitialization) are built as usual.
+  See also `without_parameter_hooks` and `functional_affect_parts`.
+- `save_discretes`: Whether events save the values of the discrete parameters they update,
+  as the timeseries of `sol.ps[...]`. It is stored on the problem and passed to `solve` as
+  the integrator option of the same name, so a value passed to `solve` takes precedence; the
+  callbacks are built the same way either way. `false` disables the saves the events make,
+  so the timeseries of the discretes are empty, and reading a value that needs one of them
+  at some time (e.g. `sol[z]` or `sol(t; idxs = z)` for an observed `z` that depends on
+  one) throws an error. Building the solution still reads and copies the parameter object
+  once, to set up those timeseries. The option also applies to the callbacks passed with
+  `callback`. It needs a solver that supports it. OrdinaryDiffEq does, though before
+  OrdinaryDiffEqCore 4.19 it still saves the discretes at initialization, as DelayDiffEq
+  does before 6.4.3. JumpProcesses' `SSAStepper` ignores the value stored on the problem,
+  so it saves the discretes anyway, and throws a `MethodError` when it is passed to `solve`.
 """
 
 const PROBLEM_INTERNALS_HEADER = """
@@ -345,14 +368,23 @@ const ADTYPE_PROBLEM_KWARGS = """
 
 const INPUTFN_KWARGS = """
 - `inputs`: The variables in the input vector. The system must have been simplified using
-  `mtkcompile` with these variables passed as `inputs`.
+  `mtkcompile` with these variables passed as `inputs`. The input argument `u` of `f`,
+  `jac`, `tgrad` and `controljac` has one entry per element of `inputs`, in the order
+  given. A whole array variable is one entry holding the array, and an indexed scalar
+  such as `u[2]` is one scalar entry. The columns of `controljac` are scalar: each whole
+  array is expanded into its elements in column-major order, and indexed scalars keep the
+  order given.
 - `disturbance_inputs`: The disturbance input variables. The system must have been
   simplified using `mtkcompile` with these variables passed as `disturbance_inputs`.
+- When `eval_expression = true`, use `Base.invokelatest` to call a derivative from the
+  same Julia function that constructed it.
 """
 
 const CONTROLJAC_KWARGS = """
 - `controljac`: Whether to symbolically compute and generate code for the jacobian of
-  the ODE with respect to the inputs.
+  the ODE with respect to the inputs. Like `f`, it is called as `controljac(x, u, p, t)`
+  or `controljac(J, x, u, p, t)`. With `sparse = true`, `J` must be a copy of
+  `controljac_prototype`.
 """
 
 const PARAMJAC_KWARGS = """

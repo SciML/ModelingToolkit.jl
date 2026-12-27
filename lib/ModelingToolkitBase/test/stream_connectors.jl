@@ -1,9 +1,12 @@
 using Test
+using LinearAlgebra
+using NonlinearSolve
 using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 using Symbolics
 using OrdinaryDiffEq
 using SciMLBase
+using SymbolicIndexingInterface: ProblemState, getu
 import SymbolicUtils as SU
 
 @connector function TwoPhaseFluidPort(; name, P = 0.0, m_flow = 0.0, h_outflow = 0.0)
@@ -171,8 +174,8 @@ ssort(eqs) = sort(eqs, by = string)
         0 ~ port_a.m_flow
         0 ~ port_b.m_flow
         port_a.P ~ port_b.P
-        port_a.h_outflow ~ instream(port_b.h_outflow)
-        port_b.h_outflow ~ instream(port_a.h_outflow)
+        port_a.h_outflow ~ port_b.h_outflow
+        port_b.h_outflow ~ port_a.h_outflow
     ]
 )
 @test equations(expand_connections(sys)) ⊇
@@ -302,8 +305,8 @@ sys_exp = expand_connections(compose(sys, [sp1, sp2]))
         0 ~ sp1.m_flow
         0 ~ sp2.m_flow
         sp1.P ~ sp2.P
-        sp1.h_outflow ~ ModelingToolkitBase.instream(sp2.h_outflow)
-        sp2.h_outflow ~ ModelingToolkitBase.instream(sp1.h_outflow)
+        sp1.h_outflow ~ sp2.h_outflow
+        sp2.h_outflow ~ sp1.h_outflow
     ]
 )
 
@@ -724,3 +727,120 @@ end
     term = Symbolics.STerm(ModelingToolkitBase.instream_rt, [Val(1), Val(1), x, y, a, b]; type = Real, shape = UnitRange{Int}[])
     @test isequal(term, SU.scalarize(term))
 end
+
+@testset "Issue#5217: `instream_rt` outer weights use Modelica §15.2 sign" begin
+    @connector function SPort5217(; name)
+        @variables p(t) m(t) [connect = Flow] h(t) [connect = Stream]
+        System(Equation[], t, [p, m, h], []; name)
+    end
+
+    function Src5217(; name, q0, x0)
+        @named port = SPort5217()
+        @variables x(t) = x0 q(t) = q0
+        System([port.m ~ -q, port.h ~ x, D(x) ~ -x, D(q) ~ -q], t; name, systems = [port])
+    end
+
+    function Recv5217(; name, flow = nothing)
+        @named port = SPort5217()
+        @variables z(t) = 3.0
+        eqs = [port.h ~ z, D(z) ~ instream(port.h) - z]
+        push!(eqs, isnothing(flow) ? port.p ~ 1.0 : port.m ~ flow)
+        System(eqs, t; name, systems = [port])
+    end
+
+    function Group5217(; name, inner_flow = 0.5, receiver_flow = nothing, two_inlets = false)
+        @named gp = SPort5217()
+        @named gp2 = SPort5217()
+        @named s1 = Src5217(q0 = inner_flow, x0 = 2.0)
+        @named r = Recv5217(flow = receiver_flow)
+        ports = two_inlets ? [gp, gp2, s1.port, r.port] : [gp, s1.port, r.port]
+        systems = two_inlets ? [gp, gp2, s1, r] : [gp, s1, r]
+        System([connect(ports...)], t; name, systems)
+    end
+
+    function check_stream_derivative(model, receiver, expected; zero_flow = nothing)
+        sys = mtkcompile(model)
+        prob = ODEProblem(sys, [], (0.0, 1.0); jac = false)
+        u = copy(prob.u0)
+        mass_matrix = prob.f.mass_matrix
+        algebraic = mass_matrix === I ? Int[] : findall(iszero, diag(mass_matrix))
+        if !isempty(algebraic)
+            residual(x, _) = begin
+                state = u .+ zero(eltype(x))
+                state[algebraic] .= x
+                prob.f(state, prob.p, 0.0)[algebraic]
+            end
+            nlsol = solve(NonlinearProblem(residual, u[algebraic]), NewtonRaphson(); abstol = 1.0e-14)
+            @test SciMLBase.successful_retcode(nlsol)
+            u[algebraic] .= nlsol.u
+        end
+        rhs = prob.f(u, prob.p, 0.0)
+        if !isempty(algebraic)
+            @test maximum(abs, rhs[algebraic]) <= 1.0e-12
+        end
+        if !isnothing(zero_flow)
+            state = ProblemState(; u, p = prob.p, t = 0.0)
+            @test getu(prob, zero_flow(sys))(state) ≈ 0.0 atol = 1.0e-12
+        end
+        idx = findfirst(isequal(receiver(sys)), unknowns(sys))
+        @test rhs[idx] ≈ expected atol = 1.0e-12
+    end
+
+    for (label, inner_flow, receiver_flow, outer_flows, outer_values, expected) in (
+            ("One connected inlet", -1.0, 0.9, (1.5, 0.4), (4.0, 3.0), 15 / 19),
+            ("Two connected inlets", 0.5, nothing, (0.375, 0.125), (1.0, 5.0), -1.0),
+        )
+        @testset "$label" begin
+            two_inlets = isnothing(receiver_flow)
+            @named group = Group5217(; inner_flow, receiver_flow, two_inlets)
+            @named supply = Src5217(q0 = outer_flows[1], x0 = outer_values[1])
+            other = if two_inlets
+                Src5217(name = :other, q0 = outer_flows[2], x0 = outer_values[2])
+            else
+                Recv5217(name = :other)
+            end
+            eqs = two_inlets ? [
+                    connect(group.gp, supply.port),
+                    connect(group.gp2, other.port),
+                ] : [
+                    connect(group.gp, supply.port, other.port),
+                ]
+            @named model = System(eqs, t; systems = [group, supply, other])
+            check_stream_derivative(model, sys -> sys.group.r.z, expected)
+        end
+    end
+
+    @testset "Standalone unconnected boundary" begin
+        @named group = Group5217()
+        check_stream_derivative(group, sys -> sys.r.z, -1.0; zero_flow = sys -> sys.gp.m)
+    end
+
+    @testset "Wrapped unconnected boundary" begin
+        @named group = Group5217()
+        @named model = System(Equation[], t; systems = [group])
+        check_stream_derivative(model, sys -> sys.group.r.z, -1.0; zero_flow = sys -> sys.group.gp.m)
+    end
+
+    for (label, other_flow, expected) in (
+            ("Zero net flow", -0.25, -1.0),
+            ("Two incoming flows", 0.125, 3 / 7),
+        )
+        @testset "Intermediate junction: $label" begin
+            @named group = Group5217()
+            @named inlet1 = SPort5217()
+            @named inlet2 = SPort5217()
+            @named junction = System(
+                [connect(group.gp, inlet1, inlet2)], t; systems = [group, inlet1, inlet2]
+            )
+            @named supply = Src5217(q0 = 0.25, x0 = 4.0)
+            @named other = Src5217(q0 = other_flow, x0 = 8.0)
+            @named model = System(
+                [connect(junction.inlet1, supply.port), connect(junction.inlet2, other.port)],
+                t; systems = [junction, supply, other]
+            )
+            check_stream_derivative(model, sys -> sys.junction.group.r.z, expected)
+        end
+    end
+end
+
+include("instream_jacobian.jl")

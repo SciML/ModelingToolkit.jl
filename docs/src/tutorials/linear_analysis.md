@@ -8,6 +8,8 @@ Linear analysis refers to the process of linearizing a nonlinear model and analy
   - [`linearize`](@ref) can be called with two analysis points denoting the input and output of the linearized system.
   - [`open_loop`](@ref) return a new (nonlinear) system where the loop has been broken in the analysis point, i.e., the connection the analysis point usually implies has been removed.
 
+For models with clocked (synchronous) subsystems, `get_sensitivity`, `get_comp_sensitivity` and `get_looptransfer` accept the keyword argument `hybrid = true`, and `linearize_hybrid` accepts analysis points as inputs and outputs. They return one linear system per clock partition together with the connections between the partitions, see [Hybrid systems with clock partitions](@ref).
+
 An analysis point can be created explicitly using the constructor [`AnalysisPoint`](@ref), or automatically when connecting two causal components using `connect`:
 
 ```julia
@@ -75,8 +77,10 @@ using ModelingToolkit: t_nounits as t
 @named P = FirstOrder(k = 1, T = 1) # A first-order system with pole in -1
 @named C = Gain(-1)             # A P controller
 
-eqs = [connect(P.output, :plant_output, C.input)  # Connect with an automatically created analysis point called :plant_output
-       connect(C.output, :plant_input, P.input)]
+eqs = [
+    connect(P.output, :plant_output, C.input)  # Connect with an automatically created analysis point called :plant_output
+    connect(C.output, :plant_input, P.input)
+]
 sys = System(eqs, t, systems = [P, C], name = :feedback_system)
 
 matrices_S = get_sensitivity(sys, sys.plant_input)[1] # Compute the matrices of a state-space representation of the (input)sensitivity function.
@@ -90,8 +94,11 @@ We create `ControlSystemsBase.StateSpace` objects using
 using ControlSystemsBase, Plots
 S = ss(matrices_S...)
 T = ss(matrices_T...)
-bodeplot([S, T], lab = ["S" "" "T" ""], plot_title = "Bode plot of sensitivity functions",
-    margin = 5Plots.mm)
+bodeplot(
+    [S, T], lab = ["S" "" "T" ""],
+    plot_title = "Bode plot of sensitivity functions",
+    margin = 5Plots.mm
+)
 ```
 
 The sensitivity functions obtained this way should be equivalent to the ones obtained with the code below
