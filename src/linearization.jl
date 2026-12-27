@@ -1199,31 +1199,12 @@ function Base.showerror(io::IO, err::IONotFoundError)
             maybe_namespace_issue = true
         end
     end
-    return if maybe_namespace_issue
+    return if maybe_namespace_issue && err.variant != "inputs"
         println(
             io, """
-            Some of the missing variables are namespaced with the name of the system \
-            `$(err.sysname)` passed to `mtkcompile`. This may be indicative of a namespacing \
-            issue. `mtkcompile` requires that the $(err.variant) provided are not namespaced \
-            with the name of the root system. This issue can occur when using `getproperty` \
-            to access the variables passed as $(err.variant). For example:
-
-            ```julia
-            @named sys = MyModel()
-            inputs = [sys.input_var]
-            mtkcompile(sys; inputs)
-            ```
-
-            Here, `mtkcompile` expects the input to be named `input_var`, but since `sys`
-            performs namespacing, it will be named `sys$(NAMESPACE_SEPARATOR)input_var`. To \
-            fix this issue, namespacing can be temporarily disabled:
-
-            ```julia
-            @named sys = MyModel()
-            sys_nns = toggle_namespacing(sys, false)
-            inputs = [sys_nns.input_var]
-            mtkcompile(sys; inputs)
-            ```
+            Some of the missing variables may include the namespace of the root system
+            `$(err.sysname)`. To access variables relative to that system, use
+            `toggle_namespacing(sys, false)` before accessing its properties.
             """
         )
     end

@@ -285,6 +285,26 @@ lorenz1 = System(eqs, t, name = :lorenz1)
 lorenz1_reduced = mtkcompile(lorenz1, inputs = [z], outputs = [])
 @test z in Set(parameters(lorenz1_reduced))
 
+@testset "Named system inputs" begin
+    @variables x(t) u(t) v(t)[1:2]
+    @named child = System([D(x) ~ v[1] + v[2]], t)
+    @named model = System([D(x) ~ u], t; systems = [child])
+
+    @testset "Top-level input" begin
+        compiled = mtkcompile(model; inputs = [model.u, collect(child.v)...])
+        @test isequal(ModelingToolkitBase.inputs(compiled), unwrap.([u, collect(child.v)...]))
+        @test length(unknowns(compiled)) == 2
+    end
+
+    @testset "Nested array input" begin
+        for nested_input in ([model.child.v], collect(model.child.v))
+            compiled = mtkcompile(model; inputs = [u, nested_input...])
+            @test isequal(ModelingToolkitBase.inputs(compiled), unwrap.([u, collect(child.v)...]))
+            @test length(unknowns(compiled)) == 2
+        end
+    end
+end
+
 # #2064
 vars = @variables x(t) y(t) z(t)
 eqs = [

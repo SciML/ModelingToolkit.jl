@@ -70,6 +70,19 @@ function canonicalize_io(iovars, type::String)
     return iobuffer
 end
 
+function normalize_compile_inputs(sys::System, vars::AbstractArray{SymbolicT})
+    isempty(vars) && return vars
+    roots = as_atomic_array_set(unknowns(sys))
+    aliases = Dict{SymbolicT, SymbolicT}(renamespace(sys, var) => var for var in roots)
+    substitute_alias = SU.Substituter{false}(aliases)
+    return map(vars) do var
+        root = split_indexed_var(var)[1]
+        # A relative name can also be the qualified alias of another variable.
+        root in roots && return var
+        return haskey(aliases, root) ? substitute_alias(var) : var
+    end
+end
+
 """
 $(SIGNATURES)
 
@@ -165,7 +178,7 @@ function mtkcompile(
     sys = with_reversible_transformation(sys, UnhackSystemTransformation)
 
     # Canonicalize types of arguments to prevent repeated compilation of inner methods
-    inputs = canonicalize_io(unwrap_vars(inputs), "input")
+    inputs = canonicalize_io(normalize_compile_inputs(sys, unwrap_vars(inputs)), "input")
     outputs = canonicalize_io(unwrap_vars(outputs), "output")
     disturbance_inputs = canonicalize_io(unwrap_vars(disturbance_inputs), "disturbance input")
     newsys = _mtkcompile(
