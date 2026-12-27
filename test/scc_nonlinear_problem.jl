@@ -989,6 +989,22 @@ include("scc_array_cache_regression.jl")
         @test sol[a] ≈ 1.0
         @test sol[b] ≈ 1.0
     end
+
+    @testset "Initialization with cross-block bounds" begin
+        @variables x(t) a(t) [irreducible = true]
+        @variables b(t) [bounds = (a / 4, 4.0), irreducible = true]
+        @mtkcompile sys = System(
+            [D(x) ~ -x, 0 ~ a^2 - 4, 0 ~ b^2 - a], t;
+            guesses = [a => 1.8, b => 1.3]
+        )
+        prob = ODEProblem(sys, [x => 1.0], (0.0, 0.1))
+        @test prob.f.initialization_data.initializeprob isa NonlinearProblem
+        sol = solve(prob, Rodas5P(); abstol = 1.0e-9, reltol = 1.0e-9)
+        @test SciMLBase.successful_retcode(sol)
+        @test first(sol[a]) ≈ 2.0
+        @test first(sol[b]) ≈ sqrt(2.0)
+    end
+
     @testset "Bounds refer to unknowns, not residual coordinates" begin
         for transform in (identity, x -> -2x, conj)
             lower, upper, guess, root = transform(1.0) == -2.0 ? (-1.0, 0.0, -1.4, -0.5) : (0.0, 2.0, 2.8, 1.0)
@@ -1052,6 +1068,21 @@ include("scc_array_cache_regression.jl")
                 @test sol[x] ≈ 1.0
                 @test sol[y] ≈ 1.0
             end
+        end
+
+        @testset "Float32 coupling cache precision" begin
+            pv = 0.13f0
+            tol = 1.0e-12
+            fresh = SCCNonlinearProblem(sys, [x => 1.5f0, y => 1.5f0, p => pv])
+            remade = remake(fresh; p = [p => pv])
+            solutions = map((fresh, remade)) do prob
+                sol = solve(prob, NewtonRaphson(); abstol = tol, reltol = tol)
+                @test SciMLBase.successful_retcode(sol)
+                @test abs((sol[x] - 1) * (sol[x] - 3) - pv) ≤ tol
+                @test abs(sol[y]^2 - sol[x]) ≤ tol
+                sol
+            end
+            @test solutions[1][[x, y]] ≈ solutions[2][[x, y]] atol = tol rtol = 0
         end
 
         @testset "Static arrays" begin

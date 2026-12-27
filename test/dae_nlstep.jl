@@ -158,3 +158,23 @@ end
     @test nd.nlprob isa SciMLBase.AbstractNonlinearProblem
     @test all(!isnothing, nd.u0perm)
 end
+
+@testset "`nlstep_scc` solves increments of bounded states" begin
+    @variables x(t) = 1.0 [bounds = (0.5, 2.0)] y(t) = 1.0
+    @mtkcompile sys = System([D(x) ~ -x^2, D(y) ~ x - y^2], t)
+    dt = 0.1
+    expected_increment = (sqrt(1 + 4dt) - 1 - 2dt) / (2dt)
+    for (constructor, op, gamma) in (
+            (ODEProblem, [], dt), (DAEProblem, [D(x) => -1.0, D(y) => 0.0], inv(dt)),
+        )
+        prob = constructor(sys, op, (0.0, 1.0); nlstep = true, nlstep_scc = true)
+        nd = prob.f.nlstep_data
+        nlp = set_stage!(deepcopy(nd.nlprob), nd, gamma, 1.0, dt, zeros(2), ones(2))
+        @test nlp isa SCCNonlinearProblem
+        @test length(nlp.probs) == 2
+        @test all(block -> block.lb === nothing && block.ub === nothing, nlp.probs)
+        sol = solve(nlp, NewtonRaphson(); abstol = 1.0e-12, reltol = 1.0e-12)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x] ≈ expected_increment atol = 1.0e-12
+    end
+end

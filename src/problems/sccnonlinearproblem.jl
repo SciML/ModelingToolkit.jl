@@ -525,9 +525,10 @@ On the multi-block path, ordinary nonlinear blocks derive box bounds from their 
 `lb`/`ub` keywords override metadata and use the ordering of `unknowns(sys)`. Supplying
 either keyword disables metadata derivation for both sides. Bounds are resolved at
 construction, as for `NonlinearProblem`; `remake` preserves the resolved bounds, so
-reconstruct the problem to resolve metadata with new parameter values. Bounds depending
-on unknowns in other blocks are rejected rather than frozen at an initial guess. Linear blocks ignore
-bounds and retain their exact linear solution, even when it lies outside the box.
+reconstruct the problem to resolve metadata with new parameter values. Explicit SCC construction
+rejects bounds that depend on unknowns in other blocks. Automatic initialization uses the
+whole-system problem in this case. Linear blocks ignore bounds and retain their exact linear
+solution, even when it lies outside the box.
 `HomotopyProblem` blocks do not currently support box bounds.
 When bounds apply, the states of every block are dense and at least `Float64`: `Float32`
 operating points are promoted and static ones are converted to `Vector`.
@@ -647,6 +648,39 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
     dvs = unknowns(sys)
     ps = parameters(sys)
     eqs = equations(sys)
+    decomposition = SCCDecomposition(sys, var_sccs, eq_sccs; combine_sccs)
+
+    lb = get(kwargs, :lb, MTKBase.DeriveBounds())
+    ub = get(kwargs, :ub, MTKBase.DeriveBounds())
+    derive_bounds = lb isa MTKBase.DeriveBounds && ub isa MTKBase.DeriveBounds
+    bounded_states = if derive_bounds
+        any(MTKBase.flat_unknowns(sys)) do var
+            lo, hi = getbounds(var)
+            !(isequal(lo, -Inf) && isequal(hi, Inf))
+        end
+    else
+        !(lb isa MTKBase.DeriveBounds || lb === nothing) || !(ub isa MTKBase.DeriveBounds || ub === nothing)
+    end
+
+    if derive_bounds && bounded_states
+        bound_subber = Symbolics.FixpointSubstituter{true}(Dict(eq.lhs => eq.rhs for eq in observed(sys)))
+        for (subsys, islinear) in zip(decomposition.subsystems, decomposition.islinear)
+            (islinear || MTKBase.has_any_homotopy(subsys)) && continue
+            block_unknowns = MTKBase.flat_unknowns(subsys)
+            for var in block_unknowns, bound in getbounds(var)
+                if any(v -> !isparameter(v) && !any(isequal(unwrap(v)), block_unknowns), Symbolics.get_variables(bound_subber(bound)))
+                    if get(kwargs, :is_initializeprob, false)
+                        TProb = MTKBase.get_nonlinear_problem_type(sys)
+                        return TProb{iip, specialize}(
+                            sys, op; eval_expression, eval_module, u0_constructor,
+                            missing_guess_value, check_compatibility, kwargs...
+                        )
+                    end
+                    throw(ArgumentError(lazy"SCC bounds cannot depend on unknowns in other blocks; the bound $bound of $var has such a dependency."))
+                end
+            end
+        end
+    end
 
     _, u0, p = process_SciMLProblem(
         EmptySciMLFunction{iip}, sys, op; eval_expression, eval_module, symbolic_u0 = true,
@@ -656,7 +690,6 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
 
     explicitfuns = Union{Returns{Nothing}, CacheWriter{Any}, typeof(__explicitfun_copy_states)}[]
     nlfuns = []
-    decomposition = SCCDecomposition(sys, var_sccs, eq_sccs; combine_sccs)
 
 
     # Invalidate the SCC information - `decomposition` is the source of truth now
@@ -730,6 +763,11 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
         u0_eltype = Float64
     end
     u0_eltype = float(u0_eltype)
+    # BoundedWrapper needs a mutable state with a floating type ForwardDiff can reinterpret.
+    dense_states = bounded_states && u0 isa StaticArrays.StaticArray
+    if bounded_states
+        u0_eltype = promote_type(u0_eltype, Float64)
+    end
 
     if !isempty(decomposition.cachetypes)
         templates = map(decomposition.cachetypes, decomposition.cachesizes) do T, n
@@ -746,25 +784,7 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
 
     # yes, `get_p_constructor` since this is only used for `LinearProblem` and
     # will retain the shape of `A`
-    u0_constructor = get_p_constructor(u0_constructor, typeof(u0), u0_eltype)
-    lb = get(kwargs, :lb, MTKBase.DeriveBounds())
-    ub = get(kwargs, :ub, MTKBase.DeriveBounds())
-    # `NonlinearSolveBase.BoundedWrapper` needs a mutable state of a floating type that
-    # `ForwardDiff` can reinterpret: bounded problems use `Float64` or wider, and dense
-    # states instead of static ones.
-    bounded_states = if lb isa MTKBase.DeriveBounds && ub isa MTKBase.DeriveBounds
-        any(MTKBase.flat_unknowns(sys)) do var
-            lo, hi = getbounds(var)
-            !(isequal(lo, -Inf) && isequal(hi, Inf))
-        end
-    else
-        !(lb isa MTKBase.DeriveBounds || lb === nothing) || !(ub isa MTKBase.DeriveBounds || ub === nothing)
-    end
-    dense_states = bounded_states && u0 isa StaticArrays.StaticArray
-    if bounded_states
-        u0_eltype = promote_type(u0_eltype, Float64)
-        dense_states && (u0_constructor = identity)
-    end
+    u0_constructor = dense_states ? identity : get_p_constructor(u0_constructor, typeof(u0), u0_eltype)
     # `SCCNonlinearProblem` has no `kwargs` of its own: the SCC solve merges the
     # `kwargs` of each block, so the solve-time `verbose` goes on the nonlinear blocks.
     subprob_kwargs = if haskey(kwargs, :verbose)
@@ -775,7 +795,6 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
     end
     subprobs = []
     subber = Symbolics.FixpointSubstituter{true}(AtomicArrayDictSubstitutionWrapper(op))
-    bound_subber = Symbolics.FixpointSubstituter{true}(Dict(eq.lhs => eq.rhs for eq in observed(sys)))
     for (i, (f, vscc)) in enumerate(zip(nlfuns, decomposition.var_sccs))
         _u0 = SymbolicUtils.Code.create_array(
             typeof(u0), Any, Val(1), Val(length(vscc)), u0[vscc]...
@@ -845,13 +864,7 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
                 # next begins.
                 SciMLBase.HomotopyProblem(f, _u0, p; λspan = (0.0, 1.0), subprob_kwargs...)
             else
-                block_lb, block_ub = if lb isa MTKBase.DeriveBounds && ub isa MTKBase.DeriveBounds
-                    block_unknowns = MTKBase.flat_unknowns(subsys)
-                    for var in block_unknowns, bound in getbounds(var)
-                        if any(v -> !isparameter(v) && !any(isequal(unwrap(v)), block_unknowns), Symbolics.get_variables(bound_subber(bound)))
-                            throw(ArgumentError("SCC bounds cannot depend on unknowns in other blocks; the bound $bound of $var has such a dependency."))
-                        end
-                    end
+                block_lb, block_ub = if derive_bounds
                     MTKBase.generate_nonlinear_bounds(subsys, op)
                 else
                     resolved_lb, resolved_ub = MTKBase.resolve_nonlinear_bounds(subsys, op, lb, ub)
