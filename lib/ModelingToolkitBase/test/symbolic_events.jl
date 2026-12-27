@@ -38,6 +38,36 @@ affect_neg = [x ~ 1]
     @test ModelingToolkitBase._has_symbolic_events(parent)
 end
 
+@testset "Parameters used only in symbolic events" begin
+    @parameters threshold increment
+    @discretes hits(t)
+    update = [hits ~ Pre(hits) + Pre(increment)]
+    continuous = SymbolicContinuousCallback(
+        x ~ threshold, update; discrete_parameters = [hits]
+    )
+    discrete = SymbolicDiscreteCallback(
+        (x > threshold) & (hits < 1), update; discrete_parameters = [hits]
+    )
+
+    for events in ((; continuous_events = [continuous]), (; discrete_events = [discrete]))
+        @named sys = System(eqs, t; events...)
+        @test issetequal(parameters(sys), unwrap.([threshold, increment, hits]))
+        @test isequal(unknowns(sys), unwrap.([x]))
+
+        @named explicit = System(eqs, t, [x], [threshold, hits]; events...)
+        @test isequal(parameters(explicit), unwrap.([threshold, hits]))
+
+        prob = ODEProblem(
+            mtkcompile(sys), [threshold => 2.0, increment => 2.0, hits => 0.0], (0.0, 1.0)
+        )
+        integ = init(prob, Tsit5())
+        integ.ps[threshold] = 0.5
+        solve!(integ)
+        @test SciMLBase.successful_retcode(integ.sol)
+        @test integ.ps[hits] == 2.0
+    end
+end
+
 @testset "SymbolicContinuousCallback constructors" begin
     e = SymbolicContinuousCallback(eqs[])
     @test e isa SymbolicContinuousCallback

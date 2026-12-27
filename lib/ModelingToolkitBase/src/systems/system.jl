@@ -891,8 +891,12 @@ using ModelingToolkit: t_nounits as t, D_nounits as D
 sys = System([D(x) ~ (y - x) / τ, y ~ 2x], t; name = :discovered_sys)
 ```
 """
-function System(eqs::Vector{Equation}, iv; kwargs...)
-    iv === nothing && return System(eqs; kwargs...)
+function System(
+        eqs::Vector{Equation}, iv;
+        continuous_events = SymbolicContinuousCallback[],
+        discrete_events = SymbolicDiscreteCallback[], kwargs...
+    )
+    iv === nothing && return System(eqs; continuous_events, discrete_events, kwargs...)
 
     diffvars = OrderedSet{SymbolicT}()
     othervars = OrderedSet{SymbolicT}()
@@ -998,6 +1002,19 @@ function System(eqs::Vector{Equation}, iv; kwargs...)
         collect_vars!(allunknowns, ps, pair, iv)
     end
 
+    continuous_events, discrete_events = create_symbolic_events(continuous_events, discrete_events)
+    # Event affects can introduce local variables that are not parent-system unknowns.
+    event_unknowns = OrderedSet{SymbolicT}()
+    for cb in Iterators.flatten((continuous_events, discrete_events))
+        collect_vars!(event_unknowns, ps, conditions(cb), iv, Union{Differential, Pre})
+        negative = cb isa SymbolicContinuousCallback ? affect_negs(cb) : nothing
+        for aff in (affects(cb), negative, initialize_affects(cb), finalize_affects(cb))
+            aff isa SymbolicAffect || continue
+            collect_vars!(event_unknowns, ps, aff.affect, iv, Union{Differential, Pre})
+            collect_vars!(event_unknowns, ps, discretes(aff), iv)
+        end
+    end
+
     new_ps = gather_array_params(ps)
 
     noiseeqs = get(kwargs, :noise_eqs, nothing)
@@ -1014,7 +1031,7 @@ function System(eqs::Vector{Equation}, iv; kwargs...)
 
     return System(
         eqs, iv, collect(allunknowns), collect(new_ps), collect(brownians);
-        poissonians = collect(poissonians), kwargs...
+        poissonians = collect(poissonians), continuous_events, discrete_events, kwargs...
     )
 end
 
