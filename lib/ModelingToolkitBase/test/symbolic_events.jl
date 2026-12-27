@@ -29,6 +29,16 @@ eqs = [D(x) ~ 1]
 affect = [x ~ 0]
 affect_neg = [x ~ 1]
 
+@testset "Tuples of affect equations are rejected" begin
+    @parameters p
+    @test_throws ArgumentError System(
+        [D(x) ~ p], t; name = :continuous, continuous_events = [[x ~ 1.0] => (x ~ 0.5,)]
+    )
+    @test_throws ArgumentError System(
+        [D(x) ~ p], t; name = :discrete, discrete_events = [[2.0] => (p ~ 1.0,)]
+    )
+end
+
 @testset "Symbolic event detection" begin
     @named no_events = System([D(x) ~ 1], t)
     @test !ModelingToolkitBase._has_symbolic_events(no_events)
