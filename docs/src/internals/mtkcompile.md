@@ -317,8 +317,10 @@ All other SCCs are generated as a symbolic expression with `MTKTearing.INLINE_LI
 as the head. To avoid allocating `A` and `b` in each `f` call, this uses the DiffCache API
 in ModelingToolkitBase, enabling non-allocating construction that is robust to automatic
 differentiation. The `DiffCache`s are registered as parameters via
-`ModelingToolkitBase.add_diffcache` and stored in the `caches` portion of `MTKParameters`.
-They are scratch that the generated code writes active intermediates into, so they must
+`ModelingToolkitBase.add_diffcache`, with allocators stored in the `caches` portion of
+`MTKParameters`. Each Julia task gets its own buffers, so concurrent calls to the generated
+RHS can share the same parameter object with fixed parameter values and separate output arrays.
+The buffers hold active intermediates written by the generated code, so they must
 not live in the `nonnumeric` portion, which is declared inactive for Enzyme and
 non-differentiable for ChainRules. `PreallocationTools.get_tmp` requires a "representative" or "reference"
 value that defines whether it should return a standard floating point buffer or a buffer of

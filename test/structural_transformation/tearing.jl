@@ -281,6 +281,37 @@ sol = solve(prob_complex, Tsit5())
     @test sol3(sol1.t; idxs = unknowns(sys1)).u ≈ sol1.u rtol = 1.0e-6
 end
 
+@testset "Concurrent inlined linear SCC RHS" begin
+    @variables x(t)[1:3] y(t)[1:3]
+    @parameters p[1:3, 1:3]
+    reassemble_alg = StructuralTransformations.DefaultReassembleAlgorithm(;
+        inline_linear_sccs = true, analytical_linear_scc_limit = 1
+    )
+    @mtkcompile sys = System([D(x) ~ y, p * y ~ x], t) reassemble_alg = reassemble_alg
+    A = [4.0 -1.0 -1.0; -1.0 4.0 -1.0; -1.0 -1.0 4.0]
+    prob = ODEProblem(sys, [x => ones(3), p => A], (0.0, 1.0))
+    @test !isempty(prob.p.caches)
+
+    inputs = [[Float64(i), -2.0i, 3.0i + 1] for i in 1:4096]
+    outputs = [similar(u) for u in inputs]
+    Threads.@threads for i in eachindex(inputs)
+        prob.f(outputs[i], inputs[i], prob.p, 0.0)
+    end
+    @test all(isapprox(out, A \ u; rtol = 1.0e-10) for (out, u) in zip(outputs, inputs))
+
+    function loss(u)
+        du = similar(u)
+        prob.f(du, u, prob.p, 0.0)
+        return sum(abs2, du)
+    end
+    u = [1.0, 2.0, 3.0]
+    inverse = A \ Matrix{Float64}(I, 3, 3)
+    for chunk in (ForwardDiff.Chunk{1}(), ForwardDiff.Chunk{3}())
+        config = ForwardDiff.HessianConfig(loss, u, chunk)
+        @test ForwardDiff.hessian(loss, u, config) ≈ 2 * inverse' * inverse
+    end
+end
+
 @testset "`Initial` parameters are added for observed variables solved by inline linear SCCS" begin
     reassemble_alg = StructuralTransformations.DefaultReassembleAlgorithm(; inline_linear_sccs = true, analytical_linear_scc_limit = 1)
     @variables x(t)[1:3] y(t)[1:3]
