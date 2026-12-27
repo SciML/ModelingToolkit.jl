@@ -1469,13 +1469,17 @@ function ReconstructInitializeprob(
         eval_expression = false, eval_module = @__MODULE__, is_steadystateprob = false, kwargs...
     )
     @assert is_initializesystem(dstsys)
-    ugetter = u0_constructor ∘
-        concrete_getu(
-        srcsys, unknowns(dstsys);
-        eval_expression, eval_module, force_time_independent = is_steadystateprob,
-        iip_config = (true, false),
-        kwargs...
-    )
+    sts = unknowns(dstsys)
+    ugetter = if isempty(sts)
+        nothing
+    else
+        u0_constructor ∘ concrete_getu(
+            srcsys, sts;
+            eval_expression, eval_module, force_time_independent = is_steadystateprob,
+            iip_config = (true, false),
+            kwargs...
+        )
+    end
     if is_split(dstsys)
         pgetter = MTKParametersReconstructor(
             srcsys, dstsys; p_constructor, eval_expression, eval_module,
