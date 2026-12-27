@@ -153,6 +153,7 @@ function generate_initializesystem_timevarying(
     # properly handling singular systems. Without this, singular systems will always
     # error as incomplete, since the system symbolically won't contain some unknowns.
     derivative_rules = DerivativeDict()
+    derivative_eq_indices = BitSet()
     residual_eq_indices = Int[]
     dd_guess_sym = BSImpl.Const{VartypeT}(default_dd_guess)
     banned_derivatives = Set{SymbolicT}()
@@ -170,7 +171,10 @@ function generate_initializesystem_timevarying(
             push_as_atomic_array!(init_vars_set, ttk)
             # Running `subber(ttk)` will make the LHS and RHS identical, so we
             # avoid that.
-            isequal(ttk, v) || push!(eqs_ics, ttk ~ subber(v))
+            if !isequal(ttk, v)
+                push!(eqs_ics, ttk ~ subber(v))
+                push!(derivative_eq_indices, lastindex(eqs_ics))
+            end
             derivative_rules[k] = ttk
         end
         merge!(derivative_rules, as_atomic_dict_with_defaults(Dict{SymbolicT, SymbolicT}(derivative_rules), COMMON_NOTHING))
@@ -185,7 +189,10 @@ function generate_initializesystem_timevarying(
                 ttk = register_dd_var!(
                     derivative_rules, init_vars_set, guesses, eq.lhs, dd_guess_sym
                 )
-                isequal(ttk, eq.rhs) || push!(eqs_ics, ttk ~ subber(eq.rhs))
+                if !isequal(ttk, eq.rhs)
+                    push!(eqs_ics, ttk ~ subber(eq.rhs))
+                    push!(derivative_eq_indices, lastindex(eqs_ics))
+                end
                 ttk
             end
         else
@@ -231,7 +238,8 @@ function generate_initializesystem_timevarying(
         get!(derivative_rules, D(eq.lhs), D(eq.rhs))
         # Add as guesses
         if !has_possibly_indexed_value(guesses, eq.lhs)
-            write_possibly_indexed_array!(guesses, eq.lhs, eq.rhs, COMMON_NOTHING)
+            rhs_guess = has_limited(ir, eq.rhs) ? _strip_limited_expr(ir, eq.rhs) : eq.rhs
+            write_possibly_indexed_array!(guesses, eq.lhs, rhs_guess, COMMON_NOTHING)
         end
     end
 
@@ -260,6 +268,9 @@ function generate_initializesystem_timevarying(
             eq = subber(der_subber(expand_derivatives(eq)))
         end
         push!(eqs_ics, eq)
+    end
+    if any(__has_limited_predicate, ir.symbols)
+        strip_unconstrained_derivative_limiters!(eqs_ics, derivative_eq_indices, ir)
     end
     # TODO
     # 8) use observed equations for guesses of observed variables if not provided
@@ -296,6 +307,40 @@ function generate_initializesystem_timevarying(
         store_to_mutable_cache!(isys, LinearExpansionCache, linear_expansion_cache)
     end
     return isys
+end
+
+function strip_unconstrained_derivative_limiters!(eqs, derivative_eq_indices, ir)
+    filter!(i -> has_limited(ir, eqs[i].rhs), derivative_eq_indices)
+    isempty(derivative_eq_indices) && return
+
+    vars = Set{SymbolicT}()
+    buffer = SU.IRStructureSearchBuffer(ir, vars)
+    for (i, eq) in pairs(eqs)
+        SU.search_variables!(buffer, eq.rhs)
+        i in derivative_eq_indices || SU.search_variables!(buffer, eq.lhs)
+    end
+    used = as_atomic_array_set(Dict{SymbolicT, Nothing}, vars)
+    # A derivative used only as an assignment target cannot constrain the initial state.
+    filter!(i -> !contains_possibly_indexed_element(used, eqs[i].lhs), derivative_eq_indices)
+    isempty(derivative_eq_indices) && return
+
+    active = collect_limited_nodes!(
+        OrderedSet{SymbolicT}(), ir,
+        Iterators.flatten((eq.lhs, eq.rhs) for (i, eq) in pairs(eqs) if !(i in derivative_eq_indices))
+    )
+    candidates = collect_limited_nodes!(
+        OrderedSet{SymbolicT}(), ir, (eqs[i].rhs for i in derivative_eq_indices)
+    )
+    setdiff!(candidates, active)
+    isempty(candidates) && return
+
+    rules = Dict{SymbolicT, SymbolicT}(node => unwrap(arguments(node)[1]) for node in candidates)
+    subber = SU.IRSubstituter{false}(ir, rules)
+    for i in derivative_eq_indices
+        eq = eqs[i]
+        eqs[i] = Equation(eq.lhs, subber(eq.rhs))
+    end
+    return
 end
 
 get_maxiters(subrules::AbstractDict) = max(3, min(1000, length(subrules)))
@@ -730,6 +775,7 @@ function _remake_initialization_data_impl(
             new_initp = reconstruct_fn(
             ProblemState(; u = newu0, p = newp, t = t0, h = history_fn), oldinitprob
         )
+        new_initp = _unwrap_dual_despecialized_params(new_initp)
         if oldinitprob.f.resid_prototype === nothing
             newf = oldinitprob.f
         else
@@ -849,9 +895,9 @@ function promote_with_nothing(::Type{T}, p::MTKParameters) where {T}
     return p
 end
 function promote_with_nothing(::Type{T}, p::SciMLBase.DespecializedParameters) where {T}
-    return SciMLBase.DespecializedParameters(
-        promote_with_nothing(T, SciMLBase.unwrap_parameters(p))
-    )
+    unwrapped = promote_with_nothing(T, SciMLBase.unwrap_parameters(p))
+    T <: ForwardDiff.Dual && unwrapped isa MTKParameters && return unwrapped
+    return SciMLBase.DespecializedParameters(unwrapped)
 end
 
 function promote_u0_p(u0, p, t0)

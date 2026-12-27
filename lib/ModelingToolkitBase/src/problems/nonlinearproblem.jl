@@ -168,7 +168,8 @@ end
 """$(problem_docstring(SciMLBase.NonlinearProblem, NonlinearFunction, false))"""
 @fallback_iip_specialize function SciMLBase.NonlinearProblem{iip, spec}(
         sys::System, op; expression = Val{false}, lb = DeriveBounds(), ub = DeriveBounds(),
-        check_length = true, check_compatibility = true, kwargs...
+        check_length = true, check_compatibility = true,
+        eval_expression = false, eval_module = @__MODULE__, kwargs...
     ) where {iip, spec}
     check_complete(sys, NonlinearProblem)
     if is_time_dependent(sys)
@@ -180,7 +181,8 @@ end
     f, u0,
         p = process_SciMLProblem(
         NonlinearFunction{_iip, spec}, sys, op;
-        check_length, check_compatibility, expression, kwargs...
+        check_length, check_compatibility, expression,
+        eval_expression, eval_module, kwargs...
     )
 
     lb, ub = resolve_nonlinear_bounds(sys, op, lb, ub)
@@ -190,8 +192,7 @@ end
     # rather than a property of the function: attach it to the problem's keywords so it
     # is forwarded to `solve`/`init` like any other option (and can be overridden there).
     kwargs = merge_limited_postcondition(
-        sys, _iip, kwargs; expression, eval_expression = get(kwargs, :eval_expression, false),
-        eval_module = get(kwargs, :eval_module, @__MODULE__)
+        sys, _iip, kwargs; expression, eval_expression, eval_module
     )
     ptype = getmetadata(sys, ProblemTypeCtx, StandardNonlinearProblem())
     args = (; f, u0, p, ptype)
@@ -229,7 +230,8 @@ end
 """$(problem_docstring(SciMLBase.NonlinearLeastSquaresProblem, NonlinearFunction, false))"""
 @fallback_iip_specialize function SciMLBase.NonlinearLeastSquaresProblem{iip, spec}(
         sys::System, op; check_length = false, lb = DeriveBounds(), ub = DeriveBounds(),
-        check_compatibility = true, expression = Val{false}, kwargs...
+        check_compatibility = true, expression = Val{false},
+        eval_expression = false, eval_module = @__MODULE__, kwargs...
     ) where {iip, spec}
     check_complete(sys, NonlinearLeastSquaresProblem)
     check_compatibility && check_compatible_system(NonlinearLeastSquaresProblem, sys)
@@ -238,12 +240,16 @@ end
     f, u0,
         p = process_SciMLProblem(
         NonlinearFunction{_iip, spec}, sys, op;
-        check_length, check_compatibility, expression, kwargs...
+        check_length, check_compatibility, expression,
+        eval_expression, eval_module, kwargs...
     )
 
     lb, ub = resolve_nonlinear_bounds(sys, op, lb, ub)
 
     kwargs = process_kwargs(sys; kwargs...)
+    kwargs = merge_limited_postcondition(
+        sys, _iip, kwargs; expression, eval_expression, eval_module
+    )
     args = (; f, u0, p)
 
     return maybe_codegen_scimlproblem(

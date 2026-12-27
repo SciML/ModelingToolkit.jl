@@ -140,3 +140,34 @@ end
     @test sol[a] ≈ sqrt(2) atol = 1.0e-6
     @test sol[c] ≈ sqrt(sqrt(sqrt(2))) atol = 1.0e-6
 end
+
+@testset "homotopy SCC block attaches limited postcondition" begin
+    L = max(
+        ModelingToolkit.limitold - 0.5,
+        min(ModelingToolkit.limitold + 0.5, ModelingToolkit.limitnew)
+    )
+    @variables x(t) a(t) b(t)
+    @mtkcompile sys = System(
+        [
+            D(x) ~ -x,
+            0 ~ homotopy(ModelingToolkit.limited(a, L)^2 - 2, a - 1.414),
+            0 ~ b^2 - a,
+        ],
+        t; guesses = [a => 1.5, b => 1.2]
+    )
+    iprob = ModelingToolkit.InitializationProblem(
+        sys, 0.0, [x => 1.0]; verbose = QUIET_INIT
+    )
+    @test iprob isa SciMLBase.SCCNonlinearProblem
+    @test length(iprob.probs) == 2
+    hidx = findfirst(p -> p isa SciMLBase.HomotopyProblem, iprob.probs)
+    nidx = findfirst(p -> p isa SciMLBase.NonlinearProblem, iprob.probs)
+    @test hidx !== nothing
+    @test nidx !== nothing
+    @test haskey(iprob.probs[hidx].kwargs, :postcondition)
+    @test !haskey(iprob.probs[nidx].kwargs, :postcondition)
+    sol = solve(iprob; abstol = 1.0e-12, reltol = 1.0e-12)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[a] ≈ sqrt(2) atol = 1.0e-8
+    @test sol[b] ≈ sqrt(sqrt(2)) atol = 1.0e-8
+end

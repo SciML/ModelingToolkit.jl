@@ -160,10 +160,11 @@ function ChainRulesCore.rrule(
 end
 
 ChainRulesCore.@non_differentiable Base.getproperty(sys::AbstractSystem, x::Symbol)
+ChainRulesCore.@non_differentiable MTK._has_mtk_dual(p)
 
 function ModelingToolkitBase.update_initializeprob!(initprob::AbstractNonlinearProblem, prob)
     pgetter = ChainRulesCore.@ignore_derivatives MTK.get_scimlfn(prob).initialization_data.metadata.oop_reconstruct_u0_p.pgetter
-    p = pgetter(prob, initprob)
+    p = MTK._unwrap_dual_despecialized_params(pgetter(prob, initprob))
     return remake(initprob; p)
 end
 

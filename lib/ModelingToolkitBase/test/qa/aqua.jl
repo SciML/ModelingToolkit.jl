@@ -101,7 +101,9 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     # EnzymeCore.EnzymeRules
     :inactive_noinl, :inactive_type,
     # ForwardDiff
-    :Dual, :valtype,
+    :derivative, :Dual, :jacobian, :partials, :value, :valtype,
+    # SimpleNonlinearSolve (resolves `CommonSolve.solve` ambiguity for MTKParameters IFT)
+    :AbstractSimpleNonlinearSolveAlgorithm,
     # Moshi
     :Data, :Derive, :Match,
     # Setfield

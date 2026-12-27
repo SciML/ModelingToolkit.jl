@@ -168,11 +168,18 @@ function mtkcompile(
     inputs = canonicalize_io(unwrap_vars(inputs), "input")
     outputs = canonicalize_io(unwrap_vars(outputs), "output")
     disturbance_inputs = canonicalize_io(unwrap_vars(disturbance_inputs), "disturbance input")
+    parent_sys = sys
+    if is_time_dependent(sys)
+        sys = setmetadata(sys, _DeferLimitedLoweringCtx, true)
+    end
     newsys = _mtkcompile(
         sys;
         inputs, outputs, disturbance_inputs, additional_passes, verbose,
         kwargs...
     )
+    if is_time_dependent(newsys)
+        newsys = _finalize_time_dependent_limited(newsys)
+    end
     # Diagnostics that have no `verbose` keyword (passes, `remake`, ...) read this value
     # with `_system_verbosity`.
     newsys = _set_system_verbosity(newsys, verbose)
@@ -181,7 +188,7 @@ function mtkcompile(
     end
     # a pass can return a system without this metadata
     newsys = _set_system_verbosity(newsys, verbose)
-    @set! newsys.parent = toggle_namespacing(sys, false)
+    @set! newsys.parent = toggle_namespacing(parent_sys, false)
     # Record the choice so systems derived from `newsys` (initialization system, event
     # affect systems) are compiled with the same `homotopy` setting.
     if !homotopy
@@ -354,7 +361,9 @@ function __mtkcompile(
     # Nonlinear system
     if !has_derivatives && !has_shifts
         obseqs = copy(original_obs)
-        get_trivial_observed_equations!(Equation[], eqs, obseqs, all_dvs, nothing)
+        get_trivial_observed_equations!(
+            Equation[], eqs, obseqs, all_dvs, nothing, get_irreducibles(sys)
+        )
         map!(eq -> Symbolics.COMMON_ZERO ~ (eq.rhs - eq.lhs), eqs, eqs)
         observables = Set{SymbolicT}()
         for eq in obseqs
@@ -483,7 +492,9 @@ function __mtkcompile(
             end
         )
     end
-    get_trivial_observed_equations!(diffeqs, alg_eqs, obseqs, all_dvs, iv)
+    get_trivial_observed_equations!(
+        diffeqs, alg_eqs, obseqs, all_dvs, iv, get_irreducibles(sys)
+    )
     for i in eachindex(alg_eqs)
         eq = alg_eqs[i]
         alg_eqs[i] = 0 ~ subst(eq.rhs - eq.lhs)
@@ -553,7 +564,8 @@ reached.
 function get_trivial_observed_equations!(
         diffeqs::Vector{Equation}, algeqs::Vector{Equation},
         obseqs::Vector{Equation}, all_dvs::Set{SymbolicT},
-        @nospecialize(iv::Union{SymbolicT, Nothing})
+        @nospecialize(iv::Union{SymbolicT, Nothing}),
+        irreducibles::Union{Nothing, AtomicSetT} = nothing
     )
     # Maximum number of times to loop over all algebraic equations
     maxiters = 100
@@ -576,8 +588,18 @@ function get_trivial_observed_equations!(
     vars_in_each_algeq = Set{SymbolicT}[]
     sizehint!(vars_in_each_algeq, length(algeqs))
     for eq in algeqs
+        raw_vars = Set{SymbolicT}()
+        SU.search_variables!(raw_vars, eq.rhs)
         buffer = Set{SymbolicT}()
-        SU.search_variables!(buffer, eq.rhs)
+        for v in raw_vars
+            if Symbolics.isarraysymbolic(v) && !(v in all_dvs)
+                for idx in SU.stable_eachindex(v)
+                    push!(buffer, v[idx])
+                end
+            else
+                push!(buffer, v)
+            end
+        end
         # We only care for variables
         intersect!(buffer, all_dvs)
         # If `eq.lhs` is only dependent on differential or other observed variables,
@@ -606,8 +628,13 @@ function get_trivial_observed_equations!(
             alg_eqs_mask[i] || continue
             eq = algeqs[i]
             candidate_var = eq.lhs
-            # LHS must be an unknown and must not be another observed
-            if !(candidate_var in all_dvs) || candidate_var in new_observed_variables
+            # LHS must be an unknown, not another observed, and not irreducible
+            if !(candidate_var in all_dvs) || candidate_var in new_observed_variables ||
+                    isirreducible(candidate_var) ||
+                    (
+                    irreducibles !== nothing &&
+                        contains_possibly_indexed_element(irreducibles, candidate_var)
+                )
                 active_alg_eqs[i] = false
                 candidate_eqs_count -= 1
                 continue

@@ -325,7 +325,7 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     :GENERATE_X_KWARGS, :get_initialization_problem_type,
     :get_linear_expander_for!, :get_nonlinear_problem_type,
     :has_any_homotopy, :indp_to_system, :invalidate_cache!, :is_variable_floatingpoint,
-    :LimitedCtx, :lower_homotopy,
+    :LimitedCtx, :lower_homotopy, :merge_limited_postcondition,
     :__mtkcompile,
     :ParameterArrayAssignments, :problem_docstring, :ReorderedDefaultParameters,
     :reverse_all_default_reversible_transformations, :simplify_sde_system, :simplify_shifts,

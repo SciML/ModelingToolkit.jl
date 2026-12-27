@@ -81,6 +81,9 @@ be wrong mid-sweep.
     )
 
     kwargs = process_kwargs(sys; kwargs...)
+    kwargs = merge_limited_postcondition(
+        sys, _iip, kwargs; expression, eval_expression, eval_module
+    )
     args = (; f = swept_f, u0, p)
     return maybe_codegen_scimlproblem(
         expression, SciMLBase.HomotopyProblem{_iip}, args; λspan, kwargs...

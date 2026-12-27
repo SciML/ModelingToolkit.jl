@@ -807,3 +807,31 @@ end
 include("scc_two_blocks_regression.jl")
 include("scc_zero_state_regression.jl")
 include("scc_array_cache_regression.jl")
+
+@testset "SCCNonlinearProblem honors explicit postcondition = nothing opt-out" begin
+    @variables a b
+    L = max(
+        ModelingToolkit.limitold - 0.001,
+        min(ModelingToolkit.limitold + 0.001, ModelingToolkit.limitnew)
+    )
+    @mtkcompile sys = System([0 ~ ModelingToolkit.limited(a, L)^2 - 2, 0 ~ b^2 - a])
+
+    prob_optout = SCCNonlinearProblem(
+        sys, [a => 1.1, b => 1.1]; postcondition = nothing
+    )
+    @test prob_optout isa SCCNonlinearProblem
+    @test !any(p -> haskey(p.kwargs, :postcondition), prob_optout.probs)
+    sol_optout = solve(prob_optout; maxiters = 20)
+    @test SciMLBase.successful_retcode(sol_optout)
+    @test sol_optout[a] ≈ sqrt(2) atol = 1.0e-8
+    @test sol_optout[b] ≈ sqrt(sqrt(2)) atol = 1.0e-8
+
+    prob_default = SCCNonlinearProblem(sys, [a => 1.1, b => 1.1])
+    @test haskey(prob_default.probs[1].kwargs, :postcondition)
+    sol_capped = solve(prob_default; maxiters = 20)
+    @test sol_capped.retcode == SciMLBase.ReturnCode.MaxIters
+    sol_solve_optout = solve(prob_default; postcondition = nothing, maxiters = 20)
+    @test SciMLBase.successful_retcode(sol_solve_optout)
+    @test sol_solve_optout[a] ≈ sqrt(2) atol = 1.0e-8
+    @test sol_solve_optout[b] ≈ sqrt(sqrt(2)) atol = 1.0e-8
+end
