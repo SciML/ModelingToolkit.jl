@@ -133,7 +133,12 @@ function _solve_dual_mtk_nonlinear(prob::_DualMTKNonlinearProblem, args; kwargs.
 
     u0_val = _strip_dual(Tag, u0_eff)
     p_val = _strip_dual_mtkp(Tag, p_eff)
-    primal_prob = remake(prob; u0 = u0_val, p = p_val)
+    primal_f = if prob.f.resid_prototype === nothing
+        prob.f
+    else
+        remake(prob.f; resid_prototype = _strip_dual(Tag, prob.f.resid_prototype))
+    end
+    primal_prob = remake(prob; f = primal_f, u0 = u0_val, p = p_val)
     primal_kwargs = _drop_u0_p(kwargs)
     sol = CommonSolve.solve(primal_prob, args...; primal_kwargs...)
 

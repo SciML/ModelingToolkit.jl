@@ -726,6 +726,7 @@ function _remake_initialization_data_impl(
             new_initp = reconstruct_fn(
             ProblemState(; u = newu0, p = newp, t = t0, h = history_fn), oldinitprob
         )
+        new_initp = _unwrap_dual_despecialized_params(new_initp)
         if oldinitprob.f.resid_prototype === nothing
             newf = oldinitprob.f
         else

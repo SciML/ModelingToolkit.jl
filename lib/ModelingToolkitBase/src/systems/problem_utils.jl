@@ -2733,7 +2733,8 @@ function concretize_initializeprob(
     )
     u0 = state_values(prob)
     u0 isa AbstractArray && ArrayInterface.ismutable(u0) &&
-        !(eltype(u0) <: ForwardDiff.Dual) || return prob
+        !(eltype(u0) <: ForwardDiff.Dual) &&
+        !_has_mtk_dual(_unwrap_mtk_parameters(parameter_values(prob))) || return prob
     return NonlinearSolveBase.get_concrete_problem(prob)
 end
 function concretize_initializeprob(prob::SCCNonlinearProblem)

@@ -101,10 +101,10 @@ solve time (`solve(prob; postcondition = nothing)`). With generated limiters, co
 `NonlinearProblem` and `NonlinearLeastSquaresProblem` directly (`expression = Val{true}`
 cannot emit the runtime corrector).
 
-For **time-dependent** systems the operator is stripped to `actual` during `mtkcompile`,
-so the same component library compiles unchanged for transient simulation. The stripped
-limiters are recorded, and come back both during **initialization** and in the stage
-solves of an implicit step — see below.
+For **time-dependent** systems `mtkcompile` preserves `limited` through structural
+simplification and strips the operator to `actual` afterwards for transient simulation.
+The stripped limiters are recorded, and come back both during **initialization** and in the
+stage solves of an implicit step — see below.
 
 ## Limiting during initialization
 
@@ -135,6 +135,9 @@ the initialization system and lowers every active limited quantity with the same
   - When a limited quantity is eliminated from the solved initialization equations (for
     example, by explicit initial conditions or unconstrained derivatives), or when the
     initialization system is linear, no `postcondition` or auxiliary unknown is attached.
+    Calling `mtkcompile(generate_initializesystem(sys))` directly outside
+    `InitializationProblem` bypasses that active-node filtering and runs `lower_limited`
+    on every `limited` node present in the initialization system.
 
 ## Limiting inside a transient solve
 

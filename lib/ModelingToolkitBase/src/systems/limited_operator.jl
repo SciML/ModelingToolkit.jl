@@ -264,6 +264,23 @@ _is_sentinel(x) = isequal(x, LIMIT_NEW) || isequal(x, LIMIT_OLD)
 
 _remove_sentinels(vars) = filter(v -> !_is_sentinel(unwrap(v)), vars)
 
+function _set_limited_system_fields(
+        sys::AbstractSystem;
+        eqs = equations(sys),
+        observed = observed(sys),
+        schedule = nothing,
+        has_sched::Bool = false,
+        unknowns = unknowns(sys),
+        ps = get_ps(sys),
+    )
+    if has_sched
+        return ConstructionBase.setproperties(
+            sys; eqs, observed, schedule, unknowns, ps
+        )
+    end
+    return ConstructionBase.setproperties(sys; eqs, observed, unknowns, ps)
+end
+
 function _strip_limited_nodes(sys::AbstractSystem)
     ir = get_irstructure(sys)
     eqs = equations(sys)
@@ -305,32 +322,15 @@ function _strip_limited_nodes(sys::AbstractSystem)
     else
         orig_sched
     end
-    newsys = if has_u_sent || has_p_sent
-        if has_sched_lim
-            ConstructionBase.setproperties(
-                sys;
-                eqs = new_eqs,
-                observed = new_obs,
-                schedule = new_sched,
-                unknowns = has_u_sent ? _remove_sentinels(unknowns(sys)) : unknowns(sys),
-                ps = has_p_sent ? _remove_sentinels(get_ps(sys)) : get_ps(sys),
-            )
-        else
-            ConstructionBase.setproperties(
-                sys;
-                eqs = new_eqs,
-                observed = new_obs,
-                unknowns = has_u_sent ? _remove_sentinels(unknowns(sys)) : unknowns(sys),
-                ps = has_p_sent ? _remove_sentinels(get_ps(sys)) : get_ps(sys),
-            )
-        end
-    elseif has_sched_lim
-        ConstructionBase.setproperties(
-            sys; eqs = new_eqs, observed = new_obs, schedule = new_sched
-        )
-    else
-        ConstructionBase.setproperties(sys; eqs = new_eqs, observed = new_obs)
-    end
+    newsys = _set_limited_system_fields(
+        sys;
+        eqs = new_eqs,
+        observed = new_obs,
+        schedule = new_sched,
+        has_sched = has_sched_lim,
+        unknowns = has_u_sent ? _remove_sentinels(unknowns(sys)) : unknowns(sys),
+        ps = has_p_sent ? _remove_sentinels(get_ps(sys)) : get_ps(sys),
+    )
     return deferred ? setmetadata(newsys, _DeferLimitedLoweringCtx, false) : newsys
 end
 
@@ -407,10 +407,15 @@ function strip_limited_system(sys::AbstractSystem; reversible::Bool = false)
     end
     # `limited(actual, limiter) -> actual`.
     rules = Dict{SymbolicT, SymbolicT}(node => unwrap(arguments(node)[1]) for node in nodes)
-    specs = Pair{SymbolicT, SymbolicT}[
-        unwrap(arguments(node)[1]) => unwrap(arguments(node)[2])
-            for node in nodes
-    ]
+    existing_stage_specs = getmetadata(sys, StageLimitedCtx, nothing)
+    specs = if existing_stage_specs !== nothing
+        existing_stage_specs
+    else
+        Pair{SymbolicT, SymbolicT}[
+            unwrap(arguments(node)[1]) => unwrap(arguments(node)[2])
+                for node in nodes
+        ]
+    end
     new_sched = if orig_sched isa Schedule
         subber = SU.IRSubstituter{false}(ir, rules)
         new_dummy = Dict{SymbolicT, SymbolicT}(
@@ -420,30 +425,22 @@ function strip_limited_system(sys::AbstractSystem; reversible::Bool = false)
     else
         orig_sched
     end
-    newsys = if orig_sched isa Schedule
-        ConstructionBase.setproperties(
-            sys;
-            eqs = _substitute_equations(ir, rules, eqs),
-            observed = _substitute_equations(ir, rules, obs),
-            schedule = new_sched,
-            unknowns = _remove_sentinels(unknowns(sys)),
-            ps = _remove_sentinels(get_ps(sys))
-        )
-    else
-        ConstructionBase.setproperties(
-            sys;
-            eqs = _substitute_equations(ir, rules, eqs),
-            observed = _substitute_equations(ir, rules, obs),
-            unknowns = _remove_sentinels(unknowns(sys)),
-            ps = _remove_sentinels(get_ps(sys))
-        )
-    end
+    newsys = _set_limited_system_fields(
+        sys;
+        eqs = _substitute_equations(ir, rules, eqs),
+        observed = _substitute_equations(ir, rules, obs),
+        schedule = new_sched,
+        has_sched = orig_sched isa Schedule,
+        unknowns = _remove_sentinels(unknowns(sys)),
+        ps = _remove_sentinels(get_ps(sys)),
+    )
     if reversible && newsys isa System
         newsys = with_reversible_transformation(
             newsys, StripLimitedTransformation(copy(eqs), copy(obs), orig_sched)
         )
     end
-    return setmetadata(newsys, StageLimitedCtx, specs)
+    return existing_stage_specs === nothing ? setmetadata(newsys, StageLimitedCtx, specs) :
+        newsys
 end
 
 """
@@ -636,7 +633,33 @@ system before structural simplification: time-independent systems are lowered vi
 function apply_limited_lowering(sys::AbstractSystem)
     has_any_limited(sys) || return sys
     if getmetadata(sys, _DeferLimitedLoweringCtx, false)
-        return is_time_dependent(sys) ? setmetadata(sys, _PendingLimitedStripCtx, true) : sys
+        if is_time_dependent(sys)
+            ir = get_irstructure(sys)
+            nodes = collect_limited_nodes!(
+                OrderedSet{SymbolicT}(), ir,
+                Iterators.flatten(
+                    ((eq.lhs, eq.rhs) for eq in Iterators.flatten((equations(sys), observed(sys))))
+                )
+            )
+            for node in nodes
+                args = arguments(node)
+                actual, limiter = unwrap(args[1]), unwrap(args[2])
+                if has_limited(ir, actual) || has_limited(ir, limiter)
+                    throw(
+                        ArgumentError("`limited` operators may not be nested; found $(node).")
+                    )
+                end
+            end
+            specs = Pair{SymbolicT, SymbolicT}[
+                unwrap(arguments(node)[1]) => unwrap(arguments(node)[2])
+                    for node in nodes
+            ]
+            if !isempty(specs)
+                sys = setmetadata(sys, StageLimitedCtx, specs)
+            end
+            return setmetadata(sys, _PendingLimitedStripCtx, true)
+        end
+        return sys
     end
     if is_time_dependent(sys)
         return strip_limited_system(sys)
@@ -771,6 +794,7 @@ function attach_stage_limiters(
     stage_subber = SU.IRSubstituter{false}(ir, Dict{SymbolicT, SymbolicT}(subrules))
     dvset = Set{SymbolicT}(unwrap.(unknowns(stagesys)))
     stage_specs = Pair{SymbolicT, SymbolicT}[]
+    seen_stage_specs = Set{Tuple{SymbolicT, SymbolicT}}()
     for (actual, limiter, origin) in todo
         if has_limited(ir, unwrap(actual)) || has_limited(ir, unwrap(limiter))
             throw(
@@ -816,7 +840,12 @@ function attach_stage_limiters(
                 )
             )
         end
-        push!(stage_specs, z => _conjugate_limiter(ir, limiter, a, b))
+        conj = _conjugate_limiter(ir, limiter, a, b)
+        key = (z, conj)
+        if !(key in seen_stage_specs)
+            push!(seen_stage_specs, key)
+            push!(stage_specs, z => conj)
+        end
     end
     isempty(stage_specs) && return stagesys
     return setmetadata(stagesys, LimitedCtx, stage_specs)
@@ -927,6 +956,8 @@ function compile_limited_initializesystem(
         Iterators.flatten(((eq.lhs, eq.rhs) for eq in eqs_pre))
     )
     pre_dvs = Set{SymbolicT}(unwrap.(flat_unknowns(isys_pre)))
+    pre_dvs_all = union(pre_dvs, as_atomic_array_set(unknowns(isys_pre)))
+    pre_node_tags = Set{Int}()
     active_tags = Set{Int}()
     active_entries = Tuple{Int, SymbolicT}[]
     seen_entries = Set{Tuple{Int, SymbolicT}}()
@@ -937,7 +968,8 @@ function compile_limited_initializesystem(
         if SU.isconst(tag_expr)
             tag = unwrap_const(tag_expr)
             if tag isa Int && haskey(tag_to_node, tag)
-                if any(in(pre_dvs), unwrap.(get_variables(a_pre)))
+                push!(pre_node_tags, tag)
+                if any(in(pre_dvs_all), unwrap.(get_variables(a_pre)))
                     push!(active_tags, tag)
                     entry = (tag, a_pre)
                     if !(entry in seen_entries)
@@ -953,6 +985,20 @@ function compile_limited_initializesystem(
     if isempty(active_entries)
         return compile_isys(_strip_limited_nodes(isys))
     end
+    if any(t -> !(t in active_tags), pre_node_tags)
+        filter_rules = Dict{SymbolicT, SymbolicT}(
+            node => unwrap(arguments(node)[1])
+                for (tag, node) in tag_to_node if !(tag in active_tags)
+        )
+        isys_filtered = ConstructionBase.setproperties(
+            isys;
+            eqs = _substitute_equations(ir, filter_rules, eqs),
+            observed = _substitute_equations(ir, filter_rules, obs),
+        )
+        return compile_limited_initializesystem(
+            isys_filtered, compile_isys; disable_limiters
+        )
+    end
     stripped_dvs = flat_unknowns(stripped_pre)
     if stripped_pre isa System && length(stripped_dvs) <= length(equations(stripped_pre)) &&
             calculate_A_b(stripped_pre; throw = false) !== nothing
@@ -962,8 +1008,8 @@ function compile_limited_initializesystem(
     init_specs = Pair{SymbolicT, SymbolicT}[]
     all_affine = true
     for (tag, a_pre) in active_entries
-        zs = unique(filter(in(pre_dvs), unwrap.(get_variables(a_pre))))
-        if length(zs) == 1
+        zs = unique(filter(in(pre_dvs_all), unwrap.(get_variables(a_pre))))
+        if length(zs) == 1 && only(zs) in pre_dvs
             z = only(zs)
             a, b, islinear = get_linear_expander_for!(stripped_pre, z, true)(a_pre)
             if islinear && !SU._iszero(unwrap(a))

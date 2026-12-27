@@ -1587,5 +1587,160 @@ end
                 end
             end
         end
+
+        @testset "Neon review P1 regressions" begin
+            L_reg = max(limitold - 0.5, min(limitold + 0.5, limitnew))
+
+            @testset "multi-component nlstep records a single limiter per diode" begin
+                @variables vd(t) id(t) vr(t) ir(t)
+                @parameters Is = 1.0e-14 Vt = 0.025 vcrit = 0.71 R = 1.0e3 C = 1.0e-6 Vs = 5.0
+                @named dio = System(
+                    [id ~ Is * (exp(limited(vd, pnjlim(limitnew, limitold, Vt, vcrit)) / Vt) - 1)],
+                    t, [vd, id], [Is, Vt, vcrit]
+                )
+                @named res = System([vr ~ ir * R], t, [vr, ir], [R])
+                @named ckt = System(
+                    [
+                        dio.vd ~ Vs - res.vr,
+                        D(res.vr) ~ (dio.id - res.ir) / C,
+                    ],
+                    t, [], [C, Vs]; systems = [dio, res]
+                )
+                cckt = mtkcompile(ckt)
+                @test !has_any_limited(cckt)
+                @test length(getmetadata(cckt, StageLimitedCtx, nothing)) == 1
+                if @isdefined(ModelingToolkit)
+                    op = ODEProblem(cckt, [res.vr => 5.0], (0.0, 1.0e-4); nlstep = true)
+                    nlstep = op.f.nlstep_data
+                    @test nlstep !== nothing
+                    @test length(getmetadata(nlstep.nlprob.f.sys, LimitedCtx, nothing)) == 1
+                    alg = ImplicitEuler(
+                        nlsolve = OrdinaryDiffEqNonlinearSolve.NonlinearSolveAlg()
+                    )
+                    sol = solve(op, alg; dt = 1.0e-6, adaptive = false)
+                    @test SciMLBase.successful_retcode(sol)
+                end
+            end
+
+            @testset "all_affine shortcut strips inactive cancelling limited nodes" begin
+                @variables v(t) z(t)
+                @parameters Is = 1.0e-14 Vt = 0.025 vcrit = 0.71 R = 1.0e3 C = 1.0e-6 Vs = 5.0
+                @mtkcompile s_mix = System(
+                    [
+                        D(v) ~ (
+                            (Vs - v) / R -
+                                Is * (exp(limited(v, pnjlim(limitnew, limitold, Vt, vcrit)) / Vt) - 1)
+                        ) / C,
+                        D(z) ~ -z,
+                    ],
+                    t;
+                    initialization_eqs = [
+                        D(v) ~ 0,
+                        0 ~ (limited(Vs, L_reg) - Vs) * z^2 + (z - 3.0),
+                    ],
+                    guesses = [v => 0.5, z => 1.0]
+                )
+                ip = ModelingToolkitBase.InitializationProblem(s_mix, 0.0, []; use_scc = false)
+                @test haskey(ip.kwargs, :postcondition)
+                if @isdefined(ModelingToolkit)
+                    @test length(unknowns(ip.f.sys)) == 1
+                    @test isequal(only(unknowns(ip.f.sys)), v)
+                else
+                    @test any(u -> isequal(u, v), unknowns(ip.f.sys))
+                end
+                sol = solve(ip, NewtonRaphson(); abstol = 1.0e-12, reltol = 1.0e-12)
+                @test SciMLBase.successful_retcode(sol)
+                @test sol[z] ≈ 3.0 atol = 1.0e-10
+                @test (5.0 - sol[v]) / 1.0e3 ≈
+                    1.0e-14 * (exp(sol[v] / 0.025) - 1) atol = 1.0e-10
+            end
+
+            @testset "unscalarized array unknown expressions lower via PCNR" begin
+                @variables x(t) aw(t)[1:2] v(t)
+                @parameters Vs = 5.0 Vs2 = 7.25
+
+                @mtkcompile s_arr = System(
+                    [
+                        D(x) ~ -x,
+                        0 ~ Vs - limited(sum(aw), L_reg)^2 - aw[1],
+                        0 ~ aw[2]^2 - aw[1],
+                    ],
+                    t; guesses = [aw => [0.5, 0.5]]
+                )
+                ip_arr = ModelingToolkitBase.InitializationProblem(
+                    s_arr, 0.0, [x => 1.0]; use_scc = false
+                )
+                @test haskey(ip_arr.kwargs, :postcondition)
+                @test any(u -> occursin("limited_1", string(u)), string.(unknowns(ip_arr.f.sys)))
+                sol_arr = solve(ip_arr, NewtonRaphson(); abstol = 1.0e-12, reltol = 1.0e-12)
+                @test SciMLBase.successful_retcode(sol_arr)
+                @test sol_arr[aw[2]]^2 ≈ sol_arr[aw[1]] atol = 1.0e-10
+                @test (sol_arr[aw[1]] + sol_arr[aw[2]])^2 + sol_arr[aw[1]] ≈ 5.0 atol = 1.0e-10
+
+                @mtkcompile s_arr2 = System(
+                    [
+                        D(x) ~ -x,
+                        0 ~ Vs2 - limited(v + sum(aw), L_reg)^2 - v,
+                        0 ~ aw[1]^2 + v^2 - 2.0,
+                        0 ~ aw[2]^2 + 0.25 * v^2 - 0.5,
+                    ],
+                    t; guesses = Dict(v => 0.8, aw => [0.8, 0.4])
+                )
+                ip_arr2 = ModelingToolkitBase.InitializationProblem(
+                    s_arr2, 0.0, [x => 1.0]; use_scc = false
+                )
+                @test haskey(ip_arr2.kwargs, :postcondition)
+                @test any(u -> occursin("limited_1", string(u)), string.(unknowns(ip_arr2.f.sys)))
+                sol_arr2 = solve(ip_arr2, NewtonRaphson(); abstol = 1.0e-12, reltol = 1.0e-12)
+                @test SciMLBase.successful_retcode(sol_arr2)
+                @test sol_arr2[aw[1]]^2 + sol_arr2[v]^2 ≈ 2.0 atol = 1.0e-10
+                @test sol_arr2[aw[2]]^2 + 0.25 * sol_arr2[v]^2 ≈ 0.5 atol = 1.0e-10
+                @test (sol_arr2[v] + sol_arr2[aw[1]] + sol_arr2[aw[2]])^2 + sol_arr2[v] ≈
+                    7.25 atol = 1.0e-10
+            end
+
+            @testset "ForwardDiff Dual resid_prototype and AutoDespecialize remade initializeprob" begin
+                @variables x(t) v1(t) v2(t)
+                @parameters Vs = 5.0
+                @mtkcompile s_fd = System(
+                    [D(x) ~ -x, 0 ~ Vs - limited(v1^2 + v2^2, L_reg) - v1, 0 ~ v2 - 0.5 * v1],
+                    t
+                )
+                mg = ModelingToolkitBase.MissingGuessValue.Constant(0.25)
+                dv1_exact = 1 / sqrt(26.0)
+
+                # Explicit Dual resid_prototype on a NonlinearProblem with MTKParameters.
+                ip_base = ModelingToolkitBase.InitializationProblem(
+                    s_fd, 0.0, Dict(x => 1.0, Vs => 5.0);
+                    missing_guess_value = mg, use_scc = false
+                )
+                setter_ip = ModelingToolkitBase.SymbolicIndexingInterface.setp_oop(ip_base, [Vs])
+                d_rproto = ForwardDiff.derivative(5.0) do vs_val
+                    p_dual = setter_ip(ip_base, [vs_val])
+                    u0_dual = typeof(vs_val).(ip_base.u0)
+                    f_dual = remake(ip_base.f; resid_prototype = similar(u0_dual))
+                    prob_dual = remake(ip_base; f = f_dual, u0 = u0_dual, p = p_dual)
+                    solve(prob_dual, NewtonRaphson(); abstol = 1.0e-12, reltol = 1.0e-12)[v1]
+                end
+                @test d_rproto ≈ dv1_exact atol = 1.0e-8
+
+                # Direct solve of remade AutoDespecialize ODEProblem initializeprob.
+                op_desp = ODEProblem(
+                    s_fd, Dict(x => 1.0, Vs => 5.0), (0.0, 0.1);
+                    missing_guess_value = mg, use_scc = false,
+                    specialize = SciMLBase.AutoDespecialize
+                )
+                setter_op = ModelingToolkitBase.SymbolicIndexingInterface.setp_oop(op_desp, [Vs])
+                d_desp = ForwardDiff.derivative(5.0) do vs_val
+                    opd = remake(op_desp; p = setter_op(op_desp, [vs_val]))
+                    sol_init = solve(
+                        opd.f.initialization_data.initializeprob, NewtonRaphson();
+                        abstol = 1.0e-12, reltol = 1.0e-12
+                    )
+                    sol_init[v1]
+                end
+                @test d_desp ≈ dv1_exact atol = 1.0e-8
+            end
+        end
     end
 end
