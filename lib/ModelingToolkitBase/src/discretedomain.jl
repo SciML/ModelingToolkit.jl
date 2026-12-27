@@ -222,10 +222,13 @@ $(TYPEDEF)
 Represents a sample operator. A discrete-time signal is created by sampling a continuous-time signal.
 
 # Constructors
-`Sample(clock::Union{TimeDomain, InferredTimeDomain} = InferredDiscrete())`
+`Sample(clock::Union{TimeDomain, InferredTimeDomain})`
 `Sample(dt::Real)`
+`Sample()`
 
 `Sample(x::Num)`, with a single argument, is shorthand for `Sample()(x)`.
+Each `Sample()` creates an independent inferred clock, so separate calls to `Sample(x)`
+can sample the same continuous signal at different rates.
 
 # Fields
 $(FIELDS)

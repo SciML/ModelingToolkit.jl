@@ -2,7 +2,11 @@ function MTKTearing.input_timedomain(::Sample, _::MTKTearing.IOTimeDomainArgsT =
     return MTKTearing.InputTimeDomainElT[ContinuousClock()]
 end
 function MTKTearing.output_timedomain(s::Sample, _::MTKTearing.IOTimeDomainArgsT = nothing)
-    return s.clock
+    # The inferred placeholder distinguishes sample terms; their outputs must still be discrete.
+    return Moshi.Match.@match s.clock begin
+        MTKTearing.Inferred() => MTKTearing.InferredDiscrete()
+        clock => clock
+    end
 end
 
 function MTKTearing.input_timedomain(::Hold, args::MTKTearing.IOTimeDomainArgsT = nothing)
