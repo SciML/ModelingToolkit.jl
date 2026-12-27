@@ -288,3 +288,14 @@ end
     sol = solve(prob, MethodOfSteps(Tsit5()); reltol = 1.0e-10, abstol = 1.0e-10)
     @test sol[y(t)][end] ≈ 0.125 rtol = 1.0e-6
 end
+
+@testset "Delay expressed with EvalAt" begin
+    @parameters τ = 0.5
+    @variables x(t)
+    @mtkcompile sys = System([D(x) ~ -EvalAt(t - τ)(x)], t)
+
+    prob = DDEProblem(sys, [x => 2.0], (0.0, 0.25))
+    sol = solve(prob, MethodOfSteps(Tsit5()))
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[x][end] ≈ 1.5
+end
