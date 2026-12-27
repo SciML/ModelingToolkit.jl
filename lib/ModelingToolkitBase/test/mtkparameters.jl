@@ -961,3 +961,16 @@ end
         end
     end
 end
+
+@testset "Missing named parameter" begin
+    @variables x(t)
+    @parameters a
+    @named model = System([D(x) ~ a * x], t)
+
+    for split in (true, false)
+        sys = mtkcompile(model; split)
+        prob = ODEProblem(sys, [x => 1.0, a => 0.2], (0.0, 1.0))
+        @test getp(prob, :a)(prob) == 0.2
+        @test_throws ArgumentError("Symbol τ is not present in the system.") getp(prob, :τ)
+    end
+end
