@@ -1952,6 +1952,33 @@ if @isdefined(ModelingToolkit)
         @named sys = MinimalBug()
         @test_nowarn mtkcompile(sys)
     end
+
+    @testset "Issue #3962: Implicit discrete affect with observed array elements" begin
+        @parameters controls[1:1] = [1.0]
+        @discretes Q_in(t) = 1.1
+        @variables C_s(t) C_x(t) = 1.0 V(t) = 7.0 μ(t) σ(t)
+        @variables nn_inputs(t)[1:1] = [50.0] nn_outputs(t)[1:1] = [100 / 51]
+        eqs = [
+            σ ~ μ / 0.777,
+            D(C_s) ~ -σ * C_x + Q_in / V * (50 - C_s),
+            D(C_x) ~ μ * C_x - Q_in / V * C_x,
+            D(V) ~ Q_in,
+            nn_inputs[1] ~ C_s,
+            nn_outputs[1] ~ 2 * nn_inputs[1] / (nn_inputs[1] + 1),
+            nn_outputs[1] ~ μ,
+        ]
+        event = SymbolicDiscreteCallback(
+            [1.0], [Q_in ~ controls[1]]; discrete_parameters = [Q_in], iv = t
+        )
+        @mtkcompile sys = System(
+            eqs, t, [C_s, C_x, V, μ, σ, nn_inputs, nn_outputs], [controls, Q_in];
+            discrete_events = [event]
+        )
+        sol = solve(ODEProblem(sys, [], (0.0, 2.0)))
+        @test SciMLBase.successful_retcode(sol)
+        @test sol(1.0; idxs = sys.Q_in, continuity = :right) ≈ 1.0
+        @test sol(2.0; idxs = sys.V) ≈ 7.0 + 1.1 + 1.0
+    end
 end
 
 if !@isdefined(ModelingToolkit)
