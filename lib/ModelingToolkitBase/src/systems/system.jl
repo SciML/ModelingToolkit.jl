@@ -495,13 +495,13 @@ are folded into a binding for the whole array. Every element of the array must t
 bound, and an array cannot be bound both as a whole and element-wise.
 """
 bindingsdict(x::SymmapT) = x
-bindingsdict(x::Vector{Any}) = isempty(x) ? SymmapT() : bindingsdict(Dict(x))
-function bindingsdict(x::Union{AbstractDict, AbstractArray{<:Pair}})
+function bindingsdict(x::Union{AbstractDict, AbstractArray})
     result = SymmapT()
     whole_keys = Set{SymbolicT}()
     indexed_roots = OrderedSet{SymbolicT}()
     indexed_keys = Dict{SymbolicT, SymbolicT}()
     buffers = Dict{SymbolicT, Array{SymbolicT}}()
+    assigned = Dict{SymbolicT, BitArray}()
     for (k, v) in x
         k = unwrap(k)
         root, kind = split_composite_var(k)
@@ -511,15 +511,29 @@ function bindingsdict(x::Union{AbstractDict, AbstractArray{<:Pair}})
                 push!(indexed_roots, root)
                 indexed_keys[root] = k
                 buffers[root] = fill(COMMON_NOTHING, size(root))
+                assigned[root] = falses(size(root))
                 result[root] = COMMON_NOTHING
             end
             buffer = buffers[root]
+            indices = _binding_indices(root, k)
             value = SU.Const{VartypeT}(v)
             if ndims(k) == 0
-                buffer[get_stable_index(k)] = value
+                if assigned[root][indices...] && !isequal(buffer[indices...], value)
+                    throw(ConflictingArrayBindingError(root, k))
+                end
+                buffer[indices...] = value
+                assigned[root][indices...] = true
             else
-                indices = unwrap_const.(arguments(k)[2:end])
-                buffer[indices...] = collect(value)
+                values = collect(value)
+                selected = view(buffer, indices...)
+                selected_assigned = view(assigned[root], indices...)
+                for (i, v) in zip(eachindex(selected), values)
+                    if selected_assigned[i] && !isequal(selected[i], v)
+                        throw(ConflictingArrayBindingError(root, k))
+                    end
+                end
+                buffer[indices...] = values
+                assigned[root][indices...] .= true
             end
         else
             validate_given_atomic_array_key(k)
@@ -537,13 +551,33 @@ function bindingsdict(x::Union{AbstractDict, AbstractArray{<:Pair}})
             elval === COMMON_NOTHING && push!(unbound, root[idx])
         end
         isempty(unbound) || throw(PartialArrayBindingError(root, unbound))
-        result[root] = if all(SU.isconst, buffer)
-            BSImpl.Const{VartypeT}(unwrap_const.(buffer))
+        value = if all(SU.isconst, buffer)
+            unwrap_const.(buffer)
         else
-            BSImpl.Const{VartypeT}(buffer)
+            buffer
         end
+        axes(root) == axes(value) || (value = OffsetArray(value, axes(root)))
+        result[root] = BSImpl.Const{VartypeT}(value)
     end
     return result
+end
+
+_binding_index(index::Colon, axis) = index
+_binding_index(index::Integer, axis) = index - first(axis) + 1
+function _binding_index(index::AbstractRange, axis)
+    return (first(index) - first(axis) + 1):(last(index) - first(axis) + 1)
+end
+_binding_index(index::AbstractArray, axis) = index .- first(axis) .+ 1
+_binding_index(index, axis) = index
+
+function _binding_indices(root::SymbolicT, k::SymbolicT)
+    root_axes = axes(root)
+    if ndims(k) == 0
+        idx = get_stable_index(k)
+        return ntuple(d -> _binding_index(idx.idxs[d], root_axes[d]), length(idx.idxs))
+    end
+    indices = unwrap_const.(arguments(k)[2:end])
+    return map(_binding_index, indices, root_axes)
 end
 
 struct ConflictingArrayBindingError <: Exception
