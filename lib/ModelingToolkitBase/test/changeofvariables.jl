@@ -146,6 +146,27 @@ new_sys = change_of_variables(sys, t, forward_subs, backward_subs)
     @test size(noise_eqs(new_shared)) == (2, 1)
 end
 
+# The brownians that the function creates must not take names already used by the model.
+@testset "Parameters named like the new Brownians" begin
+    @brownians Bx By
+    @parameters B_1 B_2 B_3
+    @variables p(t) q(t)
+    @mtkcompile named = System([D(x) ~ B_1 + 5 * Bx, D(y) ~ B_2 + 6 * By], t; initial_conditions = [x => 0.0, y => 0.0, B_1 => 3.0, B_2 => 4.0])
+    new_named = change_of_variables(named, t, [x => p, B_3 * y => q], [x => p, y => q / B_3])
+
+    # With B_1 = 3, B_2 = 4 and B_3 = 2, the new equations must be:
+    #   p = x   =>  dp = 3 dt + 5 dBx
+    #   q = 2y  =>  dq = 2 * (4 dt + 6 dBy) = 8 dt + 12 dBy
+    # If a new Brownian had the name of a parameter, the two would be added together,
+    # and the noise would be lost.
+    prob = SDEProblem(new_named, [B_3 => 2.0], (0.0, 1.0))
+    rows = indexin(unwrap.([p, q]), unknowns(new_named)) # the order of p and q can change
+    drift = prob.f(prob.u0, prob.p, 0.0)[rows] # the numbers that multiply dt
+    noise = prob.g(prob.u0, prob.p, 0.0)[rows] # the numbers that multiply dBx and dBy
+    @test drift ≈ [3, 8]
+    @test noise ≈ [5, 12]
+end
+
 #Multiple Brownian and equations
 @independent_variables t
 @brownians Bx By
