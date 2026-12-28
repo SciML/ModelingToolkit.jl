@@ -366,6 +366,12 @@ end
 @register_symbolic _positivemax(m, si, tol)
 # The centered slope preserves the derivative of a differentiable mixture at coupled flow reversals.
 _positive_part_slope(m) = ifelse(m > 0, 1, ifelse(m >= 0, 1 // 2, 0))
+_positive_part(m) = max(m, 0)
+@register_symbolic _positive_part(m)
+Symbolics.@register_derivative _positive_part(m) 1 SU.Const{VartypeT}(_positive_part_slope(m))
+# Without a positive `tol` all mixing weights are zero when the flows stop.
+_stream_tol(tol) = tol > 0 ? tol : STREAM_EPS
+_stream_tol(tol::SU.BasicSymbolic) = ifelse(tol > 0, tol, STREAM_EPS)
 function _positivemax_dsi(m, si, tol)
     r = si / tol
     return ifelse((si > 0) & (si < tol), 6 * r * (1 - r) / tol, 0) * (max(m, 0) - tol)
@@ -379,6 +385,13 @@ Symbolics.@register_derivative _positivemax(m, si, tol) 2 SU.Const{VartypeT}(
 )
 Symbolics.@register_derivative _positivemax(m, si, tol) 3 SU.Const{VartypeT}(
     1 - _stream_alpha(si, tol) - si / tol * _positivemax_dsi(m, si, tol)
+)
+# Systems expanded and saved before `tol` was an argument contain the two-argument form.
+Symbolics.@register_derivative _positivemax(m, si) 1 SU.Const{VartypeT}(
+    _stream_alpha(si) * _positive_part_slope(m)
+)
+Symbolics.@register_derivative _positivemax(m, si) 2 SU.Const{VartypeT}(
+    _positivemax_dsi(m, si, STREAM_EPS)
 )
 mydiv(num, den) =
 if den == 0
@@ -1209,8 +1222,8 @@ end
 Given a hierarchical system with [`connect`](@ref) equations, expand the connection
 equations and return the new system. `tol` is the tolerance for handling the singularities
 in stream connection equations that happen when a flow variable approaches zero. The mixing
-is smoothed when the total flow into the connection is below `tol`. The default is used if
-`tol` is zero or negative.
+is smoothed when the total flow into the connection is below `tol`. `tol` can be a number or
+a parameter of `sys`. The default of `1.0e-4` is used if its value is zero or negative.
 """
 function expand_connections(sys::AbstractSystem, ::Val{with_source_info} = Val(false); tol = STREAM_EPS) where {with_source_info}
     # turn analysis points into standard connection equations
@@ -1312,17 +1325,14 @@ Given connection sets of stream variables in `sys`, return the additional equati
 to the system and the substitutions to make to handle `instream(..)` expressions. `tol` is
 the tolerance for handling singularities in stream connection equations when the flow
 variable approaches zero. The mixing is smoothed when the total flow into the connection is
-below `tol`. The default is used if `tol` is zero or negative.
+below `tol`. `tol` can be a number or a parameter of `sys`. The default of `1.0e-4` is used if
+its value is zero or negative.
 """
 function expand_instream(
         csets::Vector{Vector{ConnectionVertex}}, sys::AbstractSystem;
         tol = STREAM_EPS, eqs = equations(sys)
     )
-    tol = value(tol)
-    # Without a positive `tol` all mixing weights are zero when the flows stop.
-    if tol isa Real && tol <= 0
-        tol = STREAM_EPS
-    end
+    tol = _stream_tol(value(tol))
     # collect all `instream` terms in the equations
     instream_exprs = Set{SymbolicT}()
     for eq in eqs
@@ -1448,11 +1458,11 @@ function expand_instream(
             for q in 1:n_outer
                 empty!(add_buffer)
                 for fvar in inner_flowvars
-                    push!(add_buffer, max(-fvar, 0))
+                    push!(add_buffer, _positive_part(-fvar))
                 end
                 for (i, fvar) in enumerate(outer_flowvars)
                     i == q && continue
-                    push!(add_buffer, max(fvar, 0))
+                    push!(add_buffer, _positive_part(fvar))
                 end
                 sq = SU.add_worker(VartypeT, add_buffer)
 

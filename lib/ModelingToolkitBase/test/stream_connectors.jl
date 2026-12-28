@@ -6,7 +6,7 @@ using ModelingToolkitBase: t_nounits as t, D_nounits as D
 using Symbolics
 using OrdinaryDiffEq
 using SciMLBase
-using SymbolicIndexingInterface: ProblemState, getu
+using SymbolicIndexingInterface: ProblemState, getu, variable_index
 import SymbolicUtils as SU
 
 @connector function TwoPhaseFluidPort(; name, P = 0.0, m_flow = 0.0, h_outflow = 0.0)
@@ -898,14 +898,16 @@ end
         )
     end
 
-    function tol_models(rate1, rate2)
+    function tol_models(rate1, rate2, ps = [])
         @named gp = TolPort()
         @named s1 = TolSource(rate = rate1, h0 = 2.0)
         @named s2 = TolSource(rate = rate2, h0 = 8.0)
         @named c = TolReceiver()
         @named g = System([connect(gp, s1.port, s2.port)], t; systems = [gp, s1, s2])
-        @named outer = System([connect(g.gp, c.port)], t; systems = [g, c])
-        @named inner = System([connect(s1.port, s2.port, c.port)], t; systems = [s1, s2, c])
+        @named outer = System([connect(g.gp, c.port)], t, [], ps; systems = [g, c])
+        @named inner = System(
+            [connect(s1.port, s2.port, c.port)], t, [], ps; systems = [s1, s2, c]
+        )
         return outer, inner
     end
 
@@ -926,6 +928,66 @@ end
         prob = ODEProblem(sys, [], (0.0, 1.0); jac = true)
         @test getu(prob, y)(prob) ≈ 5.0
         @test all(isfinite, prob.f.jac(prob.u0, prob.p, 0.0))
+    end
+
+    # `tol` can also be a parameter of the model.
+    for (tol, rates, expected) in (
+            (0.0, (0.0, 0.0), 5.0), (-1.0, (0.0, 0.0), 5.0), (0.06, (0.0, 0.0), 5.0),
+            (0.0, (0.01, 0.02), 6.0), (0.06, (0.01, 0.02), 5.2),
+        )
+        @parameters τ = tol
+        for model in tol_models(rates..., [τ])
+            y = complete(model; flatten = false).c.y
+            sys = mtkcompile(expand_connections(model; tol = τ))
+            prob = ODEProblem(sys, [], (0.0, 1.0); jac = true)
+            @test getu(prob, y)(prob) ≈ expected
+            @test all(isfinite, prob.f.jac(prob.u0, prob.p, 0.0))
+        end
+    end
+end
+
+@testset "Stream mixing Jacobian at a flow reversal" begin
+    @connector function RevPort(; name)
+        @variables p(t) m(t) [connect = Flow] h(t) [connect = Stream]
+        System(Equation[], t, [p, m, h], []; name)
+    end
+
+    function RevSource(; name, h0)
+        @named port = RevPort()
+        @variables r(t)
+        System([port.m ~ -r, port.h ~ h0], t; name, systems = [port])
+    end
+
+    function RevReceiver(; name)
+        @named port = RevPort()
+        @variables z(t) = 0.0
+        System(
+            [port.p ~ 1.0, port.h ~ z, D(z) ~ instream(port.h) - z], t;
+            name, systems = [port]
+        )
+    end
+
+    @named gp = RevPort()
+    @named s1 = RevSource(h0 = 2.0)
+    @named s2 = RevSource(h0 = 4.7)
+    @named s3 = RevSource(h0 = 3.0)
+    @named c = RevReceiver()
+    @variables q(t) = 0.0
+    srcs = [s1, s2, s3]
+    rates = [s1.r ~ 1.0e-4 * q, s2.r ~ -2.0e-4 * q, s3.r ~ 5.0e-5, D(q) ~ 0]
+    @named g = System(
+        [connect(gp, s1.port, s2.port, s3.port); rates], t; systems = [gp; srcs]
+    )
+    @named outer = System([connect(g.gp, c.port)], t; systems = [g, c])
+    @named inner = System(
+        [connect(s1.port, s2.port, s3.port, c.port); rates], t; systems = [srcs; c]
+    )
+    for (model, qvar) in ((outer, g.q), (inner, q))
+        sys = mtkcompile(model)
+        prob = ODEProblem(sys, [], (0.0, 1.0); jac = true)
+        J = prob.f.jac(prob.u0, prob.p, 0.0)
+        # Both one-sided slopes of the mixture at `q = 0` are -18/35.
+        @test J[variable_index(sys, c.z), variable_index(sys, qvar)] ≈ -18 / 35
     end
 end
 

@@ -57,6 +57,20 @@ end
     end
 end
 
+@testset "two-argument stream weight derivatives" begin
+    @variables m si
+    vars = [m, si]
+    weight(args...) = Num(SU.term(ModelingToolkitBase._positivemax, args...; type = Real))
+    gradfun(ex) = Symbolics.build_function(
+        Symbolics.gradient(ex, vars), vars; expression = Val(false)
+    )[1]
+    two_args = gradfun(weight(m, si))
+    three_args = gradfun(weight(m, si, ModelingToolkitBase.STREAM_EPS))
+    for x in ([2.0e-5, 5.0e-5], [-2.0e-5, 5.0e-5], [1.0, 2.0], [0.0, 0.0])
+        @test two_args(x) ≈ three_args(x)
+    end
+end
+
 struct StreamDivisionCounter <: Real
     x::Float64
 end
