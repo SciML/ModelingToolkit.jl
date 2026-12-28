@@ -477,40 +477,17 @@ Calculate the gradient of the equations of `sys` with respect to the independent
 function calculate_tgrad(sys::System; simplify = false)
     check_symbolic_ad_allowed(sys)
     iv = get_iv(sys)
-    extra = Set{SymbolicT}()
-    reserved = Set{Symbol}([nameof(iv)])
-    for p in parameters(sys)
-        parent, _ = split_indexed_var(p)
-        if iscall(parent) && issym(operation(parent))
-            push!(extra, parent)
-        elseif issym(parent)
-            push!(reserved, nameof(parent))
-        end
+    xs = Set{SymbolicT}()
+    for x in Iterators.flatten((flat_unknowns(sys), parameters(sys)))
+        parent, _ = split_indexed_var(x)
+        iscall(parent) && issym(operation(parent)) && push!(xs, parent)
     end
-
-    xs = SymbolicT[]
-    for x in flat_unknowns(sys)
-        parent, indexed = split_indexed_var(x)
-        if iscall(parent) && issym(operation(parent))
-            push!(xs, x)
-            # Whole-array operations can refer to an array stored as separate elements.
-            indexed && push!(extra, parent)
-        elseif issym(parent)
-            push!(reserved, nameof(parent))
-        end
-    end
-    append!(xs, extra)
 
     # Hold the state and current parameter values fixed when differentiating with respect to time.
     rule = Dict{SymbolicT, SymbolicT}()
     reverse_rule = Dict{SymbolicT, SymbolicT}()
-    i = 0
     for x in xs
-        haskey(rule, x) && continue
-        name = Symbol("__mtk_tgrad_", i += 1)
-        while name in reserved
-            name = Symbol("__mtk_tgrad_", i += 1)
-        end
+        name = Symbol(nameof(operation(x)), "#ₘₜₖ")
         frozen = SSym(name; type = symtype(x), shape = SU.shape(x))
         rule[x] = frozen
         reverse_rule[frozen] = x
