@@ -311,10 +311,14 @@ end
         )
         @named sys = System(eqs, t, dvs, [])
         f = DDEFunction(complete(sys))
-        h(p, t) = past
-        @test f(u, h, nothing, 0.0) == expected
-        du = similar(u)
-        f(du, u, h, nothing, 0.0)
-        @test du == expected
+        @testset "$(nameof(typeof(value))) history" for value in (
+                past, Tuple(past), SVector{length(past)}(past), view(past, :),
+            )
+            h(p, t) = value
+            @test f(u, h, nothing, 0.0) == expected
+            du = similar(u)
+            f(du, u, h, nothing, 0.0)
+            @test du == expected
+        end
     end
 end

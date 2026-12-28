@@ -1013,6 +1013,13 @@ function push_history_assignment!(assignments, var::SymbolicT, select, delayfn_e
 end
 
 """
+    $(TYPEDSIGNATURES)
+
+Array of the entries `idxs` of the history value `u`, which may be any indexable collection.
+"""
+gather_history(idxs, u) = map(Base.Fix1(getindex, u), idxs)
+
+"""
     build_function_wrapper(sys::AbstractSystem, expr, args, opts::BuildFunctionWrapperOptions)
 
 A wrapper around `build_function` which performs the necessary transformations for
@@ -1072,10 +1079,13 @@ Base.@nospecializeinfer function build_function_wrapper(
         end
         for (var, slots) in compute_array_variable_buffer_idxs([dvs])
             any(iszero ∘ first, slots) && continue
-            select = Base.Fix2(reshape, size(var)) ∘ Base.Fix2(getindex, map(last, slots))
+            idxs = map(last, slots)
+            contiguous = first(idxs):last(idxs)
+            idxs = reshape(idxs == contiguous ? contiguous : idxs, size(var))
             if any(!isone ∘ first, SU.shape(var)::SU.ShapeVecT)
-                select = Origin(first.(axes(var))...) ∘ select
+                idxs = Origin(first.(axes(var))...)(idxs)
             end
+            select = Base.Fix1(gather_history, idxs)
             push_history_assignment!(assignments, var, select, delayfn_expr)
         end
 
