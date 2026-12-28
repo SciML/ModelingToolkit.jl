@@ -641,7 +641,8 @@ function parameter_equation_to_residual(eq::Equation)
         operating point to use the default, or look the parameter up by name in \
         `parameters(sys)` and use that symbol as the key$note."""
     end
-    throw(ArgumentError("Cannot enforce non-numeric parameter equation `$eq` during initialization because $detail"))
+    label = pname === nothing ? "parameter equation" : "parameter `$pname` equation"
+    throw(ArgumentError(lazy"Cannot enforce non-numeric $label during initialization because $detail"))
 end
 
 function LinearInitializationProblem{iip}(

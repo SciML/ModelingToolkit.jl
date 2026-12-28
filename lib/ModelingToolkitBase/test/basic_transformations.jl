@@ -402,6 +402,8 @@ struct Medium <: AbstractMedium
 end
 medium_gain(m::AbstractMedium, x) = m.k * x
 @register_symbolic medium_gain(m::AbstractMedium, x)
+medium_from_number(x) = Medium(1.0)
+@register_symbolic medium_from_number(x)
 
 @testset "`respecialize`" begin
     @parameters p::AbstractFoo q[1:2]::AbstractFoo r
@@ -550,6 +552,37 @@ end
     residual = ModelingToolkitBase.parameter_equation_to_residual(a ~ 3)
     evaluated = substitute(residual, Dict(a => 5))
     @test isequal(evaluated, 0 ~ -2)
+end
+
+@testset "Nonnumeric initialization diagnostics are bounded" begin
+    @parameters a m::AbstractMedium
+    @variables v
+    ex = a
+    for _ in 1:20
+        ex = sin(ex) + cos(ex)
+    end
+    nlsys = mtkcompile(
+        System(
+            [0 ~ v - 1], [v], [a, m];
+            initialization_eqs = [m ~ medium_from_number(ex)], name = :bounded_diagnostic
+        )
+    )
+    construct = function ()
+        try
+            NonlinearProblem(nlsys, [v => 1.0])
+            return nothing
+        catch err
+            return err
+        end
+    end
+    err = construct()
+    @test err isa ArgumentError
+    msg = err isa ArgumentError ? sprint(showerror, err) : ""
+    @test occursin("`m`", msg)
+    @test occursin("initialization equations", msg)
+    @test length(msg) < 2048
+    construct()
+    @test (@allocated construct()) < 16 * 1024 * 1024
 end
 
 struct Gain <: AbstractFoo
