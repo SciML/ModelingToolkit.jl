@@ -914,18 +914,19 @@ end
 
 Return the sparsity pattern of the DAE jacobian of `sys` as a matrix.
 
+The residual of each equation is `rhs - lhs`, so the pattern includes the
+dependence of the left-hand side on the unknowns and on their derivatives.
+A differential equation `D(x) ~ f` contributes the `dF/d(D(x))` entry even
+when `f` does not depend on `x`.
+
 See also: [`generate_dae_jacobian`](@ref).
 """
 function jacobian_dae_sparsity(sys::System)
-    J1 = jacobian_sparsity(
-        [eq.rhs for eq in full_equations(sys)],
-        [dv for dv in flat_unknowns(sys)]
-    )
-    derivatives = Differential(get_iv(sys)).(flat_unknowns(sys))
-    J2 = jacobian_sparsity(
-        [eq.rhs for eq in full_equations(sys)],
-        [dv for dv in derivatives]
-    )
+    residuals = [eq.rhs - eq.lhs for eq in full_equations(sys)]
+    dvs = flat_unknowns(sys)
+    J1 = jacobian_sparsity(residuals, dvs)
+    derivatives = Differential(get_iv(sys)).(dvs)
+    J2 = jacobian_sparsity(residuals, derivatives)
     return J1 + J2
 end
 

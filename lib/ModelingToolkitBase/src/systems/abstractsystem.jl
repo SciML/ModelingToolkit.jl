@@ -2513,10 +2513,11 @@ end
 # keyword wrapper around it) are defined in `codegen_utils.jl`, since they need
 # `GeneratedFunctionOptions` to already exist.
 
-# This is hit because ensemble problems do a deepcopy
+# This is hit because ensemble problems do a deepcopy. Pass `stackdict` on: a callback in
+# the system can hold the problem or integrator that owns this cache.
 function Base.deepcopy_internal(ofc::ObservedFunctionCache, stackdict::IdDict)
-    sys = deepcopy(ofc.sys)
-    dict = deepcopy(ofc.dict)
+    sys = Base.deepcopy_internal(ofc.sys, stackdict)
+    dict = Base.deepcopy_internal(ofc.dict, stackdict)
     steady_state = ofc.steady_state
     eval_expression = ofc.eval_expression
     eval_module = ofc.eval_module
