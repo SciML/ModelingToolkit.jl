@@ -54,9 +54,7 @@ function assemble_nlstep_data(
                 )
             )
         end
-        SCCNonlinearProblem(
-            nlsys, op; build_initializeprob = false, jac, lb = nothing, ub = nothing
-        )
+        SCCNonlinearProblem(nlsys, op; build_initializeprob = false, jac, lb = nothing, ub = nothing)
     else
         # The stage unknowns are the Newton increments `z`, not the states: an unknown's
         # `bounds` metadata is a box on the physical `γ₂ z + inner_tmp`, so deriving a
