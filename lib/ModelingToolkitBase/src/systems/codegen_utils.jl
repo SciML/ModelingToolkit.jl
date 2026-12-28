@@ -1041,7 +1041,10 @@ Base.@nospecializeinfer function build_function_wrapper(
     end
     # turn delayed unknowns into calls to the history function
     if wrap_delays
-        param_arg = is_split(sys) ? MTKPARAMETERS_ARG : generated_argument_name(p_start)
+        # The history function is inserted at `p_start` below, which shifts the parameter
+        # argument to `p_start + 1`. For a non-split system the parameter argument is named
+        # by its position, so it must be named from the post-insertion index.
+        param_arg = is_split(sys) ? MTKPARAMETERS_ARG : generated_argument_name(p_start + 1)
         delayfn_expr = STerm(
             Base.Fix1, SArgsT((histfn_symbolic, param_arg));
             type = SU.FnType{Tuple, Vector{Real}, Any}, shape = SU.Unknown(1)

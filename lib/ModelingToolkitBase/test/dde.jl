@@ -288,3 +288,15 @@ end
     sol = solve(prob, MethodOfSteps(Tsit5()); reltol = 1.0e-10, abstol = 1.0e-10)
     @test sol[y(t)][end] ≈ 0.125 rtol = 1.0e-6
 end
+
+@testset "Non-split system RHS with history function" begin
+    @parameters a = 2.0
+    @variables x(..)
+    @named sys = System([D(x(t)) ~ a * x(t - 1)], t)
+    hist = (p, t) -> [3.0]
+    for split in (true, false)
+        csys = mtkcompile(sys; split)
+        prob = DDEProblem(csys, [x(t) => 1.0], (0.0, 1.0); constant_lags = [1])
+        @test prob.f(prob.u0, hist, prob.p, 0.0) ≈ [6.0]
+    end
+end
