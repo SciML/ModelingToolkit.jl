@@ -749,8 +749,9 @@ end
 
         columns, reference = reference_output(fmu, "BouncingBall")
         @test columns == [:time, :h, :v]
-        heights = sol(reference[:, 1]; idxs = ball.h).u
-        velocities = sol(reference[:, 1]; idxs = ball.v).u
+        # Reference samples contain the values after the communication step.
+        heights = sol(reference[:, 1]; idxs = ball.h, continuity = :right).u
+        velocities = sol(reference[:, 1]; idxs = ball.v, continuity = :right).u
         # the reference output is this FMU's own fixed-step trace at the communication points,
         # which matching solver and communication grids reproduce to round-off
         @test max_error(heights, reference[:, 2]) <= 1.0e-6
@@ -779,10 +780,9 @@ end
         sol = solve(prob, Tsit5(); abstol = 1.0e-8, reltol = 1.0e-8)
         @test SciMLBase.successful_retcode(sol)
         # the communication step matches the FMU's own solver step and the reference output
-        # interval, so the trace is reproduced to round-off. The final communication step of
-        # the solve is not saved, hence the last sample is excluded.
-        got = sol(reference[1:(end - 1), 1]; idxs = dahlquist.x).u
-        @test max_error(got, reference[1:(end - 1), 2]) <= 1.0e-12
+        # interval, so the post-communication trace is reproduced to round-off.
+        got = sol(reference[:, 1]; idxs = dahlquist.x, continuity = :right).u
+        @test max_error(got, reference[:, 2]) <= 1.0e-12
     end
 
     @testset "VanDerPol v2, ME" begin

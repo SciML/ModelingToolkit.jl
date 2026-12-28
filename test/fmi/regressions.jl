@@ -373,6 +373,41 @@ end
     end
 end
 
+@testset "Co-Simulation post-communication samples, FMI $ver" for ver in (2, 3)
+    model = ver == 2 ? "SimpleAdder" : "StateSpace"
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "$model.fmu"); type = :CS)
+    @named ports = MTK.FMIComponent(
+        Val(ver); fmu, type = :CS, communication_step_size = 0.001
+    )
+    @variables clock(t) = 0.0
+    if ver == 2
+        @mtkcompile sys = System(
+            [ports.a ~ 1.0, ports.b ~ 2.0, D(clock) ~ 1.0], t; systems = [ports]
+        )
+        prob = ODEProblem(sys, [ports.c => 0.0], (0.0, 0.02))
+        state, output, rate = ports.c, ports.out2, 4.0
+    else
+        @mtkcompile sys = System([ports.u ~ 3.0, D(clock) ~ 1.0], t; systems = [ports])
+        prob = ODEProblem(
+            sys, [ports.x => 0.0, ports.x0 => 0.0, ports.A => 0.0, ports.C => 2.0, ports.D => 0.0],
+            (0.0, 0.02)
+        )
+        state, output, rate = ports.x, ports.y, 3.0
+    end
+    times = [0.0, 0.01, 0.02]
+    @testset "saveat = $saveat" for saveat in (Float64[], 0.0:0.005:0.02)
+        sol = solve(prob, Tsit5(); saveat)
+        @test SciMLBase.successful_retcode(sol)
+        # Constant inputs give a constant state derivative and output = 2 * state.
+        @test sol(times; idxs = state, continuity = :right).u ≈ rate .* times atol = 1.0e-12
+        @test sol(times; idxs = [state, output], continuity = :right).u ≈
+            [[rate * time, 2 * rate * time] for time in times] atol = 1.0e-12
+        for time in times
+            @test sol(time; idxs = output, continuity = :right) ≈ 2 * rate * time atol = 1.0e-12
+        end
+    end
+end
+
 @testset "ME initial state events, FMI $ver" for ver in (2, 3)
     fmu = loadFMU(joinpath(FIXTURE_FMUS, "BouncingBall$ver.fmu"); type = :ME)
     @named ball = MTK.FMIComponent(Val(ver); fmu, type = :ME)
