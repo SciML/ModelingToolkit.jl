@@ -2910,3 +2910,35 @@ end
     @test prob.ps[b] === true
     @test prob.ps[n] === 2
 end
+
+@testset "Parameter-only remake keeps initialization constraints that still need solving" begin
+    @testset "initial condition depending on an initialization unknown" begin
+        @parameters a b
+        @variables x(t)
+        @named mdl = System(
+            [D(x) ~ -a * x + b], t; initial_conditions = [x => b],
+            bindings = [b => missing], initialization_eqs = [b^2 ~ a], guesses = [b => 1.0]
+        )
+        prob = ODEProblem(complete(mdl), [a => 4.0], (0.0, 0.1))
+        for newprob in (prob, remake(prob; p = Dict(a => 4.0)))
+            sol = solve(newprob, Tsit5())
+            @test SciMLBase.successful_retcode(sol)
+            @test sol.ps[b]^2 ≈ 4.0 atol = 1.0e-6
+            @test first(sol[x]) ≈ sol.ps[b] atol = 1.0e-6
+        end
+    end
+
+    @testset "algebraic initial condition follows the updated parameter" begin
+        @parameters a
+        @variables x(t) y(t)
+        @named mdl = System(
+            [D(x) ~ y, 0 ~ y - a], t; initial_conditions = [x => 1.0, y => a],
+            guesses = [y => 1.0]
+        )
+        prob = ODEProblem(complete(mdl), [a => 1.0], (0.0, 0.1))
+        sol = solve(remake(prob; p = [a => 2.0]), Rodas5P())
+        @test SciMLBase.successful_retcode(sol)
+        @test first(sol[y]) ≈ 2.0
+        @test sol(0.1; idxs = x) ≈ 1.2 atol = 1.0e-6
+    end
+end

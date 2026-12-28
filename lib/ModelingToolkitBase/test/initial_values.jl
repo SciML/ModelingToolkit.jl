@@ -27,6 +27,10 @@ using Test
         @test u0_only.ps[b] == 2.0
         both = remake(p_only; u0 = Dict(), p = [a => 2.0], use_defaults)
         @test both[x] == 2.0
+        p_again = remake(prob; p = [a => 3.0], use_defaults)
+        @test p_again[x] == 1.0
+        @test p_again.ps[a] == 3.0
+        @test (prob[x], prob.ps[a], prob.ps[b]) == (1.0, 1.0, 2.0)
         explicit = remake(prob; u0 = [x => 3.0], p = [a => 2.0, b => 5.0], use_defaults)
         @test explicit[x] == 3.0
         @test explicit.ps[b] == 5.0

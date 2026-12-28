@@ -746,7 +746,12 @@ function _remake_initialization_data_impl(
 
     dvs = flat_unknowns(sys)
     ps = parameters(sys)
-    preserve_u0 = u0 === missing && newu0 !== nothing
+    # `newu0` is only final when the old initialization has nothing left to solve and no
+    # algebraic equation can pull a state away from it.
+    old_init_unknowns = oldinitdata.initializeprob === nothing ? nothing :
+        state_values(oldinitdata.initializeprob)
+    preserve_u0 = u0 === missing && newu0 !== nothing && !has_alg_equations(sys) &&
+        (old_init_unknowns === nothing || isempty(old_init_unknowns))
     if eltype(u0) <: Pair
         if u0 isa Union{AbstractArray, Tuple}
             u0 = Dict(u0)
