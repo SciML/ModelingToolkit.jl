@@ -112,15 +112,15 @@ end
 
 function (s::SymbolicUtils.Substituter)(aff::AffectSystem)
     sys = aff.system
-    @set! sys.eqs = s(get_eqs(sys))
-    @set! sys.observed = s(get_observed(sys))
-    @set! sys.bindings = Dict(s(k) => s(v) for (k, v) in get_bindings(sys))
-    @set! sys.initial_conditions = Dict(
+    @reset sys.eqs = s(get_eqs(sys))
+    @reset sys.observed = s(get_observed(sys))
+    @reset sys.bindings = Dict(s(k) => s(v) for (k, v) in get_bindings(sys))
+    @reset sys.initial_conditions = Dict(
         s(k) => s(v) for (k, v) in get_initial_conditions(sys)
     )
-    @set! sys.guesses = Dict(s(k) => s(v) for (k, v) in get_guesses(sys))
-    @set! sys.unknowns = s(get_unknowns(sys))
-    @set! sys.ps = s(get_ps(sys))
+    @reset sys.guesses = Dict(s(k) => s(v) for (k, v) in get_guesses(sys))
+    @reset sys.unknowns = s(get_unknowns(sys))
+    @reset sys.ps = s(get_ps(sys))
     return AffectSystem(sys, s(aff.unknowns), s(aff.parameters), s(aff.discretes))
 end
 
@@ -582,7 +582,8 @@ The condition can be one of:
 - Δt::Real              - periodic events with period Δt
 - ts::Vector{Real}      - events trigger at these preset times given by `ts`
 - eqs::Vector{SymbolicT} - events trigger when the condition evaluates to true
-- A `SciMLBase.Clock(dt; phase)` - events trigger with period `dt` and phase `phase`.
+- A `SciMLBase.Clock(dt; phase)` - events trigger at `t0 + phase + k * dt` for integers
+  `k ≥ 0`, where `t0` is the initial time of the simulation.
   Note that this form will ignore the `initialize_save_discretes` keyword argument in the
   interest of correctness. The callback will trigger and save at `tspan[1]` if the clock
   would tick at `tspan[1]`.
@@ -705,7 +706,7 @@ function namespace_affects(affect::AffectSystem, s)
         systems = System[affsys], name = :affectsys
     )
     affsys = complete(affsys)
-    @set! affsys.tearing_state = old_ts
+    @reset affsys.tearing_state = old_ts
     return AffectSystem(
         affsys,
         renamespace.((s,), unknowns(affect)),
@@ -1363,7 +1364,10 @@ function generate_callback(
                 initialize_save_discretes = cb.initialize_save_discretes
             )
         elseif is_timed && trigger isa SciMLBase.TimeDomain
-            trigger_at_init = iszero((tspan[1] - trigger.phase) % trigger.dt)
+            # The clock ticks at `tspan[1] + phase + k * dt` for integers `k ≥ 0`, as
+            # `PeriodicCallback` schedules the ticks, so it ticks at the initial time
+            # exactly when the phase is zero.
+            trigger_at_init = iszero(trigger.phase)
             return PeriodicCallback(
                 affect, trigger.dt; phase = trigger.phase, initial_affect = trigger_at_init,
                 initialize, finalize,

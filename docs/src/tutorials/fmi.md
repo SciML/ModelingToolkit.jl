@@ -5,7 +5,7 @@ Draft = true
 # Importing FMUs
 
 ModelingToolkit is able to import FMUs following the [FMI Standard](https://fmi-standard.org/) versions 2 and 3.
-This integration is done through [FMI.jl](https://github.com/ThummeTo/FMI.jl) and requires importing it to
+This integration is done through [FMI.jl](https://github.com/JuliaFMI/FMI.jl) and requires importing it to
 enable the relevant functionality. Currently Model Exchange (ME) and CoSimulation (CS) FMUs are supported.
 The state and step events of Model Exchange FMUs are supported, as is the event mode of version 3
 CoSimulation FMUs that declare `hasEventMode`. Time events, non-floating-point variables and array

@@ -9,7 +9,7 @@ using URIs: URI
 using PrecompileTools: @recompile_invalidations, @compile_workload
 using DocStringExtensions: TYPEDEF, FIELDS
 using SymbolicIndexingInterface: getname, ScalarSymbolic, symbolic_type
-using Setfield: Setfield
+using Accessors: Accessors
 
 let allnames = names(MTKBase; all = true),
         banned_names = Set{Symbol}([:eval, :include, :Variable])
