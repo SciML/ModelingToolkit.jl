@@ -657,6 +657,14 @@ function discover_globalscoped(sys::AbstractSystem)
     return sys
 end
 
+# A system whose parameters are all vectors keeps them whole when unsplit, so that their
+# element types are preserved; any other array parameter is scalarized.
+function is_known_size_vector(p::SymbolicT)
+    Symbolics.isarraysymbolic(p) || return false
+    sh = SU.shape(p)
+    return sh isa SU.ShapeVecT && length(sh) == 1
+end
+
 """
 $(TYPEDSIGNATURES)
 
@@ -696,7 +704,8 @@ function complete(
         if add_initial_parameters
             sys = add_initialization_parameters(sys; split, _unhack_sys)::T
         end
-        if !split && any(Symbolics.isarraysymbolic, get_ps(sys))
+        if !split && any(Symbolics.isarraysymbolic, get_ps(sys)) &&
+                !all(is_known_size_vector, get_ps(sys))
             ps = SymbolicT[]
             for p in get_ps(sys)
                 if Symbolics.isarraysymbolic(p) && symbolic_has_known_size(p)

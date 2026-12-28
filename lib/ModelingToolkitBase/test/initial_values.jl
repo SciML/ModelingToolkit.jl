@@ -305,6 +305,18 @@ end
     end
 end
 
+@testset "Vector parameters with `split = false` keep their element type" begin
+    @variables y
+    @parameters v[1:2] = [100, 6]
+    sys = complete(
+        System([0 ~ y - v[1] - v[2]], [y], [v]; name = :sys);
+        split = false, add_initial_parameters = false
+    )
+    prob = NonlinearProblem(sys, [y => 1]; build_initializeprob = false)
+    @test eltype(only(prob.p)) == Int
+    @test prob.f(prob.u0, prob.p) ≈ [-105.0]
+end
+
 @testset "Temporary values for solved variables are guesses" begin
     @parameters σ ρ β = missing [guess = 8 / 3]
     @variables x(t) y(t) z(t) w(t) w2(t)
