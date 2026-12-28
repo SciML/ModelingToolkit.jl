@@ -88,8 +88,8 @@ import DataStructures
 using DataStructures: Queue, dequeue!, enqueue!
 using Base.Threads
 import ArrayInterface
-import Setfield
-using Setfield: @set, @set!
+import Accessors
+using Accessors: @set, @reset
 import ConstructionBase
 using ConstructionBase: constructorof, setproperties
 import Libdl

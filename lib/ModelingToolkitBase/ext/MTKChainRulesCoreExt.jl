@@ -21,7 +21,7 @@ function ChainRulesCore.rrule(::typeof(MTK._static_initialization_buffer), proto
 end
 
 # Positional arguments of `MTKParameters` after `tunables`, in order. `setproperties`
-# (and hence every `@set!`/`SciMLStructures.replace` rebuild) lowers to this
+# (and hence every `@reset`/`SciMLStructures.replace` rebuild) lowers to this
 # constructor, so the pullback has to route each buffer's cotangent back to its own
 # argument — otherwise a rebuild silently zeroes every non-tunable portion.
 const MTP_NONTUNABLE_FIELDS = (:initials, :discrete, :constant, :nonnumeric, :caches)

@@ -10,7 +10,7 @@ using ModelingToolkitStandardLibrary.Mechanical.TranslationalPosition
 using Test
 import Symbolics
 import NonlinearSolve
-using Setfield: @set
+using Accessors: @set
 
 using ControlSystemsMTK
 using ControlSystemsBase

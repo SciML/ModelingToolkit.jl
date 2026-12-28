@@ -172,6 +172,6 @@ function subset_tunables(sys, new_tunables)
             end
         end
     end
-    @set! sys.ps = cur_ps
+    @reset sys.ps = cur_ps
     return complete(sys)
 end
