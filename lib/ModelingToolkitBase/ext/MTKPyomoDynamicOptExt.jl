@@ -4,7 +4,6 @@ using Pyomo
 using DiffEqBase
 using UnPack
 using NaNMath
-using Setfield
 using OrderedCollections: OrderedSet
 using PythonCall: pyconvert, pyfunc
 using Symbolics: Num, SymbolicT, unwrap, ≲, ≳

@@ -1,4 +1,5 @@
 using ModelingToolkitBase
+using Accessors: @set, @optic
 using SymbolicIndexingInterface: SymbolicIndexingInterface as SII
 import REPL
 using Test
@@ -36,6 +37,16 @@ struct MyMVS <: MT.AbstractSystem
 end
 ivs = independent_variables(MyMVS([t, x], "sys", []))
 @test all(isequal.(ivs, [t, x]))
+
+@testset "Nested system updates preserve the original subsystem" begin
+    @named child = System(Equation[], [], [])
+    @named replacement = System(Equation[], [], [])
+    @named sys = System(Equation[], [], []; systems = [child])
+    updated = @set sys.systems[1] = replacement
+    @test only(MT.get_systems(sys)) === child
+    @test only(MT.get_systems(updated)) === replacement
+    @test nameof((@optic _.child)(sys)) === Symbol("sys₊child")
+end
 
 @testset "all_symbols on non-complete system" begin
     @variables y(t)

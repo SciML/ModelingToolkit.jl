@@ -665,11 +665,11 @@ function IfLifting(sys::System, verbose::MTKVerbosity)
         push!(new_ps, var)
     end
 
-    @set! sys.initial_conditions = new_initial_conditions
-    @set! sys.eqs = eqs
+    @reset sys.initial_conditions = new_initial_conditions
+    @reset sys.eqs = eqs
     # do not need to topsort because we didn't modify the order
-    @set! sys.observed = obs
-    @set! sys.continuous_events = new_callbacks
-    @set! sys.ps = new_ps
+    @reset sys.observed = obs
+    @reset sys.continuous_events = new_callbacks
+    @reset sys.ps = new_ps
     return sys
 end
