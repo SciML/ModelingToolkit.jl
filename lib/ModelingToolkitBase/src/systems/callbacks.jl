@@ -44,10 +44,21 @@ function affect_discrete_parameters(affect, iv)
     discretes = SymbolicT[]
     iv === nothing && return discretes
     iv = unwrap(iv)
+    rhs_vars = Set{SymbolicT}()
     for eq in affect
         var, _ = split_indexed_var(eq.lhs)
         if isparameter(var) && is_variable_like_symbolic(var, iv)
-            push!(discretes, eq.lhs)
+            empty!(rhs_vars)
+            SU.search_variables!(rhs_vars, eq.rhs; is_atomic = OperatorIsAtomic{Pre}())
+            rhs_reads_var = false
+            for rhs_var in rhs_vars
+                rhs_base, _ = split_indexed_var(rhs_var)
+                if isequal(rhs_base, var)
+                    rhs_reads_var = true
+                    break
+                end
+            end
+            rhs_reads_var || push!(discretes, eq.lhs)
         end
     end
     return discretes
@@ -419,8 +430,10 @@ and combined with the remaining `Equation`s.
 * A [`ImperativeAffect`](@ref); refer to its documentation for details.
 
 Pass the independent variable as `infer_discrete_parameters_for` to infer discrete
-parameters from the left-hand sides of each affect's equations. An explicit
-`discrete_parameters` option takes precedence.
+parameters from the left-hand sides of each affect's equations. A parameter that
+also appears as an ordinary input on the right-hand side of its equation is left
+read-only; `Pre` is treated atomically, so `p ~ Pre(p) + 1` is still inferred as a
+write. An explicit `discrete_parameters` option takes precedence.
 
 `reinitializealg` is used to set how the system will be reinitialized after the callback.
 - Symbolic affects have reinitialization built in. In this case the algorithm will default to SciMLBase.NoInit(), and should **not** be provided.

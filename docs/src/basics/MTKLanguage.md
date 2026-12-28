@@ -213,7 +213,7 @@ getdefault(model_c3.model_a.k_array[2])
   - Continuous events have the form `*condition* => *affect*` where *condition* is an equation
   - The block can also handle `if`-statements (evaluated at compilation) and unpacked lists defined by [comprehension](https://docs.julialang.org/en/v1/manual/arrays/#man-comprehensions)
   - If this block is not defined in the model, no continuous events will be added.
-  - A time-dependent parameter on the left-hand side of an affect equation is inferred as a discrete parameter for that affect. Use `discrete_parameters` to supply the list explicitly.
+  - A time-dependent parameter on the left-hand side of an affect equation is inferred as a discrete parameter for that affect, unless the same parameter also appears as an ordinary input on the right-hand side. `Pre` is treated atomically, so `p ~ Pre(p) + 1` remains a write. Use `discrete_parameters` to supply the list explicitly.
   - Keyword arguments are specified in a vector after the event.
 
 ```@example mtkmodel-example

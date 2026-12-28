@@ -145,7 +145,7 @@ function _model_macro(mod, fullname::Union{Expr, Symbol}, expr, isconnector)
 
     continuous_events = Expr(:vect)
     append!(continuous_events.args, c_evts)
-    if !isempty(c_evts)
+    if type === MTKBase.System && !isempty(c_evts)
         continuous_events = :(
             $(MTKBase.SymbolicContinuousCallback).($continuous_events; infer_discrete_parameters_for = $iv)
         )
