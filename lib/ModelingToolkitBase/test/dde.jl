@@ -290,7 +290,7 @@ end
 end
 
 @testset "History of delayed states next to array unknowns" begin
-    @variables w(t) x(..) y(..)[1:2] z(t)[1:2] q(..)[0:1]
+    @variables w(t) x(..) y(..)[1:2] z(t)[1:2]
     dz = [D(z[1]) ~ 2 * z[1], D(z[2]) ~ 2 * z[2]]
     dx = D(x(t)) ~ x(t - 1)
     dy = [D(y(t)[1]) ~ y(t - 1)[2], D(y(t)[2]) ~ 3 * y(t - 1)[1]]
@@ -303,10 +303,6 @@ end
             (
                 "reordered elements", [D(w) ~ 2 * w; dy], [w, y(t)[2], y(t)[1]],
                 [3.0, 0.0, 0.0], [2.0, 5.0, 11.0], [6.0, 5.0, 33.0],
-            ),
-            (
-                "offset array", [D(w) ~ q(t - 1)[1], 0 ~ q(t)[0] - 4, 0 ~ q(t)[1] - 6], [q(t), w],
-                [7.0, 9.0, 3.0], [2.0, 5.0, 11.0], [5.0, 3.0, 3.0],
             ),
         )
         @named sys = System(eqs, t, dvs, [])
@@ -321,4 +317,19 @@ end
             @test du == expected
         end
     end
+end
+
+@testset "Delayed arrays with offset axes throw" begin
+    @variables w(..) q(..)[0:1]
+    algebraic = [0 ~ q(t)[0] - 4, 0 ~ q(t)[1] - 6]
+    rhs(eq) = DDEFunction(complete(System([eq; algebraic], t, [q(t), w(t)], []; name = :sys)))
+    u = [7.0, 9.0, 3.0]
+    h(p, t) = [2.0, 5.0, 11.0]
+    @testset "$name" for (name, delayed) in (("element", q(t - 1)[1]), ("whole array", sum(q(t - 1))))
+        f = rhs(D(w(t)) ~ delayed)
+        @test_throws ArgumentError f(u, h, nothing, 0.0)
+        @test_throws ArgumentError f(similar(u), u, h, nothing, 0.0)
+    end
+    # Without a delayed read of `q` the rows are 9 + 11, 7 - 4 and 9 - 6.
+    @test rhs(D(w(t)) ~ q(t)[1] + w(t - 1))(u, h, nothing, 0.0) == [20.0, 3.0, 3.0]
 end

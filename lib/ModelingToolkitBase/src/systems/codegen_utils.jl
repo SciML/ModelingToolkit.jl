@@ -1019,6 +1019,10 @@ Array of the entries `idxs` of the history value `u`, which may be any indexable
 """
 gather_history(idxs, u) = map(Base.Fix1(getindex, u), idxs)
 
+function throw_offset_history(name, _)
+    throw(ArgumentError(lazy"Delayed values of `$name` are not supported because its indices do not start at 1."))
+end
+
 """
     build_function_wrapper(sys::AbstractSystem, expr, args, opts::BuildFunctionWrapperOptions)
 
@@ -1079,13 +1083,14 @@ Base.@nospecializeinfer function build_function_wrapper(
         end
         for (var, slots) in compute_array_variable_buffer_idxs([dvs])
             any(iszero ∘ first, slots) && continue
-            idxs = map(last, slots)
-            contiguous = first(idxs):last(idxs)
-            idxs = reshape(idxs == contiguous ? contiguous : idxs, size(var))
-            if any(!isone ∘ first, SU.shape(var)::SU.ShapeVecT)
-                idxs = Origin(first.(axes(var))...)(idxs)
+            if all(isone ∘ first, SU.shape(var)::SU.ShapeVecT)
+                idxs = map(last, slots)
+                contiguous = first(idxs):last(idxs)
+                idxs = reshape(idxs == contiguous ? contiguous : idxs, size(var))
+                select = Base.Fix1(gather_history, idxs)
+            else
+                select = Base.Fix1(throw_offset_history, string(var))
             end
-            select = Base.Fix1(gather_history, idxs)
             push_history_assignment!(assignments, var, select, delayfn_expr)
         end
 
