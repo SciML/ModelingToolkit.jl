@@ -115,6 +115,26 @@ function selected_tangents(
     end
 end
 
+function remake_value_tangents(f, vals::Tuple, idxs)
+    # Keep each tuple position inferable, including replacements with no selector.
+    slots = ntuple(Val(length(vals))) do i
+        get(idxs, firstindex(idxs) + (i - 1), nothing)
+    end
+    return map(f, vals, slots)
+end
+
+function remake_value_tangents(f, vals::AbstractArray, idxs)
+    positions = LinearIndices(vals)
+    if vals isa MTK.StaticArray
+        positions = MTK.similar_type(vals, Int)(positions)
+    end
+    return map(vals, positions) do val, i
+        f(val, get(idxs, firstindex(idxs) + (i - firstindex(vals)), nothing))
+    end
+end
+
+remake_value_tangents(f, vals, idxs) = remake_value_tangents(f, collect(vals), idxs)
+
 function ChainRulesCore.rrule(
         ::typeof(remake_buffer), indp, oldbuf::MTKParameters, idxs, vals
     )
@@ -143,16 +163,31 @@ function ChainRulesCore.rrule(
             f′ = NoTangent()
             indp′ = NoTangent()
 
-            tunable = selected_tangents(buf′.tunable, tunable_idxs)
-            initials = selected_tangents(buf′.initials, initials_idxs)
-            discrete = selected_tangents(buf′.discrete, disc_idxs)
-            constant = selected_tangents(buf′.constant, const_idxs)
-            nonnumeric = selected_tangents(buf′.nonnumeric, nn_idxs)
+            if buf′ isa AbstractArray
+                seed = buf′ isa MTK.StaticArray ? collect(buf′) : buf′
+                tunable = selected_tangents(seed, tunable_idxs)
+                if buf′ isa MTK.StaticArray || oldbuf.tunable isa MTK.StaticArray
+                    tunable = ChainRulesCore.ProjectTo(oldbuf.tunable)(tunable)
+                end
+                initials = discrete = constant = nonnumeric = NoTangent()
+                vals′ = remake_value_tangents(vals, idxs) do val, i
+                    i === nothing && return zero_tangent(val)
+                    i.portion isa SciMLStructures.Tunable ? buf′[i.idx] : ZeroTangent()
+                end
+            else
+                tunable = selected_tangents(buf′.tunable, tunable_idxs)
+                initials = selected_tangents(buf′.initials, initials_idxs)
+                discrete = selected_tangents(buf′.discrete, disc_idxs)
+                constant = selected_tangents(buf′.constant, const_idxs)
+                nonnumeric = selected_tangents(buf′.nonnumeric, nn_idxs)
+                vals′ = remake_value_tangents(vals, idxs) do val, i
+                    i === nothing ? zero_tangent(val) : MTK._ducktyped_parameter_values(buf′, i)
+                end
+            end
             oldbuf′ = Tangent{typeof(oldbuf)}(;
                 tunable, initials, discrete, constant, nonnumeric
             )
             idxs′ = NoTangent()
-            vals′ = map(i -> MTK._ducktyped_parameter_values(buf′, i), idxs)
             return f′, indp′, oldbuf′, idxs′, vals′
         end
     end
