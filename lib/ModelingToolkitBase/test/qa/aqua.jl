@@ -107,8 +107,6 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     :Dual, :valtype,
     # Moshi
     :Data, :Derive, :Match,
-    # Setfield
-    :PropertyLens,
     # StaticArraysCore
     :similar_type,
     # UnPack

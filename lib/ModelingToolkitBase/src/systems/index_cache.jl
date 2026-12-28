@@ -1010,7 +1010,7 @@ function subset_unknowns_observed(
         end
     end
     ic = @set ic.unknown_idx = unknown_idx
-    @set! ic.observed_syms_to_timeseries = observed_syms_to_timeseries
+    @reset ic.observed_syms_to_timeseries = observed_syms_to_timeseries
     return ic
 end
 
@@ -1018,7 +1018,7 @@ function with_additional_constant_parameter(sys::AbstractSystem, par)
     par = unwrap(par)
     ps = copy(get_ps(sys))
     push!(ps, par)
-    @set! sys.ps = ps
+    @reset sys.ps = ps
     is_split(sys) || return sys
 
     ic = copy(get_index_cache(sys))
@@ -1035,7 +1035,7 @@ function with_additional_constant_parameter(sys::AbstractSystem, par)
     end
 
     ic.constant_idx[par] = ic.constant_idx[renamespace(sys, par)] = (bufidx, idx_in_buf)
-    @set! sys.index_cache = ic
+    @reset sys.index_cache = ic
 
     return sys
 end
@@ -1044,7 +1044,7 @@ function with_additional_nonnumeric_parameter(sys::AbstractSystem, par)
     par = unwrap(par)
     ps = copy(get_ps(sys))
     push!(ps, par)
-    @set! sys.ps = ps
+    @reset sys.ps = ps
     is_split(sys) || return sys
 
     ic = copy(get_index_cache(sys))
@@ -1061,7 +1061,7 @@ function with_additional_nonnumeric_parameter(sys::AbstractSystem, par)
     end
 
     ic.nonnumeric_idx[par] = ic.nonnumeric_idx[renamespace(sys, par)] = (bufidx, idx_in_buf)
-    @set! sys.index_cache = ic
+    @reset sys.index_cache = ic
 
     return sys
 end
