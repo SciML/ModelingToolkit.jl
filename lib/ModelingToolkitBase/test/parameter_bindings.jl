@@ -392,6 +392,10 @@ end
         @named sys = System(Equation[], t, [], [r]; bindings = [r[1] => 1.0, r[2:3] => [2.0, 3.0], r[4] => 4.0])
         @named ref = System(Equation[], t, [], [r]; bindings = [r => [1.0, 2.0, 3.0, 4.0]])
         @test isequal(ModelingToolkitBase.bindings(sys)[r], ModelingToolkitBase.bindings(ref)[r])
+        @test_throws DimensionMismatch System(
+            Equation[], t, [], [r]; bindings = [r[1:2] => [1.0 2.0], r[3:4] => [3.0, 4.0]],
+            name = :shape,
+        )
     end
 
     @testset "Overlapping writes must agree" begin

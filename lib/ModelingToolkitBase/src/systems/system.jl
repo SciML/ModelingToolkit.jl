@@ -492,7 +492,8 @@ end
 Like [`defsdict`](@ref), but for user-provided `bindings`, which may also be keyed on
 elements or slices of a symbolic array (`p[1] => 1.0`, `p[1:2] => [1.0, 2.0]`). Such keys
 are folded into a binding for the whole array. Every element of the array must then be
-bound, and an array cannot be bound both as a whole and element-wise.
+bound, and an array cannot be bound both as a whole and element-wise. Overlapping element
+or slice bindings must agree.
 """
 bindingsdict(x::SymmapT) = x
 function bindingsdict(x::Union{AbstractDict, AbstractArray})
@@ -524,6 +525,12 @@ function bindingsdict(x::Union{AbstractDict, AbstractArray})
                 buffer[indices...] = value
                 assigned[root][indices...] = true
             else
+                kshape = SU.shape(k)
+                vshape = SU.shape(v)
+                if SU.is_array_shape(kshape) && SU.is_array_shape(vshape) &&
+                        Tuple(length.(kshape)) != Tuple(length.(vshape))
+                    throw(DimensionMismatch("Binding for $k has size $(Tuple(length.(vshape))), expected $(Tuple(length.(kshape)))"))
+                end
                 values = collect(value)
                 selected = view(buffer, indices...)
                 selected_assigned = view(assigned[root], indices...)
@@ -586,12 +593,11 @@ struct ConflictingArrayBindingError <: Exception
 end
 
 function Base.showerror(io::IO, err::ConflictingArrayBindingError)
+    print(io, "Symbolic array ", err.root, " was given conflicting bindings (via ", err.k, "). ")
     return print(
-        io, """
-        Symbolic array $(err.root) was given a binding both as a whole and element-wise \
-        (via $(err.k)). Provide either a single binding for the whole array or bindings \
-        for its elements.
-        """
+        io,
+        "Provide either a single binding for the whole array or bindings for its elements, ",
+        "and make overlapping element or slice bindings agree."
     )
 end
 
@@ -652,6 +658,9 @@ instead.
   evaluated-at forms of a variable (such as `x(t - 1)` or `x(0)`) rather than functions of
   `iv` itself are filtered out.
 - `ps`: The parameters of the system.
+- `bindings`: Values for parameters and other variables. Bindings may use elements or
+  slices of a symbolic array. Together they must bind every element, and you must give
+  either a whole-array binding or indexed bindings for each array.
 - `brownians`: The brownian variables appearing in `eqs`, for systems written in brownian
   form. Defaults to no brownian variables.
 
