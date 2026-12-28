@@ -117,14 +117,8 @@ function change_of_variables(
             neqs = Diagonal(neqs)
         end
         neqs = [neqs[i, :] for i in 1:size(neqs, 1)]
-        # Calls the new Brownians B_1, B_2, ... But it should skip names which the model already uses
-        used = [unknowns(sys); observables(sys); parameters(sys)]
-        for sub in [forward_subs; backward_subs], ex in sub
-            append!(used, Symbolics.get_variables(ex))
-        end
-        names = (Symbol(:B, :_, i) for i in Iterators.countfrom(1))
-        names = Iterators.filter(!in(Set(getname.(used))), names) # excludes what is already used by model.
-        brownvars = map(Iterators.take(names, length(neqs[1]))) do name
+        # ₘₜₖ marks the names that only the package uses, so they can't match a name in the model
+        brownvars = map([Symbol(:Bₘₜₖ_, i) for i in 1:length(neqs[1])]) do name
             unwrap(only(@brownians $name))
         end
     else

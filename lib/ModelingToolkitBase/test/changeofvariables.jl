@@ -167,6 +167,25 @@ end
     @test noise ≈ [5, 12]
 end
 
+@testset "Time named like the new Brownians" begin
+    @independent_variables B_2
+    @brownians Bx By
+    @variables x(B_2) y(B_2) p(B_2) q(B_2)
+    D = Differential(B_2)
+    @mtkcompile named = System([D(x) ~ 1 + 5 * Bx, D(y) ~ B_2 + 6 * By], B_2; initial_conditions = [x => 0.0, y => 0.0])
+    new_named = change_of_variables(named, B_2, [x => p, y => q], [x => p, y => q])
+
+    # p = x and q = y, so nothing can change:
+    #   dp = 1 dt + 5 dBx
+    #   dq = B_2 dt + 6 dBy, and B_2 is the time
+    prob = SDEProblem(new_named, [], (0.0, 1.0))
+    rows = indexin(unwrap.([p, q]), unknowns(new_named))
+    drift = prob.f(prob.u0, prob.p, 0.5)[rows] # at time 0.5
+    noise = prob.g(prob.u0, prob.p, 0.5)[rows]
+    @test drift ≈ [1, 0.5]
+    @test noise ≈ [5, 6]
+end
+
 #Multiple Brownian and equations
 @independent_variables t
 @brownians Bx By
