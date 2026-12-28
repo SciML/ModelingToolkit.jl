@@ -882,8 +882,8 @@ function _generate_connection_set!(
         push!(new_systems, news)
     end
     # recurse down the hierarchy
-    @set! sys.systems = new_systems
-    @set! sys.eqs = eqs
+    @reset sys.systems = new_systems
+    @reset sys.eqs = eqs
     # Remember to pop the name at the end!
     does_namespacing(sys) && pop!(namespace)
     return sys
@@ -1181,7 +1181,7 @@ function expand_record_equations(
         source_info = EquationSourceInformation(
             new_source, new_is_connection, source_info.init_eqs_source
         )
-        @set! sys.eqs = new_eqs
+        @reset sys.eqs = new_eqs
         eqs = new_eqs
     end
     if lower_arguments && any(v -> Symbolics.issymstruct(v) || is_symstruct_field(v), unknowns(sys))
@@ -1191,7 +1191,7 @@ function expand_record_equations(
         filter!(!isparameter, records)
         if !isempty(records)
             rules = Dict{SymbolicT, SymbolicT}(r => record_as_literal(r) for r in records)
-            @set! sys.eqs = substitute_record_arguments(ir, eqs, rules)
+            @reset sys.eqs = substitute_record_arguments(ir, eqs, rules)
         end
     end
     return sys, source_info
@@ -1259,12 +1259,12 @@ function expand_connections(sys::AbstractSystem, ::Val{with_source_info} = Val(f
     # build the new system
     _sys = sys
     sys = flatten(sys, true)
-    @set! sys.eqs = eqs
-    @set! sys.bindings = newbinds
-    @set! sys.parent = _sys
+    @reset sys.eqs = eqs
+    @reset sys.bindings = newbinds
+    @reset sys.parent = _sys
     # Reuse the initialization equations that the source information was collected from,
     # so that the two are aligned by construction.
-    init_eqs === nothing || (@set! sys.initialization_eqs = init_eqs)
+    init_eqs === nothing || (@reset sys.initialization_eqs = init_eqs)
 
     if with_source_info
         return sys, source_info

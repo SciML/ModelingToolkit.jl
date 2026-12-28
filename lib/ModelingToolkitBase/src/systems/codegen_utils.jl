@@ -1290,7 +1290,7 @@ function (gfw::GeneratedFunctionWrapper{Tuple{PIdx, NArgs, Split}})(args::Vararg
     end
     # The user provided a single buffer/tuple for the parameter object, so wrap that
     # one in a tuple
-    @set! args[PIdx] = (args[PIdx], nothing)
+    @reset args[PIdx] = (args[PIdx], nothing)
     return gfw.f_oop(args...)
 end
 
@@ -1308,7 +1308,7 @@ function (gfw::GeneratedFunctionWrapper{Tuple{PIdx, NArgs, Split}})(args::Vararg
     if args[PIdx + 1] isa Union{Tuple, MTKParameters} && !(args[PIdx + 1] isa Tuple{Vararg{Number}})
         return gfw.f_iip(args...)
     end
-    @set! args[PIdx + 1] = (args[PIdx + 1], nothing)
+    @reset args[PIdx + 1] = (args[PIdx + 1], nothing)
     return gfw.f_iip(args...)
 end
 
