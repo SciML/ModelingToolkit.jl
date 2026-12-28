@@ -63,17 +63,43 @@ jobs:
         shell: julia --color=yes --project=downstream {0}
         run: |
           using Pkg
-          # Resolve the root and every lib/* sublibrary in ONE `develop`. Two calls
-          # cannot work whenever a PR bumps a sublibrary's version and the root's floor
-          # along with it: the first call resolves the root alone, needs the new
-          # sublibrary version from the registry, and fails before the second call can
-          # supply it from the checkout.
+          # Resolve the root and the needed lib/* sublibraries in ONE `develop`.
+          # Two calls cannot work whenever a PR bumps a sublibrary's version and the
+          # root's floor along with it: the first call resolves the root alone, needs
+          # the new sublibrary version from the registry, and fails before the second
+          # call can supply it from the checkout.
+          function project_dep_names(path)
+              isfile(path) || return Set{String}()
+              proj = Pkg.TOML.parsefile(path)
+              names = Set{String}()
+              for key in ("deps", "extras")
+                  union!(names, keys(get(proj, key, Dict{String, Any}())))
+              end
+              targets = get(proj, "targets", Dict{String, Any}())
+              for vals in values(targets)
+                  vals isa Vector && union!(names, String.(vals))
+              end
+              return names
+          end
+          needed = project_dep_names(joinpath("downstream", "Project.toml"))
+          test_root = joinpath("downstream", "test")
+          if isdir(test_root)
+              union!(needed, project_dep_names(joinpath(test_root, "Project.toml")))
+              for name in readdir(test_root)
+                  union!(needed, project_dep_names(joinpath(test_root, name, "Project.toml")))
+              end
+          end
           specs = PackageSpec[PackageSpec(path = ".")]
           if isdir("lib")
-              append!(specs,
-                      map(name -> PackageSpec(; path = joinpath("lib", name)),
-                          filter(name -> isfile(joinpath("lib", name, "Project.toml")),
-                                 readdir("lib"))))
+              for name in readdir("lib")
+                  isfile(joinpath("lib", name, "Project.toml")) || continue
+                  # Always develop ModelingToolkitBase with the root package.
+                  # Develop other sublibraries only when the downstream package
+                  # depends on them, so nested test environments keep resolving.
+                  if name == "ModelingToolkitBase" || name in needed
+                      push!(specs, PackageSpec(; path = joinpath("lib", name)))
+                  end
+              end
           end
           Pkg.develop(specs)
           subpkg = "${{ matrix.package.subpkg }}"
