@@ -396,11 +396,11 @@ end
 
     @testset "Overlapping writes must agree" begin
         for bindings in (
-            [p[1:2] => [1.0, 2.0], p[2] => 9.0],
-            [p[2] => 9.0, p[1:2] => [1.0, 2.0]],
-            Dict(p[1:2] => [1.0, 2.0], p[2] => 9.0),
-            Any[p[1] => 1.0, p[1] => 2.0],
-        )
+                [p[1:2] => [1.0, 2.0], p[2] => 9.0],
+                [p[2] => 9.0, p[1:2] => [1.0, 2.0]],
+                Dict(p[1:2] => [1.0, 2.0], p[2] => 9.0),
+                Any[p[1] => 1.0, p[1] => 2.0],
+            )
             @test_throws ModelingToolkitBase.ConflictingArrayBindingError System(
                 eqs, t; bindings, name = :conflict
             )
@@ -414,9 +414,9 @@ end
         @variables z(t) = 2.0
         offset_eqs = [D(z) ~ -off[0] * z + off[1] + off[2]]
         for bindings in (
-            [off[0] => 1.0, off[1] => 2.0, off[2] => 3.0],
-            [off[0:1] => [1.0, 2.0], off[2] => 3.0],
-        )
+                [off[0] => 1.0, off[1] => 2.0, off[2] => 3.0],
+                [off[0:1] => [1.0, 2.0], off[2] => 3.0],
+            )
             sys = mtkcompile(System(offset_eqs, t; bindings, name = :offset))
             prob = ODEProblem(sys, [], (0.0, 1.0))
             @test prob.ps[off] == [1.0, 2.0, 3.0]
