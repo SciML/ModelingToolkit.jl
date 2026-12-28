@@ -6,7 +6,7 @@ module MTKBifurcationKitExt
 using ModelingToolkitBase, Setfield
 using SimpleNonlinearSolve
 import BifurcationKit
-using SymbolicIndexingInterface: is_time_dependent
+using SymbolicIndexingInterface: is_time_dependent, ProblemState
 
 ### Observable Plotting Handling ###
 
@@ -115,20 +115,22 @@ function BifurcationKit.BifurcationProblem(
     @set! nsys.ps = mapreduce(collect, vcat, ModelingToolkitBase.get_ps(nsys))
     @set! nsys.index_cache = nothing # force usage of a parameter vector instead of `MTKParameters`
     nsys = complete(nsys; split = false)
+    # Creates F and J functions.
+    ofun = time_dependent ? ODEFunction(nsys; jac, steady_state = true) : NonlinearFunction(nsys; jac)
+    residual = time_dependent ? NonlinearFunction(ofun).f : ofun.f
+    F = (resid, u, p) -> (residual(resid, u, p); resid)
+    J = time_dependent ? NonlinearFunction{false}(ofun).jac : ofun.jac
+
     # Converts the input state guess.
     u0_bif = ModelingToolkitBase.to_varmap(u0_bif, unknowns(nsys))
     ps = ModelingToolkitBase.to_varmap(ps, ModelingToolkitBase.get_ps(nsys))
     bif_par = ModelingToolkitBase.symbol_to_symbolic(nsys, bif_par)
     plot_var = ModelingToolkitBase.symbol_to_symbolic(nsys, plot_var)
     op = merge(u0_bif, ps)
-    # For an algebraic system, use its equations with the supplied states to infer
-    # missing parameters when the model has no separate initialization equations.
     initialize_states = time_dependent || (
-        isempty(initialization_equations(nsys)) &&
-            any(
-            p -> get(ps, p, ModelingToolkitBase.COMMON_MISSING) === ModelingToolkitBase.COMMON_MISSING,
-            (p for (p, v) in bindings(nsys) if v === ModelingToolkitBase.COMMON_MISSING)
-        )
+        isempty(initialization_equations(nsys)) && any(bindings(nsys)) do (p, v)
+            v === ModelingToolkitBase.COMMON_MISSING && get(ps, p, v) === v
+        end
     )
     f, u0_bif_vals, p_vals = ModelingToolkitBase.process_SciMLProblem(
         ModelingToolkitBase.EmptySciMLFunction{true}, nsys, op;
@@ -143,25 +145,6 @@ function BifurcationKit.BifurcationProblem(
             temp_prob, temp_prob, temp_f, SciMLBase.OverrideInit(), Val(true);
             nlsolve_alg = SimpleNewtonRaphson(), abstol = 1.0e-8, reltol = 1.0e-8
         )
-    end
-    if time_dependent
-        ofun = ODEFunction(nsys; jac, steady_state = true)
-        F = let rhs = ofun.f
-            _f(resid, u, p) = (rhs(resid, u, p, Inf); resid)
-            _f(u, p) = rhs(u, p, Inf)
-        end
-        J = jac ? (
-                let jacobian = ofun.jac
-                    (u, p) -> jacobian(u, p, Inf)
-            end
-            ) : nothing
-    else
-        ofun = NonlinearFunction(nsys; jac)
-        F = let rhs = ofun.f
-            _f(resid, u, p) = (rhs(resid, u, p); resid)
-            _f(u, p) = rhs(u, p)
-        end
-        J = ofun.jac
     end
     # Computes bifurcation parameter and the plotting function.
     bif_idx = findfirst(isequal(bif_par), ModelingToolkitBase.get_ps(nsys))
