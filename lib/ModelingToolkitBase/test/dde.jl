@@ -288,3 +288,33 @@ end
     sol = solve(prob, MethodOfSteps(Tsit5()); reltol = 1.0e-10, abstol = 1.0e-10)
     @test sol[y(t)][end] ≈ 0.125 rtol = 1.0e-6
 end
+
+@testset "History of delayed states next to array unknowns" begin
+    @variables w(t) x(..) y(..)[1:2] z(t)[1:2] q(..)[0:1]
+    dz = [D(z[1]) ~ 2 * z[1], D(z[2]) ~ 2 * z[2]]
+    dx = D(x(t)) ~ x(t - 1)
+    dy = [D(y(t)[1]) ~ y(t - 1)[2], D(y(t)[2]) ~ 3 * y(t - 1)[1]]
+    # The state is `u` and the history is `past`, both in the order of `dvs`.
+    @testset "$name" for (name, eqs, dvs, u, past, expected) in (
+            ("scalars", [D(w) ~ 2 * w, dx], [w, x(t)], [3.0, 1.0], [2.0, 11.0], [6.0, 11.0]),
+            ("array before", [dz; dx], [z, x(t)], [3.0, 7.0, 1.0], [2.0, 5.0, 11.0], [6.0, 14.0, 11.0]),
+            ("array after", [dx; dz], [x(t), z], [1.0, 3.0, 7.0], [11.0, 2.0, 5.0], [11.0, 6.0, 14.0]),
+            ("array element", [D(w) ~ 2 * w; dy], [w, y(t)], [3.0, 0.0, 0.0], [2.0, 5.0, 11.0], [6.0, 11.0, 15.0]),
+            (
+                "reordered elements", [D(w) ~ 2 * w; dy], [w, y(t)[2], y(t)[1]],
+                [3.0, 0.0, 0.0], [2.0, 5.0, 11.0], [6.0, 5.0, 33.0],
+            ),
+            (
+                "offset array", [D(w) ~ q(t - 1)[1], 0 ~ q(t)[0] - 4, 0 ~ q(t)[1] - 6], [q(t), w],
+                [7.0, 9.0, 3.0], [2.0, 5.0, 11.0], [5.0, 3.0, 3.0],
+            ),
+        )
+        @named sys = System(eqs, t, dvs, [])
+        f = DDEFunction(complete(sys))
+        h(p, t) = past
+        @test f(u, h, nothing, 0.0) == expected
+        du = similar(u)
+        f(du, u, h, nothing, 0.0)
+        @test du == expected
+    end
+end
