@@ -2896,7 +2896,7 @@ function __process_SciMLProblem(
     end
 
     ir = get_irstructure(sys)
-    u0_container_type = u0Type <: Tuple ? Array : u0Type
+    u0_container_type = u0Type <: Tuple && u0_constructor === identity ? Array : u0Type
     if is_initializeprob
         u0 = varmap_to_vars(
             op, dvs; ir, buffer_eltype = u0_eltype, container_type = u0_container_type,

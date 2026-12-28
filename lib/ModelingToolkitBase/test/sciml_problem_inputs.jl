@@ -28,6 +28,20 @@ seed = rand(rng, 1:100)
     @test du == [3.0, 3.0]
 end
 
+@testset "Tuple operating point with explicit u0 constructor" begin
+    @variables z(t)
+    @parameters k
+    @named sys = System([D(z) ~ k - z], t)
+    prob = ODEProblem{false}(
+        complete(sys), (z => 2.0, k => 5.0), (0.0, 1.0);
+        build_initializeprob = false, u0_constructor = SVector,
+    )
+
+    @test prob.u0 isa SVector{1, Float64}
+    @test prob.u0 == SVector(2.0)
+    @test prob.f(prob.u0, prob.p, 0.0) == SVector(3.0)
+end
+
 ### Basic Tests ###
 
 # Prepares a models and initial conditions/parameters (of different forms) to be used as problem inputs.
