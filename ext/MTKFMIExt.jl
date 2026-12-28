@@ -2976,8 +2976,8 @@ end
 """
     $(TYPEDSIGNATURES)
 
-An affect function for use inside an `ImperativeAffect`, run when a solve of a Model
-Exchange FMU starts, resetting the instance and reading initial discrete outputs.
+An affect function for use inside an `ImperativeAffect`, run when a solve of a
+Model Exchange FMU starts, resetting the instance and reading initial discrete outputs.
 `o` must contain the wrapper, inputs, and parameters.
 """
 function fmiMEInitialize!(

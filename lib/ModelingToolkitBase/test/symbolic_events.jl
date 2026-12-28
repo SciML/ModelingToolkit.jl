@@ -3233,8 +3233,10 @@ Base.getindex(v::_UnsavedIdxView, i::Int) =
     @test_throws ArgumentError sol_z[sys.y]
 
     # Inner ArgumentError when optional state IS saved is rethrown unchanged.
-    prob_err = ODEProblem(sys, [sys.opt => 2.0], (0.0, 0.02))
-    sol_err = solve(prob_err, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys.x, sys.opt])
+    it_err = init(prob, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys.x, sys.opt])
+    SymbolicIndexingInterface.setu(sys, sys.opt)(it_err, 2.0)
+    sol_err = solve!(it_err)
+    @test sol_err[sys.opt][end] == 2.0
     @test_throws ArgumentError("explicit inner error") sol_err[sys.y]
 
     # In-place observed call exercises OptionalStateOverlay, forwards numargs, and infers OOP

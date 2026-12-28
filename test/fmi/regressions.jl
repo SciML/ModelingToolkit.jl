@@ -2053,8 +2053,8 @@ end
 
     # Docstring attachment sanity
     FMIExt = Base.get_extension(ModelingToolkit, :MTKFMIExt)
-    @test occursin("retained restart", string(Docs.doc(FMIExt.seal_retained_history!)))
-    @test occursin("Model Exchange", string(Docs.doc(FMIExt.fmiMEInitialize!)))
+    @test occursin(r"retained\s+restart", string(Docs.doc(FMIExt.seal_retained_history!)))
+    @test occursin(r"Model\s+Exchange", string(Docs.doc(FMIExt.fmiMEInitialize!)))
 end
 
 @testset "Model Exchange prepared callback shares one typed dependency reader" begin
@@ -4078,4 +4078,39 @@ end
     @test SciMLBase.successful_retcode(solve!(it_mscv))
     @test isempty(fmu_st_mscv.components)
     @test isempty(fmu_ad_mscv.components)
+
+    # Signed-zero token canonicalization and repeated manual saves at one event time
+    FMIExt_snap = Base.get_extension(ModelingToolkit, :MTKFMIExt)
+    @test isequal(FMIExt_snap._snap_token(-0.0), 0.0)
+    @test !signbit(FMIExt_snap._snap_token(-0.0))
+
+    fmu_mm = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_mm = MTK.FMIComponent(Val(2); fmu = fmu_mm, type = :ME)
+    @parameters p_mm = 1.0
+    @discretes d_mm(t) = 0.0
+    @mtkcompile sys_mm = System(
+        [add_mm.a ~ p_mm + d_mm, add_mm.b ~ 0.0], t; systems = [add_mm],
+        discrete_events = [
+            [0.1] => MTKBase.ImperativeAffect((m, o, ctx, integ) -> (; d_mm = 1.0); modified = (; d_mm)),
+        ]
+    )
+    prob_mm = ODEProblem(
+        sys_mm, [sys_mm.add_mm.c => 0.0, sys_mm.add_mm.value => 0.0], (0.0, 0.05)
+    )
+    it_mm = init(prob_mm, Tsit5(); dt = 0.01, adaptive = false)
+    step!(it_mm, 0.02, true)
+    MTKBase.setp(sys_mm, p_mm)(it_mm, 3.0)
+    SciMLBase.savevalues!(it_mm, true)
+    MTKBase.setp(sys_mm, p_mm)(it_mm, 5.0)
+    SciMLBase.savevalues!(it_mm, true)
+    MTKBase.setp(sys_mm, p_mm)(it_mm, 7.0)
+    sol_mm = solve!(it_mm)
+    @test SciMLBase.successful_retcode(sol_mm)
+    mm_idxs = findall(==(0.02), sol_mm.t)
+    @test length(mm_idxs) == 3
+    @test sol_mm[sys_mm.add_mm.out, mm_idxs] ≈ [1.0, 3.0, 5.0]
+    @test sol_mm(0.02; idxs = sys_mm.add_mm.out, continuity = :left) ≈ 1.0
+    @test sol_mm(0.02; idxs = sys_mm.add_mm.out, continuity = :right) ≈ 5.0
+    @test sol_mm[sys_mm.add_mm.out][end] ≈ 7.0
+    @test isempty(fmu_mm.components)
 end
