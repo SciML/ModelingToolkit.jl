@@ -1424,8 +1424,20 @@ end
 # write in `out`, and staging never initializes skipped zeros or an oversized buffer's tail.
 function _copy_back!(out, target, output_length::Int, skipped::Vector{Int})
     target === out && return out
+    checkbounds(out, 1:output_length)
+    checkbounds(target, 1:output_length)
+    # Plain arrays have distinct slots; wrapper stores must retain their scalar order.
+    if isempty(skipped) && isbitstype(eltype(target))
+        if out isa Array && target isa Array
+            return copyto!(out, 1, target, 1, output_length)
+        end
+        @inbounds for k in 1:output_length
+            out[k] = target[k]
+        end
+        return out
+    end
     next = 1
-    for k in 1:output_length
+    @inbounds for k in 1:output_length
         if next <= length(skipped) && skipped[next] == k
             next += 1
             continue

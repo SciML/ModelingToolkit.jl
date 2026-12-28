@@ -1912,3 +1912,14 @@ end
         end
     end
 end
+
+@testset "chunk copy-back checks the generated extent before writing" begin
+    for T in (Float64, BigFloat), skipped in (Int[], [2])
+        out = T[-1, -1]
+        @test_throws BoundsError MTKB._copy_back!(out, T[14, 25, 36], 3, skipped)
+        @test out == [-1, -1]
+        out = T[-1, -1, -1]
+        @test_throws BoundsError MTKB._copy_back!(out, T[14, 25], 3, skipped)
+        @test out == [-1, -1, -1]
+    end
+end
