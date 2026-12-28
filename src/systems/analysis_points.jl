@@ -26,7 +26,7 @@ function handle_loop_openings(sys::AbstractSystem, aps)
     for p in loop_opening_params
         binds[p] = COMMON_MISSING
     end
-    @set! sys.bindings = ROSymmapT(binds)
+    @reset sys.bindings = ROSymmapT(binds)
     return sys, loop_opening_params, loop_opening_drivers
 end
 
@@ -341,7 +341,7 @@ function linearization_ap_transform(
         if output isa AnalysisPoint
             sys, (output_var,) = apply_transformation(AddVariable(output), sys)
             sys, (input_var,) = apply_transformation(GetInput(output), sys)
-            @set! sys.eqs = [get_eqs(sys); output_var ~ input_var]
+            @reset sys.eqs = [get_eqs(sys); output_var ~ input_var]
         else
             output_var = output
         end

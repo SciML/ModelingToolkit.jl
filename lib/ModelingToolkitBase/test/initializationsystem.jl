@@ -9,7 +9,7 @@ using ModelingToolkitBase: t_nounits as t, D_nounits as D, observed
 using DynamicQuantities
 using DiffEqBase: BrownFullBasicInit
 import DiffEqNoiseProcess
-using Setfield: @set!
+using Accessors: @reset
 import SymbolicUtils as SU
 
 struct FwdDiffTag end
@@ -24,7 +24,7 @@ end
 @parameters g
 @variables x(t) y(t) [state_priority = 10] λ(t) yˍt(t) xˍt(t) xˍtt(t)
 # Manually do index reduction to allow testing with MTKBase
-function index_reduced_pend(; name, inline_linear_sccs = true, kwargs...)
+function index_reduced_pend(; name, inline_linear_sccs = true, initialization_eqs = Equation[], kwargs...)
     @parameters g
     @variables x(t) y(t) [state_priority = 10] λ(t) yˍt(t) xˍt(t) xˍtt(t)
     return if @isdefined(ModelingToolkit)
@@ -34,7 +34,7 @@ function index_reduced_pend(; name, inline_linear_sccs = true, kwargs...)
             x^2 + y^2 ~ 1
         ]
         mtkcompile(
-            System(eqs, t; name);
+            System(eqs, t; name, initialization_eqs);
             reassemble_alg = StructuralTransformations.DefaultReassembleAlgorithm(;
                 inline_linear_sccs
             ), kwargs...
@@ -49,7 +49,10 @@ function index_reduced_pend(; name, inline_linear_sccs = true, kwargs...)
             D(yˍt) ~ -g + y * λ
             0 ~ -2yˍt^2 - 2xˍt^2 - 2x * xˍtt - 2y * (-g + y * λ)
         ]
-        System(eqs, t, [xˍt, y, x, yˍt, λ], [g]; observed = [xˍtt ~ λ * x], name)
+        System(
+            eqs, t, [xˍt, y, x, yˍt, λ], [g];
+            observed = [xˍtt ~ λ * x], name, initialization_eqs
+        )
     end
 end
 @named pend = index_reduced_pend()
@@ -899,6 +902,45 @@ end
     @test_nowarn ODEProblem(sys, [D(x) => 1.0], (0.0, 1.0))
 end
 
+@testset "Composite derivative in pendulum initialization" begin
+    @named pend = index_reduced_pend(; initialization_eqs = [D((1 + y)^2) ~ 2])
+    pend = complete(pend)
+    prob = ODEProblem(
+        pend, [y => 0.0, g => 1.0], (0.0, 1.0);
+        guesses = [x => 0.9, λ => 0.0], missing_guess_value
+    )
+    initsys = prob.f.initialization_data.initializeprob.f.sys
+    @test !any(
+        eq -> ModelingToolkitBase.recursive_hasoperator(Differential, eq.lhs) ||
+            ModelingToolkitBase.recursive_hasoperator(Differential, eq.rhs),
+        Iterators.flatten((equations(initsys), observed(initsys)))
+    )
+    integ = init(prob, Rodas5P(); abstol = 1.0e-12, reltol = 1.0e-12)
+    @test SciMLBase.successful_retcode(SciMLBase.check_error(integ))
+
+    # At y = 0 the unit circle gives x = ±1.
+    # The chain rule gives 2(1 + y)y′ = 2, so y′ = 1.
+    # Differentiating the circle once gives x′ = 0. Differentiating again
+    # gives 0 = x′^2 + y′^2 + x*x″ + y*y″ = 1 + λ on either branch.
+    x0, y0 = integ[x], integ[y]
+    @test abs(x0) ≈ 1.0
+    @test y0 ≈ 0.0 atol = 1.0e-10
+    @test 2 * (1 + y0) * integ[D(y)] ≈ 2.0
+    @test integ[λ] ≈ -1.0
+    @test x0^2 + y0^2 ≈ 1.0
+end
+
+@testset "Whole-array derivative in initialization equations" begin
+    @variables u(t)[1:2]
+    eqs = [0 ~ D(u[i]) + u[i] for i in 1:2]
+    sys = complete(System(eqs, t, [u], []; name = :sys, initialization_eqs = [D(u) ~ [1.0, 2.0]]))
+    prob = DAEProblem(sys, [], (0.0, 1.0); build_initializeprob = true, guesses = [u => zeros(2)])
+    integ = init(prob, DFBDF())
+    @test SciMLBase.successful_retcode(SciMLBase.check_error(integ))
+    @test integ.du ≈ [1.0, 2.0]
+    @test integ[u] ≈ [-1.0, -2.0]
+end
+
 # https://github.com/SciML/ModelingToolkit.jl/issues/3049
 @testset "Derivatives in initialization guesses" begin
     for sign in [-1.0, +1.0]
@@ -991,9 +1033,9 @@ end
         if alg === ImplicitEM()
             tmp = mtkcompile(sys)
             neqs = ModelingToolkitBase.get_noise_eqs(tmp)
-            @set! sys.noise_eqs = neqs
-            @set! sys.brownians = typeof(x)[]
-            @set! sys.eqs = [D(x) ~ p * x + rhss[1] - neqs[1, 1] * a]
+            @reset sys.noise_eqs = neqs
+            @reset sys.brownians = typeof(x)[]
+            @reset sys.eqs = [D(x) ~ p * x + rhss[1] - neqs[1, 1] * a]
         end
         sys = complete(sys)
         prob = Problem(
@@ -1072,9 +1114,9 @@ end
         if alg === ImplicitEM()
             tmp = mtkcompile(sys)
             neqs = ModelingToolkitBase.get_noise_eqs(tmp)
-            @set! sys.noise_eqs = neqs
-            @set! sys.brownians = typeof(x)[]
-            @set! sys.eqs = [D(x) ~ p * x + rhss[1] - neqs[1, 1] * a]
+            @reset sys.noise_eqs = neqs
+            @reset sys.brownians = typeof(x)[]
+            @reset sys.eqs = [D(x) ~ p * x + rhss[1] - neqs[1, 1] * a]
         end
         sys = complete(sys)
         prob = Problem(
@@ -1267,9 +1309,9 @@ end
         if alg === ImplicitEM()
             tmp = mtkcompile(sys)
             neqs = ModelingToolkitBase.get_noise_eqs(tmp)
-            @set! sys.noise_eqs = neqs
-            @set! sys.brownians = typeof(x)[]
-            @set! sys.eqs = [D(x) ~ p * x + rhss[1] - neqs[1, 1] * a]
+            @reset sys.noise_eqs = neqs
+            @reset sys.brownians = typeof(x)[]
+            @reset sys.eqs = [D(x) ~ p * x + rhss[1] - neqs[1, 1] * a]
         end
         sys = complete(sys)
         prob = Problem(sys, [y => 1.0, p => 3.0], (0.0, 1.0))
@@ -1305,9 +1347,9 @@ end
         if alg === ImplicitEM()
             tmp = mtkcompile(sys)
             neqs = ModelingToolkitBase.get_noise_eqs(tmp)
-            @set! sys.noise_eqs = neqs
-            @set! sys.brownians = typeof(x)[]
-            @set! sys.eqs = [D(x) ~ p * x + rhss[1] - neqs[1, 1] * a]
+            @reset sys.noise_eqs = neqs
+            @reset sys.brownians = typeof(x)[]
+            @reset sys.eqs = [D(x) ~ p * x + rhss[1] - neqs[1, 1] * a]
         end
         sys = complete(sys)
         prob = Problem(sys, [x => 1.0, y => 1.0], (0.0, 1.0))

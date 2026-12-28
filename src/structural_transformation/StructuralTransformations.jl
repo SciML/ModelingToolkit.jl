@@ -7,7 +7,7 @@ end-user applications should use [`ModelingToolkitBase.mtkcompile`](@ref) instea
 """
 module StructuralTransformations
 
-using Setfield: @set!
+using Accessors: @reset
 using UnPack: @unpack
 
 using Symbolics: SymbolicT
@@ -76,9 +76,9 @@ A copy of `sys` with substituted equations and no cached schedule.
 """
 function tearing_substitution(sys::AbstractSystem; kwargs...)
     neweqs = full_equations(sys::AbstractSystem; kwargs...)
-    @set! sys.eqs = neweqs
-    # @set! sys.substitutions = nothing
-    return @set! sys.schedule = nothing
+    @reset sys.eqs = neweqs
+    # @reset sys.substitutions = nothing
+    return @reset sys.schedule = nothing
 end
 
 include("symbolics_tearing.jl")
