@@ -500,27 +500,48 @@ function bindingsdict(x::Union{AbstractDict, AbstractArray{<:Pair}})
     result = SymmapT()
     whole_keys = Set{SymbolicT}()
     indexed_roots = OrderedSet{SymbolicT}()
+    indexed_keys = Dict{SymbolicT, SymbolicT}()
+    buffers = Dict{SymbolicT, Array{SymbolicT}}()
     for (k, v) in x
         k = unwrap(k)
         root, kind = split_composite_var(k)
         if kind === COMPOSITE_ARRAY
             root in whole_keys && throw(ConflictingArrayBindingError(root, k))
-            push!(indexed_roots, root)
-            write_possibly_indexed_array!(result, k, SU.Const{VartypeT}(v), COMMON_NOTHING)
+            if !haskey(buffers, root)
+                push!(indexed_roots, root)
+                indexed_keys[root] = k
+                buffers[root] = fill(COMMON_NOTHING, size(root))
+                result[root] = COMMON_NOTHING
+            end
+            buffer = buffers[root]
+            value = SU.Const{VartypeT}(v)
+            if ndims(k) == 0
+                buffer[get_stable_index(k)] = value
+            else
+                indices = unwrap_const.(arguments(k)[2:end])
+                buffer[indices...] = collect(value)
+            end
         else
             validate_given_atomic_array_key(k)
-            k in indexed_roots && throw(ConflictingArrayBindingError(k, k))
+            if haskey(indexed_keys, k)
+                throw(ConflictingArrayBindingError(k, indexed_keys[k]))
+            end
             push!(whole_keys, k)
             result[k] = SU.Const{VartypeT}(v)
         end
     end
     for root in indexed_roots
-        vals = collect(result[root])
+        buffer = buffers[root]
         unbound = SymbolicT[]
-        for (idx, elval) in zip(SU.stable_eachindex(root), vec(vals))
+        for (idx, elval) in zip(SU.stable_eachindex(root), vec(buffer))
             elval === COMMON_NOTHING && push!(unbound, root[idx])
         end
         isempty(unbound) || throw(PartialArrayBindingError(root, unbound))
+        result[root] = if all(SU.isconst, buffer)
+            BSImpl.Const{VartypeT}(unwrap_const.(buffer))
+        else
+            BSImpl.Const{VartypeT}(buffer)
+        end
     end
     return result
 end
