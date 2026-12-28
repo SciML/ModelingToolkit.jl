@@ -1,4 +1,4 @@
-<!-- sciml-agents-repo v0.2.1 sha256:06026abf64ba generated, do not edit; see AGENTS.md -->
+<!-- sciml-agents-repo v0.2.2 sha256:0x06026abf64ba generated, do not edit; see AGENTS.md -->
 _Rules for this repository alone, generated from what maintainers said in reviews of agent work here and from this repository's earlier `AGENTS.md`. The whole file is replaced at each update, so do not edit it: to change it, open an issue in this repository._
 
 # AGENTS.md
