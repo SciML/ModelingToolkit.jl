@@ -1127,12 +1127,13 @@ function respecialize(sys::AbstractSystem, mapping; all = false)
     @reset sys.initial_conditions = Dict([substituter(k) => substituter(v) for (k, v) in initial_conditions(sys)])
     @reset sys.guesses = Dict([k => substituter(v) for (k, v) in guesses(sys)])
     ps = Set(get_ps(sys))
-    event_substituter(ex) = substitute(ex, subrules; filterer = !in(ps))
+    event_substituter = SU.Substituter{false}(subrules, !in(ps))
     @reset sys.continuous_events = map(get_continuous_events(sys)) do cev
+        affect = event_substituter(cev.affect)
         setproperties(
             cev, (;
-                conditions = map(event_substituter, cev.conditions),
-                affect = event_substituter(cev.affect), affect_neg = event_substituter(cev.affect_neg),
+                conditions = map(event_substituter, cev.conditions), affect,
+                affect_neg = cev.affect_neg === cev.affect ? affect : event_substituter(cev.affect_neg),
                 initialize = event_substituter(cev.initialize), finalize = event_substituter(cev.finalize),
             )
         )
