@@ -624,7 +624,7 @@ end
 @testset "Custom system type receives raw continuous events" begin
     @mtkmodel ResetModel::CustomEventSystem begin
         @variables begin
-            x(t) = 0.0
+            x(t) = 0.0, [irreducible = true]
         end
         @equations begin
             D_nounits(x) ~ 0
@@ -641,7 +641,7 @@ end
 
     @mtkmodel NoEventModel::CustomEventSystem begin
         @variables begin
-            x(t) = 0.0
+            x(t) = 0.0, [irreducible = true]
         end
         @equations begin
             D_nounits(x) ~ 0

@@ -1626,9 +1626,18 @@ Base.@nospecializeinfer function compile_explicit_affect(
         push!(obseqs, eq.lhs ~ aff_ir_info.obs_subber(eq.rhs))
     end
 
-    update_eqs = substitute(
-        obseqs, Dict([p => unPre(p) for p in parameters(affsys)])
-    )
+    subs = Dict{SymbolicT, SymbolicT}([p => unPre(p) for p in parameters(affsys)])
+    shift_vars = Set{SymbolicT}()
+    for eq in obseqs
+        SU.search_variables!(shift_vars, eq)
+    end
+    for v in shift_vars
+        unshifted = getunshifted(v)
+        unshifted === nothing && continue
+        getshift(v) < 0 || continue
+        subs[v] = unshifted
+    end
+    update_eqs = substitute(obseqs, subs)
     rhss = map(x -> x.rhs, update_eqs)
     lhss = map(x -> x.lhs, update_eqs)
     update_ps_set = Set(ps_to_update)
