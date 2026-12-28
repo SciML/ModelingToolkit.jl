@@ -556,7 +556,7 @@ function _collect_partial_arrvars(
     return partial
 end
 
-function lower_partial_array_slices(
+function _lower_partial_array_slices(
         ir::IRStructure{VartypeT}, expr,
         partial_var_to_arridxs::Dict{SymbolicT, Vector{Tuple{Int, Int}}}
     )
@@ -1255,7 +1255,7 @@ Base.@nospecializeinfer function build_function_wrapper(
     end
 
     if partial_var_to_arridxs !== nothing
-        expr = lower_partial_array_slices(ir, expr, partial_var_to_arridxs)
+        expr = _lower_partial_array_slices(ir, expr, partial_var_to_arridxs)
     end
 
     append!(assignments, extra_assignments)
