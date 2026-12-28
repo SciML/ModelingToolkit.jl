@@ -941,12 +941,13 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   every input finds no array whose bytes meet those of `out`. This holds without allocating
   for numbers, arrays, `MTKParameters` (including array-valued constants, interpolations and
   other callables held as nonnumeric parameters, and `DiffCache` caches), tuples and array
-  wrappers. Otherwise the helpers write a copy of `out`, which is copied back once they have
-  all run (undefined elements of `out` that they do not write stay undefined): for an input that aliases `out`, an array with `#undef` elements, an `@atomic`
+  wrappers. Otherwise the helpers write uninitialized staging storage, and only generated
+  output positions are copied back once they have all run (unwritten positions are not
+  stored): for an input that aliases `out`, an array with `#undef` elements, an `@atomic`
   field that may hold a reference, or inputs too large to walk within a budget of about
   `length(out)` values (at least 256; a `Dict` with references costs its number of slots),
   which bounds the walk by the cost of the copy. An
-  `out` of another type, such as a `ComponentArray`, always takes this copying path. Not
+  `out` of another type, such as a `ComponentArray`, always takes this staging path. Not
   covered: global state read by registered functions or held in modules, raw addresses held
   as integers or wrapped by `unsafe_wrap`, and separate `mmap` views of the same file.
 - `chunk_sharing`: `:recompute` (default) recomputes shared work in each helper.
@@ -1419,62 +1420,24 @@ end
     end
 end
 
-# A copy of a buffer with its type, so that the helpers are compiled for one output type
-# whichever path is taken. A `SubArray` is copied into a new parent that holds only its
-# elements, if its index types allow it (integers, unit and step ranges, slices of `OneTo`
-# and integer vectors). Otherwise it keeps its indices into an uninitialised parent of the
-# type and size of the original one, a view itself if that is a view: one allocation of that
-# size, of which only the viewed elements are written. Undefined elements (`#undef`) of a
-# buffer of references stay undefined in the copy, as `copy` keeps them for an `Array`; a
-# buffer of isbits values is copied in bulk.
-_same_type_copy(x::Array) = copy(x)
-function _same_type_copy(x::SubArray)
-    y = _same_type_similar(x)
-    _store_assigned!(y, x)
-    return y
-end
-
-# Store the elements of `src` into `dest`, which has its shape, leaving the elements of
-# `dest` whose counterparts in `src` are undefined as they are.
-function _store_assigned!(dest, src)
-    if isbitstype(eltype(src))
-        copyto!(dest, src)
-    else
-        for (i, j) in zip(eachindex(dest), eachindex(src))
-            isassigned(src, j) && (dest[i] = src[j])
-        end
-    end
-    return dest
-end
-
-# Store into `out` what the helpers of a chunked in-place function wrote into `target`, unless
-# they wrote `out` itself. `target` is a copy of `out` (`_chunk_output_target`), so elements
-# that are undefined in `target` were undefined in `out` and were not written: they stay
-# undefined in `out` rather than being read.
-function _copy_back!(out, target)
-    target === out || _store_assigned!(out, target)
-    return out
-end
-
-# As `_copy_back!(out, target)`, but the increasing positions `skipped` (zeros skipped by
-# `skipzeros`) were not written by any helper and are not stored: they hold the values `out`
-# had when it was copied, which must not overwrite a value an earlier position stored into
-# an element of `out` that they share (a view with repeated indices).
-function _copy_back!(out, target, skipped::Vector{Int})
+# Commit only generated positions, in order: an unwritten position can alias an earlier
+# write in `out`, and staging never initializes skipped zeros or an oversized buffer's tail.
+function _copy_back!(out, target, output_length::Int, skipped::Vector{Int})
     target === out && return out
-    isempty(skipped) && return _copy_back!(out, target)
     next = 1
-    for (k, (i, j)) in enumerate(zip(eachindex(out), eachindex(target)))
+    for k in 1:output_length
         if next <= length(skipped) && skipped[next] == k
             next += 1
             continue
         end
-        if isbitstype(eltype(target)) || isassigned(target, j)
-            out[i] = target[j]
+        if isbitstype(eltype(target)) || isassigned(target, k)
+            out[k] = target[k]
         end
     end
     return out
 end
+# Uninitialized storage with the output type, keeping helpers specialized on one type.
+# Common views use a compact parent; other views retain their indices in a fresh parent.
 _same_type_similar(x::Array) = similar(x)
 function _same_type_similar(x::SubArray)
     y = _compact_view(x)
@@ -1498,11 +1461,11 @@ _compact_index(i::Vector{<:Integer}) = typeof(i)(1:length(i))
 _compact_index(i) = nothing
 
 # The buffer a chunked in-place function writes into: `out` itself if no input can alias it,
-# otherwise a copy that is written back after all helpers have run. An `out` whose memory is
-# not known from its type is always copied, so the result has a single type.
+# otherwise fresh storage that is written back after all helpers have run. Staging must
+# never read `out`, which may contain unassigned references.
 function _chunk_output_target(out, args::Tuple)
-    _has_storage_root(typeof(out)) || return copy(out)
-    return _chunk_inputs_disjoint((out,), args) ? out : _same_type_copy(out)
+    _has_storage_root(typeof(out)) || return similar(out)
+    return _chunk_inputs_disjoint((out,), args) ? out : _same_type_similar(out)
 end
 
 # The local name of the buffer the helpers of a chunked in-place function write. It is fixed
@@ -1527,7 +1490,7 @@ end
 # A helper writes its slice before later helpers read the inputs. With `protect_output`,
 # unless the inputs provably
 # share no memory with `out` (`_chunk_inputs_disjoint`), the in-place version therefore runs
-# the helpers on a copy of `out` and copies it back at the end, so that, like the unchunked
+# the helpers on fresh storage and commits their writes at the end, so that, like the unchunked
 # function, it reads every input value reachable through the fields of its arguments before
 # it stores into `out`. The helpers are called from one place, with a target of one type
 # (`_chunk_output_target`), so each is compiled once. The helpers are marked (`_mark_helper`)
@@ -1535,7 +1498,7 @@ end
 # positions that no helper writes (zeros skipped by `skipzeros`), which the copy back of the
 # in-place version does not store.
 function _call_chunks(
-        helpers::Vector{Expr}, iip::Bool,
+        helpers::Vector{Expr}, iip::Bool, output_length::Int,
         skipped::Vector{Int} = Int[]; protect_output::Bool = true
     )
     signature = helpers[1].args[1]
@@ -1558,8 +1521,9 @@ function _call_chunks(
     end
     if iip
         if protect_output
-            copyback = Expr(:call, GlobalRef(@__MODULE__, :_copy_back!), out, target)
-            isempty(skipped) || push!(copyback.args, skipped)
+            copyback = Expr(
+                :call, GlobalRef(@__MODULE__, :_copy_back!), out, target, output_length, skipped
+            )
             push!(body.args, copyback)
         end
         push!(body.args, out)
@@ -1604,12 +1568,12 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
     # Automatic chunking (chunk_size = -1) without require_chunking writes out directly
     # and requires out to share no memory with the inputs.
     iip = _call_chunks(
-        iip_helpers, true, skipped;
+        iip_helpers, true, length(expr), skipped;
         protect_output = opts.chunk_size > 0 || opts.require_chunking
     )
     iip === nothing && return nothing
     if vcat_oop
-        oop = _call_chunks(oop_helpers, false)
+        oop = _call_chunks(oop_helpers, false, length(expr))
     else
         whole_opts = setproperties(
             opts, (;
@@ -1663,7 +1627,7 @@ function _chunk_stored_values(ir, jac::SparseMatrixCSC, args, codegen_options, c
             _iszero(x) && push!(skipped, i)
         end
     end
-    iip = _call_chunks(helpers, true, skipped)
+    iip = _call_chunks(helpers, true, length(vals), skipped)
     iip === nothing && return nothing
     return Symbolics.get_unimplemented_fn(length(args), "out-of-place"), iip
 end

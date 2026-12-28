@@ -33,6 +33,7 @@ ModelingToolkit.generate_semiquadratic_jacobian
 ModelingToolkit.get_semiquadratic_W_sparsity
 ModelingToolkitBase.CompilerOptions
 ModelingToolkitBase.generate_custom_function
+ModelingToolkitBase.scratch_length
 ```
 
 For functions such as jacobian calculation which require symbolic computation, there

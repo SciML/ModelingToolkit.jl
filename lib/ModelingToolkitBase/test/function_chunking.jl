@@ -1,4 +1,5 @@
 using ModelingToolkitBase, Test, SparseArrays, DataInterpolations, ComponentArrays
+using OffsetArrays: OffsetArray
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 import ModelingToolkitBase as MTKB
 
@@ -764,8 +765,8 @@ end
     end
 end
 
-@testset "chunks write a copy of a view output with the view's type" begin
-    # A `SubArray` output and its copy have one type, so the helpers are compiled once.
+@testset "chunks stage a view output with the view's type" begin
+    # A `SubArray` output and its staging buffer have one type, so helpers compile once.
     out = view(zeros(n + 1), 1:n)
     args = (u, p, 0.0)
     @test only(Base.return_types(MTKB._chunk_output_target, typeof.((out, args)))) ===
@@ -773,8 +774,8 @@ end
     @test MTKB._chunk_output_target(out, args) === out
     aliasing = (view(parent(out), 2:(n + 1)), p, 0.0)
     target = MTKB._chunk_output_target(out, aliasing)
-    @test target !== out && typeof(target) === typeof(out) && target == out
-    # The copy holds only the viewed elements, for the common index types.
+    @test target !== out && typeof(target) === typeof(out) && size(target) == size(out)
+    # The staging buffer holds only the viewed elements, for the common index types.
     @test length(parent(target)) == n
     v = collect(1.0:10.0)
     M = reshape(collect(1.0:20.0), 4, 5)
@@ -782,8 +783,8 @@ end
             view(v, 2:4), view(M, :, 2), view(M, 2:3, 1:2), view(v, 10:-2:1),
             view(v, [3, 1, 2]), view(M, 2, :), view(v, Base.OneTo(3)),
         )
-        c = MTKB._same_type_copy(x)
-        @test typeof(c) === typeof(x) && c == x
+        c = MTKB._same_type_similar(x)
+        @test typeof(c) === typeof(x) && size(c) == size(x)
         @test length(parent(c)) == length(x) && !Base.mightalias(c, x)
     end
     # Other index types keep their indices into a parent of the original size, which is a
@@ -793,10 +794,10 @@ end
             view(v, Base.IdentityUnitRange(2:3)), view(view(M, 1:3, 1:3), diagonal),
             view(view(view(M, 1:4, 1:4), 1:3, 1:3), diagonal),
         )
-        c = MTKB._same_type_copy(x)
-        @test typeof(c) === typeof(x) && c == x && size(parent(c)) == size(parent(x))
+        c = MTKB._same_type_similar(x)
+        @test typeof(c) === typeof(x) && size(c) == size(x) && size(parent(c)) == size(parent(x))
     end
-    copy_allocations(x) = @allocated MTKB._same_type_copy(x)
+    copy_allocations(x) = @allocated MTKB._same_type_similar(x)
     small_view = view(zeros(10^6), 1:10)
     copy_allocations(small_view)
     @test copy_allocations(small_view) < 1000
@@ -1323,7 +1324,7 @@ end
 @testset "an undefined output that shares memory with the inputs" begin
     # Nonoverlapping views of one `Vector{BigFloat}`: the output view is undefined and the
     # state view after it is assigned. The proof compares their common parent, so the helpers
-    # write a copy of the output, which must neither read its undefined elements nor define
+    # stage the output, which must neither read its undefined elements nor define
     # those that no helper writes.
     nbig = 3
     ring = ring_system(nbig; name = :bigfloat_ring)
@@ -1363,16 +1364,16 @@ end
         skipzeros || @test iszero(out[nout])
         @test buf[(nout + 1):end] == ustate
     end
-    # The copy of a view keeps its undefined elements, and the copy back stores only the
-    # defined ones.
+    # Staging never reads even the assigned elements, and commits only defined writes.
     partial = Vector{BigFloat}(undef, 4)
     partial[2] = 2
-    copied = MTKB._same_type_copy(view(partial, 1:3))
+    copied = MTKB._same_type_similar(view(partial, 1:3))
     @test typeof(copied) === typeof(view(partial, 1:3))
-    @test !isassigned(copied, 1) && copied[2] == 2 && !isassigned(copied, 3)
+    @test all(i -> !isassigned(copied, i), 1:3)
+    copied[2] = 2
     copied[3] = 3
     dest = Vector{BigFloat}(undef, 3)
-    @test MTKB._copy_back!(dest, copied) === dest
+    @test MTKB._copy_back!(dest, copied, 3, Int[]) === dest
     @test !isassigned(dest, 1) && dest[2] == 2 && dest[3] == 3
 end
 
@@ -1447,9 +1448,9 @@ end
     @test length(parent(staged)) == 3 && staged.indices[1] == 1:3
     @test MTKB._staging_buffer(view(zeros(3), CartesianIndex.(1:2))) isa Vector{Float64}
     dest = [0.0, 0.0]
-    @test MTKB._commit_outputs!(view(dest, [1, 2, 1]), [1.0, 2.0, 3.0], [3]) == [1.0, 2.0, 1.0]
+    @test MTKB._commit_outputs!(view(dest, [1, 2, 1]), [1.0, 2.0, 3.0], 3, [3]) == [1.0, 2.0, 1.0]
     @test dest == [1.0, 2.0]
-    @test MTKB._commit_outputs!(view(dest, [1, 2, 1]), [4.0, 5.0, 6.0], Int[]) == [6.0, 5.0, 6.0]
+    @test MTKB._commit_outputs!(view(dest, [1, 2, 1]), [4.0, 5.0, 6.0], 3, Int[]) == [6.0, 5.0, 6.0]
 end
 
 # A forcing coefficient given as a callable parameter and as a registered function, each
@@ -1647,14 +1648,14 @@ end
 
     # The copy back skips the given positions, in order, and leaves undefined ones undefined.
     out = [0.0, 0.0]
-    @test MTKB._copy_back!(view(out, [1, 2, 1]), [1.0, 2.0, 3.0], [3]) == [1.0, 2.0, 1.0]
+    @test MTKB._copy_back!(view(out, [1, 2, 1]), [1.0, 2.0, 3.0], 3, [3]) == [1.0, 2.0, 1.0]
     @test out == [1.0, 2.0]
-    @test MTKB._copy_back!(view(out, [1, 2, 1]), [4.0, 5.0, 6.0], Int[]) == [6.0, 5.0, 6.0]
+    @test MTKB._copy_back!(view(out, [1, 2, 1]), [4.0, 5.0, 6.0], 3, Int[]) == [6.0, 5.0, 6.0]
     big = Vector{BigFloat}(undef, 3)
     staged = Vector{BigFloat}(undef, 3)
     staged[1] = 1
     staged[3] = 3
-    MTKB._copy_back!(big, staged, [3])
+    MTKB._copy_back!(big, staged, 3, [3])
     @test big[1] == 1 && !isassigned(big, 2) && !isassigned(big, 3)
 end
 
@@ -1811,6 +1812,103 @@ end
             fill!(nonzeros(J), NaN)
             @test f(J, ustate, pbig, 0.0) === J
             @test isequal(nonzeros(J), nonzeros(Jref))
+        end
+    end
+end
+@testset "chunk staging reads only generated output positions" begin
+    @variables z(t)[1:3]
+    small = mtkcompile(System([D(z[i]) ~ z[i] + 10i for i in 1:3], t; name = :staging))
+    args = Any[MTKB.flat_unknowns(small), t]
+    expr = [eq.rhs for eq in equations(small)]
+    codegen = MTKB.Symbolics.CodegenFunctionOptions(; checkbounds = true)
+    build(chunk_size, chunk_sharing, values = expr; skipzeros = false) =
+        MTKB.eval_or_rgf(
+        MTKB.build_function_wrapper(
+            small, values, args, MTKB.BuildFunctionWrapperOptions(;
+                chunk_size, chunk_sharing, u_arg = 1, n_param_buffers = 0,
+                wrap_mtkparameters = false,
+                codegen_function_options = MTKB.setproperties(codegen, (; skipzeros))
+            )
+        )[2]
+    )
+    whole = build(0, :recompute)
+    for sharing in (:recompute, :scratch)
+        f = build(1, sharing)
+        for wrap in (transpose, x -> PermutedDimsArray(x, (2, 1)))
+            out = wrap(Matrix{BigFloat}(undef, 3, 1))
+            reference = wrap(Matrix{BigFloat}(undef, 3, 1))
+            state = BigFloat[4, 5, 6]
+            @test whole(reference, state, 0.0) === reference
+            @test f(out, state, 0.0) === out
+            assigned = all(i -> isassigned(out, i), eachindex(out))
+            @test assigned
+            if assigned
+                @test vec(out) == vec(reference) == [14, 25, 36]
+            end
+            @test state == [4, 5, 6]
+        end
+        for T in (Float64, BigFloat)
+            workspace = T[1, 2, 3, 4, 5, 6]
+            reference = copy(workspace)
+            out = view(workspace, [1, 2, 3, 1])
+            @test whole(view(reference, [1, 2, 3, 1]), view(reference, 4:6), 0.0) isa AbstractVector
+            @test f(out, view(workspace, 4:6), 0.0) === out
+            @test workspace == reference == [14, 25, 36, 4, 5, 6]
+        end
+        out = OffsetArray(fill(BigFloat(-1), 5), -1:3)
+        reference = copy(out)
+        state = BigFloat[4, 5, 6]
+        whole(reference, state, 0.0)
+        @test f(out, state, 0.0) === out
+        @test out == reference
+        @test out[1:3] == [14, 25, 36]
+        @test out[-1] == out[0] == -1
+        workspaces = [BigFloat[1, 2, 3, 4, 5, 6] for _ in 1:4]
+        Threads.@threads for workspace in workspaces
+            f(view(workspace, [1, 2, 3, 1]), view(workspace, 4:6), 0.0)
+        end
+        @test all(==([14, 25, 36, 4, 5, 6]), workspaces)
+        values = copy(expr)
+        values[2] = MTKB.Symbolics.SConst(0)
+        fskip = build(1, sharing, values; skipzeros = true)
+        wholeskip = build(0, sharing, values; skipzeros = true)
+        for initialized in (false, true)
+            workspace = Vector{BigFloat}(undef, 7)
+            workspace[1:3] .= [1, 2, 3]
+            initialized && (workspace[4] = 99)
+            workspace[5:7] .= [4, 5, 6]
+            out, state = view(workspace, 1:4), view(workspace, 5:7)
+            reference = BigFloat[1, 2, 3, 99]
+            wholeskip(reference, copy(state), 0.0)
+            @test fskip(out, state, 0.0) === out
+            @test out[1:3] == reference[1:3] == [14, 2, 36]
+            @test isassigned(out, 4) == initialized
+            initialized && @test out[4] == reference[4] == 99
+            @test state == [4, 5, 6]
+        end
+    end
+end
+
+@testset "sparse chunk staging commits only stored values" begin
+    @variables z(t)[1:3]
+    small = mtkcompile(System([D(z[i]) ~ z[i]^2 for i in 1:3], t; name = :stored_prefix))
+    p = MTKB.MTKParameters(small, [])
+    whole = MTKB.generate_jacobian(
+        small; sparse = true, expression = Val{false}, chunk_size = 0, checkbounds = false
+    )[2]
+    for chunk_sharing in (:recompute, :scratch)
+        f = MTKB.generate_jacobian(
+            small; sparse = true, expression = Val{false}, chunk_size = 1,
+            chunk_sharing, checkbounds = false
+        )[2]
+        for repeated in (false, true)
+            workspace = BigFloat[1, 2, 3, 4, 5, 6]
+            reference = copy(workspace)
+            indices = repeated ? [1, 2, 3, 1] : [1, 2, 3, 4]
+            out = (; nzval = view(workspace, indices))
+            whole((; nzval = view(reference, indices)), view(reference, 4:6), p, 0.0)
+            @test f(out, view(workspace, 4:6), p, 0.0) === out
+            @test workspace == reference == [8, 10, 12, 4, 5, 6]
         end
     end
 end

@@ -1,5 +1,5 @@
 """
-    _ScratchChunkedFunction{N}(helpers, type_probe, scratch_length, skipped = Int[])
+    _ScratchChunkedFunction{N}(helpers, type_probe, scratch_length, output_length, skipped = Int[])
 
 In-place generated function with `N` input arguments and shared scalar scratch storage.
 Call as `f(out, args...)` to allocate scratch, or `f(out, scratch, args...)` to reuse it.
@@ -33,15 +33,19 @@ struct _ScratchChunkedFunction{N, F, P}
     helpers::F
     type_probe::P
     scratch_length::Int
+    output_length::Int
     # The output positions, in increasing order, that no helper writes (zeros skipped by
     # `skipzeros`).
     skipped::Vector{Int}
 end
 
 function _ScratchChunkedFunction{N}(
-        helpers::F, type_probe::P, scratch_length::Int, skipped::Vector{Int} = Int[]
+        helpers::F, type_probe::P, scratch_length::Int, output_length::Int,
+        skipped::Vector{Int} = Int[]
     ) where {N, F, P}
-    return _ScratchChunkedFunction{N, F, P}(helpers, type_probe, scratch_length, skipped)
+    return _ScratchChunkedFunction{N, F, P}(
+        helpers, type_probe, scratch_length, output_length, skipped
+    )
 end
 
 """
@@ -105,7 +109,7 @@ end
 # stored into `out` in increasing order (`_commit_outputs!`), so that, as in the unchunked
 # function, the last position that shares an element wins.
 function _run_scratch_chunks(
-        helpers::Tuple, out, scratch, owned::Bool, skipped::Vector{Int},
+        helpers::Tuple, out, scratch, owned::Bool, output_length::Int, skipped::Vector{Int},
         args::Vararg{Any, N}
     ) where {N}
     known = _has_storage_root(typeof(out))
@@ -119,7 +123,7 @@ function _run_scratch_chunks(
         target = _staging_buffer(out)
         fresh = owned || disjoint ? scratch : similar(scratch)
         _call_scratch_helpers(helpers, target, fresh, args...)
-        _commit_outputs!(out, target, skipped)
+        _commit_outputs!(out, target, output_length, skipped)
     end
     return out
 end
@@ -151,22 +155,13 @@ end
 # Store the positions of `target` that the helpers wrote, all but the increasing positions
 # `skipped`, into `out` in increasing order. Positions that no helper wrote keep their
 # values in `out`, and stay undefined if they are.
-function _commit_outputs!(out, target, skipped::Vector{Int})
-    isempty(skipped) && return copyto!(out, target)
-    next = 1
-    for (k, (i, j)) in enumerate(zip(eachindex(out), eachindex(target)))
-        if next <= length(skipped) && skipped[next] == k
-            next += 1
-            continue
-        end
-        out[i] = target[j]
-    end
-    return out
+function _commit_outputs!(out, target, output_length::Int, skipped::Vector{Int})
+    return _copy_back!(out, target, output_length, skipped)
 end
 
 function (f::_ScratchChunkedFunction{N})(out, args::Vararg{Any, N}) where {N}
     scratch = Vector{_scratch_eltype(f, args...)}(undef, scratch_length(f))
-    return _run_scratch_chunks(f.helpers, out, scratch, true, f.skipped, args...)
+    return _run_scratch_chunks(f.helpers, out, scratch, true, f.output_length, f.skipped, args...)
 end
 
 function (f::_ScratchChunkedFunction{N})(out, scratch, args::Vararg{Any, N}) where {N}
@@ -185,9 +180,9 @@ function (f::_ScratchChunkedFunction{N})(out, scratch, args::Vararg{Any, N}) whe
     # written; the helpers use scratch of their own instead.
     if !_has_distinct_slots(typeof(scratch))
         own = Vector{eltype(scratch)}(undef, scratch_length(f))
-        return _run_scratch_chunks(f.helpers, out, own, true, f.skipped, args...)
+        return _run_scratch_chunks(f.helpers, out, own, true, f.output_length, f.skipped, args...)
     end
-    return _run_scratch_chunks(f.helpers, out, scratch, false, f.skipped, args...)
+    return _run_scratch_chunks(f.helpers, out, scratch, false, f.output_length, f.skipped, args...)
 end
 
 const _SCRATCH_CHUNK_ARGUMENT = :__mtk_scratch
@@ -478,7 +473,7 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
         Symbolics.get_unimplemented_fn(length(args), "out-of-place")
     end
     constructor = Expr(:curly, GlobalRef(@__MODULE__, :_ScratchChunkedFunction), length(args))
-    iip = Expr(:call, constructor, helpers, type_probe, nslots, skipped)
+    iip = Expr(:call, constructor, helpers, type_probe, nslots, length(expr), skipped)
     return oop, iip
 end
 
