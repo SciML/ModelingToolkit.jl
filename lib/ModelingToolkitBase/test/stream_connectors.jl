@@ -6,7 +6,8 @@ using ModelingToolkitBase: t_nounits as t, D_nounits as D
 using Symbolics
 using OrdinaryDiffEq
 using SciMLBase
-using SymbolicIndexingInterface: ProblemState, getu, variable_index
+using SymbolicIndexingInterface: ProblemState, getu, remake_buffer, variable_index
+import ForwardDiff
 import SymbolicUtils as SU
 
 @connector function TwoPhaseFluidPort(; name, P = 0.0, m_flow = 0.0, h_outflow = 0.0)
@@ -944,6 +945,28 @@ end
             @test all(isfinite, prob.f.jac(prob.u0, prob.p, 0.0))
         end
     end
+
+    # The derivative with respect to a zero `tol` is finite for both signs of the seed.
+    @parameters τ = 0.0
+    for model in tol_models(0.0, 0.0, [τ])
+        z = complete(model; flatten = false).c.z
+        sys = mtkcompile(expand_connections(model; tol = τ))
+        prob = ODEProblem(sys, [], (0.0, 1.0))
+        for seed in (-1.0, 0.0, 1.0)
+            tol = ForwardDiff.Dual(0.0, seed)
+            du = similar(prob.u0, typeof(tol))
+            prob.f(du, prob.u0, remake_buffer(sys, prob.p, (τ,), (tol,)), 0.0)
+            dz = du[variable_index(sys, z)]
+            @test ForwardDiff.value(dz) ≈ 5.0
+            @test iszero(ForwardDiff.partials(dz))
+        end
+    end
+
+    # `tol` is not used without stream connectors.
+    @variables w(t) = 1.0
+    @named nostream = System([D(w) ~ -w], t)
+    @test equations(expand_connections(nostream; tol = nothing)) ==
+        equations(expand_connections(nostream))
 end
 
 @testset "Stream mixing Jacobian at a flow reversal" begin

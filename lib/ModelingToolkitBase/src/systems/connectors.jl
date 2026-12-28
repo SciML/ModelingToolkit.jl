@@ -370,8 +370,12 @@ _positive_part(m) = max(m, 0)
 @register_symbolic _positive_part(m)
 Symbolics.@register_derivative _positive_part(m) 1 SU.Const{VartypeT}(_positive_part_slope(m))
 # Without a positive `tol` all mixing weights are zero when the flows stop.
-_stream_tol(tol) = tol > 0 ? tol : STREAM_EPS
-_stream_tol(tol::SU.BasicSymbolic) = ifelse(tol > 0, tol, STREAM_EPS)
+_stream_tol(tol) = _is_positive(tol) ? tol : STREAM_EPS
+_stream_tol(tol::SU.BasicSymbolic) = ifelse(_is_positive(tol), tol, STREAM_EPS)
+# `>` on dual numbers compares the partials when the values are equal.
+_is_positive(x) = x > 0
+_is_positive(x::ForwardDiff.Dual) = _is_positive(ForwardDiff.value(x))
+@register_symbolic _is_positive(x)::Bool
 function _positivemax_dsi(m, si, tol)
     r = si / tol
     return ifelse((si > 0) & (si < tol), 6 * r * (1 - r) / tol, 0) * (max(m, 0) - tol)
@@ -1332,7 +1336,7 @@ function expand_instream(
         csets::Vector{Vector{ConnectionVertex}}, sys::AbstractSystem;
         tol = STREAM_EPS, eqs = equations(sys)
     )
-    tol = _stream_tol(value(tol))
+    isempty(csets) || (tol = _stream_tol(value(tol)))
     # collect all `instream` terms in the equations
     instream_exprs = Set{SymbolicT}()
     for eq in eqs
