@@ -297,7 +297,7 @@ function _linearization_function_compiled(
     if ignore_system_initial_conditions
         ics = copy(initial_conditions(ssys))
         filter!(Base.Fix2(SU.hasmetadata, MTKBase.AnalysisVariable) ∘ first, ics)
-        @set! ssys.initial_conditions = ics
+        @reset ssys.initial_conditions = ics
     end
     op, held_params, held_eqs = _hold_opened_signals(
         op, loop_opening_params, loop_opening_drivers, initial_conditions(ssys)
