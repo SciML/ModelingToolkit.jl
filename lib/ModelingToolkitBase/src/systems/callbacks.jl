@@ -112,15 +112,15 @@ end
 
 function (s::SymbolicUtils.Substituter)(aff::AffectSystem)
     sys = aff.system
-    @set! sys.eqs = s(get_eqs(sys))
-    @set! sys.observed = s(get_observed(sys))
-    @set! sys.bindings = Dict(s(k) => s(v) for (k, v) in get_bindings(sys))
-    @set! sys.initial_conditions = Dict(
+    @reset sys.eqs = s(get_eqs(sys))
+    @reset sys.observed = s(get_observed(sys))
+    @reset sys.bindings = Dict(s(k) => s(v) for (k, v) in get_bindings(sys))
+    @reset sys.initial_conditions = Dict(
         s(k) => s(v) for (k, v) in get_initial_conditions(sys)
     )
-    @set! sys.guesses = Dict(s(k) => s(v) for (k, v) in get_guesses(sys))
-    @set! sys.unknowns = s(get_unknowns(sys))
-    @set! sys.ps = s(get_ps(sys))
+    @reset sys.guesses = Dict(s(k) => s(v) for (k, v) in get_guesses(sys))
+    @reset sys.unknowns = s(get_unknowns(sys))
+    @reset sys.ps = s(get_ps(sys))
     return AffectSystem(sys, s(aff.unknowns), s(aff.parameters), s(aff.discretes))
 end
 
@@ -706,7 +706,7 @@ function namespace_affects(affect::AffectSystem, s)
         systems = System[affsys], name = :affectsys
     )
     affsys = complete(affsys)
-    @set! affsys.tearing_state = old_ts
+    @reset affsys.tearing_state = old_ts
     return AffectSystem(
         affsys,
         renamespace.((s,), unknowns(affect)),

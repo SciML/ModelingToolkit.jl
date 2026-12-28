@@ -5,7 +5,7 @@
 =#
 using ModelingToolkitBase, SciMLBase, SymbolicIndexingInterface, Test
 using ModelingToolkitBase: t_nounits as t
-using Setfield: @set!
+using Accessors: @reset
 
 missing_guess_value = if @isdefined(ModelingToolkit)
     MissingGuessValue.Error()
@@ -263,12 +263,12 @@ RHS2 = RHS
 if @isdefined(ModelingToolkit)
     eqs = [x ~ x(k - 1) + u, u ~ 1]
     @mtkcompile de = System(eqs, t)
-    @set! de.observed = [ModelingToolkitBase.get_observed(de); [y ~ x + u]]
+    @reset de.observed = [ModelingToolkitBase.get_observed(de); [y ~ x + u]]
     de = complete(de)
 else
     eqs = [x ~ x(k - 1) + u]
     @mtkcompile de = System(eqs, t) inputs = [u]
-    @set! de.observed = [u ~ 1; ModelingToolkitBase.get_observed(de); y ~ x + u]
+    @reset de.observed = [u ~ 1; ModelingToolkitBase.get_observed(de); y ~ x + u]
     filter!(!isequal(u), ModelingToolkitBase.get_ps(de))
     empty!(ModelingToolkitBase.get_inputs(de))
     de = complete(de)

@@ -2,7 +2,6 @@ using ModelingToolkitBase, StaticArrays, LinearAlgebra
 using StochasticDiffEq, OrdinaryDiffEq, SparseArrays
 using DiffEqNoiseProcess: NoiseWrapper
 using Random, Test
-using Setfield
 using Statistics
 # imported as tt because `t` is used extensively below
 using ModelingToolkitBase: t_nounits as tt, D_nounits as D, MTKParameters
