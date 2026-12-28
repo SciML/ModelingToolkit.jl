@@ -478,10 +478,15 @@ Chain `getproperty` calls on sys in the order given by `names` and return the un
 result.
 """
 function iterative_getproperty(sys::AbstractSystem, names::Vector{Symbol})
-    # we don't want to namespace the first time
-    result::Union{SymbolicT, System} = toggle_namespacing(sys, false)
-    for name in names
-        result = getvar(result, name)::Union{SymbolicT, System}
+    if sys isa System && !isempty(names)
+        result::Union{SymbolicT, System} = getvar(sys, first(names); namespace = false)::Union{SymbolicT, System}
+        start = 2
+    else
+        result = toggle_namespacing(sys, false)
+        start = 1
+    end
+    for i in start:length(names)
+        result = getvar(result, names[i])::Union{SymbolicT, System}
     end
     return result
 end
