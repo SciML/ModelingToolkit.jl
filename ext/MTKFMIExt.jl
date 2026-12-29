@@ -920,11 +920,31 @@ end
 
 const MELazySample = Tuple{Vector{Float64}, Vector{Float64}, Vector{Float64}, Vector{Float64}}
 
+struct MEInitPoint
+    time::Float64
+    states::Vector{Float64}
+    inputs::Vector{Float64}
+    params::Vector{Float64}
+end
+
+struct MEPreAffectPending{O, P}
+    pre_len::Int
+    before::MENativeBoundary
+    pre_ord_params::P
+    pre_inputs::Vector{Float64}
+    pre_params::Vector{Float64}
+    pre_states::Vector{Float64}
+    pre_t::Float64
+    o::O
+end
+
 mutable struct MEOutputHistory
     run_id::Int
     sol_t::WeakRef
     samples::Union{Nothing, Dict{NTuple{3, Float64}, Vector{Float64}}}
     lazy_samples::Union{Nothing, Dict{NTuple{3, Float64}, MELazySample}}
+    init_point::Union{Nothing, MEInitPoint}
+    pending_pre_affect::Any
     next_saved::Int
     active::Bool
     eventful::Bool
@@ -948,7 +968,7 @@ end
 
 function MEOutputHistory(run_id::Int, sol_t)
     return MEOutputHistory(
-        run_id, WeakRef(sol_t), Dict{NTuple{3, Float64}, Vector{Float64}}(), nothing, 1, false,
+        run_id, WeakRef(sol_t), Dict{NTuple{3, Float64}, Vector{Float64}}(), nothing, nothing, nothing, 1, false,
         false, false, false, 0, WeakRef(nothing), nothing, 0, Dict{Int, MENativeBoundary}(),
         nothing, nothing, true, false, 1, NaN, 0.0, 0.0, 0.0
     )
@@ -1003,6 +1023,8 @@ function _retire_box!(archive::MEOutputArchive, box::MEOwnerBox)
     for h in box.histories
         h.samples = nothing
         h.lazy_samples = nothing
+        h.init_point = nothing
+        h.pending_pre_affect = nothing
         h.pending_params = nothing
         h.flush_pending! = nothing
         empty!(h.manual_boundaries)
@@ -1528,6 +1550,7 @@ end
 function deactivate_me_history!(wrapper, history = active_me_history(wrapper))
     if history !== nothing
         history.native_boundary = nothing
+        history.pending_pre_affect = nothing
         history.native_affect_depth = 0
         history.flush_pending! = nothing
         if has_me_output_history(history)
@@ -1833,6 +1856,18 @@ function _store_lazy_sample!(history::MEOutputHistory, key, states, inputs, para
     return out_copy
 end
 
+function _ensure_me_replay_instance!(wrapper, history, states, inputs, params, time)
+    replace_stale_instance!(wrapper, params, inputs)
+    wrapper.instance !== nothing && return wrapper.instance
+    init_pt = history === nothing ? nothing : history.init_point
+    if init_pt === nothing
+        return get_instance_ME!(wrapper, inputs, params, time)
+    end
+    init_inputs = _discrete_inputs_mutated(wrapper, init_pt.inputs, inputs) ? inputs : init_pt.inputs
+    init_params = isequal(init_pt.params, params) ? init_pt.params : params
+    return get_instance_ME!(wrapper, init_inputs, init_params, init_pt.time, init_pt.states)
+end
+
 @inline function _snap_token(x)
     xf = Float64(x)
     r = round(xf)
@@ -1967,19 +2002,20 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
         )
     )
     if use_temp
-        scoped, in_scope = MTKBase.observed_scope_cache(wrapper) do
+        scope_key = history !== nothing ? history : wrapper
+        scoped, in_scope = MTKBase.observed_scope_cache(scope_key) do
             MEScopedWrapper(clone_me_wrapper(wrapper))
         end
         if in_scope
             tmp = (scoped::MEScopedWrapper).wrapper
-            get_instance_ME!(tmp, inputs, params, time)
+            _ensure_me_replay_instance!(tmp, history, states, inputs, params, time)
             sync_me_point!(tmp, states, inputs, params, time)
             res = get_values!(tmp.outputs_buffer, tmp, tmp.outputs)
             return can_cache_lazy ? _store_lazy_sample!(history, lazy_key, states, inputs, params, res) : res
         end
         tmp = clone_me_wrapper(wrapper)
         try
-            get_instance_ME!(tmp, inputs, params, time)
+            _ensure_me_replay_instance!(tmp, history, states, inputs, params, time)
             sync_me_point!(tmp, states, inputs, params, time)
             res = get_values!(tmp.outputs_buffer, tmp, tmp.outputs)
             return can_cache_lazy ? _store_lazy_sample!(history, lazy_key, states, inputs, params, res) : res
@@ -2108,6 +2144,7 @@ end
 function (fp::MEFlushPending)(wrapper, history, ::Val{:flush_samples}; disambiguate_current::Bool = false)
     integ = wrapper.owner === nothing ? nothing : wrapper.owner.value
     integ === nothing && return false
+    _flush_pending_pre_affect!(fp.observed_at, fp.set_phase!, history, integ)
     uw_p = SciMLBase.unwrap_parameters(integ.p)
     _sync_pending_params!(fp.observed_at, fp.set_phase!, history, integ, integ.u, uw_p, integ.t)
     o = fp.observed_at(integ.u, uw_p, integ.t)
@@ -2216,7 +2253,11 @@ function (r::MEInitResync)(wrapper, integ, src_parts, visited)
         wrapper.solve_end = _active_solve_end(integ)
         wrapper.last_completed_step = t0
         wrapper.last_step_time = t0
-        get_instance_ME!(wrapper, inputs, params, t0, as_fmi_vector(o.state_values))
+        init_states = as_fmi_vector(o.state_values)
+        get_instance_ME!(wrapper, inputs, params, t0, init_states)
+        if history !== nothing && history.active
+            history.init_point = MEInitPoint(t0, copy(init_states), copy(inputs), copy(params))
+        end
         schedule_me_time_event!(wrapper, integ)
         if r.set_discrete_outputs! !== nothing && !isempty(wrapper.discrete_outputs.groups)
             do_vals = get_values!(
@@ -2372,7 +2413,7 @@ function _save_me_points_loop!(
             else
                 if init_on_demand && wrapper.instance === nothing
                     wrapper.owner = WeakRef(integrator)
-                    get_instance_ME!(wrapper, inputs, params, time, states)
+                    _ensure_me_replay_instance!(wrapper, history, states, inputs, params, time)
                 end
                 save_me_output!(
                     wrapper, history, time, key[1], key[3], states, inputs, params; synchronize = true
@@ -2451,13 +2492,14 @@ function record_me_native_save!(observed_at, set_phase!, integrator, i, finalizi
     saved_time == Float64(integrator.t) || return nothing
     flushed = false
     if history.native_affect_depth > 0
+        flushed = _flush_pending_pre_affect!(observed_at, set_phase!, history, integrator)
         point = observed_at(sol, i; live_parameters = uw_p)
         _same_token(point.run_id, o.run_id) && _same_token(point.event_epoch, o.event_epoch) || return nothing
         history.manual_boundaries[i] = MENativeBoundary(
             me_key(point, saved_time), i, copy(as_fmi_vector(point.inputs))
         )
         if wrapper.in_solve && wrapper.instance !== nothing && history.next_saved <= i
-            flushed = save_me_points!(observed_at, set_phase!, history, o, integrator; stop_slot = i)
+            flushed = save_me_points!(observed_at, set_phase!, history, o, integrator; stop_slot = i) || flushed
         end
     elseif wrapper.in_solve && wrapper.instance !== nothing
         pending_changed = history.pending_params !== nothing &&
@@ -2521,6 +2563,40 @@ function (f::MENativeAffect)(integrator, args...)
     return _run_me_native_affect!(f, integrator, uw_p, args...)
 end
 
+function _flush_pending_pre_affect!(
+        observed_at, set_phase!, history, integrator, pre = history.pending_pre_affect
+    )
+    pre === nothing && return false
+    if history.pending_pre_affect === pre
+        history.pending_pre_affect = nothing
+    end
+    wrapper = pre.o.wrapper
+    (active_me_history(wrapper) === history && wrapper.instance !== nothing) || return false
+    history.next_saved <= pre.pre_len || return false
+    uw_p = SciMLBase.unwrap_parameters(integrator.p)
+    cur_params = _copy_param_values(
+        MTKBase.observation_parameters(observed_at, integrator.u, uw_p, integrator.t)
+    )
+    restore = !isempty(pre.pre_ord_params) && !isequal(pre.pre_ord_params, cur_params)
+    if restore
+        MTKBase.set_observation_parameters!(observed_at, integrator, pre.pre_ord_params)
+    end
+    flushed = try
+        save_me_points!(
+            observed_at, set_phase!, history, pre.o, integrator, pre.before;
+            stop_slot = pre.pre_len
+        )
+    finally
+        if restore
+            MTKBase.set_observation_parameters!(observed_at, integrator, cur_params)
+        end
+    end
+    if flushed && wrapper.instance !== nothing
+        sync_me_point!(wrapper, pre.pre_states, pre.pre_inputs, pre.pre_params, pre.pre_t)
+    end
+    return flushed
+end
+
 function _run_me_native_affect!(f::MENativeAffect, integrator, uw_p, args...)
     observed_at = f.observed_at
     o = observed_at(integrator.u, uw_p, integrator.t)
@@ -2542,14 +2618,25 @@ function _run_me_native_affect!(f::MENativeAffect, integrator, uw_p, args...)
     flushed_params = _sync_pending_params!(
         observed_at, f.set_phase!, history, integrator, integrator.u, uw_p, integrator.t
     )
-    if save_me_points!(observed_at, f.set_phase!, history, o, integrator, before) || flushed_params
+    defer_flush = !has_me_output_history(history) && !flushed_params &&
+        history.native_boundary === nothing
+    prev_pre_affect = history.pending_pre_affect
+    if defer_flush
+        history.pending_pre_affect = MEPreAffectPending(
+            lastindex(times), before, pre_ord_params, pre_inputs, pre_params, pre_states,
+            Float64(integrator.t), o
+        )
+    elseif save_me_points!(observed_at, f.set_phase!, history, o, integrator, before) || flushed_params
         # Saving older points can leave the FMU at a different time.
         sync_me_point!(o.wrapper, pre_states, pre_inputs, pre_params, integrator.t)
     end
     history.native_affect_depth += 1
+    pre_pending = nothing
     result = try
         f.affect!(integrator, args...)
     finally
+        pre_pending = defer_flush ? history.pending_pre_affect : nothing
+        history.pending_pre_affect = prev_pre_affect
         history.native_affect_depth = max(0, history.native_affect_depth - 1)
     end
     post_uw_p = SciMLBase.unwrap_parameters(integrator.p)
@@ -2566,6 +2653,11 @@ function _run_me_native_affect!(f::MENativeAffect, integrator, uw_p, args...)
             !_discrete_inputs_mutated(o.wrapper, pre_inputs, post_inputs) &&
             !clocks_mutated
     )
+    state_or_input_changed = !isequal(pre_inputs, post_inputs) ||
+        !isequal(pre_states, as_fmi_vector(post.state_values))
+    if (unrecoverable || state_or_input_changed) && pre_pending !== nothing
+        _flush_pending_pre_affect!(observed_at, f.set_phase!, history, integrator, pre_pending)
+    end
     if unrecoverable
         if _advance_live_phase!(f.set_phase!, history, integrator)
             post = observed_at(integrator.u, post_uw_p, integrator.t)
@@ -2574,7 +2666,7 @@ function _run_me_native_affect!(f::MENativeAffect, integrator, uw_p, args...)
         history.native_boundary =
             MENativeBoundary(me_key(post, integrator.t), lastindex(times) + 1, copy(post_inputs))
         history.pending_params = isempty(post_ord_params) ? nothing : _copy_param_values(post_ord_params)
-    elseif !isequal(pre_inputs, post_inputs) || !isequal(pre_states, as_fmi_vector(post.state_values))
+    elseif state_or_input_changed
         history.native_boundary =
             MENativeBoundary(me_key(post, integrator.t), lastindex(times) + 1, copy(post_inputs))
     end
@@ -3142,10 +3234,13 @@ function fmiMEInitialize!(
     wrapper.solve_end = _active_solve_end(integrator)
     wrapper.last_completed_step = Float64(integrator.t)
     wrapper.last_step_time = wrapper.last_completed_step
-    get_instance_ME!(
-        wrapper, inputs, params, wrapper.last_completed_step,
-        as_fmi_vector(o.state_values)
-    )
+    init_states = as_fmi_vector(o.state_values)
+    get_instance_ME!(wrapper, inputs, params, wrapper.last_completed_step, init_states)
+    if history !== nothing
+        history.init_point = MEInitPoint(
+            wrapper.last_completed_step, copy(init_states), copy(inputs), copy(params)
+        )
+    end
     schedule_me_time_event!(wrapper, integrator)
     wrapper.init_resync! = MEInitResync(observed_at, set_discrete_outputs!)
     do_vals = haskey(m, :discrete_outputs) ?

@@ -2188,6 +2188,37 @@ end
         @test isempty(fmu.components)
         @test sol_dense[sys.adder.out][5001] ≈ 0.5 atol = 1.0e-10
         @test isempty(fmu.components)
+
+        # Read-only callbacks at midpoint and endpoint keep fmi2GetReal proportional to solver steps.
+        for cb_t in (0.5, 1.0)
+            hits = Ref(0)
+            cb_ro = PresetTimeCallback(
+                [cb_t],
+                integ -> begin
+                    hits[] += 1
+                    SciMLBase.derivative_discontinuity!(integ, false)
+                    return nothing
+                end;
+                save_positions = (false, false)
+            )
+            integ_cb = init(
+                prob_dense, Tsit5(); dt = 0.01, adaptive = false,
+                saveat = 0.0:1.0e-4:1.0, callback = cb_ro
+            )
+            w_cb = MTK.getp(sys, sys.adder.wrapper)(integ_cb)
+            h_cb = w_cb.archive.histories[w_cb.archive.active_run_id]
+            get_real_calls[] = 0
+            sol_cb = solve!(integ_cb)
+            @test SciMLBase.successful_retcode(sol_cb)
+            @test hits[] == 1
+            @test length(sol_cb.t) == 10001
+            @test get_real_calls[] == 6 * 100
+            @test length(h_cb.samples) <= 1
+            @test isempty(fmu.components)
+            @test sol_cb[sys.adder.c][end] ≈ 0.5 atol = 1.0e-10
+            @test sol_cb[sys.adder.out, 5001] ≈ 0.5 atol = 1.0e-10
+            @test isempty(fmu.components)
+        end
     end
 end
 
@@ -4376,4 +4407,121 @@ end
     @test length(fmu.components) == 1 && only(fmu.components) === live_inst
     @test SciMLBase.successful_retcode(solve!(it))
     @test isempty(fmu.components)
+end
+
+@testset "Lazy Model Exchange replay preserves original native experiment start" begin
+    function make_clock_fmu(; auto_time_shift = false, absolute_clock = false)
+        fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+        fmu.executionConfig.autoTimeShift = auto_time_shift
+        vr_out2 = only(
+            mv.valueReference for mv in fmu.modelDescription.modelVariables if mv.name == "out2"
+        )
+        setup_starts = Dict{Ptr{Cvoid}, Float64}()
+        cur_times = Dict{Ptr{Cvoid}, Float64}()
+        orig_setup = fmu.cSetupExperiment
+        orig_time = fmu.cSetTime
+        orig_get = fmu.cGetReal
+        function hk_setup(inst, tol_def, tol, t0, stop_def, stop)
+            setup_starts[inst] = t0
+            cur_times[inst] = t0
+            return ccall(
+                orig_setup, Cuint, (Ptr{Cvoid}, Cint, Cdouble, Cdouble, Cint, Cdouble),
+                inst, tol_def, tol, t0, stop_def, stop
+            )
+        end
+        function hk_time(inst, tm)
+            cur_times[inst] = tm
+            return ccall(orig_time, Cuint, (Ptr{Cvoid}, Cdouble), inst, tm)
+        end
+        function hk_get(inst, vrs, nvr, vals)
+            st = ccall(
+                orig_get, Cuint, (Ptr{Cvoid}, Ptr{Cuint}, Csize_t, Ptr{Cdouble}),
+                inst, vrs, nvr, vals
+            )
+            for i in 1:nvr
+                if unsafe_load(vrs, i) == vr_out2
+                    val = absolute_clock ? cur_times[inst] : (cur_times[inst] - setup_starts[inst])
+                    unsafe_store!(vals, val, i)
+                end
+            end
+            return st
+        end
+        h1 = @cfunction($hk_setup, Cuint, (Ptr{Cvoid}, Cint, Cdouble, Cdouble, Cint, Cdouble))
+        h2 = @cfunction($hk_time, Cuint, (Ptr{Cvoid}, Cdouble))
+        h3 = @cfunction($hk_get, Cuint, (Ptr{Cvoid}, Ptr{Cuint}, Csize_t, Ptr{Cdouble}))
+        fmu.cSetupExperiment = Base.unsafe_convert(Ptr{Cvoid}, h1)
+        fmu.cSetTime = Base.unsafe_convert(Ptr{Cvoid}, h2)
+        fmu.cGetReal = Base.unsafe_convert(Ptr{Cvoid}, h3)
+        return fmu, (h1, h2, h3), (orig_setup, orig_time, orig_get)
+    end
+
+    expected = [0.0, 0.01, 0.02, 0.03, 0.04]
+    for (auto_time_shift, absolute_clock, tspan) in (
+            (false, false, (0.0, 0.04)),
+            (true, true, (0.0, 0.04)),
+            (true, true, (1.0, 1.04)),
+        )
+        fmu, hooks, origs = make_clock_fmu(; auto_time_shift, absolute_clock)
+        GC.@preserve hooks begin
+            try
+                @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+                @parameters p = 1.0
+                @mtkcompile sys = System([adder.a ~ p * t, adder.b ~ 0.0], t; systems = [adder])
+                prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], tspan)
+
+                sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+                @test SciMLBase.successful_retcode(sol)
+                @test isempty(fmu.components)
+                @test sol[sys.adder.out2] ≈ expected atol = 1.0e-12
+                @test isempty(fmu.components)
+                @test sol(tspan[1] + 0.02; idxs = sys.adder.out2) ≈ 0.02 atol = 1.0e-12
+                @test isempty(fmu.components)
+                @test sol(tspan[1] + 0.025; idxs = sys.adder.out2) ≈ 0.025 atol = 1.0e-12
+                @test isempty(fmu.components)
+
+                sol_sf = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+                @test SciMLBase.successful_retcode(sol_sf)
+                @test sol_sf[sys.adder.out2, 3] ≈ 0.02 atol = 1.0e-12
+                @test isempty(fmu.components)
+                @test sol_sf[sys.adder.out2] ≈ expected atol = 1.0e-12
+                @test isempty(fmu.components)
+            finally
+                fmu.cSetupExperiment, fmu.cSetTime, fmu.cGetReal = origs
+            end
+        end
+    end
+
+    # Retained restart and multi-run queries each replay from their own run's start time
+    fmu_r, hooks_r, origs_r = make_clock_fmu()
+    GC.@preserve hooks_r begin
+        try
+            @named adder_r = MTK.FMIComponent(Val(2); fmu = fmu_r, type = :ME)
+            @parameters p_r = 1.0
+            @mtkcompile sys_r = System([adder_r.a ~ p_r * t, adder_r.b ~ 0.0], t; systems = [adder_r])
+            prob_r = ODEProblem(
+                sys_r, [sys_r.adder_r.c => 0.0, sys_r.adder_r.value => 0.0], (0.0, 0.04)
+            )
+            it_r = init(prob_r, Tsit5(); dt = 0.01, adaptive = false)
+            @test SciMLBase.successful_retcode(solve!(it_r))
+            MTKBase.setp(sys_r, p_r)(it_r, 9.0)
+            SciMLBase.reinit!(it_r, copy(it_r.u); t0 = 0.04, tf = 0.08, erase_sol = false)
+            @test first(SciMLBase.savevalues!(it_r, true))
+            sol_ret = solve!(it_r)
+            @test SciMLBase.successful_retcode(sol_ret)
+            @test sol_ret[sys_r.adder_r.out2][1:5] ≈ expected atol = 1.0e-12
+            @test sol_ret[sys_r.adder_r.out2, 3] ≈ 0.02 atol = 1.0e-12
+            @test sol_ret[sys_r.adder_r.out][1:5] ≈ expected atol = 1.0e-12
+            @test sol_ret[sys_r.adder_r.out2][6:end] ≈ expected atol = 1.0e-12
+            @test sol_ret[sys_r.adder_r.out][6:end] ≈ 9.0 .* sol_ret.t[6:end] atol = 1.0e-12
+            @test isempty(fmu_r.components)
+
+            sol_r1 = solve(prob_r, Tsit5(); dt = 0.01, adaptive = false)
+            sol_r2 = solve(remake(prob_r; tspan = (0.5, 0.54)), Tsit5(); dt = 0.01, adaptive = false)
+            @test sol_r1[sys_r.adder_r.out2] ≈ expected atol = 1.0e-12
+            @test sol_r2[sys_r.adder_r.out2] ≈ expected atol = 1.0e-12
+            @test isempty(fmu_r.components)
+        finally
+            fmu_r.cSetupExperiment, fmu_r.cSetTime, fmu_r.cGetReal = origs_r
+        end
+    end
 end
