@@ -117,8 +117,18 @@ function change_of_variables(
             neqs = Diagonal(neqs)
         end
         neqs = [neqs[i, :] for i in 1:size(neqs, 1)]
-        # ₘₜₖ marks the names that only the package uses, so they can't match a name in the model
-        brownvars = map([Symbol(:Bₘₜₖ_, i) for i in 1:length(neqs[1])]) do name
+        # ₘₜₖ marks names that only the package uses. If the model or the substitutions use
+        # one of them anyway, skip it, because symbols with the same name are the same symbol.
+        # First, we take the names which are used by the model:
+        taken = Set(getname(v) for v in all_symbols(sys) if hasname(v))
+        # now we take the names which are used in the substitution equations:
+        for sub in [forward_subs; backward_subs], ex in sub
+            for v in Symbolics.get_variables(expand_derivatives(ex))
+                hasname(v) && push!(taken, getname(v))
+            end
+        end
+        names = Iterators.filter(!in(taken), Symbol(:Bₘₜₖ_, i) for i in Iterators.countfrom(1))
+        brownvars = map(Iterators.take(names, length(neqs[1]))) do name
             unwrap(only(@brownians $name))
         end
     else
