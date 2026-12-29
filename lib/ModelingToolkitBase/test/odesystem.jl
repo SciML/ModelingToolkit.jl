@@ -1827,7 +1827,7 @@ end
     @discretes k(t)
     @named discrete = System(
         [D(u) ~ k * u + t], t, [u], [k];
-        discrete_events = [1.0 => [k ~ k + 1]]
+        discrete_events = [1.0 => [k ~ Pre(k) + 1]]
     )
     discrete = mtkcompile(discrete)
     @test isequal(calculate_tgrad(discrete), [1])
