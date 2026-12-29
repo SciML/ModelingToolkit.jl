@@ -68,6 +68,9 @@ JP = prob.f.jac_prototype
     )
 )[1:2] ==
     findnz(JP)[1:2]
+@test findnz(prob.f.sparsity)[1:2] == findnz(JP)[1:2]
+prob = ODEProblem{false}(sys, unknowns(sys) .=> vec(u0), (0, 1.0), sparse = true, jac = false)
+@test SciMLBase.successful_retcode(solve(prob, FBDF()))
 
 # test sparse jacobian
 prob = ODEProblem(sys, unknowns(sys) .=> vec(u0), (0, 11.5), sparse = true, jac = true)

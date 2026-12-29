@@ -1019,6 +1019,7 @@ end
         # Test with sparse Jacobian
         f_sparse = SDEFunction(de; sparse = true, expression = Val{true})
         @test f_sparse isa Expr
+        @test SDEFunction(de; sparse = true).sparsity isa SparseMatrixCSC
     end
 
     @testset "Ordering Tests" begin
