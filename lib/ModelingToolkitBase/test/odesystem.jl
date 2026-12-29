@@ -1825,9 +1825,12 @@ end
 
     # Time-dependent discrete parameters are held fixed between events.
     @discretes k(t)
+    event = SymbolicDiscreteCallback(
+        1.0 => [k ~ Pre(k) + 1]; discrete_parameters = [k], iv = t
+    )
     @named discrete = System(
         [D(u) ~ k * u + t], t, [u], [k];
-        discrete_events = [1.0 => [k ~ Pre(k) + 1]]
+        discrete_events = [event]
     )
     discrete = mtkcompile(discrete)
     @test isequal(calculate_tgrad(discrete), [1])
