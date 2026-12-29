@@ -771,9 +771,10 @@ function (linfun::LinearizationFunction)(u, p, t)
         linfun.num_states == 0 ||
             error("Number of unknown variables (0) does not match the expected number of unknowns ($(linfun.num_states))")
         empty_block = linfun.hp_jac isa SymbolicJacobian ? spzeros : zeros
-        fg_xz = empty_block(0, 0)
-        fg_u = empty_block(0, linfun.num_inputs)
-        h_xz = empty_block(_num_rows(linfun.hp_jac), 0)
+        T = promote_type(Float64, typeof(t))
+        fg_xz = empty_block(T, 0, 0)
+        fg_u = empty_block(T, 0, linfun.num_inputs)
+        h_xz = empty_block(T, _num_rows(linfun.hp_jac), 0)
         input_vals = _linearization_input_vals(linfun, p)
     end
     h_u = if linfun.num_inputs == 0

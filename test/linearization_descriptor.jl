@@ -311,3 +311,17 @@ gain(v::Float64) = v + 1
         @test m.C ≈ [3.0 0.0; 0.0 1.0] && m.D ≈ [0.0; 2.0;;]
     end
 end
+
+@testset "Output offset keeps the precision of the time" begin
+    @named sys = System([y ~ t], t)
+    m, = linearize(
+        sys, [], [y]; descriptor = true, t = big"1e400",
+        specialize = ModelingToolkit.SciMLBase.FullSpecialize
+    )
+    @test eltype(m.h) == BigFloat
+    @test m.h == [big"1e400"]
+    @named sys = System([y ~ t + 0.5], t)
+    m, = linearize(sys, [], [y]; descriptor = true, t = 0, specialize = ModelingToolkit.SciMLBase.FullSpecialize)
+    @test eltype(m.h) == Float64
+    @test m.h == [0.5]
+end
