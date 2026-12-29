@@ -1525,6 +1525,20 @@ end
         @test_throws Union{InexactError, DomainError} remake(prob; p = [p => name == "parameter" ? 1.25 : -1.0])
     end
 
+    @testset "Rebuilt for a whole-array `missing`" begin
+        @parameters v[1:2]
+        @mtkcompile sys2 = System(
+            [D(x) ~ -x + v[1] + v[2]], t, [x], [v];
+            initialization_eqs = [v[1]^2 ~ 1.0, v[2]^2 ~ 2.0]
+        )
+        prob = ODEProblem(sys2, [x => 1.0, v => missing], (0.0, 1.0); guesses = [v => [1.0, 1.0]])
+        prob2 = remake(prob; u0 = [x => 2.0])
+        @test initsys(prob2) !== initsys(prob)
+        integ = init(prob2, Rodas5P())
+        @test integ.u ≈ [2.0]
+        @test integ.ps[v] .^ 2 ≈ [1.0, 2.0] rtol = 1.0e-5
+    end
+
     @testset "Declared type is checked after a complex `u0`" begin
         @variables z(t)::Float64
         @mtkcompile sys2 = System([D(z) ~ y, y^2 + y ~ z], t; guesses = [y => 1.0])

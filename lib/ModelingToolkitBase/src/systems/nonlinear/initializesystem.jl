@@ -868,6 +868,11 @@ function rebuild_evaluates_only_constants(sys::AbstractSystem, op::SymmapT, init
 
     initsys = initprob.f.sys::System
     guesses = initial_conditions(initsys)
+    # An element of an array whose whole value is `nothing` or `missing` cannot be looked up.
+    is_array_placeholder((k, v)) = (v === COMMON_NOTHING || v === COMMON_MISSING) &&
+        SU.is_array_shape(SU.shape(k))
+    any(is_array_placeholder, op) && return false
+    any(is_array_placeholder, guesses) && return false
     initdvs = unknowns(initsys)
     all(initdvs) do v
         is_value(get_possibly_indexed(op, v, COMMON_NOTHING)) ||
