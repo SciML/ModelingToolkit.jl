@@ -2399,15 +2399,20 @@ end
     @testset "split = false, heterogeneous parameter values" begin
         @parameters n = 16_777_217.0
         @discretes q(t)::Float32 = 1.0f0
-        ev = SymbolicDiscreteCallback([0.5], [q ~ 0.5f0]; discrete_parameters = [q])
+        events = [
+            SymbolicDiscreteCallback([0.5], [q ~ 0.5]; discrete_parameters = [q]),
+            SymbolicDiscreteCallback([0.75], [q ~ 0.5f0]; discrete_parameters = [q]),
+        ]
         @named model = System(
-            [D(x) ~ ifelse(n > 16_777_216.0, q, 10q)], t, [x], [n, q]; discrete_events = [ev]
+            [D(x) ~ ifelse(n > 16_777_216.0, q, 10q)], t, [x], [n, q]; discrete_events = events
         )
         sys = mtkcompile(model; split = false)
         for u0 in ([x => 0.0], SA[x => 0.0])
             prob = ODEProblem{false, SciMLBase.FullSpecialize}(sys, u0, (0.0, 1.0))
             prob = remake(prob; p = Real[prob.p...])
             integ = init(prob, Tsit5())
+            step!(integ, 0.5, true)
+            @test getp(sys, q)(integ) === 0.5
             sol = solve!(integ)
             @test sol.retcode == SciMLBase.ReturnCode.Success
             @test getp(sys, n)(integ) === 16_777_217.0
