@@ -134,6 +134,22 @@ end
         @test length(cp_cache_tlv.values) == 0
     end
 
+    @testset "`deepcopy` of a problem that its own callback refers to" begin
+        held = Ref{Any}(nothing)
+        @variables x(t) = 1.0
+        capture = ModelingToolkitBase.SymbolicDiscreteCallback(
+            [0.5], ModelingToolkitBase.ImperativeAffect((m, o, c, i) -> (held[]; nothing))
+        )
+        @named sys = System([D(x) ~ -x], t; discrete_events = [capture])
+        prob = ODEProblem(mtkcompile(sys), [], (0.0, 1.0))
+        held[] = prob
+        cp = deepcopy(prob)
+        @test cp !== prob
+        @test cp.u0 == prob.u0
+        @test cp.u0 !== prob.u0
+        @test cp.f.observed(x, cp.u0, cp.p, 0.0) == 1.0
+    end
+
     @testset "`System` serialization" begin
         @variables x(t)
         @named sys = System([D(x) ~ x], t)

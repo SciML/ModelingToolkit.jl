@@ -62,8 +62,8 @@ function MTKBase.__mtkcompile(
         end
         g = Matrix(sparse(Is, Js, vals))
         sys = state.sys
-        @set! sys.eqs = new_eqs
-        @set! sys.unknowns = [
+        @reset sys.eqs = new_eqs
+        @reset sys.unknowns = [
             v
                 for (i, v) in enumerate(fullvars)
                 if !iszero(new_idxs[i]) &&
@@ -210,7 +210,11 @@ function map_variables_to_equations(sys::AbstractSystem; rename_dummy_derivative
             all(!Base.Fix1(StateSelection.isdervar, ts.structure), 𝑠neighbors(graph, eq))
         end
     )
-    alge_var_eq_matching = complete(maximal_matching(graph, in(algeqs), in(algvars)))
+    alge_var_eq_matching = complete(
+        maximal_matching(
+            graph; srcfilter = in(algeqs), dstfilter = in(algvars)
+        )
+    )
     for (i, eq) in enumerate(alge_var_eq_matching)
         eq isa Unassigned && continue
         mapping[get(dummy_sub, ts.fullvars[i], ts.fullvars[i])] = eqs[eq]

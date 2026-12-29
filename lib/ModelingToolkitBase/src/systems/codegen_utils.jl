@@ -1272,6 +1272,11 @@ end
 
 function (gfw::GeneratedFunctionWrapper{Tuple{PIdx, NArgs, Split}})(args::Vararg{Any, NArgs}) where {PIdx, NArgs, Split}
     if args[PIdx] isa SciMLBase.DespecializedParameters
+        if PIdx == 1
+            # Parameter-only readers can dispatch without rebuilding the argument tuple.
+            p = SciMLBase.unwrap_parameters(args[1])
+            return gfw.f_oop(p, Base.tail(args)...)
+        end
         return SciMLBase.invoke_with_despecialized_parameters(
             gfw.f_oop, args, args[PIdx], Val(PIdx)
         )
@@ -1285,7 +1290,7 @@ function (gfw::GeneratedFunctionWrapper{Tuple{PIdx, NArgs, Split}})(args::Vararg
     end
     # The user provided a single buffer/tuple for the parameter object, so wrap that
     # one in a tuple
-    @set! args[PIdx] = (args[PIdx], nothing)
+    @reset args[PIdx] = (args[PIdx], nothing)
     return gfw.f_oop(args...)
 end
 
@@ -1303,7 +1308,7 @@ function (gfw::GeneratedFunctionWrapper{Tuple{PIdx, NArgs, Split}})(args::Vararg
     if args[PIdx + 1] isa Union{Tuple, MTKParameters} && !(args[PIdx + 1] isa Tuple{Vararg{Number}})
         return gfw.f_iip(args...)
     end
-    @set! args[PIdx + 1] = (args[PIdx + 1], nothing)
+    @reset args[PIdx + 1] = (args[PIdx + 1], nothing)
     return gfw.f_iip(args...)
 end
 
