@@ -475,9 +475,15 @@ end
         @test SU.unwrap_const.(rows[unwrap(D(xt))]) == [1, 0]
         @test SU.unwrap_const.(rows[unwrap(D(y))]) == [1, 2]
 
+        @mtkcompile sys = System([D(x) ~ -D(D(x)) - x + 3B], t)
+        rows = noise_by_lhs(sys)
+        @test all(SU._iszero, rows[unwrap(D(x))])
+        @test SU.unwrap_const(only(rows[unwrap(D(xt))])) == 3
+
         mixed_order_drift = [D(x) ~ -x, D(y) ~ D(D(x)) - y]
         mixed_order_systems = (
             brownian = System([D(x) ~ -x + 3B, D(y) ~ D(D(x)) - y + 5B2], t; name = :brownian),
+            residual = System([0 ~ -D(x) - x + 3B, D(y) ~ D(D(x)) - y + 5B2], t; name = :residual),
             matrix = SDESystem(mixed_order_drift, [3 0; 0 5], t; name = :matrix),
             diagonal = SDESystem(mixed_order_drift, [3, 5], t; name = :diagonal),
         )
