@@ -534,7 +534,7 @@ function check_tgrad_expanded(sys::System, tgrad)
         msg = """
         Cannot differentiate equation $i of system $(nameof(sys)) with respect to \
         $(get_iv(sys)): `$term` has no derivative rule. Calls to callable parameters \
-        have none, since the function is not known symbolically.
+        and to registered functions without a derivative rule cannot be expanded.
         """
         if show_api_guidance()
             msg *= """
