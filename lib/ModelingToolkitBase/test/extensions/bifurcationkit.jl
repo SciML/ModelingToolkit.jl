@@ -313,3 +313,18 @@ end
     @test length(u0) == 1
     @test BifurcationKit.residual(prob, u0, BifurcationKit.getparams(prob)) ≈ [1.5]
 end
+
+@testset "Initialize parameter from an observed array system" begin
+    @variables x(t)[1:2] y(t)
+    @parameters a p
+    @named sys = System(
+        [D(x) ~ p .- a .* x], t, [x], [a, p]; observed = [y ~ p],
+        bindings = [p => missing], guesses = [p => 1.0]
+    )
+    sys = complete(sys)
+    prob = BifurcationProblem(sys, [x => [1.0, 2.0], y => 3.0], [a => 1.0], a)
+    u0 = BifurcationKit.getu0(prob)
+    params = BifurcationKit.getparams(prob)
+    @test BifurcationKit.residual(prob, u0, params) ≈ [2.0, 1.0]
+    @test BifurcationKit.jacobian(prob, u0, params) ≈ [-1.0 0.0; 0.0 -1.0]
+end
