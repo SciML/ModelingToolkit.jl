@@ -116,11 +116,18 @@ function BifurcationKit.BifurcationProblem(
     @reset nsys.ps = mapreduce(collect, vcat, ModelingToolkitBase.get_ps(nsys))
     @reset nsys.index_cache = nothing # force usage of a parameter vector instead of `MTKParameters`
     nsys = complete(nsys; split = false)
-    # Creates F and J functions.
-    ofun = time_dependent ? ODEFunction(nsys; jac, steady_state = true) : NonlinearFunction(nsys; jac)
-    residual = time_dependent ? NonlinearFunction(ofun).f : ofun.f
-    F = (resid, u, p) -> (residual(resid, u, p); resid)
-    J = time_dependent ? NonlinearFunction{false}(ofun).jac : ofun.jac
+    residual_sys = nsys
+    if time_dependent
+        residual_sys = complete(
+            System(
+                [0 ~ eq.rhs for eq in full_equations(nsys)], unknowns(nsys),
+                parameters(nsys); observed = observed(nsys), name = nameof(nsys)
+            ); split = false
+        )
+    end
+    ofun = NonlinearFunction(residual_sys; jac)
+    F = (resid, u, p) -> (ofun.f(resid, u, p); resid)
+    J = jac ? ofun.jac : nothing
 
     # Converts the input state guess.
     u0_bif = ModelingToolkitBase.to_varmap(u0_bif, unknowns(nsys))
@@ -128,16 +135,19 @@ function BifurcationKit.BifurcationProblem(
     bif_par = ModelingToolkitBase.symbol_to_symbolic(nsys, bif_par)
     plot_var = ModelingToolkitBase.symbol_to_symbolic(nsys, plot_var)
     op = merge(u0_bif, ps)
-    initialize_states = time_dependent || (
-        isempty(initialization_equations(nsys)) && any(bindings(nsys)) do (p, v)
-            v === ModelingToolkitBase.COMMON_MISSING && get(ps, p, v) === v
-        end
-    )
+    initialize_states = any(bindings(nsys)) do (p, v)
+        v === ModelingToolkitBase.COMMON_MISSING && get(ps, p, v) === v
+    end
+    initialize_states |= time_dependent && !isempty(initialization_equations(nsys))
+    init_sys = time_dependent && !initialize_states ? residual_sys : nsys
     f, u0_bif_vals, p_vals = ModelingToolkitBase.process_SciMLProblem(
-        ModelingToolkitBase.EmptySciMLFunction{true}, nsys, op;
+        ModelingToolkitBase.EmptySciMLFunction{true}, init_sys, op;
         build_initializeprob = true, time_dependent_init = initialize_states,
-        is_steadystateprob = time_dependent
+        is_steadystateprob = time_dependent && initialize_states
     )
+    if u0_bif_vals === nothing && isempty(unknowns(nsys))
+        u0_bif_vals = similar(p_vals, 0)
+    end
     idata = get(f.kwargs, :initialization_data, nothing)
     if idata !== nothing
         temp_f = NonlinearFunction{true}(Returns(nothing); initialization_data = idata)
