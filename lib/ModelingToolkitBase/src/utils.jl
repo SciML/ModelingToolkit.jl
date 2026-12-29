@@ -540,22 +540,18 @@ end
 """
     $TYPEDSIGNATURES
 
-For all variables in `vars`, obtain the value associated with metadata key `Key` (if present)
-and add it to `cache`. Somewhat equivalent to [`collect_defaults!`](@ref) for arbitrary
-metadata. The metadata value is passed through `normalize` (default `identity`) before
-being type-asserted to the value type of `cache`. If `cache` already contains a value for
-a variable, the metadata is ignored.
+Collect state priority metadata from `vars` into `cache`, rounding to the nearest
+integer with ties to even. Explicit entries already in `cache` take precedence.
 """
 function collect_metadata!(
-        ::Type{Key}, cache::AtomicArrayDict{V}, vars::Vector{SymbolicT},
-        normalize::F = identity
-    ) where {Key, V, F}
+        ::Type{VariableStatePriority}, cache::AtomicArrayDict{Int}, vars::Vector{SymbolicT}
+    )
     for var in vars
         arr, _ = split_indexed_var(var)
         haskey(cache, arr) && continue
-        value = getmetadata(arr, Key, nothing)
+        value = getmetadata(arr, VariableStatePriority, nothing)
         value === nothing && continue
-        cache[arr] = normalize(value)::V
+        cache[arr] = value isa Int ? value : round(Int, value)::Int
     end
     return
 end
