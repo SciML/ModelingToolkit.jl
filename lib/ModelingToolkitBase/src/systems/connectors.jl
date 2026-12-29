@@ -737,6 +737,51 @@ _is_boundary_connector_path(path, paths) = any(paths) do prefix
     length(path) == length(prefix) + 1 && all(i -> path[i] == prefix[i], eachindex(prefix))
 end
 
+function _boundary_connector_has_streams(s)
+    return any(v -> get_connection_type(v) === Stream, get_unknowns(s)) ||
+        any(_boundary_connector_has_streams, get_systems(s))
+end
+
+function _find_boundary_connectors!(
+        paths, output_paths, output_flows, s, namespace, hierarchy, inputs, outputs
+    )
+    is_domain_connector(s) && return
+    isconnector(s) || return
+    for v in get_unknowns(s)
+        get_connection_type(v) === Flow || continue
+        vertex = ConnectionVertex(namespace, v, false)
+        flow = variable_from_vertex(hierarchy, vertex)
+        flowbase, _ = split_indexed_var(flow)
+        matches = let flowbase = flowbase
+            var -> isequal(first(split_indexed_var(var)), flowbase)
+        end
+        input_flow = any(matches, inputs)
+        output_flow = any(matches, outputs)
+        input_flow || output_flow || continue
+        if _boundary_connector_has_streams(s)
+            role = output_flow ? "output" : "input"
+            throw(ArgumentError("flow $role on a stream connector is not supported"))
+        end
+        namespace in paths || push!(paths, namespace)
+        if output_flow
+            namespace in output_paths || push!(output_paths, namespace)
+            if !input_flow
+                for output in outputs
+                    matches(output) || continue
+                    any(isequal(output), output_flows) || push!(output_flows, output)
+                end
+            end
+        end
+    end
+    for child in get_systems(s)
+        _find_boundary_connectors!(
+            paths, output_paths, output_flows, child, vcat(namespace, nameof(child)),
+            hierarchy, inputs, outputs
+        )
+    end
+    return nothing
+end
+
 function _open_boundary_connectors(sys, inputs, outputs)
     output_paths = Vector{Symbol}[]
     output_flows = SymbolicT[]
@@ -749,47 +794,10 @@ function _open_boundary_connectors(sys, inputs, outputs)
         sys
     end
     paths = Vector{Symbol}[]
-    function has_streams(s)
-        return any(v -> get_connection_type(v) === Stream, get_unknowns(s)) ||
-            any(has_streams, get_systems(s))
-    end
-    function check_connector(s, namespace)
-        is_domain_connector(s) && return
-        isconnector(s) || return
-        for v in get_unknowns(s)
-            get_connection_type(v) === Flow || continue
-            vertex = ConnectionVertex(namespace, v, false)
-            flow = variable_from_vertex(hierarchy, vertex)
-            flowbase, _ = split_indexed_var(flow)
-            function matches(var)
-                base, _ = split_indexed_var(var)
-                return isequal(base, flowbase)
-            end
-            input_flow = any(matches, inputs)
-            output_flow = any(matches, outputs)
-            input_flow || output_flow || continue
-            if has_streams(s)
-                role = output_flow ? "output" : "input"
-                throw(ArgumentError("flow $role on a stream connector is not supported"))
-            end
-            namespace in paths || push!(paths, namespace)
-            if output_flow
-                namespace in output_paths || push!(output_paths, namespace)
-                if !input_flow
-                    for output in outputs
-                        matches(output) || continue
-                        any(isequal(output), output_flows) || push!(output_flows, output)
-                    end
-                end
-            end
-        end
-        for child in get_systems(s)
-            check_connector(child, vcat(namespace, nameof(child)))
-        end
-        return
-    end
     for s in get_systems(hierarchy)
-        check_connector(s, Symbol[nameof(s)])
+        _find_boundary_connectors!(
+            paths, output_paths, output_flows, s, Symbol[nameof(s)], hierarchy, inputs, outputs
+        )
     end
     isempty(paths) && return sys, output_paths, output_flows
     if hierarchy !== sys
@@ -816,9 +824,8 @@ function _check_boundary_flow_outputs(sys, flows)
     isempty(flows) && return nothing
     # Compilers can discard unused unknowns. An exposed boundary flow must instead
     # have an interior or connection equation that determines it.
-    expanded = expand_connections(sys)
     used = Set{SymbolicT}()
-    for eq in Iterators.flatten((equations(expanded), observed(expanded)))
+    for eq in Iterators.flatten((equations(sys), observed(sys)))
         SU.search_variables!(used, eq; is_atomic = OperatorIsAtomic{Union{Initial, Pre}}())
     end
     for flow in flows

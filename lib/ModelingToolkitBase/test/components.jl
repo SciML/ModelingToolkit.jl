@@ -287,8 +287,13 @@ end
     ports_compiled = mtkcompile(
         ports_boundary; inputs = [ports[1].i], outputs = [ports[1].v]
     )
-    @test any(eq -> isequal(eq, ports[2].i ~ 0), observed(ports_compiled))
-    @test !any(eq -> isequal(eq, ports[1].i ~ 0), observed(ports_compiled))
+    ports_eqs = [equations(ports_compiled); observed(ports_compiled)]
+    for (i, is_zero) in ((1, false), (2, true))
+        found = any(ports_eqs) do eq
+            isequal(eq, ports[i].i ~ 0) || isequal(eq, 0 ~ ports[i].i)
+        end
+        @test found == is_zero
+    end
 
     @connector function StreamBoundaryPort(; name)
         vars = @variables p(t) f(t) [connect = Flow] h(t) [connect = Stream]

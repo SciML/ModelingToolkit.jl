@@ -177,7 +177,9 @@ function mtkcompile(
     inputs = canonicalize_io(unwrap_vars(inputs), "input")
     outputs = canonicalize_io(unwrap_vars(outputs), "output")
     disturbance_inputs = canonicalize_io(unwrap_vars(disturbance_inputs), "disturbance input")
-    sys, boundary_outputs, boundary_flows = _open_boundary_connectors(sys, union(inputs, disturbance_inputs), outputs)
+    all_inputs = isempty(disturbance_inputs) ? inputs :
+        isempty(inputs) ? disturbance_inputs : union(inputs, disturbance_inputs)
+    sys, boundary_outputs, boundary_flows = _open_boundary_connectors(sys, all_inputs, outputs)
     warn_unbalanced_connectors(sys, verbose)
     if !homotopy
         sys = strip_homotopy(sys)
@@ -188,10 +190,9 @@ function mtkcompile(
     sys = with_reversible_transformation(sys, UnhackSystemTransformation)
 
     newsys = try
-        _check_boundary_flow_outputs(sys, boundary_flows)
         _mtkcompile(
             sys;
-            inputs, outputs, disturbance_inputs, additional_passes, verbose,
+            inputs, outputs, disturbance_inputs, additional_passes, verbose, boundary_flows,
             kwargs...
         )
     catch err
@@ -265,8 +266,12 @@ function scalarized_vars(vars)
 end
 
 function _mtkcompile(
-        sys::AbstractSystem; verbose::MTKVerbosity = DEFAULT_MTK_VERBOSE, kwargs...
+        sys::AbstractSystem; verbose::MTKVerbosity = DEFAULT_MTK_VERBOSE,
+        boundary_flows = SymbolicT[], kwargs...
     )
+    check_boundary_flows = let flows = boundary_flows
+        expanded -> _check_boundary_flow_outputs(expanded, flows)
+    end
     # Extract poissonians to jumps first (before checking for existing jumps)
     if !isempty(poissonians(sys))
         sys = extract_poissonians_to_jumps(sys; kwargs...)
@@ -275,6 +280,7 @@ function _mtkcompile(
     # For systems with jumps, skip full structural simplification to preserve
     # variables that only appear in jumps.
     if !isempty(jumps(sys))
+        isempty(boundary_flows) || _check_boundary_flow_outputs(expand_connections(sys), boundary_flows)
         # If brownians are present, extract them to noise_eqs for SDEProblem construction.
         # If noise_eqs is already set, return as-is (no need to convert).
         if !isempty(brownians(sys))
@@ -288,12 +294,13 @@ function _mtkcompile(
         sys = noise_to_brownians(sys; names = :αₘₜₖ)
     end
     if !has_some_equations(sys) && !is_time_dependent(sys) && !_iszero(cost(sys))
+        isempty(boundary_flows) || _check_boundary_flow_outputs(expand_connections(sys), boundary_flows)
         return simplify_optimization_system(sys; verbose, kwargs...)::System
     end
     if !isempty(brownians(sys))
-        return simplify_sde_system(sys; verbose, kwargs...)
+        return simplify_sde_system(sys; verbose, check_boundary_flows, kwargs...)
     end
-    return __mtkcompile(sys; verbose, kwargs...)
+    return __mtkcompile(sys; verbose, check_boundary_flows, kwargs...)
 end
 
 function __mtkcompile(
@@ -302,9 +309,10 @@ function __mtkcompile(
         outputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
         disturbance_inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
         fully_determined = true, verbose::MTKVerbosity = DEFAULT_MTK_VERBOSE,
-        kwargs...
+        check_boundary_flows = identity, kwargs...
     )
     sys = expand_connections(sys)
+    check_boundary_flows(sys)
     sys = discrete_unknowns_to_parameters(sys)
     sys = discover_globalscoped(sys)
     sys = apply_limited_lowering(sys)

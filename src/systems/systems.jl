@@ -4,10 +4,11 @@ function MTKBase.__mtkcompile(
         outputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
         disturbance_inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
         sort_eqs = true, verbose::MTKVerbosity = MTKVerbosity(),
-        kwargs...
+        check_boundary_flows = identity, kwargs...
     )
     sys, statemachines = extract_top_level_statemachines(sys)
     sys, source_info = expand_connections(sys, Val(true))
+    check_boundary_flows(sys)
     sys = MTKBase.discover_maybe_zeros(sys)
     sys, source_info = MTKBase.apply_limited_lowering(sys, source_info)
     sys, source_info = MTKBase.expand_record_equations(sys, source_info; lower_arguments = true)
