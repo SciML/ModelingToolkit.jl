@@ -810,6 +810,7 @@ function _open_boundary_connectors(sys, inputs, outputs)
         end
         zero_eqs, _ = generate_connection_equations_and_stream_connections(hierarchy, csets)
         eqs = copy(get_eqs(sys))
+        # A user-written `0 ~ port.i` in an edited completed system counts as the generated equation.
         for eq in zero_eqs
             idx = findlast(isequal(eq), eqs)
             idx === nothing || deleteat!(eqs, idx)
@@ -948,6 +949,23 @@ function generate_connection_set!(
     return res
 end
 
+function _add_connector_singletons!(connection_state, s, namespace, open_paths)
+    # Match unknowns(s) order without splitting descendant system names.
+    for v in get_unknowns(s)
+        connection_type = get_connection_type(v)
+        (connection_type === Flow || connection_type === Stream) || continue
+        vertex = ConnectionVertex(namespace, v, false)
+        _is_boundary_connector_path(vertex.name, open_paths) && continue
+        add_connection_edge!(connection_state, (vertex,))
+    end
+    for child in get_systems(s)
+        push!(namespace, nameof(child))
+        _add_connector_singletons!(connection_state, child, namespace, open_paths)
+        pop!(namespace)
+    end
+    return nothing
+end
+
 function _generate_connection_set!(
         connection_state::ConnectionState,
         negative_connection_state::NegativeConnectionState,
@@ -984,14 +1002,7 @@ function _generate_connection_set!(
         isconnector(s) || continue
         is_domain_connector(s) && continue
         push!(namespace, nameof(s))
-        # Descendant connectors are handled by the recursive traversal below.
-        for v in get_unknowns(s)
-            connection_type = get_connection_type(v)
-            (connection_type === Flow || connection_type === Stream) || continue
-            vertex = ConnectionVertex(namespace, v, false)
-            _is_boundary_connector_path(vertex.name, open_paths) && continue
-            add_connection_edge!(connection_state, (vertex,))
-        end
+        _add_connector_singletons!(connection_state, s, namespace, open_paths)
         pop!(namespace)
     end
     new_systems = System[]

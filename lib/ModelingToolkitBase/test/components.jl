@@ -151,6 +151,48 @@ end
         @test sol[sys.resistor.v] == sol[sys.source.p.v] - sol[sys.capacitor.p.v]
     end
 end
+@testset "Nested connector equation order" begin
+    @connector function OrderedOuterPort(; name)
+        @named a = Pin()
+        @named b = Pin()
+        vars = @variables w(t) j(t) [connect = Flow]
+        System(Equation[], t, vars, []; name, systems = [a, b])
+    end
+    @component function OrderedPortBox(; name)
+        @named o = OrderedOuterPort()
+        @named q = Pin()
+        @named r1 = Resistor()
+        @named r2 = Resistor()
+        System(
+            [connect(o.a, r1.p), connect(o.b, r2.p), connect(r1.n, r2.n, q), o.w ~ o.j],
+            t; name, systems = [o, q, r1, r2]
+        )
+    end
+    @named o2 = OrderedOuterPort()
+    @named pin = Pin()
+    @named box = OrderedPortBox()
+    @named model = System(
+        [
+            connect(o2.a, box.o.a), connect(o2.b, box.o.b), connect(pin, box.q),
+            o2.a.v ~ 1, o2.b.v ~ 2, o2.w ~ box.o.w,
+        ],
+        t; systems = [o2, pin, box]
+    )
+    eqs = equations(expand_connections(model))
+    boundary_zeros = [0 ~ o2.j, 0 ~ o2.a.i, 0 ~ o2.b.i, 0 ~ pin.i]
+    @test isequal(filter(eq -> any(isequal(eq), boundary_zeros), eqs), boundary_zeros)
+
+    # Non-connector descendants also contribute their declared flow variables.
+    @variables f(t) [connect = Flow]
+    @named child = System(Equation[], t, [f], [])
+    @connector function OrdinaryChildPort(; name, child)
+        System(Equation[], t; name, systems = [child])
+    end
+    @named outer = OrdinaryChildPort(; child)
+    @named with_child = System(Equation[], t; systems = [outer])
+    @test any(isequal(0 ~ outer.child.f), equations(expand_connections(with_child)))
+end
+
 @testset "Flow variables at connector boundaries" begin
     @named port_1 = Pin()
     @named port_10 = Pin()

@@ -33,6 +33,7 @@ When a flow variable of one of the system's own top-level connectors is listed i
 these keywords, MTK omits that connector's default zero-flow equations. A flow input can
 then be set externally, while a flow output is determined by the rest of the model.
 For example, listing a pin's current `pin.i` in `outputs` omits the default `0 ~ pin.i` equation.
+This rule requires the hierarchical system or a direct `complete(sys)`, rather than a system already processed by `expand_connections`.
 A flow listed only as an output must appear in an equation, even with `fully_determined = false` or `nothing`.
 
 Potential variables do not omit zero-flow equations; listing flows of stream connectors throws an error.
