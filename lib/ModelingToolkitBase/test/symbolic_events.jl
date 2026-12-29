@@ -1929,7 +1929,7 @@ if !@isdefined(ModelingToolkit)
         event_index = findfirst(i -> sol.t[i] == sol.t[i + 1], 1:(length(sol.t) - 1))
         event_time = sol.t[event_index]
         @test event_time ≈ 1.0
-        @test sol(event_time; idxs = [x, y, d], continuity = :left) ≈ [1.0, 3.0, 1.0]
+        @test sol(prevfloat(event_time); idxs = [x, y, d]) ≈ [1.0, 3.0, 1.0]
         @test sol(event_time; idxs = [x, y, d], continuity = :right) ≈ [3.0, 4.0, 6.0]
         @test all(sol(1.001; idxs = [x, y, d]) .>= [3.0, 4.0, 6.0])
     end
