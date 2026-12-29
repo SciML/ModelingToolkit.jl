@@ -918,10 +918,13 @@ struct MENativeBoundary
     inputs::Vector{Float64}
 end
 
+const MELazySample = Tuple{Vector{Float64}, Vector{Float64}, Vector{Float64}, Vector{Float64}}
+
 mutable struct MEOutputHistory
     run_id::Int
     sol_t::WeakRef
     samples::Union{Nothing, Dict{NTuple{3, Float64}, Vector{Float64}}}
+    lazy_samples::Union{Nothing, Dict{NTuple{3, Float64}, MELazySample}}
     next_saved::Int
     active::Bool
     eventful::Bool
@@ -945,7 +948,7 @@ end
 
 function MEOutputHistory(run_id::Int, sol_t)
     return MEOutputHistory(
-        run_id, WeakRef(sol_t), Dict{NTuple{3, Float64}, Vector{Float64}}(), 1, false,
+        run_id, WeakRef(sol_t), Dict{NTuple{3, Float64}, Vector{Float64}}(), nothing, 1, false,
         false, false, false, 0, WeakRef(nothing), nothing, 0, Dict{Int, MENativeBoundary}(),
         nothing, nothing, true, false, 1, NaN, 0.0, 0.0, 0.0
     )
@@ -999,6 +1002,7 @@ end
 function _retire_box!(archive::MEOutputArchive, box::MEOwnerBox)
     for h in box.histories
         h.samples = nothing
+        h.lazy_samples = nothing
         h.pending_params = nothing
         h.flush_pending! = nothing
         empty!(h.manual_boundaries)
@@ -1798,6 +1802,37 @@ function _has_saved_time(ts, t::Float64, tdir)
     return idx <= length(ts) && Float64(ts[idx]) == t
 end
 
+function _is_saved_history_time(history::MEOutputHistory, t::Float64)
+    sol_t = history.sol_t.value
+    sol_t === nothing && return false
+    stop_slot = min(history.finalized_len, length(sol_t))
+    history.start_slot <= stop_slot || return false
+    saved_ts = view(sol_t, history.start_slot:stop_slot)
+    length(saved_ts) == 1 && return Float64(saved_ts[1]) == t
+    tdir = Float64(last(saved_ts)) >= Float64(first(saved_ts)) ? 1 : -1
+    return _has_saved_time(saved_ts, t, tdir)
+end
+
+function _get_lazy_sample(history::MEOutputHistory, key, states, inputs, params)
+    lazy = history.lazy_samples
+    lazy === nothing && return nothing
+    entry = get(lazy, key, nothing)
+    entry === nothing && return nothing
+    return (isequal(entry[1], states) && isequal(entry[2], inputs) && isequal(entry[3], params)) ?
+        entry[4] : nothing
+end
+
+function _store_lazy_sample!(history::MEOutputHistory, key, states, inputs, params, res)
+    lazy = history.lazy_samples
+    if lazy === nothing
+        lazy = Dict{NTuple{3, Float64}, MELazySample}()
+        history.lazy_samples = lazy
+    end
+    out_copy = copy(res)
+    lazy[key] = (copy(states), copy(inputs), copy(params), out_copy)
+    return out_copy
+end
+
 @inline function _snap_token(x)
     xf = Float64(x)
     r = round(xf)
@@ -1918,6 +1953,14 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
         end
     end
     states, inputs, params = as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params)
+    can_cache_lazy = is_completed_query && history !== nothing && !history.active &&
+        !has_me_output_history(history) && !isnan(run_val) && !isnan(epoch_val) &&
+        !isnan(phase_val) && _is_saved_history_time(history, Float64(time))
+    lazy_key = can_cache_lazy ? _me_sample_key(epoch_val, time, phase_val) : (0.0, 0.0, 0.0)
+    if can_cache_lazy
+        cached = _get_lazy_sample(history, lazy_key, states, inputs, params)
+        cached === nothing || return cached
+    end
     use_temp = is_completed_query || (
         wrapper.in_solve && (
             !is_active_run || (history !== nothing && history.active && is_past)
@@ -1931,13 +1974,15 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
             tmp = (scoped::MEScopedWrapper).wrapper
             get_instance_ME!(tmp, inputs, params, time)
             sync_me_point!(tmp, states, inputs, params, time)
-            return get_values!(tmp.outputs_buffer, tmp, tmp.outputs)
+            res = get_values!(tmp.outputs_buffer, tmp, tmp.outputs)
+            return can_cache_lazy ? _store_lazy_sample!(history, lazy_key, states, inputs, params, res) : res
         end
         tmp = clone_me_wrapper(wrapper)
         try
             get_instance_ME!(tmp, inputs, params, time)
             sync_me_point!(tmp, states, inputs, params, time)
-            return get_values!(tmp.outputs_buffer, tmp, tmp.outputs)
+            res = get_values!(tmp.outputs_buffer, tmp, tmp.outputs)
+            return can_cache_lazy ? _store_lazy_sample!(history, lazy_key, states, inputs, params, res) : res
         finally
             reset_instance!(tmp)
         end
@@ -2240,7 +2285,7 @@ end
 function save_me_points!(
         observed_at, set_phase!, history, o, integrator, before = nothing;
         match_epoch::Bool = true, run_id = history.run_id, disambiguate_current::Bool = false,
-        stop_slot::Int = length(SciMLBase.get_sol(integrator).t)
+        stop_slot::Int = length(SciMLBase.get_sol(integrator).t), init_on_demand::Bool = false
     )
     sol = SciMLBase.get_sol(integrator)
     history.next_saved > stop_slot && return false
@@ -2255,14 +2300,15 @@ function save_me_points!(
         observed_at, set_phase!, history, o.wrapper, sol, uw_p, _snap_token(o.event_epoch), before,
         match_epoch, Float64(run_id),
         SciMLBase.get_saved_subsystem(sol) === nothing && isempty(observed_at.partitions),
-        stop_slot, disambiguate_time, integrator.u
+        stop_slot, disambiguate_time, integrator.u, init_on_demand, integrator
     )
 end
 
 function _save_me_points_loop!(
         observed_at, set_phase!, history, wrapper, sol, uw_p, event_epoch, before,
         match_epoch::Bool, run_id::Float64, direct_slot::Bool, stop_slot::Int,
-        disambiguate_time::Float64 = NaN, integ_u = nothing
+        disambiguate_time::Float64 = NaN, integ_u = nothing,
+        init_on_demand::Bool = false, integrator = nothing
     )
     after = history.native_boundary
     last_epoch = history.last_epoch
@@ -2292,8 +2338,12 @@ function _save_me_points_loop!(
                     observed_at(sol, i - 1; live_parameters = uw_p)
                 _same_token(prev_pt.run_id, run_id) && _same_token(prev_pt.event_epoch, point.event_epoch)
             end
-            cached_sample = boundary === nothing && !same_epoch_prev && history.samples !== nothing ?
-                get(history.samples, key, nothing) : nothing
+            cached_sample = if boundary === nothing && !same_epoch_prev
+                s = history.samples === nothing ? nothing : get(history.samples, key, nothing)
+                s === nothing ? _get_lazy_sample(history, key, states, inputs, params) : s
+            else
+                nothing
+            end
             if key[1] != last_epoch
                 last_epoch = key[1]
                 last_neg_phase = 0.0
@@ -2320,6 +2370,10 @@ function _save_me_points_loop!(
             sample = if cached_sample !== nothing
                 history.samples[key] = cached_sample
             else
+                if init_on_demand && wrapper.instance === nothing
+                    wrapper.owner = WeakRef(integrator)
+                    get_instance_ME!(wrapper, inputs, params, time, states)
+                end
                 save_me_output!(
                     wrapper, history, time, key[1], key[3], states, inputs, params; synchronize = true
                 )
@@ -2979,18 +3033,10 @@ function seal_retained_history!(existing, wrapper, observed_at, set_phase!, inte
             if !existing.active && wrapper.instance !== nothing
                 reset_instance!(wrapper)
             end
-            if wrapper.instance === nothing
-                wrapper.owner = WeakRef(integrator)
-                pt = observed_at(sol, existing.next_saved; live_parameters = integrator.p)
-                get_instance_ME!(
-                    wrapper, as_fmi_vector(pt.inputs), as_fmi_vector(pt.params),
-                    Float64(sol.t[existing.next_saved]), as_fmi_vector(pt.state_values)
-                )
-            end
             o_seal = observed_at(integrator.u, SciMLBase.unwrap_parameters(integrator.p), integrator.t)
             save_me_points!(
                 observed_at, set_phase!, existing, o_seal, integrator;
-                match_epoch = false, run_id = Float64(existing.run_id)
+                match_epoch = false, run_id = Float64(existing.run_id), init_on_demand = true
             )
         finally
             if restore_params
@@ -2999,6 +3045,7 @@ function seal_retained_history!(existing, wrapper, observed_at, set_phase!, inte
         end
     end
     existing.active = false
+    existing.lazy_samples = nothing
     existing.pending_params = nothing
     return existing
 end

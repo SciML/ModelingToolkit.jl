@@ -854,10 +854,10 @@ end
     else
         loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME), nothing
     end
-    requests = Tuple{Ptr{Cvoid}, Float64}[]
+    requests = Float64[]
     original = fmu.cSetTime
     function record_time(instance, time)
-        push!(requests, (instance, time))
+        push!(requests, time)
         return ccall(original, Cuint, (Ptr{Cvoid}, Cdouble), instance, time)
     end
     time_hook = @cfunction($record_time, Cuint, (Ptr{Cvoid}, Cdouble))
@@ -893,14 +893,10 @@ end
         empty!(requests)
         SciMLBase.reinit!(integ; t0 = 0.03, tf = 0.06, erase_sol, tstops = [0.05])
         @test length(fmu.components) == 1
-        restarted_inst = only(fmu.components).addr
         restarted = solve!(integ)
         @test SciMLBase.successful_retcode(restarted)
         @test isempty(fmu.components)
-        restarted_requests = [tm for (inst, tm) in requests if inst == restarted_inst]
-        @test !isempty(restarted_requests)
-        @test all(>=(0.03), restarted_requests)
-        terminate && @test all(>=(0.03), last.(requests))
+        @test all(>=(0.03), requests)
         offset = erase_sol ? 0 : length(old)
         @test length(restarted.t) > offset
         values = restarted[sys.adder.out]
@@ -3556,6 +3552,7 @@ end
     @test sol_ih[sys_ih.add_ih.out][1] ≈ 1.0
     @test isempty(fmu_ih.components)
     @test sol_ih(0.015; idxs = sys_ih.add_ih.out) ≈ 1.0
+    @test isempty(fmu_ih.components)
 
     # Finalized single-slot save_discretes = true solve restarted at same t0 with erase_sol = false
     fmu_rs = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
@@ -3622,6 +3619,8 @@ end
     @test isempty(fmu_s1.components)
     @test isempty(fmu_s2.components)
     @test sol_s_ok(0.015; idxs = sys_s.add_s2.out) ≈ 1.0
+    @test isempty(fmu_s1.components)
+    @test isempty(fmu_s2.components)
 
     # Eventful FMU termination on the second step preserves saved state-dependent output snapshots
     fmu_t2 = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
@@ -4190,10 +4189,37 @@ end
     sol_lr2 = solve!(it_lr)
     @test SciMLBase.successful_retcode(sol_lr2)
     @test sol_lr2(0.01; idxs = sys_lr.add_lr.out) ≈ 1.0
+    t_lr_near_06 = sol_lr2.t[8]
+    @test t_lr_near_06 ≈ 0.06 atol = 1.0e-12
+    @test t_lr_near_06 != 0.06
+    @test sol_lr2(t_lr_near_06; idxs = sys_lr.add_lr.out) ≈ 9.0
+    @test_throws r"FMI.*snapshot.*0\.06" sol_lr2(0.06; idxs = sys_lr.add_lr.out)
     @test sol_lr2(0.07; idxs = sys_lr.add_lr.out) ≈ 9.0
     @test sol_lr2[sys_lr.add_lr.out, 8] ≈ 9.0
     @test_throws r"FMI.*snapshot.*0\.015" sol_lr2(0.015; idxs = sys_lr.add_lr.out)
     @test isempty(fmu_lr.components)
+
+    # Mutating p before reading a smooth solution must not poison lazy_samples used when sealing
+    fmu_lm = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named add_lm = MTK.FMIComponent(Val(2); fmu = fmu_lm, type = :ME)
+    @parameters p_lm = 1.0
+    @mtkcompile sys_lm = System([add_lm.a ~ p_lm, add_lm.b ~ 0.0], t; systems = [add_lm])
+    prob_lm = ODEProblem(
+        sys_lm, [sys_lm.add_lm.c => 0.0, sys_lm.add_lm.value => 0.0], (0.0, 0.04)
+    )
+    it_lm = init(prob_lm, Tsit5(); dt = 0.01, adaptive = false)
+    sol_lm1 = solve!(it_lm)
+    @test SciMLBase.successful_retcode(sol_lm1)
+    MTKBase.setp(sys_lm, p_lm)(it_lm, 7.0)
+    @test sol_lm1[sys_lm.add_lm.out][2] ≈ 7.0
+    @test isempty(fmu_lm.components)
+    SciMLBase.reinit!(it_lm, copy(it_lm.u); t0 = 0.04, tf = 0.08, erase_sol = false)
+    @test first(SciMLBase.savevalues!(it_lm, true))
+    sol_lm2 = solve!(it_lm)
+    @test SciMLBase.successful_retcode(sol_lm2)
+    @test sol_lm2(0.02; idxs = sys_lm.add_lm.out) ≈ 1.0
+    @test sol_lm2(0.07; idxs = sys_lm.add_lm.out) ≈ 7.0
+    @test isempty(fmu_lm.components)
 end
 
 @testset "Completed-history Model Exchange queries release native instances (FMI $version)" for version in (2, 3)
@@ -4227,22 +4253,42 @@ end
             @test SciMLBase.successful_retcode(sol)
             @test isempty(live_instances)
 
-            freed[] = 0
-            vals = sol[out]
             idx_half = findfirst(==(0.5), sol.t)
             @test idx_half !== nothing
+            idx_quarter = findfirst(==(0.25), sol.t)
+            @test idx_quarter !== nothing
+            freed[] = 0
+            @test sol[out, idx_quarter] ≈ 0.25 atol = 1.0e-10
+            @test freed[] == 1
+            @test isempty(live_instances)
+
+            freed[] = 0
+            vals = sol[out]
             @test length(vals) == length(sol.t)
             @test vals[idx_half] ≈ 0.5 atol = 1.0e-10
             @test freed[] == 1
             @test isempty(live_instances)
 
+            freed[] = 0
+            vals_cached = sol[out]
+            @test vals_cached == vals
+            @test freed[] == 0
+            @test isempty(live_instances)
+
+            freed[] = 0
             @test sol[out, idx_half] ≈ 0.5 atol = 1.0e-10
+            @test freed[] == 0
             @test isempty(live_instances)
             @test sol(0.5; idxs = out) ≈ 0.5 atol = 1.0e-10
+            @test freed[] == 0
             @test isempty(live_instances)
             freed[] = 0
-            iv = sol([0.25, 0.5, 0.75]; idxs = out)
-            @test collect(iv) ≈ [0.25, 0.5, 0.75] atol = 1.0e-10
+            iv = sol([0.255, 0.505, 0.755]; idxs = out)
+            @test collect(iv) ≈ [0.255, 0.505, 0.755] atol = 1.0e-10
+            @test freed[] == 1
+            @test isempty(live_instances)
+            freed[] = 0
+            @test sol(0.505; idxs = out) ≈ 0.505 atol = 1.0e-10
             @test freed[] == 1
             @test isempty(live_instances)
         finally
