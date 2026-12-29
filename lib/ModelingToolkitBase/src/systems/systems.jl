@@ -195,7 +195,8 @@ function mtkcompile(
             kwargs...
         )
     catch err
-        if !isempty(boundary_outputs) && nameof(typeof(err)) in UNBALANCED_SYSTEM_EXCEPTIONS
+        if !isempty(boundary_outputs) && nameof(typeof(err)) in UNBALANCED_SYSTEM_EXCEPTIONS &&
+                _toggle_enabled(verbose, :unbalanced_connector)
             context = join(
                 map(boundary_outputs) do path
                     "The default zero-flow equations of connector `$(join(path, NAMESPACE_SEPARATOR))` were omitted because its flow is listed as an output."
@@ -213,6 +214,9 @@ function mtkcompile(
     end
     # a pass can return a system without this metadata
     newsys = _set_system_verbosity(newsys, verbose)
+    if getmetadata(sys, BoundaryConnectors, nothing) !== nothing
+        sys = setmetadata(sys, BoundaryConnectors, nothing)
+    end
     @reset newsys.parent = toggle_namespacing(sys, false)
     # Record the choice so systems derived from `newsys` (initialization system, event
     # affect systems) are compiled with the same `homotopy` setting.
