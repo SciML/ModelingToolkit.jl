@@ -1937,11 +1937,12 @@ end
         )
         @named sys = System([D(y) ~ rhs; D(z) ~ -z], t, [y, z], [])
         prob = ODEProblem(mtkcompile(sys), [], (0.0, 1.0); tgrad = true)
-        @test prob.f.tgrad(prob.u0, prob.p, 0.4) ≈ expected
+        idxs = [variable_index(prob, v) for v in (y, z[1], z[2])]
+        @test prob.f.tgrad(prob.u0, prob.p, 0.4)[idxs] ≈ expected
         @test begin
             result = fill(NaN, length(prob.u0))
             prob.f.tgrad(result, prob.u0, prob.p, 0.4)
-            result ≈ expected
+            result[idxs] ≈ expected
         end
     end
 end
