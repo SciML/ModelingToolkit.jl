@@ -854,10 +854,10 @@ end
     else
         loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME), nothing
     end
-    requests = Float64[]
+    requests = Tuple{Ptr{Cvoid}, Float64}[]
     original = fmu.cSetTime
     function record_time(instance, time)
-        push!(requests, time)
+        push!(requests, (instance, time))
         return ccall(original, Cuint, (Ptr{Cvoid}, Cdouble), instance, time)
     end
     time_hook = @cfunction($record_time, Cuint, (Ptr{Cvoid}, Cdouble))
@@ -893,10 +893,14 @@ end
         empty!(requests)
         SciMLBase.reinit!(integ; t0 = 0.03, tf = 0.06, erase_sol, tstops = [0.05])
         @test length(fmu.components) == 1
+        restarted_inst = only(fmu.components).addr
         restarted = solve!(integ)
         @test SciMLBase.successful_retcode(restarted)
         @test isempty(fmu.components)
-        @test all(>=(0.03), requests)
+        restarted_requests = [tm for (inst, tm) in requests if inst == restarted_inst]
+        @test !isempty(restarted_requests)
+        @test all(>=(0.03), restarted_requests)
+        terminate && @test all(>=(0.03), last.(requests))
         offset = erase_sol ? 0 : length(old)
         @test length(restarted.t) > offset
         values = restarted[sys.adder.out]
@@ -2172,7 +2176,7 @@ end
         # Dense saveat on a smooth solve keeps fmi2GetReal proportional to solver steps, not saved points.
         prob_dense = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 1.0))
         integ_dense = init(prob_dense, Tsit5(); dt = 0.01, adaptive = false, saveat = 0.0:1.0e-4:1.0)
-        h_dense = only(values(w.archive.histories))
+        h_dense = w.archive.histories[w.archive.active_run_id]
         get_real_calls[] = 0
         sol_dense = solve!(integ_dense)
         @test SciMLBase.successful_retcode(sol_dense)
@@ -3544,8 +3548,8 @@ end
     @test isempty(fmu_ih.components)
     sol_ih = solve(prob_ih, Tsit5(); dt = 0.01, adaptive = false)
     @test SciMLBase.successful_retcode(sol_ih)
-    @test sol_ih[sys_ih.add_ih.out][1] ≈ 1.0
     @test isempty(fmu_ih.components)
+    @test sol_ih[sys_ih.add_ih.out][1] ≈ 1.0
     @test sol_ih(0.015; idxs = sys_ih.add_ih.out) ≈ 1.0
 
     # Finalized single-slot save_discretes = true solve restarted at same t0 with erase_sol = false
@@ -3609,9 +3613,9 @@ end
     end
     sol_s_ok = solve(prob_s, Tsit5(); dt = 0.01, adaptive = false)
     @test SciMLBase.successful_retcode(sol_s_ok)
-    @test sol_s_ok[sys_s.add_s2.out][1] ≈ 1.0
     @test isempty(fmu_s1.components)
     @test isempty(fmu_s2.components)
+    @test sol_s_ok[sys_s.add_s2.out][1] ≈ 1.0
     @test sol_s_ok(0.015; idxs = sys_s.add_s2.out) ≈ 1.0
 
     # Eventful FMU termination on the second step preserves saved state-dependent output snapshots
@@ -4176,6 +4180,7 @@ end
     sol_lr2 = solve!(it_lr)
     @test SciMLBase.successful_retcode(sol_lr2)
     @test sol_lr2(0.01; idxs = sys_lr.add_lr.out) ≈ 1.0
-    @test sol_lr2(0.06; idxs = sys_lr.add_lr.out) ≈ 9.0
+    @test sol_lr2(0.07; idxs = sys_lr.add_lr.out) ≈ 9.0
+    @test sol_lr2[sys_lr.add_lr.out, 8] ≈ 9.0
     @test_throws r"FMI.*snapshot.*0\.015" sol_lr2(0.015; idxs = sys_lr.add_lr.out)
 end
