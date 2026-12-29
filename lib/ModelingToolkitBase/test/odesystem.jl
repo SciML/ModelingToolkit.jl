@@ -1759,7 +1759,7 @@ end
 
 @register_symbolic tgrad_opaque(x)
 
-@testset "`calculate_tgrad` with callable parameters" begin
+@testset "`calculate_tgrad` with callable and discrete parameters" begin
     @parameters (fn::Function)(..) c
     @variables u(t)
 
@@ -1810,37 +1810,42 @@ end
     @test isequal(calculate_tgrad(opaque)[1], Differential(t)(tgrad_opaque(t)) * u)
     @test !ModelingToolkitBase.isautonomous(opaque)
     @test_throws Symbolics.DerivativeNotDefinedError calculate_tgrad(opaque; throw_no_derivative = true)
-    @test_throws Symbolics.DerivativeNotDefinedError ODEFunction(opaque; tgrad = true)
+    @test_throws ["opaque", "tgrad = false"] ODEFunction(opaque; tgrad = true)
 
-    # a registered function with a derivative rule is unaffected
+    # A built-in derivative rule still expands.
     @named sys4 = System([D(u) ~ sin(t) * u], t, [u], [])
     sys4 = mtkcompile(sys4)
     @test isequal(calculate_tgrad(sys4), [cos(t) * u])
     @test !ModelingToolkitBase.isautonomous(sys4)
 
-    # a plain system is unaffected
+    # Explicit time dependence has the expected partial derivative.
     @named sys5 = System([D(u) ~ u * t + sin(t)], t)
     sys5 = mtkcompile(sys5)
     @test isequal(calculate_tgrad(sys5), [u + cos(t)])
 
-    # Time-dependent discrete parameters are held fixed between events.
+    # Discrete parameter values must survive in a nonconstant time gradient.
     @discretes k(t)
     event = SymbolicDiscreteCallback(
         1.0 => [k ~ Pre(k) + 1]; discrete_parameters = [k], iv = t
     )
     @named discrete = System(
-        [D(u) ~ k * u + t], t, [u], [k];
+        [D(u) ~ k * t * u], t, [u], [k];
         discrete_events = [event]
     )
     discrete = mtkcompile(discrete)
-    @test isequal(calculate_tgrad(discrete), [1])
+    @test isequal(calculate_tgrad(discrete), [k * u])
     discrete_prob = ODEProblem(discrete, [u => 2.0, k => 3.0], (0.0, 2.0); tgrad = true)
-    @test discrete_prob.f.tgrad([2.0], discrete_prob.p, 0.4) ≈ [1.0]
+    @test discrete_prob.f.tgrad([2.0], discrete_prob.p, 0.4) ≈ [6.0]
+    discrete_fd = (
+        discrete_prob.f([2.0], discrete_prob.p, 0.4 + 1.0e-6) -
+            discrete_prob.f([2.0], discrete_prob.p, 0.4 - 1.0e-6)
+    ) / 2.0e-6
+    @test discrete_prob.f.tgrad([2.0], discrete_prob.p, 0.4) ≈ discrete_fd rtol = 1.0e-6
 
-    # Delayed unknowns still detime to constants.
-    @variables v(..)
-    @named delayed = System([D(v(t)) ~ -v(t - 1) + t], t, [v(t)], [])
-    @test isequal(calculate_tgrad(delayed), [1])
+    # Name-based detiming still restores delayed calls at the current time.
+    @variables w(..)
+    @named delayed = System([D(w(t)) ~ -w(t - 1) * t], t, [w(t)], [])
+    @test_broken isequal(calculate_tgrad(delayed), [-w(t - 1)])
 end
 
 @testset "Array unknowns on a `complete`d system" begin

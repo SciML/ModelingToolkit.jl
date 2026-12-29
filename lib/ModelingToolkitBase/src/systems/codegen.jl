@@ -483,7 +483,13 @@ function calculate_tgrad(sys::System; simplify = false, throw_no_derivative = fa
     # t + u(t)`.
     rhs = [detime_dvs(eq.rhs) for eq in full_equations(sys)]
     iv = get_iv(sys)
-    xs = flat_unknowns(sys)
+    xs = copy(flat_unknowns(sys))
+    # Called discrete parameters are detimed too, so restore them with the unknowns.
+    for p in parameters(sys)
+        if iscall(p) && issym(operation(p)) && !isparameter(operation(p))
+            push!(xs, p)
+        end
+    end
     rule = Dict(map((x, xt) -> xt => x, detime_dvs.(xs), xs))
     rhs = substitute.(rhs, Ref(rule))
     tgrad = [
@@ -671,7 +677,8 @@ function generate_tgrad(
     wrap_gfw = wrap_gfw_val(opts)
     dvs = flat_unknowns(sys)
     ps = parameters(sys; initial_parameters = true)
-    tgrad = calculate_tgrad(sys; simplify, throw_no_derivative = true)
+    tgrad = calculate_tgrad(sys; simplify, throw_no_derivative = false)
+    check_tgrad_expanded(sys, tgrad)
     p = reorder_parameters(sys, ps)
     res = build_function_wrapper(
         sys, tgrad,
