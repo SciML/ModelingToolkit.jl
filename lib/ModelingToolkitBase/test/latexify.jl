@@ -65,4 +65,6 @@ eqs = [
 ]
 sys_ap = System(eqs, t, systems = [P, C], name = :hej)
 
-@test_reference "latexify/50.tex" latexify(sys_ap)
+# Latexify 0.17 typesets the multi-letter function name AnalysisPoint upright.
+ap_reference = pkgversion(Latexify) >= v"0.17" ? "latexify/50_latexify017.tex" : "latexify/50.tex"
+@test_reference ap_reference latexify(sys_ap)

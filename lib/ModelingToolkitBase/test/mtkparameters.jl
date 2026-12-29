@@ -6,7 +6,10 @@ using ModelingToolkitStandardLibrary.Electrical, ModelingToolkitStandardLibrary.
 using BlockArrays: BlockedArray, BlockedVector, Block
 using OrdinaryDiffEq
 using DiffEqBase
+import OrdinaryDiffEqCore
+using SciMLBase
 using ForwardDiff
+using OffsetArrays: OffsetArray
 using Test
 
 @discretes c(t)
@@ -143,6 +146,133 @@ end
     vals = (Float16(1.0), ForwardDiff.Dual{Nothing, Float16, 0}[1.0, 2.0, 3.0])
     setter = setsym_oop(prob, idxs)
     @test_nowarn @inferred setter(prob, vals)
+end
+
+@testset "Out-of-place scalar Real updates reject lossy BigFloat conversion" begin
+    mutable struct SampledBigFloatVector <: AbstractVector{BigFloat}
+        reads::Int
+        replacement::BigFloat
+    end
+    Base.size(::SampledBigFloatVector) = (1,)
+    function Base.getindex(v::SampledBigFloatVector, i::Int)
+        @boundscheck checkbounds(v, i)
+        v.reads += 1
+        return v.reads == 1 ? big"0.5" : v.replacement
+    end
+
+    @parameters r::Real [tunable = false] s::Real [tunable = false]
+    @parameters wide::BigFloat [tunable = false] typed::Float64 [tunable = false]
+    @discretes q(t)::Real
+    @variables x(t)
+    event = ModelingToolkitBase.SymbolicContinuousCallback(
+        [x ~ 0] => [q ~ 0]; discrete_parameters = [q]
+    )
+    @named sys = System(
+        [D(x) ~ r + s + wide + typed + q], t, [x], [r, s, wide, typed, q];
+        continuous_events = [event]
+    )
+    sys = complete(sys)
+    ps = MTKParameters(
+        sys, Dict{Any, Any}(r => 1.0, s => 0.5, wide => big"2.25", typed => 1.0, q => 1.0);
+        floatT = Float64
+    )
+    replacement = big"1.00000000000000000001"
+    for sym in (r, q)
+        setter = setp_oop(sys, sym)
+        getter = getp(sys, sym)
+        @test_throws InexactError setter(ps, replacement)
+        @test getter(setter(ps, big"0.5")) === 0.5
+        @test getter(setter(ps, BigInt(2))) === 2.0
+        @test getter(ps) === 1.0
+    end
+    batch = setp_oop(sys, (r, r))
+    @test_throws InexactError batch(ps, (4.0, replacement))
+    @test getp(sys, (r, s))(batch(ps, (replacement, 4.0))) === (4.0, 0.5)
+    tuple_setter = setp_oop(sys, (r,))
+    @test getp(sys, r)(tuple_setter(ps, OffsetArray([replacement, big"0.5"], 0:1))) === 0.5
+    @test_throws InexactError tuple_setter(ps, OffsetArray([big"0.5", replacement], 0:1))
+    vector_setter = setp_oop(sys, [r])
+    @test getp(sys, r)(vector_setter(ps, OffsetArray([big"0.5", replacement], 0:1))) === 0.5
+    @test_throws InexactError vector_setter(ps, OffsetArray([replacement, big"0.5"], 0:1))
+    for indices in ((r,), [r])
+        values = SampledBigFloatVector(0, replacement)
+        @test getp(sys, r)(setp_oop(sys, indices)(ps, values)) === 0.5
+        @test values.reads == 1
+    end
+    @test getp(sys, typed)(setp_oop(sys, typed)(ps, replacement)) === 1.0
+    @test getp(sys, r)(remake_buffer(nothing, ps, (parameter_index(sys, r),), (replacement,))) === 1.0
+
+    @testset "Index provider without a cache" begin
+        struct CacheFreeParameterProvider{S} <: ModelingToolkitBase.AbstractSystem
+            system::S
+            name::Symbol
+            systems::Vector{ModelingToolkitBase.AbstractSystem}
+        end
+        function SymbolicIndexingInterface.parameter_index(provider::CacheFreeParameterProvider, sym)
+            return parameter_index(getfield(provider, :system), sym)
+        end
+
+        provider = CacheFreeParameterProvider(sys, :cache_free, ModelingToolkitBase.AbstractSystem[])
+        idx = parameter_index(sys, typed)
+        @test !ModelingToolkitBase.has_index_cache(provider)
+        @test getp(sys, typed)(setp_oop(provider, typed)(ps, big"0.1")) === 0.1
+        @test getp(sys, typed)(setp_oop(provider, idx)(ps, big"0.1")) === 0.1
+        @test getp(sys, typed)(remake_buffer(provider, ps, (idx,), (big"0.1",))) === 0.1
+        @test getp(sys, typed)(ps) === 1.0
+    end
+
+    @testset "Validation visits accepted batches a linear number of times" begin
+        n = 24
+        typed_params = [only(@parameters $(Symbol(:typed, i))::Float64 [tunable = false]) for i in 1:n]
+        real_params = [only(@parameters $(Symbol(:real, i))::Real [tunable = false]) for i in 1:n]
+        batch_sys = complete(System(Equation[], t, [], vcat(typed_params, real_params); name = :batch))
+        batch_ps = MTKParameters(batch_sys, Dict(p => 1.0 for p in vcat(typed_params, real_params)))
+        for (params, values, expected) in (
+                (typed_params, fill(big"0.1", n), 0.1),
+                (vcat(real_params, real_params), vcat(fill(big"0.1", n), fill(big"0.5", n)), 0.5),
+            )
+            visits = Ref(0)
+            indices = parameter_index.((batch_sys,), params)
+            updates = Iterators.map(zip(indices, values)) do pair
+                visits[] += 1
+                return pair
+            end
+            ModelingToolkitBase.check_scalar_bigfloat_updates(batch_sys, batch_ps, updates)
+            @test 0 < visits[] <= 2 * length(values)
+            @test all(v -> v === expected, getp(batch_sys, params)(setp_oop(batch_sys, params)(batch_ps, values)))
+            @test all(v -> v === 1.0, getp(batch_sys, params)(batch_ps))
+        end
+
+        setter = setp_oop(sys, (r, s, r))
+        @test_throws InexactError(:setp_oop, Float64, big"0.2") setter(ps, (big"0.1", big"0.2", big"0.3"))
+    end
+
+    @testset "BigFloat views of tunable updates" begin
+        tunables = [only(@parameters $(Symbol(:tunable, i))) for i in 1:256]
+        @parameters fixed::Real [tunable = false]
+        tunable_sys = complete(System(Equation[], t, [], vcat(tunables, fixed); name = :view_updates))
+        defaults = Dict{Any, Any}(param => big"1.0" for param in tunables)
+        defaults[fixed] = 1.0
+        tunable_ps = MTKParameters(tunable_sys, defaults; floatT = Float64)
+        values = fill(big"0.5", length(tunables))
+        view_values = view(values, :)
+        set = setp_oop(tunable_sys, tunables)
+        get = getp(tunable_sys, tunables)
+        @test get(set(tunable_ps, values)) == get(set(tunable_ps, view_values)) == values
+        @test all(isone, get(tunable_ps))
+
+        allocated(setter, buffer, input) = @allocated setter(buffer, input)
+        vector_bytes = allocated(set, tunable_ps, values)
+        view_bytes = allocated(set, tunable_ps, view_values)
+        @test view_bytes <= vector_bytes + 1024
+
+        indices = ModelingToolkitBase.ParameterIndex[
+            parameter_index(tunable_sys, first(tunables)), parameter_index(tunable_sys, fixed),
+        ]
+        mixed_values = view(BigFloat[big"0.5", big"0.1"], :)
+        @test_throws InexactError remake_buffer(tunable_sys, tunable_ps, indices, mixed_values)
+        @test getp(tunable_sys, fixed)(tunable_ps) === 1.0
+    end
 end
 
 ps = MTKParameters(sys, ivs)
@@ -605,4 +735,229 @@ end
     # Values referencing only specified elements still evaluate.
     ps = MTKParameters(sys, Dict(r[1] => 1.0, q => 1.0, p => 2 * r[1]))
     @test ps isa MTKParameters
+end
+
+@testset "Mixed indices with whole-array replacements" begin
+    @parameters a c[1:3] [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ a * sum(c)], t, [x], [a, c])
+    sys = complete(sys)
+    source = MTKParameters(sys, Dict(a => 1.0, c => [1.0, 2.0, 3.0]))
+    read_a, read_c = getp(sys, a), getp(sys, c)
+    aidx, cidx, element_idx = map(p -> parameter_index(sys, p), (a, c, c[1]))
+    whole = ModelingToolkitBase.ParameterIndex[cidx, aidx]
+    mixed = ModelingToolkitBase.ParameterIndex[cidx, aidx, element_idx]
+    replacement = [4.0, 5.0, 6.0]
+
+    whole_values = (replacement, 7.0)
+    mixed_values = (replacement, 7.0, 8.0)
+    result = remake_buffer(sys, source, whole, whole_values)
+    @test read_c(result) == replacement
+    @test read_a(result) == 7.0
+    @test read_c(source) == [1.0, 2.0, 3.0]
+    @test read_a(source) == 1.0
+
+    result = remake_buffer(sys, source, mixed, mixed_values)
+    @test read_c(result) == [8.0, 5.0, 6.0]
+    @test read_a(result) == 7.0
+    @test replacement == [4.0, 5.0, 6.0]
+    @test read_c(source) == [1.0, 2.0, 3.0]
+
+    push!(whole, cidx)
+    resize!(whole, 4)
+    result = remake_buffer(sys, source, whole, whole_values)
+    @test read_c(result) == [4.0, 5.0, 6.0]
+    @test read_a(result) == 7.0
+
+    result = remake_buffer(sys, source, whole, ())
+    @test read_c(result) == [1.0, 2.0, 3.0]
+    @test read_a(result) == 1.0
+end
+
+@testset "Out-of-place writes isolate viewed array parameters" begin
+    @parameters c[1:3] [tunable = false] q[1:3] [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ sum(c) + sum(q)], t, [x], [c, q])
+    sys = mtkcompile(sys)
+    read_c, read_q = getp(sys, c), getp(sys, q)
+
+    function view_entries(buf)
+        eltype(buf) <: AbstractArray || return buf
+        return [view(vcat(entry, 4.0), 1:3) for entry in buf]
+    end
+
+    function buffers()
+        return MTKParameters(
+            sys, Dict(c => [1.0, 2.0, 3.0], q => [7.0, 8.0, 9.0]);
+            p_constructor = view_entries
+        )
+    end
+
+    source = buffers()
+    output = @inferred setp_oop(sys, c[1])(source, 9.0)
+    @test read_c(source) == [1.0, 2.0, 3.0]
+    @test read_c(output) == [9.0, 2.0, 3.0]
+    @test typeof(output) === typeof(source)
+    @test parent(read_c(output)) !== parent(read_c(source))
+    @test read_q(output) === read_q(source)
+
+    source = buffers()
+    replacement = view(parent(read_q(source)), 2:4)
+    output = setp_oop(sys, (c, c[1]))(source, (replacement, 9.0))
+    @test read_c(source) == [1.0, 2.0, 3.0]
+    @test read_q(source) == [7.0, 8.0, 9.0]
+    @test replacement == [8.0, 9.0, 4.0]
+    @test read_c(output) == [9.0, 9.0, 4.0]
+    @test read_q(output) === read_q(source)
+
+    for (container, location) in (
+            (collect, collect),
+            (collect, Iterators.Stateful),
+            (identity, idx -> Iterators.filter(Returns(true), idx)),
+            (identity, Iterators.Stateful),
+            (identity, idx -> length(idx) == 2 ? (idx[1], CartesianIndex(idx[2])) : idx),
+        )
+        source = buffers()
+        indexes = map((c, c[1])) do sym
+            index = parameter_index(sys, sym)
+            ModelingToolkitBase.ParameterIndex(
+                index.portion, location(index.idx), index.validate_size
+            )
+        end
+        output = remake_buffer(sys, source, container(indexes), (read_q(source), 9.0))
+        @test read_c(output) == [9.0, 8.0, 9.0]
+        @test read_q(source) == [7.0, 8.0, 9.0]
+    end
+
+    source = buffers()
+    @test_throws MethodError setp_oop(sys, (c[1], c[2]))(source, (8.0, :invalid))
+    @test read_c(source) == [1.0, 2.0, 3.0]
+end
+
+@testset "BigFloat validation with an array replacement and element write" begin
+    @parameters r::Real [tunable = false] c[1:3] [tunable = false]
+    @named sys = System(Equation[], t, [], [r, c])
+    sys = complete(sys)
+    source = MTKParameters(sys, Dict(r => 1.0, c => [1.0, 2.0, 3.0]))
+    read_r, read_c = getp(sys, r), getp(sys, c)
+    indices = view(
+        ModelingToolkitBase.ParameterIndex[
+            parameter_index(sys, c), parameter_index(sys, c[1]), parameter_index(sys, r),
+        ], :
+    )
+    replacement = [4.0, 5.0, 6.0]
+
+    @test_throws InexactError remake_buffer(sys, source, indices, (replacement, 8.0, big"0.1"))
+    result = remake_buffer(sys, source, indices, (replacement, 8.0, big"0.5"))
+    @test read_r(result) === 0.5
+    @test read_c(result) == [8.0, 5.0, 6.0]
+    @test read_c(source) == [1.0, 2.0, 3.0]
+    @test replacement == [4.0, 5.0, 6.0]
+end
+
+@testset "Out-of-place writes isolate packed Boolean views" begin
+    @parameters b[1:2]::Bool [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ 1], t, [x], [b])
+    sys = complete(sys)
+    view_entries(buf) = eltype(buf) <: AbstractArray ?
+        [view(BitVector(entry), :) for entry in buf] : buf
+    source = MTKParameters(sys, Dict(b => [false, true]); p_constructor = view_entries)
+    output = @inferred setp_oop(sys, b[1])(source, true)
+    @test getp(sys, b)(source) == [false, true]
+    @test getp(sys, b)(output) == [true, true]
+    @test typeof(output) === typeof(source)
+end
+
+@testset "Out-of-place copies of constant and discrete views" begin
+    @parameters c[1:2] [tunable = false]
+    @discretes d(t)[1:2]
+    @variables x(t)
+    callback = ModelingToolkitBase.SymbolicDiscreteCallback(
+        1.0 => [d ~ [1.0, 2.0]]; discrete_parameters = d
+    )
+    @named sys = System([D(x) ~ sum(c) + sum(d)], t, [x], [c, d]; discrete_events = [callback])
+    sys = complete(sys)
+    viewify(buf) = eltype(buf) <: AbstractArray ? [view(a, :) for a in buf] : buf
+    source = MTKParameters(sys, Dict(c => [1.0, 2.0], d => [3.0, 4.0]); p_constructor = viewify)
+    read_c, read_d = getp(sys, c), getp(sys, d)
+    from_c, from_d = read_c(source), read_d(source)
+    cidx, didx = parameter_index(sys, c), parameter_index(sys, d)
+    @test nameof(typeof(cidx.portion)) == :Constants
+    @test nameof(typeof(didx.portion)) == :Discrete
+    @test cidx.idx == didx.idx
+    result = setp_oop(sys, (c, d, c[1], d[2], c[2]))(source, (from_d, from_c, 8.0, 9.0, 7.0))
+    @test read_c(source) == [1.0, 2.0]
+    @test read_d(source) == [3.0, 4.0]
+    @test read_c(result) == [8.0, 7.0]
+    @test read_d(result) == [1.0, 9.0]
+end
+
+@testset "Out-of-place writes preserve repeated view indices" begin
+    @parameters a[1:3] [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ sum(a)], t, [x], [a])
+    sys = complete(sys)
+    view_entries(buf) = eltype(buf) <: AbstractArray ?
+        Any[view(entry, [1, 2, 1]) for entry in buf] : buf
+    source = MTKParameters(sys, Dict(a => [1.0, 2.0, 3.0]); p_constructor = view_entries)
+    read_a = getp(sys, a)
+    output = setp_oop(sys, a[1])(source, 9.0)
+    @test read_a(source) == [1.0, 2.0, 1.0]
+    @test read_a(output) == [9.0, 2.0, 9.0]
+    @test typeof(read_a(output)) === typeof(read_a(source))
+end
+
+@testset "Discrete parameter timeseries are inferred" begin
+    @variables x(t)
+    @discretes c(t) d(t)::Bool v(t)[1:2]
+    @parameters k[1:2] [tunable = false] n::String
+    events = [
+        ModelingToolkitBase.SymbolicDiscreteCallback(
+            0.25 => [c ~ Pre(c) + 1]; discrete_parameters = [c], iv = t
+        ),
+        ModelingToolkitBase.SymbolicDiscreteCallback(
+            0.5 => [d ~ !Pre(d), v ~ -Pre(v)]; discrete_parameters = [d, v], iv = t
+        ),
+    ]
+    @named sys = System([D(x) ~ c + sum(k) + sum(v)], t, [x], [c, d, v, k, n]; discrete_events = events)
+    sys = complete(sys)
+    vals = Dict(x => 0.0, c => 1.0, d => false, v => [1.0, 2.0], k => [3.0, 4.0], n => "n")
+    ps = MTKParameters(sys, vals)
+
+    ps_copy = @inferred copy(ps)
+    @test typeof(ps_copy) === typeof(ps)
+    @test all(f -> getfield(ps_copy, f) == getfield(ps, f), fieldnames(typeof(ps)))
+    setp(sys, v[1])(ps_copy, 5.0)
+    setp(sys, k[1])(ps_copy, 5.0)
+    @test getp(sys, v)(ps) == [1.0, 2.0]
+    @test getp(sys, k)(ps) == [3.0, 4.0]
+
+    collection = @inferred SciMLBase.create_parameter_timeseries_collection(sys, ps, (0.0, 1.0))
+    @test length(collection) == 2
+    @test all(partition -> isempty(partition.t) && isempty(partition.u), collection)
+    @test allunique(map(partition -> objectid(partition.t), parent(collection)))
+    @test parameter_values(collection) !== ps
+
+    prob = ODEProblem(sys, vals, (0.0, 1.0))
+    integ = init(prob, Tsit5())
+    solve!(integ)
+    storage = typeof(integ.sol.discretes)
+    @test isconcretetype(storage)
+    @test integ.sol[c] == [1.0, 2.0, 3.0, 4.0]
+    for (p, val) in (c => 1.0, d => false, v => [1.0, 2.0])
+        integ.ps[p] = val
+    end
+    reinit!(integ; tf = 0.6)
+    solve!(integ)
+    @test typeof(integ.sol.discretes) === storage
+    # Older versions keep the values of the earlier run in the storage.
+    if pkgversion(OrdinaryDiffEqCore) >= v"4.22"
+        fresh = solve(remake(prob; tspan = (0.0, 0.6)), Tsit5())
+        @test map(partition -> partition.t, collect(integ.sol.discretes)) ==
+            map(partition -> partition.t, collect(fresh.discretes))
+        for p in (c, d, v)
+            @test integ.sol[p] == fresh[p]
+        end
+    end
 end

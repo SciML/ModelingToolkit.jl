@@ -3,7 +3,7 @@ import DiffEqNoiseProcess
 using SymbolicIndexingInterface: current_time, get_history_function, is_markovian,
     parameter_values, state_values
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
-using Setfield: @set!
+using Accessors: @reset
 
 p0 = 0.2;
 q0 = 0.3;
@@ -134,7 +134,7 @@ if @isdefined(ModelingToolkit)
     @mtkcompile sys = System(eqs, t)
 else
     @mtkcompile sys = System([eqs[1]], t)
-    @set! sys.observed = [eqs[2]]
+    @reset sys.observed = [eqs[2]]
     sys = complete(sys)
 end
 @test ModelingToolkitBase.has_observed_with_lhs(sys, delx)
