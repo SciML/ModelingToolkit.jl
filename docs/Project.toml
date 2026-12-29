@@ -1,4 +1,5 @@
 [deps]
+Accessors = "7d9f7c33-5ae7-4f3b-8dc6-eff91059b697"
 Attractors = "f3fd9213-ca85-4dba-9dfd-7fc91308fec7"
 BenchmarkTools = "6e4b80f9-dd63-53aa-95a3-0cdb28fa8baf"
 BifurcationKit = "0f109fa4-8a5d-4b75-95aa-f515264e7665"
@@ -33,7 +34,6 @@ Plots = "91a5bcdd-55d7-5caf-9e0b-520d859cae80"
 PreallocationTools = "d236fae5-4411-538c-8e31-a6e3d9e00b46"
 SciCompDSL = "91a8cdf1-4ca6-467b-a780-87fda3fff15e"
 SciMLStructures = "53ae85a6-f571-4167-b2af-e1d143709226"
-Setfield = "efcf1570-3423-57d1-acb7-fd33fddbac46"
 StateSelection = "64909d44-ed92-46a8-bbd9-f047dfbdc84b"
 StochasticDiffEq = "789caeaf-c7a9-5a7d-9973-96adeb23e2a0"
 SymbolicIndexingInterface = "2efcf032-c050-4f8e-a9bb-153293bab1f5"
@@ -46,6 +46,7 @@ ModelingToolkitBase = {path = "../lib/ModelingToolkitBase"}
 SciCompDSL = {path = "../lib/SciCompDSL"}
 
 [compat]
+Accessors = "0.1.42"
 Attractors = "1.24"
 BenchmarkTools = "1.3"
 BifurcationKit = "0.8.9"
@@ -78,7 +79,6 @@ Plots = "1.36"
 PreallocationTools = "0.4, 1"
 SciCompDSL = "1"
 SciMLStructures = "1.1"
-Setfield = "1"
 StateSelection = "1.10.5"
 StochasticDiffEq = "6, 7"
 SymbolicIndexingInterface = "0.3.1"

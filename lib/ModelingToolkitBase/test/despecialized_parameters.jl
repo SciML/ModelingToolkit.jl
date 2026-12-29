@@ -160,3 +160,52 @@ using Test
     @test hybrid_prob.prob.p isa MTKParameters
     @test SciMLBase.successful_retcode(solve(hybrid_prob, Tsit5(); rng = Xoshiro(1)))
 end
+
+@testset "Despecialized callback and bound parameter" begin
+    @parameters gain = 2.0
+    @parameters rate = 3gain
+    @discretes input(t) = 0.0
+    @variables x(t) = 0.0
+
+    affect = ModelingToolkitBase.ImperativeAffect(
+        modified = (; input), observed = (; rate)
+    ) do modified, observed, _, _
+        return (; input = max(modified.input, observed.rate))
+    end
+    event = ModelingToolkitBase.SymbolicDiscreteCallback(
+        0.25 => affect; discrete_parameters = [input]
+    )
+    @named plant = System([D(x) ~ input], t, [x], [gain, rate, input]; discrete_events = [event])
+    sys = mtkcompile(plant)
+    captured = ModelingToolkitBase.FunctionalAffect[]
+    function capture_affect(compiled, event, sys; role)
+        role === :affect && push!(captured, compiled)
+        return compiled
+    end
+    prob = ODEProblem(sys, [], (0.0, 1.0); affect_transform = capture_affect)
+    sol = solve(prob, Tsit5(); abstol = 1.0e-9, reltol = 1.0e-9)
+    integ = init(prob, Tsit5())
+    @test parameter_values(integ) isa SciMLBase.DespecializedParameters
+
+    getter = getsym(sys, rate)
+    @test getter(integ) === 6.0
+    setp(sys, gain)(integ, 3.0)
+    @test getter(integ) === 9.0
+
+    compiled_affect = only(captured)
+    function allocated_call(f, provider)
+        f(provider)
+        return @allocated f(provider)
+    end
+    @test allocated_call(getter, integ) < 128
+    @test allocated_call(compiled_affect, integ) < 400
+    @test getp(sys, input)(integ) === 9.0
+
+    @test SciMLBase.successful_retcode(sol)
+    for (left, right) in zip(sol.t, @view(sol.t[2:end]))
+        for frac in (0.25, 0.5, 0.75)
+            time = left + frac * (right - left)
+            @test sol(time; idxs = x) ≈ 6 * max(time - 0.25, 0) atol = 1.0e-8
+        end
+    end
+end

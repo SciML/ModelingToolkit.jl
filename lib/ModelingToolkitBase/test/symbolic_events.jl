@@ -15,7 +15,7 @@ using StableRNGs
 import SciMLBase
 import DiffEqBase
 using SymbolicIndexingInterface
-using Setfield
+using Accessors: @set, @reset
 using LinearAlgebra
 rng = StableRNG(12345)
 
@@ -1033,13 +1033,13 @@ end
     furnace_off = ModelingToolkitBase.SymbolicContinuousCallback(
         [temp ~ furnace_off_threshold],
         ModelingToolkitBase.ImperativeAffect(modified = (; furnace_on)) do x, o, i, c
-            @set! x.furnace_on = false
+            @reset x.furnace_on = false
         end
     )
     furnace_enable = ModelingToolkitBase.SymbolicContinuousCallback(
         [temp ~ furnace_on_threshold],
         ModelingToolkitBase.ImperativeAffect(modified = (; furnace_on)) do x, o, i, c
-            @set! x.furnace_on = true
+            @reset x.furnace_on = true
         end
     )
     @named sys = System(
@@ -1053,19 +1053,19 @@ end
     furnace_off = ModelingToolkitBase.SymbolicContinuousCallback(
         [temp ~ furnace_off_threshold],
         ModelingToolkitBase.ImperativeAffect(modified = (; furnace_on)) do x, o, c, i
-            @set! x.furnace_on = false
+            @reset x.furnace_on = false
         end; initialize = ModelingToolkitBase.ImperativeAffect(
             modified = (;
                 temp,
             )
         ) do x, o, c, i
-            @set! x.temp = 0.2
+            @reset x.temp = 0.2
         end
     )
     furnace_enable = ModelingToolkitBase.SymbolicContinuousCallback(
         [temp ~ furnace_on_threshold],
         ModelingToolkitBase.ImperativeAffect(modified = (; furnace_on)) do x, o, c, i
-            @set! x.furnace_on = true
+            @reset x.furnace_on = true
         end
     )
     @named sys = System(
@@ -1090,7 +1090,7 @@ end
         ModelingToolkitBase.ImperativeAffect(
             modified = (; furnace_on), observed = (; furnace_on)
         ) do x, o, c, i
-            @set! x.furnace_on = false
+            @reset x.furnace_on = false
         end
     )
     @named sys = System(eqs, t, [temp], params; continuous_events = [furnace_off])
@@ -1113,7 +1113,7 @@ end
         ModelingToolkitBase.ImperativeAffect(
             modified = (; furnace_on, tempsq), observed = (; furnace_on)
         ) do x, o, c, i
-            @set! x.furnace_on = false
+            @reset x.furnace_on = false
         end
     )
     @named sys = System(
@@ -1133,7 +1133,7 @@ end
             modified = (; furnace_on),
             observed = (; furnace_on, not_actually_here)
         ) do x, o, c, i
-            @set! x.furnace_on = false
+            @reset x.furnace_on = false
         end
     )
     @named sys = System(
@@ -1190,38 +1190,38 @@ end
     qAevt = ModelingToolkitBase.SymbolicContinuousCallback(
         [cos(100 * theta) ~ 0],
         ModelingToolkitBase.ImperativeAffect((; qA, hA, hB, cnt), (; qB)) do x, o, c, i
-            @set! x.hA = x.qA
-            @set! x.hB = o.qB
-            @set! x.qA = 1
-            @set! x.cnt += decoder(x.hA, x.hB, x.qA, o.qB)
+            @reset x.hA = x.qA
+            @reset x.hB = o.qB
+            @reset x.qA = 1
+            @reset x.cnt += decoder(x.hA, x.hB, x.qA, o.qB)
             x
         end,
         affect_neg = ModelingToolkitBase.ImperativeAffect(
             (; qA, hA, hB, cnt), (; qB)
         ) do x, o, c, i
-            @set! x.hA = x.qA
-            @set! x.hB = o.qB
-            @set! x.qA = 0
-            @set! x.cnt += decoder(x.hA, x.hB, x.qA, o.qB)
+            @reset x.hA = x.qA
+            @reset x.hB = o.qB
+            @reset x.qA = 0
+            @reset x.cnt += decoder(x.hA, x.hB, x.qA, o.qB)
             x
         end; rootfind = SciMLBase.RightRootFind
     )
     qBevt = ModelingToolkitBase.SymbolicContinuousCallback(
         [cos(100 * theta - π / 2) ~ 0],
         ModelingToolkitBase.ImperativeAffect((; qB, hA, hB, cnt), (; qA)) do x, o, c, i
-            @set! x.hA = o.qA
-            @set! x.hB = x.qB
-            @set! x.qB = 1
-            @set! x.cnt += decoder(x.hA, x.hB, o.qA, x.qB)
+            @reset x.hA = o.qA
+            @reset x.hB = x.qB
+            @reset x.qB = 1
+            @reset x.cnt += decoder(x.hA, x.hB, o.qA, x.qB)
             x
         end,
         affect_neg = ModelingToolkitBase.ImperativeAffect(
             (; qB, hA, hB, cnt), (; qA)
         ) do x, o, c, i
-            @set! x.hA = o.qA
-            @set! x.hB = x.qB
-            @set! x.qB = 0
-            @set! x.cnt += decoder(x.hA, x.hB, o.qA, x.qB)
+            @reset x.hA = o.qA
+            @reset x.hB = x.qB
+            @reset x.qB = 0
+            @reset x.cnt += decoder(x.hA, x.hB, o.qA, x.qB)
             x
         end; rootfind = SciMLBase.RightRootFind
     )
@@ -1399,8 +1399,8 @@ end
         reset = ModelingToolkitBase.ImperativeAffect(
             modified = (; x, θ)
         ) do m, o, _, i
-            @set! m.θ = 0.0
-            @set! m.x = 0.0
+            @reset m.θ = 0.0
+            @reset m.x = 0.0
             return m
         end
         return System(
@@ -1436,7 +1436,7 @@ end
                 0.01 => ModelingToolkitBase.ImperativeAffect(
                     modified = (; θs = reduce(vcat, [[wd1.θ]])), ctx = [1]
                 ) do m, o, c, i
-                    @set! m.θs[1] = c[] += 1
+                    @reset m.θs[1] = c[] += 1
                 end
             ],
             systems = [wd1]
@@ -1449,7 +1449,7 @@ end
                 0.01 => ModelingToolkitBase.ImperativeAffect(
                     modified = (; θs = reduce(vcat, [[wd2.θ]])), ctx = [1]
                 ) do m, o, c, i
-                    @set! m.θs[1] = c[] += 1
+                    @reset m.θs[1] = c[] += 1
                 end
             ],
             systems = [wd2]
@@ -1595,8 +1595,8 @@ end
         reset = ModelingToolkitBase.ImperativeAffect(
             modified = (; vals = Symbolics.scalarize(ParentScope.(vals)), x)
         ) do m, o, _, i
-            @set! m.vals = m.vals .+ 1
-            @set! m.x = 0.0
+            @reset m.vals = m.vals .+ 1
+            @reset m.x = 0.0
             return m
         end
         return System(
@@ -1997,6 +1997,54 @@ if !@isdefined(ModelingToolkit)
             sol = solve(prob, Tsit5())
             @test sol.discretes[1].t ≈ 0.05:0.1:1.0
             @test sol[d] ≈ 1:10
+        end
+        @testset "Nonzero initial time" begin
+            # The ticks are relative to the initial time of the simulation.
+            for (phase, ticks) in ((0.0, 0.05:0.1:0.96), (0.05, 0.1:0.1:1.0), (0.1, 0.15:0.1:1.0))
+                devt = SymbolicDiscreteCallback(
+                    SciMLBase.Clock(0.1; phase), [d ~ Pre(d) + 1]; discrete_parameters = [d],
+                )
+                @mtkcompile sys = System([D(x) ~ t], t, [x, d], []; discrete_events = [devt])
+                prob = ODEProblem(sys, [x => 0.0, d => 0.0], (0.05, 1.05))
+                sol = solve(prob, Tsit5())
+                @test sol.discretes[1].t ≈ ticks
+                @test sol[d] ≈ 1:length(ticks)
+            end
+        end
+        @testset "Issue #5334: ticks independent of the construction of the problem" begin
+            # A fresh problem, `remake` and `reinit!` give the same ticks, at
+            # `t0 + phase + k * dt`, also when `t0` is not a multiple of `dt`.
+            for (phase, nticks_at_t0) in ((0.0, 1), (0.005, 0), (0.002, 0))
+                calls = Float64[]
+                cb = SymbolicDiscreteCallback(
+                    SciMLBase.Clock(0.005; phase),
+                    ModelingToolkitBase.ImperativeAffect((m, o, c, i) -> (push!(calls, i.t); nothing))
+                )
+                @mtkcompile sys = System([D(x) ~ -x], t, [x], []; discrete_events = [cb])
+                prob0 = ODEProblem(sys, [x => 1.0], (0.0, 1.0))
+                for t0 in (0.2, 0.203)
+                    tspan = (t0, t0 + 0.05)
+                    ticks = map((:fresh, :remake, :reinit)) do path
+                        empty!(calls)
+                        if path == :reinit
+                            integ = init(prob0, Tsit5())
+                            empty!(calls)
+                            reinit!(integ; t0 = tspan[1], tf = tspan[2])
+                            solve!(integ)
+                        else
+                            prob = path == :fresh ? ODEProblem(sys, [x => 1.0], tspan) :
+                                remake(prob0; tspan)
+                            solve(prob, Tsit5())
+                        end
+                        filter(<(tspan[2]), calls)
+                    end
+                    # the complete schedule, as `PeriodicCallback` computes it
+                    expected = filter(<(tspan[2]), [(t0 + phase) + k * 0.005 for k in 0:20])
+                    @test length(expected) >= 9
+                    @test ticks[1] == ticks[2] == ticks[3] == expected
+                    @test count(==(t0), ticks[1]) == nticks_at_t0
+                end
+            end
         end
     end
 
@@ -2637,4 +2685,36 @@ end
         @test SciMLBase.successful_retcode(solve(eprob, Tsit5()))
         @test ran == Dict(slot => 1 for slot in lifecycle_slots)
     end
+end
+
+@testset "Problem saveat with implicit event affect" begin
+    @variables x(t) = 0.0 y(t) [guess = 1.0]
+    @discretes q(t) = 0.0
+    event = SymbolicContinuousCallback(
+        [t ~ 0.5], [q ~ Pre(y), x ~ Pre(x)]; discrete_parameters = [q], iv = t
+    )
+    @named model = System([D(x) ~ q + 1, y^2 ~ x + 1], t; continuous_events = [event])
+    sys = mtkcompile(model)
+    prob = ODEProblem(sys, [], (0.0, 1.0); saveat = 0.1)
+    sol = solve(prob, Rodas5P(); reltol = 1.0e-9, abstol = 1.0e-11)
+    expected_q = sqrt(1.5)
+    expected_x = 0.5 + 0.5 * (1 + expected_q)
+    @test SciMLBase.successful_retcode(sol)
+    grid = collect(0.0:0.1:1.0)
+    @test all(any(isapprox(time; atol = 1.0e-12), sol.t) for time in grid)
+    @test all(any(isapprox(time; atol = 1.0e-12), grid) for time in sol.t)
+    @test sol(0.5; idxs = sys.x) ≈ 0.5 atol = 1.0e-8
+    @test sol(0.5; idxs = sys.q, continuity = :right) ≈ expected_q atol = 1.0e-8
+    @test sol(1.0; idxs = sys.q) ≈ expected_q atol = 1.0e-8
+    @test sol(1.0; idxs = sys.x) ≈ expected_x atol = 1.0e-8
+    @test sol(1.0; idxs = sys.y) ≈ sqrt(expected_x + 1) atol = 1.0e-8
+
+    solve_sol = solve(
+        ODEProblem(sys, [], (0.0, 1.0)), Rodas5P();
+        saveat = 0.1, reltol = 1.0e-9, abstol = 1.0e-11
+    )
+    @test SciMLBase.successful_retcode(solve_sol)
+    @test solve_sol(1.0; idxs = sys.q) ≈ expected_q atol = 1.0e-8
+    @test solve_sol(1.0; idxs = sys.x) ≈ expected_x atol = 1.0e-8
+    @test solve_sol(1.0; idxs = sys.y) ≈ sqrt(expected_x + 1) atol = 1.0e-8
 end

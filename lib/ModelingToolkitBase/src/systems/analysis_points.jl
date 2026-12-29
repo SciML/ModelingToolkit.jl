@@ -287,8 +287,8 @@ function remove_analysis_points(sys::AbstractSystem)
             push!(eqs, eq)
         end
     end
-    @set! sys.eqs = eqs
-    @set! sys.systems = map(remove_analysis_points, get_systems(sys))
+    @reset sys.eqs = eqs
+    @reset sys.systems = map(remove_analysis_points, get_systems(sys))
 
     return sys
 end
@@ -433,7 +433,7 @@ function modify_nested_subsystem(
             # recurse into new subsystem
             newsys, vars = _helper(get_systems(sys)[idx], i + 1)
             # update this system with modified subsystem
-            @set! sys.systems[idx] = newsys
+            @reset sys.systems[idx] = newsys
         end
         # only namespace variables from inner systems
         if i != 1
@@ -576,7 +576,7 @@ function apply_transformation(tf::Break, sys::AbstractSystem)
         ap_idx === nothing &&
             error("Analysis point $(nameof(tf.ap)) not found in system $(nameof(sys)).")
         breaksys_eqs = copy(get_eqs(breaksys))
-        @set! breaksys.eqs = breaksys_eqs
+        @reset breaksys.eqs = breaksys_eqs
 
         ap = value(breaksys_eqs[ap_idx].rhs)::AnalysisPoint
         deleteat!(breaksys_eqs, ap_idx)
@@ -590,9 +590,9 @@ function apply_transformation(tf::Break, sys::AbstractSystem)
                 if tf.outputs_to_params
                     breaksys, (out_var,) = modify_nested_subsystem(breaksys, renamespace(breaksys, out)) do outsys
                         new_dvs = copy(get_unknowns(outsys))
-                        @set! outsys.unknowns = new_dvs
+                        @reset outsys.unknowns = new_dvs
                         new_ps = copy(get_ps(outsys))
-                        @set! outsys.ps = new_ps
+                        @reset outsys.ps = new_ps
 
                         out_var = ap_var(toggle_namespacing(outsys, false))
                         unknown_to_parameter!(new_dvs, new_ps, out_var)
@@ -615,9 +615,9 @@ function apply_transformation(tf::Break, sys::AbstractSystem)
                     insert!(namespace, 1, nameof(breaksys))
                     breaksys, _ = modify_nested_subsystem(breaksys, @view(namespace[1:(end - 1)])) do apsys
                         new_dvs = copy(get_unknowns(apsys))
-                        @set! apsys.unknowns = new_dvs
+                        @reset apsys.unknowns = new_dvs
                         new_ps = copy(get_ps(apsys))
-                        @set! apsys.ps = new_ps
+                        @reset apsys.ps = new_ps
                         var_in_apsys = getvar(apsys, namespace[end]; namespace = false)
                         unknown_to_parameter!(new_dvs, new_ps, unwrap(var_in_apsys))
                         return apsys, ()
@@ -709,7 +709,7 @@ function apply_transformation(tf::PerturbOutput, sys::AbstractSystem)
             error("Analysis point $(nameof(tf.ap)) not found in system $(nameof(sys)).")
         # modified equations
         ap_sys_eqs = copy(get_eqs(ap_sys))
-        @set! ap_sys.eqs = ap_sys_eqs
+        @reset ap_sys.eqs = ap_sys_eqs
         ap = value(ap_sys_eqs[ap_idx].rhs)::AnalysisPoint
         # remove analysis point
         deleteat!(ap_sys_eqs, ap_idx)
@@ -724,11 +724,11 @@ function apply_transformation(tf::PerturbOutput, sys::AbstractSystem)
         # add variable
         unks = copy(get_unknowns(ap_sys))
         push!(unks, new_var)
-        @set! ap_sys.unknowns = unks
+        @reset ap_sys.unknowns = unks
         # add default
         defs = copy(get_initial_conditions(ap_sys))
         defs[new_var] = new_def
-        @set! ap_sys.initial_conditions = defs
+        @reset ap_sys.initial_conditions = defs
 
         tf.with_output || return ap_sys, (new_var,)
 
@@ -792,7 +792,7 @@ function apply_transformation(tf::AddVariable, sys::AbstractSystem)
         # add variable
         unks = copy(get_unknowns(ap_sys))
         push!(unks, new_var)
-        @set! ap_sys.unknowns = unks
+        @reset ap_sys.unknowns = unks
         return ap_sys, (new_var,)
     end
 end
@@ -848,11 +848,11 @@ function apply_transformation(cst::ComplementarySensitivityTransform, sys::Abstr
     # `PerturbOutput` adds the equation `input + _du ~ output`
     # but comp sensitivity wants `output + du ~ input`. Thus, `du ~ -_du`.
     eqs = copy(get_eqs(sys))
-    @set! sys.eqs = eqs
+    @reset sys.eqs = eqs
     push!(eqs, du ~ -wrap(_du))
 
     defs = copy(get_initial_conditions(sys))
-    @set! sys.initial_conditions = defs
+    @reset sys.initial_conditions = defs
     defs[du] = -wrap(_du)
     return sys, (du, u)
 end
@@ -938,6 +938,13 @@ When called with analysis points as input arguments, we assume that all analysis
 `input_aps` and `dist_aps` are analysis points of the unsimplified, uncompleted system
 `sys`, obtained as `sys.ap_name`, or vectors of such points. Passing the `Symbol` names of
 the points is the old style and will be deprecated.
+
+`known_disturbance_inputs` accepts symbolic variables and analysis points. The loops
+at those analysis points are opened, and their inputs and the symbolic variables are
+supplied through the generated function's final argument. An array-valued analysis
+point contributes one entry per element, such as `[4.0, 5.0]` for a two-element input.
+A directly supplied symbolic array `[w]` contributes one array entry, such as
+`[[4.0, 5.0]]`.
 """
 function generate_control_function(
         sys::ModelingToolkitBase.AbstractSystem, input_ap_name::Union{
@@ -946,6 +953,7 @@ function generate_control_function(
         dist_ap_name::Union{
             Nothing, Symbol, Vector{Symbol}, AnalysisPoint, Vector{AnalysisPoint},
         } = nothing;
+        known_disturbance_inputs = nothing,
         system_modifier = identity,
         kwargs...
     )
@@ -955,16 +963,42 @@ function generate_control_function(
         sys, (du, _) = open_loop(sys, input_ap)
         append!(u, du)
     end
-    if dist_ap_name === nothing
-        return ModelingToolkitBase.generate_control_function(system_modifier(sys), u; kwargs...)
+
+    kd = nothing
+    if known_disturbance_inputs !== nothing
+        kd = SymbolicT[]
+        known_inputs = known_disturbance_inputs isa AbstractVector ?
+            known_disturbance_inputs : [known_disturbance_inputs]
+        for disturbance in known_inputs
+            if disturbance isa Union{Symbol, AnalysisPoint}
+                sys, (du, _) = open_loop(sys, disturbance)
+                append!(kd, scalarized_vars(du))
+            else
+                push!(kd, unwrap(disturbance))
+            end
+        end
     end
 
-    dist_ap_name = canonicalize_ap(sys, dist_ap_name)
+    if dist_ap_name === nothing
+        sys = system_modifier(sys)
+        d = disturbances(sys)
+        if kd !== nothing && !isempty(kd)
+            d = setdiff(scalarized_vars(d), Set(scalarized_vars(kd)))
+        end
+        return ModelingToolkitBase.generate_control_function(
+            sys, u, d; known_disturbance_inputs = kd, kwargs...
+        )
+    end
+
     d = SymbolicT[]
-    for dist_ap in dist_ap_name
+    for dist_ap in canonicalize_ap(sys, dist_ap_name)
         sys, (du, _) = open_loop(sys, dist_ap)
         append!(d, du)
     end
 
-    return ModelingToolkitBase.generate_control_function(system_modifier(sys), u, d; kwargs...)
+    # `d` keeps the opened variables as given, so an analysis point on an array
+    # contributes the whole array as one disturbance argument entry.
+    return ModelingToolkitBase.generate_control_function(
+        system_modifier(sys), u, d; known_disturbance_inputs = kd, kwargs...
+    )
 end

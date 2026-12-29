@@ -313,3 +313,14 @@ end
 
     @test_nowarn ForwardDiff.gradient(loss, [1.0])
 end
+
+@testset "Issue#5553: no division by zero-valued bound parameters of completed systems" begin
+    @parameters n[1:2] = [1.0, 0.0] ns[1:2]
+    @variables x(t) = 1.0 y(t) z(t)
+    eqs = [D(x) ~ -x + z, ns[1] * y + ns[2] * z ~ x, y + z ~ sin(t)]
+    @named sys = System(eqs, t, [x, y, z], [n, ns]; bindings = [ns => n])
+    ssys = mtkcompile(complete(sys))
+    @test isequal(observed(ssys), observed(mtkcompile(sys)))
+    prob = ODEProblem(ssys, [], (0.0, 1.0))
+    @test all(isfinite, prob.f(prob.u0, prob.p, 0.0))
+end
