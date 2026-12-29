@@ -139,9 +139,11 @@ function BifurcationKit.BifurcationProblem(
         v === ModelingToolkitBase.COMMON_MISSING && get(ps, p, v) === v
     end
     initialize_states |= time_dependent && !isempty(initialization_equations(nsys))
-    init_sys = time_dependent && !initialize_states ? residual_sys : nsys
+    if time_dependent && !initialize_states
+        nsys = residual_sys
+    end
     f, u0_bif_vals, p_vals = ModelingToolkitBase.process_SciMLProblem(
-        ModelingToolkitBase.EmptySciMLFunction{true}, init_sys, op;
+        ModelingToolkitBase.EmptySciMLFunction{true}, nsys, op;
         build_initializeprob = true, time_dependent_init = initialize_states,
         is_steadystateprob = time_dependent && initialize_states
     )
