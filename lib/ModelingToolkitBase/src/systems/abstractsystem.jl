@@ -505,6 +505,80 @@ SciMLBase.numargs(oof::OptionalObservedFunction) = SciMLBase.numargs(oof.f)
     throw(MethodError(oof, (a1, args...)))
 end
 
+const _OBSERVED_SCOPE_KEY = :__mtk_observed_scope__
+
+function _close_observed_scope!(scope::IdDict{Any, Any})
+    failures = Any[]
+    for val in values(scope)
+        try
+            close(val)
+        catch err
+            push!(failures, err)
+        end
+    end
+    empty!(scope)
+    if !isempty(failures)
+        throw(length(failures) == 1 ? only(failures) : CompositeException(failures))
+    end
+    return nothing
+end
+
+function _with_observed_cleanup_scope(f::F) where {F}
+    existing = get(task_local_storage(), _OBSERVED_SCOPE_KEY, nothing)
+    existing !== nothing && return f()
+    scope = IdDict{Any, Any}()
+    return task_local_storage(_OBSERVED_SCOPE_KEY, scope) do
+        try
+            return f()
+        finally
+            _close_observed_scope!(scope)
+        end
+    end
+end
+
+"""
+    observed_scope_cache(f, key)
+
+When called inside a batched observed evaluation (such as indexing a timeseries
+solution over all saved points), return `(value, true)` from the scope-local cache for
+`key`, creating and storing `value = f()` on first access. Every cached value is
+closed via `Base.close` when the enclosing batched evaluation finishes or throws.
+Outside a batched evaluation, return `(nothing, false)`.
+"""
+function observed_scope_cache(f, key)
+    scope = get(task_local_storage(), _OBSERVED_SCOPE_KEY, nothing)
+    scope === nothing && return nothing, false
+    return get!(f, scope::IdDict{Any, Any}, key), true
+end
+
+function Base.Broadcast.materialize(
+        bc::Base.Broadcast.Broadcasted{Style, Axes, F}
+    ) where {
+        Style <: Union{Nothing, Base.Broadcast.BroadcastStyle},
+        Axes, F <: OptionalObservedFunction,
+    }
+    return _with_observed_cleanup_scope() do
+        Base.copy(Base.Broadcast.instantiate(bc))
+    end
+end
+
+function Base.Broadcast.materialize!(
+        ::Base.Broadcast.BroadcastStyle, dest,
+        bc::Base.Broadcast.Broadcasted{Style, Axes, F}
+    ) where {
+        Style <: Union{Nothing, Base.Broadcast.BroadcastStyle},
+        Axes, F <: OptionalObservedFunction,
+    }
+    return _with_observed_cleanup_scope() do
+        Base.copyto!(
+            dest,
+            Base.Broadcast.instantiate(
+                Base.Broadcast.Broadcasted(bc.style, bc.f, bc.args, axes(dest))
+            )
+        )
+    end
+end
+
 function wrap_optional_observed(sys::AbstractSystem, sym, f)
     dvs = flat_unknowns(sys)
     any(v -> observed_sentinel(v) !== nothing, dvs) || return f

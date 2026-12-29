@@ -65,6 +65,7 @@ end
     )
     for fn in (
             :saves_observations, :notify_discrete_save!, :is_prepared_affect,
+            :observed_scope_cache,
             :observation_dependencies,
             :observation_parameters, :set_observation_parameters!,
             :VariableObservedSentinel,
@@ -170,7 +171,8 @@ const REEXPORTED_API = (
     :modelingtoolkitize, :modified_unknowns!, :mtkcompile, :MTKParameters,
     :MTKVariableTypeCtx, :MTKVerbosity, :MTKVerbosityCtx, :namespace_equations,
     :noise_to_brownians, :NonlinearSystem, :notify_discrete_save!,
-    :observables, :observation_dependencies, :observation_parameters, :observed, :ODESystem, :open_loop, :OptimizationSystem, :outputs,
+    :observables, :observation_dependencies, :observation_parameters, :observed,
+    :observed_scope_cache, :ODESystem, :open_loop, :OptimizationSystem, :outputs,
     :parameters, :parameters_toplevel, :ParentScope, :PDESystem, :poissonians, :Pre,
     :ProblemTypeCtx,
     :PyomoCollocation, :PyomoDynamicOptProblem, :renamespace, :reorder_dimension_by_tunables,

@@ -238,6 +238,7 @@ which evaluates `state_values(sol, i)` with `live_parameters` (defaulting to
 ModelingToolkitBase.saves_observations
 ModelingToolkitBase.notify_discrete_save!
 ModelingToolkitBase.is_prepared_affect
+ModelingToolkitBase.observed_scope_cache
 ModelingToolkitBase.observation_dependencies
 ModelingToolkitBase.observation_parameters
 ModelingToolkitBase.set_observation_parameters!

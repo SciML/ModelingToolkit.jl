@@ -1787,6 +1787,11 @@ struct MEOutputs
     count::Int
 end
 
+struct MEScopedWrapper{W}
+    wrapper::W
+end
+Base.close(s::MEScopedWrapper) = reset_instance!(s.wrapper)
+
 function _has_saved_time(ts, t::Float64, tdir)
     isempty(ts) && return false
     idx = searchsortedfirst(ts, t; rev = tdir < 0)
@@ -1814,6 +1819,7 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
     history = nothing
     max_run = Float64(wrapper.archive.next_run_id)
     is_past = false
+    is_completed_query = false
     run_id_f = Float64(wrapper.archive.active_run_id)
     run_diff = abs(run_val - run_id_f)
     is_active_run = !isnan(run_val) && wrapper.in_solve && (
@@ -1827,6 +1833,7 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
                 (history === nothing && has_untracked_eventful_history(wrapper.archive))
             throw(ArgumentError("FMI Model Exchange output replay after events requires saving the FMU's internal tracking states in save_idxs."))
         end
+        is_completed_query = !wrapper.in_solve
     else
         if is_active_run
             run_id = wrapper.archive.active_run_id
@@ -1882,10 +1889,12 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
                         (ceil_h !== nothing && has_me_output_history(ceil_h))
                     throw(ArgumentError(lazy"FMI Model Exchange has no continuous-output snapshot at time $time. Query a saved point or include this time in saveat."))
                 end
+                is_completed_query = !wrapper.in_solve
             end
         elseif 0.0 < snapped_run <= max_run
             run_id = round(Int, snapped_run)
             history = get(wrapper.archive.histories, run_id, nothing)
+            is_completed_query = !wrapper.in_solve && (history === nothing || !history.active)
         end
         if history !== nothing && (!history.active || is_past)
             if history.active && wrapper.instance !== nothing && history.flush_pending! !== nothing
@@ -1909,9 +1918,21 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
         end
     end
     states, inputs, params = as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params)
-    if wrapper.in_solve && (
+    use_temp = is_completed_query || (
+        wrapper.in_solve && (
             !is_active_run || (history !== nothing && history.active && is_past)
         )
+    )
+    if use_temp
+        scoped, in_scope = MTKBase.observed_scope_cache(wrapper) do
+            MEScopedWrapper(clone_me_wrapper(wrapper))
+        end
+        if in_scope
+            tmp = (scoped::MEScopedWrapper).wrapper
+            get_instance_ME!(tmp, inputs, params, time)
+            sync_me_point!(tmp, states, inputs, params, time)
+            return get_values!(tmp.outputs_buffer, tmp, tmp.outputs)
+        end
         tmp = clone_me_wrapper(wrapper)
         try
             get_instance_ME!(tmp, inputs, params, time)

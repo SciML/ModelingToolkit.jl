@@ -927,9 +927,9 @@ end
         integ = init(prob, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [saved; clocks])
         sol = solve!(integ)
         @test SciMLBase.successful_retcode(sol)
-        @test isempty(raw.components)
         n = length(sol.t)
         @test all(==(1.0), sol[sys.adder.out])
+        @test isempty(raw.components)
         MTKBase.setp(sys, p)(integ, value)
         SciMLBase.reinit!(integ, copy(integ.u); t0 = 0.04, tf = 0.07, erase_sol = false)
         @test first(SciMLBase.savevalues!(integ, true))
@@ -1521,7 +1521,6 @@ end
     @test sol_old(0.025; idxs = sys_live.adder_live.out2) ≈ old_out2
     sol_live = solve!(integ_live)
     @test SciMLBase.successful_retcode(sol_live)
-    @test isempty(fmu_live.components)
     fmu_ref = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named adder_ref = MTK.FMIComponent(Val(2); fmu = fmu_ref, type = :ME)
     @variables x_ref(t) = 1.0
@@ -1532,8 +1531,9 @@ end
         ODEProblem(sys_ref, [sys_ref.adder_ref.c => 0.0, sys_ref.adder_ref.value => 5.0], (0.0, 0.04)),
         Tsit5(); dt = 0.01, adaptive = false
     )
-    @test isempty(fmu_ref.components)
     @test sol_live[sys_live.adder_live.out2][end] ≈ sol_ref[sys_ref.adder_ref.out2][end]
+    @test isempty(fmu_live.components)
+    @test isempty(fmu_ref.components)
 
     # Missing required physical state or explicit internal tracking query still throws
     sol_phys_missing = solve(
@@ -2176,7 +2176,8 @@ end
         # Dense saveat on a smooth solve keeps fmi2GetReal proportional to solver steps, not saved points.
         prob_dense = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 1.0))
         integ_dense = init(prob_dense, Tsit5(); dt = 0.01, adaptive = false, saveat = 0.0:1.0e-4:1.0)
-        h_dense = w.archive.histories[w.archive.active_run_id]
+        w_dense = MTK.getp(sys, sys.adder.wrapper)(integ_dense)
+        h_dense = w_dense.archive.histories[w_dense.archive.active_run_id]
         get_real_calls[] = 0
         sol_dense = solve!(integ_dense)
         @test SciMLBase.successful_retcode(sol_dense)
@@ -2186,7 +2187,11 @@ end
         @test isempty(fmu.components)
         @test sol_dense[sys.adder.c][end] ≈ 0.5 atol = 1.0e-10
         @test sol_dense[sys.adder.out, 5001] ≈ 0.5 atol = 1.0e-10
+        @test isempty(fmu.components)
         @test sol_dense(0.5; idxs = sys.adder.out) ≈ 0.5 atol = 1.0e-10
+        @test isempty(fmu.components)
+        @test sol_dense[sys.adder.out][5001] ≈ 0.5 atol = 1.0e-10
+        @test isempty(fmu.components)
     end
 end
 
@@ -2345,8 +2350,8 @@ end
     @test it_mid.sol(0.015; idxs = sys_mid.adder_mid.out) ≈ 1.015
     sol_mid = solve!(it_mid)
     @test SciMLBase.successful_retcode(sol_mid)
-    @test isempty(fmu_mid.components)
     @test sol_mid[sys_mid.adder_mid.out][end] ≈ 1.04
+    @test isempty(fmu_mid.components)
 
     # bound parameter driving an FMU input is tracked across step! mutations
     fmu_bp = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
@@ -3548,8 +3553,8 @@ end
     @test isempty(fmu_ih.components)
     sol_ih = solve(prob_ih, Tsit5(); dt = 0.01, adaptive = false)
     @test SciMLBase.successful_retcode(sol_ih)
-    @test isempty(fmu_ih.components)
     @test sol_ih[sys_ih.add_ih.out][1] ≈ 1.0
+    @test isempty(fmu_ih.components)
     @test sol_ih(0.015; idxs = sys_ih.add_ih.out) ≈ 1.0
 
     # Finalized single-slot save_discretes = true solve restarted at same t0 with erase_sol = false
@@ -3613,9 +3618,9 @@ end
     end
     sol_s_ok = solve(prob_s, Tsit5(); dt = 0.01, adaptive = false)
     @test SciMLBase.successful_retcode(sol_s_ok)
+    @test sol_s_ok[sys_s.add_s2.out][1] ≈ 1.0
     @test isempty(fmu_s1.components)
     @test isempty(fmu_s2.components)
-    @test sol_s_ok[sys_s.add_s2.out][1] ≈ 1.0
     @test sol_s_ok(0.015; idxs = sys_s.add_s2.out) ≈ 1.0
 
     # Eventful FMU termination on the second step preserves saved state-dependent output snapshots
@@ -3765,8 +3770,8 @@ end
     SciMLBase.reinit!(it_rf1, copy(it_rf1.u); t0 = 0.0, tf = 0.04, erase_sol = true)
     sol_rf1 = solve!(it_rf1)
     @test SciMLBase.successful_retcode(sol_rf1)
-    @test isempty(fmu_rf1.components)
     @test sol_rf1[sys_rf1.add_rf1.out][1] ≈ 5.0
+    @test isempty(fmu_rf1.components)
     @test sol_rf1(0.015; idxs = sys_rf1.add_rf1.out) ≈ 5.0
 
     fmu_r1 = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
@@ -3801,9 +3806,9 @@ end
     SciMLBase.reinit!(it_r, copy(it_r.u); t0 = 0.0, tf = 0.04, erase_sol = true)
     sol_r2 = solve!(it_r)
     @test SciMLBase.successful_retcode(sol_r2)
+    @test sol_r2[sys_r.add_r2.out][1] ≈ 5.0
     @test isempty(fmu_r1.components)
     @test isempty(fmu_r2.components)
-    @test sol_r2[sys_r.add_r2.out][1] ≈ 5.0
     @test sol_r2(0.015; idxs = sys_r.add_r2.out) ≈ 5.0
 
     # FMI 2 fmi2StatusError outside Initialization Mode skips fmi2Terminate and frees the instance
@@ -4062,6 +4067,10 @@ end
     sol_pi2 = solve(prob_pi2, Tsit5(); dt = 0.01, adaptive = false)
     @test SciMLBase.successful_retcode(sol_pi2)
     @test sol_pi2(0.015; idxs = sys_pi2.add_pi2.out) ≈ 1.0
+    @test isempty(fmu_pi2.components)
+    SciMLBase.isinplace(prob_pi2) ?
+        prob_pi2.f(similar(prob_pi2.u0), prob_pi2.u0, prob_pi2.p, 0.0) :
+        prob_pi2.f(prob_pi2.u0, prob_pi2.p, 0.0)
     @test !isempty(fmu_pi2.components)
     pi2_was_live = Ref(false)
     cb_pi2 = DiscreteCallback(
@@ -4174,6 +4183,7 @@ end
     @test SciMLBase.successful_retcode(sol_lr1)
     @test isempty(fmu_lr.components)
     @test sol_lr1(0.015; idxs = sys_lr.add_lr.out) ≈ 1.0
+    @test isempty(fmu_lr.components)
     MTKBase.setp(sys_lr, p_lr)(it_lr, 9.0)
     SciMLBase.reinit!(it_lr, copy(it_lr.u); t0 = 0.04, tf = 0.08, erase_sol = false)
     @test first(SciMLBase.savevalues!(it_lr, true))
@@ -4183,4 +4193,141 @@ end
     @test sol_lr2(0.07; idxs = sys_lr.add_lr.out) ≈ 9.0
     @test sol_lr2[sys_lr.add_lr.out, 8] ≈ 9.0
     @test_throws r"FMI.*snapshot.*0\.015" sol_lr2(0.015; idxs = sys_lr.add_lr.out)
+    @test isempty(fmu_lr.components)
+end
+
+@testset "Completed-history Model Exchange queries release native instances (FMI $version)" for version in (2, 3)
+    fmu = version == 2 ?
+        loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME) :
+        loadFMU("Feedthrough", "ModelicaReferenceFMUs", "0.0.39", "3.0"; type = :ME)
+    freed = Ref(0)
+    orig_free = fmu.cFreeInstance
+    function counted_free(instance)
+        freed[] += 1
+        ccall(orig_free, Cvoid, (Ptr{Cvoid},), instance)
+        return nothing
+    end
+    free_hook = @cfunction($counted_free, Cvoid, (Ptr{Cvoid},))
+    fmu.cFreeInstance = Base.unsafe_convert(Ptr{Cvoid}, free_hook)
+    live_instances = version == 2 ? fmu.components : fmu.instances
+    GC.@preserve free_hook begin
+        try
+            @named comp = MTK.FMIComponent(Val(version); fmu, type = :ME)
+            eqs = if version == 2
+                [comp.a ~ t, comp.b ~ 0.0]
+            else
+                inputs = [MTK.getname(v) for v in unknowns(comp) if MTK.isinput(v)]
+                [getproperty(comp, n) ~ (n === :Float64_continuous_input ? t : n === :Enumeration_input ? 1.0 : 0.0) for n in inputs]
+            end
+            @mtkcompile sys = System(eqs, t; systems = [comp])
+            u0 = version == 2 ? [sys.comp.c => 0.0, sys.comp.value => 0.0] : Pair[]
+            prob = ODEProblem(sys, u0, (0.0, 1.0))
+            out = version == 2 ? sys.comp.out : sys.comp.Float64_continuous_output
+            sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false, saveat = 0.0:0.01:1.0)
+            @test SciMLBase.successful_retcode(sol)
+            @test isempty(live_instances)
+
+            freed[] = 0
+            vals = sol[out]
+            idx_half = findfirst(==(0.5), sol.t)
+            @test idx_half !== nothing
+            @test length(vals) == length(sol.t)
+            @test vals[idx_half] ≈ 0.5 atol = 1.0e-10
+            @test freed[] == 1
+            @test isempty(live_instances)
+
+            @test sol[out, idx_half] ≈ 0.5 atol = 1.0e-10
+            @test isempty(live_instances)
+            @test sol(0.5; idxs = out) ≈ 0.5 atol = 1.0e-10
+            @test isempty(live_instances)
+            freed[] = 0
+            iv = sol([0.25, 0.5, 0.75]; idxs = out)
+            @test collect(iv) ≈ [0.25, 0.5, 0.75] atol = 1.0e-10
+            @test freed[] == 1
+            @test isempty(live_instances)
+        finally
+            fmu.cFreeInstance = orig_free
+        end
+    end
+end
+
+@testset "Completed-history query cleanup on error and instance preservation" begin
+    fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
+    @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
+    @mtkcompile sys = System([adder.a ~ t, adder.b ~ 0.0], t; systems = [adder])
+    prob = ODEProblem(sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04))
+    sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+    @test SciMLBase.successful_retcode(sol)
+    @test isempty(fmu.components)
+
+    # Error status from cGetReal releases temp instance across indexed and interpolated queries
+    orig_get_real = fmu.cGetReal
+    function fail_get_real(instance, vrs, nvr, values)
+        return Cuint(FMI.fmi2StatusError)
+    end
+    get_real_hook = @cfunction($fail_get_real, Cuint, (Ptr{Cvoid}, Ptr{Cuint}, Csize_t, Ptr{Cdouble}))
+    fmu.cGetReal = Base.unsafe_convert(Ptr{Cvoid}, get_real_hook)
+    GC.@preserve get_real_hook begin
+        try
+            @test_throws r"FMU Error in fmi2GetReal" sol[sys.adder.out]
+            @test isempty(fmu.components)
+            @test_throws r"FMU Error in fmi2GetReal" sol[sys.adder.out, 3]
+            @test isempty(fmu.components)
+            @test_throws r"FMU Error in fmi2GetReal" sol(0.015; idxs = sys.adder.out)
+            @test isempty(fmu.components)
+        finally
+            fmu.cGetReal = orig_get_real
+        end
+    end
+
+    # Julia exception thrown from cSetTime releases temp instance across indexed and interpolated queries
+    orig_set_time = fmu.cSetTime
+    function throw_set_time(instance, time)
+        error("boom set time")
+    end
+    set_time_hook = @cfunction($throw_set_time, Cuint, (Ptr{Cvoid}, Cdouble))
+    fmu.cSetTime = Base.unsafe_convert(Ptr{Cvoid}, set_time_hook)
+    GC.@preserve set_time_hook begin
+        try
+            @test_throws ErrorException("boom set time") sol[sys.adder.out]
+            @test isempty(fmu.components)
+            @test_throws ErrorException("boom set time") sol[sys.adder.out, 3]
+            @test isempty(fmu.components)
+            @test_throws ErrorException("boom set time") sol(0.015; idxs = sys.adder.out)
+            @test isempty(fmu.components)
+        finally
+            fmu.cSetTime = orig_set_time
+        end
+    end
+
+    # Pre-existing legitimate out-of-solve instance is preserved across completed-history queries
+    FMIExt = Base.get_extension(MTK, :MTKFMIExt)
+    w = MTK.getp(sys, sys.adder.wrapper)(prob)
+    try
+        @test MTKBase.SymbolicIndexingInterface.observed(sys, sys.adder.out)(prob.u0, prob.p, 0.0) ≈ 0.0
+        SciMLBase.isinplace(prob) ?
+            prob.f(similar(prob.u0), prob.u0, prob.p, 0.0) :
+            prob.f(prob.u0, prob.p, 0.0)
+        @test length(fmu.components) == 1
+        inst0 = only(fmu.components)
+        @test sol[sys.adder.out][3] ≈ 0.02 atol = 1.0e-10
+        @test length(fmu.components) == 1 && only(fmu.components) === inst0
+        @test sol(0.015; idxs = sys.adder.out) ≈ 0.015 atol = 1.0e-10
+        @test length(fmu.components) == 1 && only(fmu.components) === inst0
+    finally
+        FMIExt.reset_instance!(w)
+    end
+    @test isempty(fmu.components)
+
+    # Active integrator instance is preserved across mid-solve queries
+    it = init(prob, Tsit5(); dt = 0.01, adaptive = false)
+    step!(it, 0.02, true)
+    @test length(fmu.components) == 1
+    live_inst = only(fmu.components)
+    @test it.sol[sys.adder.out][1] ≈ 0.0 atol = 1.0e-10
+    @test length(fmu.components) == 1 && only(fmu.components) === live_inst
+    @test it.sol(0.015; idxs = sys.adder.out) ≈ 0.015 atol = 1.0e-10
+    @test length(fmu.components) == 1 && only(fmu.components) === live_inst
+    @test SciMLBase.successful_retcode(solve!(it))
+    @test isempty(fmu.components)
 end
