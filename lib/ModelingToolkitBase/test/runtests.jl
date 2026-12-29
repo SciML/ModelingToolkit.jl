@@ -156,6 +156,9 @@ end
         @safetestset "Despecialized MTKParameters AD Test" include("extensions/despecialized_parameters_ad.jl")
         @safetestset "Initialization maps AD" include("extensions/initialization_maps_ad.jl")
         @safetestset "Auto Differentiation Test" include("extensions/ad.jl")
+        if VERSION < v"1.14-" # Mooncake does not support Julia 1.14 yet
+            @safetestset "Mooncake Extension Test" include("extensions/mooncake.jl")
+        end
     end
 
     if GROUP == "All" || GROUP == "Optimization"
