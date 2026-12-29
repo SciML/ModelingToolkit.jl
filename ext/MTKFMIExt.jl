@@ -999,6 +999,7 @@ end
 function _retire_box!(archive::MEOutputArchive, box::MEOwnerBox)
     for h in box.histories
         h.samples = nothing
+        h.pending_params = nothing
         h.flush_pending! = nothing
         empty!(h.manual_boundaries)
         delete!(archive.histories, h.run_id)
@@ -1525,7 +1526,9 @@ function deactivate_me_history!(wrapper, history = active_me_history(wrapper))
         history.native_boundary = nothing
         history.native_affect_depth = 0
         history.flush_pending! = nothing
-        history.pending_params = nothing
+        if has_me_output_history(history)
+            history.pending_params = nothing
+        end
         empty!(history.manual_boundaries)
         history.active = false
     end
@@ -1797,6 +1800,8 @@ end
 end
 
 @inline _same_token(a, b) = abs(Float64(a) - Float64(b)) < 0.5
+@inline _canonical_time(t) = Float64(t) + 0.0
+@inline _me_sample_key(epoch, time, phase) = (_snap_token(epoch), _canonical_time(time), _snap_token(phase))
 
 function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, phase)
     run_val = Float64(run_tok)
@@ -1893,7 +1898,7 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
             end
             samples = history.samples
             if samples !== nothing
-                key = (_snap_token(epoch_val), Float64(time), _snap_token(phase_val))
+                key = _me_sample_key(epoch_val, time, phase_val)
                 # The saved state already identifies the sample through its run id, epoch and phase.
                 sample = get(samples, key, nothing)
                 sample === nothing || return sample
@@ -1933,14 +1938,14 @@ end
 function save_me_output!(wrapper, history, time, epoch, phase, states, inputs, params; synchronize = false)
     samples = history.samples
     samples === nothing && return zeros(length(wrapper.outputs_buffer))
-    key = (_snap_token(epoch), Float64(time), _snap_token(phase))
+    key = _me_sample_key(epoch, time, phase)
     return get!(samples, key) do
         synchronize && sync_me_point!(wrapper, as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params), time)
         get_values!(zeros(length(wrapper.outputs_buffer)), wrapper, wrapper.outputs)
     end
 end
 
-me_key(point, time) = (_snap_token(point.event_epoch), Float64(time), _snap_token(point.observation_phase))
+me_key(point, time) = _me_sample_key(point.event_epoch, time, point.observation_phase)
 
 function _setter_state_index(setter!, n::Int)
     probe = zeros(Float64, n)
@@ -2167,7 +2172,7 @@ function (r::MEInitResync)(wrapper, integ, src_parts, visited)
                 history.next_saved == firstindex(sol.t) + 1 &&
                 !isempty(sol.t) && Float64(first(sol.t)) == t0 &&
                 MTKBase.saves_observations(r.observed_at, sol)
-            key = (_snap_token(o.event_epoch), t0, _snap_token(o.observation_phase))
+            key = _me_sample_key(o.event_epoch, t0, o.observation_phase)
             delete!(history.samples, key)
             save_me_output!(
                 wrapper, history, t0, o.event_epoch, o.observation_phase,
@@ -2274,7 +2279,7 @@ function _save_me_points_loop!(
             end
             if last_neg_phase == 0.0 && i > firstindex(sol.t) && history.samples !== nothing
                 previous = -Float64(i - 1)
-                if haskey(history.samples, (key[1], Float64(sol.t[i - 1]), previous))
+                if haskey(history.samples, _me_sample_key(key[1], sol.t[i - 1], previous))
                     last_neg_phase = previous
                 end
             end
@@ -2288,7 +2293,7 @@ function _save_me_points_loop!(
                 end
                 # The saved slot disambiguates two solver saves at one event time.
                 set_phase! === nothing || set_saved_slot!(set_phase!, sol, i, -i)
-                key = (key[1], time, -Float64(i))
+                key = _me_sample_key(key[1], time, -Float64(i))
                 last_neg_phase = key[3]
             end
             sample = if cached_sample !== nothing
@@ -2303,14 +2308,14 @@ function _save_me_points_loop!(
             orig_phase = _snap_token(point.observation_phase)
             if i > firstindex(sol.t) && sol.t[i - 1] != time &&
                     (boundary === nothing || boundary === before) && history.samples !== nothing
-                get!(history.samples, (key[1], time, orig_phase), sample)
-                prev_neg_phase < 0.0 && get!(history.samples, (key[1], time, prev_neg_phase), sample)
+                get!(history.samples, _me_sample_key(key[1], time, orig_phase), sample)
+                prev_neg_phase < 0.0 && get!(history.samples, _me_sample_key(key[1], time, prev_neg_phase), sample)
             elseif (manual === nothing || boundary !== manual) &&
                     i > firstindex(sol.t) && sol.t[i - 1] == time &&
                     orig_phase >= 0.0 && history.samples !== nothing
                 # Solvers whose dense interpolant reads pre-disambiguation `sol.k` (e.g. FBDF)
                 # approach the post-event side with its new live phase rather than `-i`.
-                get!(history.samples, (key[1], time, orig_phase), sample)
+                get!(history.samples, _me_sample_key(key[1], time, orig_phase), sample)
             end
         end
     end
@@ -2494,7 +2499,7 @@ function _run_me_native_affect!(f::MENativeAffect, integrator, uw_p, args...)
         history.native_boundary =
             MENativeBoundary(me_key(post, integrator.t), lastindex(times) + 1, copy(post_inputs))
         history.pending_params = isempty(post_ord_params) ? nothing : _copy_param_values(post_ord_params)
-    elseif !isequal(pre_inputs, post_inputs) && has_me_output_history(history)
+    elseif !isequal(pre_inputs, post_inputs) || !isequal(pre_states, as_fmi_vector(post.state_values))
         history.native_boundary =
             MENativeBoundary(me_key(post, integrator.t), lastindex(times) + 1, copy(post_inputs))
     end
@@ -2715,7 +2720,7 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
         if history.samples !== nothing
             pre_event_sample = get(
                 history.samples,
-                (_snap_token(o.event_epoch), time, -Float64(length(SciMLBase.get_sol(integrator).t))),
+                _me_sample_key(o.event_epoch, time, -Float64(length(SciMLBase.get_sol(integrator).t))),
                 nothing
             )
             pre_event_sample === nothing &&
@@ -2733,7 +2738,7 @@ function fmiMEEvent!(m, o, root, integrator, observed_at, set_phase!, set_discre
         if history !== nothing && haskey(m, :epoch)
             term_epoch = _snap_token(o.event_epoch) + 1.0
             if history.samples !== nothing && pre_event_sample !== nothing
-                history.samples[(term_epoch, time, _snap_token(o.observation_phase))] = pre_event_sample
+                history.samples[_me_sample_key(term_epoch, time, o.observation_phase)] = pre_event_sample
             end
             return (; epoch = term_epoch)
         end
@@ -2920,7 +2925,7 @@ function save_initial_me_output!(history, wrapper, inputs, params, epoch, integr
         save_me_output!(wrapper, history, time, epoch, 0.0, before_states, before, before_params)
         history.next_saved += 1
         history.eventful = true
-        history.native_boundary = MENativeBoundary((epoch, time, 0.0), lastindex(sol.t) + 1, copy(inputs))
+        history.native_boundary = MENativeBoundary(_me_sample_key(epoch, time, 0.0), lastindex(sol.t) + 1, copy(inputs))
     finally
         reset_instance!(wrapper)
     end
@@ -2950,6 +2955,9 @@ function seal_retained_history!(existing, wrapper, observed_at, set_phase!, inte
             MTKBase.set_observation_parameters!(observed_at, integrator, existing.pending_params)
         end
         try
+            if !existing.active && wrapper.instance !== nothing
+                reset_instance!(wrapper)
+            end
             if wrapper.instance === nothing
                 wrapper.owner = WeakRef(integrator)
                 pt = observed_at(sol, existing.next_saved; live_parameters = integrator.p)
@@ -2970,6 +2978,7 @@ function seal_retained_history!(existing, wrapper, observed_at, set_phase!, inte
         end
     end
     existing.active = false
+    existing.pending_params = nothing
     return existing
 end
 
@@ -3039,7 +3048,7 @@ function fmiMEInitialize!(
             _set_integrator_state!(set_run!, integrator, run_val)
             _set_integrator_state!(set_epoch!, integrator, 0.0)
             fresh.native_boundary = MENativeBoundary(
-                (0.0, Float64(integrator.t), phase0),
+                _me_sample_key(0.0, integrator.t, phase0),
                 fresh.next_saved, copy(inputs)
             )
             fresh
@@ -3133,21 +3142,25 @@ function fmiMEFinalize!(m, o, ctx, integrator, observed_at, set_phase!)
                 uw_p = SciMLBase.unwrap_parameters(integrator.p)
                 _sync_pending_params!(observed_at, set_phase!, history, integrator, integrator.u, uw_p, integrator.t)
             end
-            # Capture saved observations while this instance is live so post-solve reads
-            # hit cached samples (keeping `fmu.components` empty), continuous-state resets
-            # flush their boundary, and retained restarts never query prior times.
+            # Capture remaining saved points only for unreconstructible history; smooth runs
+            # reconstruct lazily and flush only pending state-reset boundaries.
             if MTKBase.saves_observations(observed_at, sol)
-                save_me_points!(observed_at, set_phase!, history, o, integrator)
-                point = if !isempty(sol.t) && sol.t[end] == integrator.t
-                    observed_at(sol, lastindex(sol.t); live_parameters = integrator.p)
-                else
-                    o
-                end
-                if _same_token(point.run_id, history.run_id) && _snap_token(point.observation_phase) >= 0
-                    save_me_output!(
-                        wrapper, history, integrator.t, point.event_epoch, point.observation_phase,
-                        point.state_values, point.inputs, point.params; synchronize = true
-                    )
+                if has_me_output_history(history)
+                    save_me_points!(observed_at, set_phase!, history, o, integrator)
+                    point = if !isempty(sol.t) && sol.t[end] == integrator.t
+                        observed_at(sol, lastindex(sol.t); live_parameters = integrator.p)
+                    else
+                        o
+                    end
+                    if _same_token(point.run_id, history.run_id) && _snap_token(point.observation_phase) >= 0
+                        save_me_output!(
+                            wrapper, history, integrator.t, point.event_epoch, point.observation_phase,
+                            point.state_values, point.inputs, point.params; synchronize = true
+                        )
+                    end
+                elseif history.native_boundary !== nothing
+                    stop_slot = min(history.native_boundary.slot, length(sol.t))
+                    save_me_points!(observed_at, set_phase!, history, o, integrator; stop_slot)
                 end
             end
         end
