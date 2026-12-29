@@ -108,8 +108,8 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     :similar_type,
     # UnPack
     :unpack,
-    # Base.Broadcast (documented broadcasting interface not declared public)
-    :Broadcasted, :instantiate, :materialize, :materialize!,
+    # Base.Broadcast (documented `Broadcast.materialize(bc::Broadcasted)` contract not declared public)
+    :Broadcasted, :materialize,
     # Base.Iterators (documented APIs not declared public until Julia 1.12)
     :filter, :map, :reverse,
     # Base

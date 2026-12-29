@@ -4336,6 +4336,8 @@ end
     sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
     @test SciMLBase.successful_retcode(sol)
     @test isempty(fmu.components)
+    obsfn = MTKBase.SymbolicIndexingInterface.observed(sys, sys.adder.out)
+    dest = zeros(length(sol.t))
 
     # Error status from cGetReal releases temp instance across indexed and interpolated queries
     orig_get_real = fmu.cGetReal
@@ -4351,6 +4353,8 @@ end
             @test_throws r"FMU Error in fmi2GetReal" sol[sys.adder.out, 3]
             @test isempty(fmu.components)
             @test_throws r"FMU Error in fmi2GetReal" sol(0.015; idxs = sys.adder.out)
+            @test isempty(fmu.components)
+            @test_throws r"FMU Error in fmi2GetReal" (dest .= obsfn.(sol.u, (sol.prob.p,), sol.t))
             @test isempty(fmu.components)
         finally
             fmu.cGetReal = orig_get_real
@@ -4406,6 +4410,13 @@ end
     @test it.sol(0.015; idxs = sys.adder.out) ≈ 0.015 atol = 1.0e-10
     @test length(fmu.components) == 1 && only(fmu.components) === live_inst
     @test SciMLBase.successful_retcode(solve!(it))
+    @test isempty(fmu.components)
+
+    # In-place broadcast cleanup works without extending Base.Broadcast.materialize!
+    sol_ip = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+    dest_ip = zeros(length(sol_ip.t))
+    dest_ip .= obsfn.(sol_ip.u, (sol_ip.prob.p,), sol_ip.t)
+    @test dest_ip ≈ sol_ip[sys.adder.out] atol = 1.0e-10
     @test isempty(fmu.components)
 end
 

@@ -558,24 +558,7 @@ function Base.Broadcast.materialize(
         Axes, F <: OptionalObservedFunction,
     }
     return _with_observed_cleanup_scope() do
-        Base.copy(Base.Broadcast.instantiate(bc))
-    end
-end
-
-function Base.Broadcast.materialize!(
-        ::Base.Broadcast.BroadcastStyle, dest,
-        bc::Base.Broadcast.Broadcasted{Style, Axes, F}
-    ) where {
-        Style <: Union{Nothing, Base.Broadcast.BroadcastStyle},
-        Axes, F <: OptionalObservedFunction,
-    }
-    return _with_observed_cleanup_scope() do
-        Base.copyto!(
-            dest,
-            Base.Broadcast.instantiate(
-                Base.Broadcast.Broadcasted(bc.style, bc.f, bc.args, axes(dest))
-            )
-        )
+        invoke(Base.Broadcast.materialize, Tuple{Base.Broadcast.Broadcasted}, bc)
     end
 end
 
