@@ -1045,6 +1045,9 @@ end
                 view(copy(parent(entry)), parentindices(entry)...)
             elseif entry isa Union{Array, BitArray}
                 copy(entry)
+            elseif entry isa AbstractArray
+                # `copy` of other array types may change the type or share storage
+                deepcopy(entry)
             else
                 return nothing
             end

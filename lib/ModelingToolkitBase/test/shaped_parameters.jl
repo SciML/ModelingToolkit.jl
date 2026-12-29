@@ -763,3 +763,31 @@ end
     @test eltype(getp(csys, A)(dual)) <: ForwardDiff.Dual
     @test all(==(1.0), ForwardDiff.partials.(getp(csys, A)(dual), 1))
 end
+
+@testset "out-of-place element updates do not mutate the original array" begin
+    @variables x(t)
+    for (T, dims, element, make) in (
+            (SparseMatrixCSC{Float64, Int}, (2, 2), (1, 1), () -> spzeros(2, 2)),
+            (SparseVector{Float64, Int}, (2,), (1,), () -> spzeros(2)),
+        )
+        K = shaped_parameter(:K, T, dims...)
+        @named sys = System([D(x) ~ x], t, [x], [K])
+        csys = complete(sys)
+        ps = ODEProblem(csys, [x => 1.0, K => make()], (0.0, 1.0)).p
+        index = K[element...]
+        value(p) = getp(csys, K)(p)[element...]
+
+        updated = setp_oop(csys, index)(ps, 3.0)
+        @test value(updated) == 3.0
+        @test value(ps) == 0.0
+        pindex = parameter_index(csys, index)
+        @test value(remake_buffer(csys, ps, [pindex], [4.0])) == 4.0
+        @test value(ps) == 0.0
+
+        replacement = make()
+        both = setp_oop(csys, (K, index))(ps, (replacement, 3.0))
+        @test value(both) == 3.0
+        @test replacement[element...] == 0.0
+        @test value(ps) == 0.0
+    end
+end
