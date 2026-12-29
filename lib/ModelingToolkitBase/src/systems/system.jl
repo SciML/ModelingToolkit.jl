@@ -690,7 +690,8 @@ function System(
     state_priorities = as_atomicmap(Int, state_priorities)
     irreducibles = parse_atomicset(irreducibles)
     if discover_from_metadata
-        collect_metadata!(VariableStatePriority, state_priorities, dvs)
+        # Use the same rounding as the tearing priority cache.
+        collect_metadata!(VariableStatePriority, state_priorities, dvs, Base.Fix1(round, Int))
         collect_metadata!(VariableIrreducible, irreducibles, dvs)
     end
     maybe_zeros = as_atomic_array_set(maybe_zeros)

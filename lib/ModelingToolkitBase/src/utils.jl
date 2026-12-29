@@ -542,18 +542,20 @@ end
 
 For all variables in `vars`, obtain the value associated with metadata key `Key` (if present)
 and add it to `cache`. Somewhat equivalent to [`collect_defaults!`](@ref) for arbitrary
-metadata. For type-stability, the value obtained via `getmetadata` is type-asserted to the
-value type of `cache`. If `cache` already contains a value for a variable, the metadata is
-ignored.
+metadata. The metadata value is passed through `normalize` (default `identity`) before
+being type-asserted to the value type of `cache`. If `cache` already contains a value for
+a variable, the metadata is ignored.
 """
-function collect_metadata!(::Type{Key}, cache::AtomicArrayDict{V}, vars::Vector{SymbolicT}) where {Key, V}
+function collect_metadata!(
+        ::Type{Key}, cache::AtomicArrayDict{V}, vars::Vector{SymbolicT},
+        normalize::F = identity
+    ) where {Key, V, F}
     for var in vars
         arr, _ = split_indexed_var(var)
         haskey(cache, arr) && continue
-        value = getmetadata(arr, Key, nothing)::Union{Nothing, V}
+        value = getmetadata(arr, Key, nothing)
         value === nothing && continue
-        value = value::V
-        cache[arr] = value
+        cache[arr] = normalize(value)::V
     end
     return
 end

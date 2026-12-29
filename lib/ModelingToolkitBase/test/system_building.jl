@@ -10,6 +10,18 @@ using Symbolics: SConst
     @test y in irreducibles(sys)
 end
 
+@testset "Numeric state priority metadata" begin
+    @variables negative(t) [state_priority = -100.0] neutral(t) [state_priority = 0.0]
+    @variables positive(t) [state_priority = 100.0] integer(t) [state_priority = 3]
+    @variables fractional(t) [state_priority = -1.75]
+    @variables overridden(t) [state_priority = 1.75]
+    vars = [negative, neutral, positive, integer, fractional, overridden]
+    eqs = [D(var) ~ -var for var in vars]
+    @named sys = System(eqs, t; state_priorities = [overridden => 7.0])
+    priorities = state_priorities(sys)
+    @test [priorities[var] for var in vars] == [-100, 0, 100, 3, -2, 7]
+end
+
 @testset "Issue#4138: expressions of `Initial` allowed as parameter defaults" begin
     @variables X1(t) X2(t)
     @parameters k1 k2 Γ = Initial(X1) + Initial(X2)
