@@ -293,6 +293,14 @@ end
     p = BifurcationKit.getparams(prob)
     @test BifurcationKit.residual(prob, u0, p) ≈ [-2.0, -4.0]
     @test BifurcationKit.jacobian(prob, u0, p) ≈ [-2.0 0.0; 0.0 -2.0]
+
+    @named affine = System([D(u) ~ [1.0, 2.0] .- u .+ a], t, [u], [a])
+    affine = complete(affine)
+    prob = BifurcationProblem(affine, [u => [0.0, 0.0]], [a => 0.0], a)
+    u0 = BifurcationKit.getu0(prob)
+    p = BifurcationKit.getparams(prob)
+    @test BifurcationKit.residual(prob, u0, p) ≈ [1.0, 2.0]
+    @test BifurcationKit.jacobian(prob, u0, p) ≈ [-1.0 0.0; 0.0 -1.0]
 end
 
 @testset "Completed higher-order equilibrium" begin
