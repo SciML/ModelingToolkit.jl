@@ -474,6 +474,18 @@ end
         @test all(SU._iszero, rows[unwrap(D(x))])
         @test SU.unwrap_const.(rows[unwrap(D(xt))]) == [1, 0]
         @test SU.unwrap_const.(rows[unwrap(D(y))]) == [1, 2]
+
+        mixed_order_drift = [D(x) ~ -x, D(y) ~ D(D(x)) - y]
+        mixed_order_systems = (
+            brownian = System([D(x) ~ -x + 3B, D(y) ~ D(D(x)) - y + 5B2], t; name = :brownian),
+            matrix = SDESystem(mixed_order_drift, [3 0; 0 5], t; name = :matrix),
+            diagonal = SDESystem(mixed_order_drift, [3, 5], t; name = :diagonal),
+        )
+        @testset "Mixed-order SDE with $form noise" for (form, system) in pairs(mixed_order_systems)
+            rows = noise_by_lhs(mtkcompile(system))
+            @test SU.unwrap_const.(rows[unwrap(D(x))]) == [3]
+            @test SU.unwrap_const.(rows[unwrap(D(y))]) == [5]
+        end
     end
 end
 

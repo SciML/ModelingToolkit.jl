@@ -40,25 +40,26 @@ function MTKBase.__mtkcompile(
         @unpack graph, var_to_diff, var_types = structure
         new_eqs = copy(equations(state))
         dvar2eq = Dict{SymbolicT, Int}()
-        # Order lowering in `mtkcompile` turns `D(D(x))` into `D(x) ~ xˍt` and `D(xˍt)`.
-        # Lower-order derivatives get noise-free lowering equations, and the
-        # highest-order derivative is also keyed by its lowered form.
         lowered_dvars = Set{SymbolicT}()
         eqs = equations(state)
         for (v, dv) in enumerate(var_to_diff)
             dv === nothing && continue
+            dvar = fullvars[dv]
             lowered_dvar = __lowered_derivative(fullvars, var_to_diff, v, dv)
-            if var_to_diff[dv] !== nothing
-                push!(lowered_dvars, fullvars[dv])
-                push!(lowered_dvars, lowered_dvar)
-                continue
-            end
             deqs = 𝑑neighbors(graph, dv)
-            if length(deqs) != 1
-                error("$(eqs[deqs]) is not handled.")
+            if var_to_diff[dv] !== nothing
+                source = findfirst(i -> isequal(eqs[i].lhs, dvar), deqs)
+                if source === nothing
+                    push!(lowered_dvars, dvar, lowered_dvar)
+                    continue
+                end
+                row = deqs[source]
+            else
+                length(deqs) == 1 || error("$(eqs[deqs]) is not handled.")
+                row = only(deqs)
             end
-            dvar2eq[fullvars[dv]] = only(deqs)
-            dvar2eq[lowered_dvar] = only(deqs)
+            dvar2eq[dvar] = row
+            dvar2eq[lowered_dvar] = row
         end
         for (j, bj) in enumerate(brown_vars), i in 𝑑neighbors(graph, bj)
 
