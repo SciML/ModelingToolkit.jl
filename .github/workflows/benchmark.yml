@@ -39,7 +39,6 @@ jobs:
       - uses: julia-actions/setup-julia@v3
         with:
           version: ${{ matrix.version }}
-      - uses: julia-actions/cache@v3
       - name: Install benchmark tools
         env:
           JULIA_PKG_PRECOMPILE_AUTO: "0"
