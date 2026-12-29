@@ -652,6 +652,12 @@ function restore_static_buffers(old::MTKParameters, new::MTKParameters)
     )
 end
 
+function restore_static_buffers(oldbufs::Tuple, newbufs::Tuple)
+    return ntuple(Val(length(newbufs))) do i
+        similar_type.(oldbufs[i], eltype(newbufs[i]))(newbufs[i])
+    end
+end
+
 function narrow_buffer_type_and_fallback_undefs(
         oldbuf::AbstractVector, newbuf::AbstractVector
     )
@@ -883,7 +889,14 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
     @set! newbuf.nonnumeric = Tuple(
         typeof(oldv)(newv) for (oldv, newv) in zip(oldbuf.nonnumeric, newbuf.nonnumeric)
     )
-    return restore_static_buffers(oldbuf, newbuf)
+    if !ArrayInterface.ismutable(oldbuf)
+        @set! newbuf.tunable = similar_type(oldbuf.tunable, eltype(newbuf.tunable))(newbuf.tunable)
+        @set! newbuf.initials = similar_type(oldbuf.initials, eltype(newbuf.initials))(newbuf.initials)
+        @set! newbuf.discrete = restore_static_buffers(oldbuf.discrete, newbuf.discrete)
+        @set! newbuf.constant = restore_static_buffers(oldbuf.constant, newbuf.constant)
+        @set! newbuf.nonnumeric = restore_static_buffers(oldbuf.nonnumeric, newbuf.nonnumeric)
+    end
+    return newbuf
 end
 
 # Tuple setters read by position. Array setters pair values by iteration.
@@ -1193,7 +1206,61 @@ end
             )
         end
     end
-    push!(expr.args, :(return $restore_static_buffers(oldbuf, newbuf)))
+    if !ArrayInterface.ismutable(oldbuf)
+        push!(expr.args, :(tunables = $similar_type($T, $tunablesT)(tunables)))
+        push!(expr.args, :(initials = $similar_type($I, $initialsT)(initials)))
+        push!(
+            expr.args,
+            :(
+                discretes = $(
+                    Expr(
+                        :tuple,
+                        (
+                            :($similar_type($(fieldtype(D, i)), $(discretesT[i]))(discretes[$i]))
+                                for i in 1:length(discretesT)
+                        )...
+                    )
+                )
+            )
+        )
+        push!(
+            expr.args,
+            :(
+                constants = $(
+                    Expr(
+                        :tuple,
+                        (
+                            :($similar_type($(fieldtype(C, i)), $(constantsT[i]))(constants[$i]))
+                                for i in 1:length(constantsT)
+                        )...
+                    )
+                )
+            )
+        )
+        push!(
+            expr.args,
+            :(
+                nonnumerics = $(
+                    Expr(
+                        :tuple,
+                        (
+                            :($similar_type($(fieldtype(N, i)), $(nonnumericT[i]))(nonnumerics[$i]))
+                                for i in 1:length(nonnumericT)
+                        )...
+                    )
+                )
+            )
+        )
+        push!(
+            expr.args,
+            :(
+                newbuf = MTKParameters(
+                    tunables, initials, discretes, constants, nonnumerics, caches
+                )
+            )
+        )
+    end
+    push!(expr.args, :(return newbuf))
 
     return expr
 end
@@ -1224,31 +1291,14 @@ end
 # Required for DiffEqArray constructor to work during interpolation
 Base.size(::NestedGetIndex) = ()
 
-"""
-Return `buf` with a mutable parent so `copyto!` into `Block` views succeeds.
-
-OOP `ODEProblem{false}` layouts store discretes in `BlockedArray`s backed by
-`SVector`; solution interpolation via `with_updated_parameter_timeseries_values`
-must still write saved discrete snapshots into those buffers.
-"""
-function _mutable_discrete_buffer(buf::BlockedArray)
-    ArrayInterface.ismutable(parent(buf)) && return buf
-    data = similar(Vector{eltype(buf)}, size(buf))
-    copyto!(data, buf)
-    blocks = ntuple(Val(ndims(buf))) do i
-        Int.(blocksizes(buf, i))
-    end
-    return BlockedArray(data, blocks...)
-end
-
 function SymbolicIndexingInterface.with_updated_parameter_timeseries_values(
         ::AbstractSystem, ps::MTKParameters,
         args::Pair{<:Any, <:NestedGetIndex}...
     )
-    discrete = ntuple(j -> _mutable_discrete_buffer(ps.discrete[j]), Val(length(ps.discrete)))
-    if discrete !== ps.discrete
-        ps = @set ps.discrete = discrete
+    discrete = map(ps.discrete) do buf
+        ArrayInterface.ismutable(parent(buf)) ? buf : BlockedArray(collect(buf), axes(buf))
     end
+    ps = @set ps.discrete = discrete
     for (i, ngi) in args
         for (j, val) in enumerate(ngi.x)
             copyto!(view(ps.discrete[j], Block(i)), val)

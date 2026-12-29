@@ -846,22 +846,18 @@ end
 ####################################
 
 """
-    ExplicitAffect{DVS, PS, UF, UOOP, PF, POOP, US, PSOP}
+    ExplicitAffect
 
 Callable struct representing a compiled explicit affect (one with no algebraic equations).
 Invokes `u_up!` to update state variables and `p_up!` to update discrete parameters, then
-optionally resets aggregated jumps. Created by [`compile_explicit_affect`](@ref).
+optionally resets aggregated jumps. Immutable state buffers use out-of-place writeback. Created by [`compile_explicit_affect`](@ref).
 
 # Fields
 - `dvs_to_update`: symbolic unknowns modified by this affect (emptiness is checked at call time)
 - `ps_to_update`: symbolic discrete parameters modified by this affect
 - `reset_jumps`: if `true`, call `reset_aggregated_jumps!` after the update
 - `u_up!`: compiled in-place function that writes updated state into the integrator
-- `u_up`: compiled out-of-place function that returns a `Tuple` of updated state values
 - `p_up!`: compiled in-place function that writes updated parameters into the integrator
-- `p_up`: compiled out-of-place function that returns a `Tuple` of updated parameter values
-- `u_setter_oop`: `setsym_oop` setter applying OOP state values (or `nothing`)
-- `p_setter_oop`: setter returning updated parameter storage (or `nothing`)
 """
 struct ExplicitAffect{DVS, PS, UF, UOOP, PF, POOP, US, PSOP}
     dvs_to_update::DVS
@@ -875,74 +871,52 @@ struct ExplicitAffect{DVS, PS, UF, UOOP, PF, POOP, US, PSOP}
     p_setter_oop::PSOP
 end
 
-"""
-True when the integrator's state/parameter containers can be updated in-place.
-
-Preference order:
-1. An immutable integrator wrapper (e.g. SciMLSensitivity's `FakeIntegrator`)
-   must mutate its wrapped buffers in place.
-2. Providers without `state_values` use the generated in-place writeback.
-3. Use the integrator's state buffer via `state_values`:
-   - `u === nothing` → out-of-place
-   - immutable `u` (e.g. `SVector`) → out-of-place
-   - mutable `u` → continue
-4. Otherwise, when `get_sol(integ).prob` is available, use `isinplace(prob)` so
-   torn `ODEProblem{false}` systems (empty mutable `Float64[]` state with
-   immutable `SVector` discrete buffers) still take the OOP path.
-"""
+# Immutable wrappers and direct-field providers require the in-place updater.
 function _affect_inplace(integ)
     !ismutable(integ) && return true
     !applicable(state_values, integ) && return true
     u = state_values(integ)
     u === nothing && return false
     ArrayInterface.ismutable(u) || return false
-    if hasmethod(SciMLBase.get_sol, Tuple{typeof(integ)})
-        try
-            return SciMLBase.isinplace(SciMLBase.get_sol(integ).prob)
-        catch
-        end
+    try
+        return SciMLBase.isinplace(SciMLBase.get_sol(integ).prob)
+    catch
+        return true
     end
-    return true
 end
 
-"""
-Restore a typed state container after an out-of-place affect writeback.
-
-`setsym_oop` can widen to `Vector{Any}` when the parent state is missing
-(`u0 === nothing`) or was torn to observed. Prefer `similar`/`convert` of the
-previous state (or a concrete `eltype`) so DiffEq norms never see `Any`.
-"""
-function _typed_affect_u(integ, new_u)
-    old = applicable(state_values, integ) ? state_values(integ) : nothing
-    if new_u === nothing
-        old === nothing && return new_u
-        return similar(old, 0)
+function _write_affect_state!(integ, setter, values)
+    u = state_values(integ)
+    if u !== nothing
+        T = eltype(u)
+        values = map(v -> v isa AbstractArray ? convert.(T, v) : convert(T, v), values)
     end
-    if old !== nothing
-        T = eltype(old)
-        eltype(new_u) === T && return new_u
-        return convert(typeof(old), new_u)
+    new_u, _ = setter(integ, values)
+    integ.u = if u === nothing
+        new_u !== nothing && eltype(new_u) === Any ? map(Float64, new_u) : new_u
+    elseif new_u === nothing
+        similar(u, 0)
+    else
+        convert(typeof(u), new_u)
     end
-    T = eltype(new_u)
-    T === Any && return map(Float64, new_u)
-    return new_u
+    return nothing
 end
 
-function _convert_affect_values(buffer, values)
-    T = eltype(buffer)
-    return map(v -> v isa AbstractArray ? convert.(T, v) : convert(T, v), values)
+function _write_affect_parameters!(integ, setter, values)
+    integ.p = setter(integ, values)
+    finalize_parameters_hook!(integ, nothing)
+    return nothing
 end
 
 function _compile_affect_parameter_setter(sys, syms)
     isempty(syms) && return nothing
     remake_parameters = setp_oop(sys, syms)
     write_parameters! = setp(sys, syms; run_hook = false)
-    if has_index_cache(sys) && get_index_cache(sys) !== nothing
-        indices = map(sym -> parameter_index(sys, sym), syms)
-        return function (integ, values)
-            p = parameter_values(integ)
-            params = SciMLBase.unwrap_parameters(p)
-            params isa MTKParameters || return remake_parameters(integ, values)
+    indices = map(sym -> parameter_index(sys, sym), syms)
+    return function (integ, values)
+        p = parameter_values(integ)
+        params = SciMLBase.unwrap_parameters(p)
+        new_p = if params isa MTKParameters
             writable = all(indices) do index
                 index isa ParameterIndex || return false
                 (; portion, idx) = index
@@ -968,25 +942,24 @@ function _compile_affect_parameter_setter(sys, syms)
                 end
                 return ArrayInterface.ismutable(buffer isa BlockedArray ? parent(buffer) : buffer)
             end
-            writable || return remake_parameters(integ, values)
-            write_parameters!(params, values)
-            return p
-        end
-    end
-    return function (integ, values)
-        p = parameter_values(integ)
-        buffer = SciMLBase.unwrap_parameters(p)
-        buffer isa AbstractArray || return remake_parameters(integ, values)
-        if ArrayInterface.ismutable(buffer)
+            if writable
+                write_parameters!(params, values)
+                return p
+            end
+            restore_static_buffers(params, SciMLBase.unwrap_parameters(remake_parameters(integ, values)))
+        elseif params isa AbstractArray
+            if ArrayInterface.ismutable(params)
+                write_parameters!(params, values)
+                return p
+            end
+            buffer = Array(params)
             write_parameters!(buffer, values)
-            return p
+            ArrayInterface.restructure(params, buffer)
+        else
+            return remake_parameters(integ, values)
         end
-
-        new_buffer = Array(buffer)
-        write_parameters!(new_buffer, values)
-        new_buffer = ArrayInterface.restructure(buffer, new_buffer)
         return p isa SciMLBase.DespecializedParameters ?
-            SciMLBase.DespecializedParameters(new_buffer) : new_buffer
+            SciMLBase.DespecializedParameters(new_p) : new_p
     end
 end
 
@@ -997,23 +970,16 @@ function (ea::ExplicitAffect)(integ)
     else
         # `Pre` values come from `integ`, so evaluate before assigning `integ.u`.
         p_values = ea.p_setter_oop === nothing ? nothing : ea.p_up(integ)
-        if ea.u_setter_oop !== nothing
-            u = state_values(integ)
-            values = ea.u_up(integ)
-            u === nothing || (values = _convert_affect_values(u, values))
-            new_u, _ = ea.u_setter_oop(integ, values)
-            integ.u = _typed_affect_u(integ, new_u)
-        end
-        if ea.p_setter_oop !== nothing
-            integ.p = ea.p_setter_oop(integ, p_values)
-            finalize_parameters_hook!(integ, nothing)
-        end
+        ea.u_setter_oop === nothing ||
+            _write_affect_state!(integ, ea.u_setter_oop, ea.u_up(integ))
+        ea.p_setter_oop === nothing ||
+            _write_affect_parameters!(integ, ea.p_setter_oop, p_values)
     end
     return ea.reset_jumps && reset_aggregated_jumps!(integ)
 end
 
 """
-    ImplicitAffect{DVS, PS, AFFSYS, AFF, UG, AG, AUS, APS, US, PST, USOOP, PSOOP, UGT, PG, PROB}
+    ImplicitAffect
 
 Callable struct representing a compiled implicit affect (one whose equations require solving
 an `ImplicitDiscreteProblem` at each callback invocation). Created by
@@ -1034,10 +1000,8 @@ arrays directly; `remake` is then called to produce a transient local copy with 
 - `affp_getter`: reads current parent-system parameters into the affect problem's `p`
 - `affu_setter!`: sets the affect problem's unknowns in-place
 - `affp_setter!`: sets the affect problem's parameters in-place
-- `u_setter!`: writes solved unknowns back into the parent integrator (in-place)
-- `p_setter!`: writes solved parameters back into the parent integrator (in-place)
-- `u_setter_oop`: `setsym_oop` writer for out-of-place parent state updates (or `nothing`)
-- `p_setter_oop`: setter returning updated parent parameter storage (or `nothing`)
+- `u_setter!`: writes solved unknowns back into the parent integrator
+- `p_setter!`: writes solved parameters back into the parent integrator
 - `u_getter`: reads solved unknowns from the affect solution
 - `p_getter`: reads solved parameters from the affect solution
 - `affprob`: the pre-built `ImplicitDiscreteProblem` (mutated in-place each call)
@@ -1116,14 +1080,10 @@ function (ia::ImplicitAffect)(integ)
         isempty(ia.dvs_to_update) || ia.u_setter!(integ, ia.u_getter(affsol))
         isempty(ia.ps_to_update) || ia.p_setter!(integ, ia.p_getter(affsol))
     else
-        if !isempty(ia.dvs_to_update)
-            new_u, _ = ia.u_setter_oop(integ, ia.u_getter(affsol))
-            integ.u = _typed_affect_u(integ, new_u)
-        end
-        if !isempty(ia.ps_to_update)
-            integ.p = ia.p_setter_oop(integ, ia.p_getter(affsol))
-            finalize_parameters_hook!(integ, nothing)
-        end
+        isempty(ia.dvs_to_update) ||
+            _write_affect_state!(integ, ia.u_setter_oop, ia.u_getter(affsol))
+        isempty(ia.ps_to_update) ||
+            _write_affect_parameters!(integ, ia.p_setter_oop, ia.p_getter(affsol))
     end
     return ia.reset_jumps && reset_aggregated_jumps!(integ)
 end
@@ -1777,7 +1737,6 @@ Base.@nospecializeinfer function compile_explicit_affect(
     _ps = reorder_parameters(sys, ps)
     integ = MTKINTEGRATOR_ARG
 
-    # In-place updaters write through `outputidxs` into `integ.u` / `integ.p`.
     _,
         u_up! = build_function_wrapper(
         sys, (@view rhss[is_u]), [Any[dvs]; _ps; Any[t]],
@@ -1804,37 +1763,10 @@ Base.@nospecializeinfer function compile_explicit_affect(
             )
         )
     )
-    # Out-of-place updaters return a tuple so each value keeps its own type.
-    u_up,
-        _ = build_function_wrapper(
-        sys, (@view rhss[is_u]), [Any[dvs]; _ps; Any[t]],
-        BuildFunctionWrapperOptions(;
-            u_arg = 1, wrap_mtkparameters, output_type = Tuple,
-            codegen_function_options = setproperties(
-                opts.codegen, (;
-                    wrap_code = add_integrator_header(sys, integ, :u),
-                    iip_config = (true, false),
-                )
-            )
-        )
-    )
-    p_up,
-        _ = build_function_wrapper(
-        sys, (@view rhss[is_p]), [Any[dvs]; _ps; Any[t]],
-        BuildFunctionWrapperOptions(;
-            u_arg = 1, wrap_mtkparameters, output_type = Tuple,
-            codegen_function_options = setproperties(
-                opts.codegen, (;
-                    wrap_code = add_integrator_header(sys, integ, :p),
-                    iip_config = (true, false),
-                )
-            )
-        )
-    )
 
-    u_up = eval_or_rgf(u_up; eval_expression, eval_module)
+    u_up = compile_oop_affect(sys, (@view rhss[is_u]), [Any[dvs]; _ps; Any[t]], opts, wrap_mtkparameters)
+    p_up = compile_oop_affect(sys, (@view rhss[is_p]), [Any[dvs]; _ps; Any[t]], opts, wrap_mtkparameters)
     u_up! = eval_or_rgf(u_up!; eval_expression, eval_module)
-    p_up = eval_or_rgf(p_up; eval_expression, eval_module)
     p_up! = eval_or_rgf(p_up!; eval_expression, eval_module)
 
     # OOP setters must use the same symbol order as the generated `*_up` RHS values.
@@ -1847,6 +1779,21 @@ Base.@nospecializeinfer function compile_explicit_affect(
         dvs_to_update, ps_to_update, reset_jumps, u_up!, u_up, p_up!, p_up,
         u_setter_oop, p_setter_oop
     )
+end
+
+function compile_oop_affect(sys, rhss, args, opts, wrap_mtkparameters)
+    oop, _ = build_function_wrapper(
+        sys, rhss, args,
+        BuildFunctionWrapperOptions(;
+            u_arg = 1, wrap_mtkparameters, output_type = Tuple,
+            codegen_function_options = setproperties(
+                opts.codegen, (;
+                    wrap_code = add_integrator_header(sys), iip_config = (true, false),
+                )
+            )
+        )
+    )
+    return eval_or_rgf(oop; opts.eval_expression, opts.eval_module)
 end
 
 """
