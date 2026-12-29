@@ -20,7 +20,7 @@ using ModelingToolkit: t_nounits as t, D_nounits as D
         dm(t), [connect = Flow]
     end
 
-    ODESystem(Equation[], t, vars, pars; name, defaults = [dm => 0])
+    System(Equation[], t, vars, pars; name, bindings = [dm => 0])
 end
 nothing #hide
 ```
@@ -32,7 +32,8 @@ The fluid medium setter for `HydralicPort` may be defined as `HydraulicFluid` wi
         density = 997,
         bulk_modulus = 2.09e9,
         viscosity = 0.0010016,
-        name)
+        name
+    )
     pars = @parameters begin
         ρ = density
         β = bulk_modulus
@@ -44,10 +45,10 @@ The fluid medium setter for `HydralicPort` may be defined as `HydraulicFluid` wi
     end
 
     eqs = [
-        dm ~ 0
+        dm ~ 0,
     ]
 
-    ODESystem(eqs, t, vars, pars; name, defaults = [dm => 0])
+    System(eqs, t, vars, pars; name, bindings = [dm => 0])
 end
 nothing #hide
 ```
@@ -63,7 +64,7 @@ Now, we can connect a `HydraulicFluid` component to any `HydraulicPort` connecto
 
     eqs = [port.p ~ p]
 
-    ODESystem(eqs, t, [], pars; name, systems)
+    System(eqs, t, [], pars; name, systems)
 end
 
 @component function FixedVolume(; vol, p_int, name)
@@ -85,11 +86,13 @@ end
     dm = port.dm
     p = port.p
 
-    eqs = [D(rho) ~ drho
-           rho ~ port.ρ * (1 + p / port.β)
-           dm ~ drho * vol]
+    eqs = [
+        D(rho) ~ drho
+        rho ~ port.ρ * (1 + p / port.β)
+        dm ~ drho * vol
+    ]
 
-    ODESystem(eqs, t, vars, pars; name, systems)
+    System(eqs, t, vars, pars; name, systems)
 end
 nothing #hide
 ```
@@ -97,29 +100,31 @@ nothing #hide
 When the system is defined we can generate a fluid component and connect it to the system.  Here `fluid` is connected to the `src.port`, but it could also be connected to `vol.port`, any connection in the network is fine.
 
 ```@example domain
-@component function System(; name)
+@component function HydraulicSystem(; name)
     systems = @named begin
-        src = FixedPressure(; p = 200e5)
-        vol = FixedVolume(; vol = 0.1, p_int = 200e5)
+        src = FixedPressure(; p = 200.0e5)
+        vol = FixedVolume(; vol = 0.1, p_int = 200.0e5)
 
         fluid = HydraulicFluid(; density = 876)
     end
 
-    eqs = [connect(fluid, src.port)
-           connect(src.port, vol.port)]
+    eqs = [
+        connect(fluid, src.port)
+        connect(src.port, vol.port)
+    ]
 
-    ODESystem(eqs, t, [], []; systems, name)
+    System(eqs, t, [], []; systems, name)
 end
 
-@named odesys = System()
+@named odesys = HydraulicSystem()
 nothing #hide
 ```
 
-To see how the domain works, we can examine the set parameter values for each of the ports `src.port` and `vol.port`.  First we assemble the system using `structural_simplify()` and then check the default value of `vol.port.ρ`, whichs points to the setter value `fluid₊ρ`.  Likewise, `src.port.ρ`, will also point to the setter value `fluid₊ρ`.  Therefore, there is now only 1 defined density value `fluid₊ρ` which sets the density for the connected network.
+To see how the domain works, we can examine the set parameter values for each of the ports `src.port` and `vol.port`.  First we assemble the system using `mtkcompile()` and then check the default value of `vol.port.ρ`, whichs points to the setter value `fluid₊ρ`.  Likewise, `src.port.ρ`, will also point to the setter value `fluid₊ρ`.  Therefore, there is now only 1 defined density value `fluid₊ρ` which sets the density for the connected network.
 
 ```@repl domain
-sys = structural_simplify(odesys)
-ModelingToolkit.defaults(sys)[odesys.vol.port.ρ]
+sys = mtkcompile(odesys)
+ModelingToolkit.bindings(sys)[sys.vol.port.ρ]
 ```
 
 ## Multiple Domain Networks
@@ -145,13 +150,15 @@ If we have a more complicated system, for example a hydraulic actuator, with a s
         ddx(t) = 0
     end
 
-    eqs = [D(x) ~ dx
-           D(dx) ~ ddx
-           mass * ddx ~ (port_a.p - port_b.p) * area
-           port_a.dm ~ +(port_a.ρ) * dx * area
-           port_b.dm ~ -(port_b.ρ) * dx * area]
+    eqs = [
+        D(x) ~ dx
+        D(dx) ~ ddx
+        mass * ddx ~ (port_a.p - port_b.p) * area
+        port_a.dm ~ +(port_a.ρ) * dx * area
+        port_b.dm ~ -(port_b.ρ) * dx * area
+    ]
 
-    ODESystem(eqs, t, vars, pars; name, systems)
+    System(eqs, t, vars, pars; name, systems)
 end
 nothing #hide
 ```
@@ -161,44 +168,48 @@ A system with 2 different fluids is defined and connected to each separate domai
 ```@example domain
 @component function ActuatorSystem2(; name)
     systems = @named begin
-        src_a = FixedPressure(; p = 200e5)
-        src_b = FixedPressure(; p = 200e5)
-        act = Actuator(; p_int = 200e5, mass = 1000, area = 0.1)
+        src_a = FixedPressure(; p = 200.0e5)
+        src_b = FixedPressure(; p = 200.0e5)
+        act = Actuator(; p_int = 200.0e5, mass = 1000, area = 0.1)
 
         fluid_a = HydraulicFluid(; density = 876)
         fluid_b = HydraulicFluid(; density = 999)
     end
 
-    eqs = [connect(fluid_a, src_a.port)
-           connect(fluid_b, src_b.port)
-           connect(src_a.port, act.port_a)
-           connect(src_b.port, act.port_b)]
+    eqs = [
+        connect(fluid_a, src_a.port)
+        connect(fluid_b, src_b.port)
+        connect(src_a.port, act.port_a)
+        connect(src_b.port, act.port_b)
+    ]
 
-    ODESystem(eqs, t, [], []; systems, name)
+    System(eqs, t, [], []; systems, name)
 end
 
 @named actsys2 = ActuatorSystem2()
 nothing #hide
 ```
 
-After running `structural_simplify()` on `actsys2`, the defaults will show that `act.port_a.ρ` points to `fluid_a₊ρ` and `act.port_b.ρ` points to `fluid_b₊ρ`.  This is a special case, in most cases a hydraulic system will have only 1 fluid, however this simple system has 2 separate domain networks.  Therefore, we can connect a single fluid to both networks.  This does not interfere with the mathematical equations of the system, since no unknown variables are connected.
+After running `mtkcompile()` on `actsys2`, the defaults will show that `act.port_a.ρ` points to `fluid_a₊ρ` and `act.port_b.ρ` points to `fluid_b₊ρ`.  This is a special case, in most cases a hydraulic system will have only 1 fluid, however this simple system has 2 separate domain networks.  Therefore, we can connect a single fluid to both networks.  This does not interfere with the mathematical equations of the system, since no unknown variables are connected.
 
 ```@example domain
 @component function ActuatorSystem1(; name)
     systems = @named begin
-        src_a = FixedPressure(; p = 200e5)
-        src_b = FixedPressure(; p = 200e5)
-        act = Actuator(; p_int = 200e5, mass = 1000, area = 0.1)
+        src_a = FixedPressure(; p = 200.0e5)
+        src_b = FixedPressure(; p = 200.0e5)
+        act = Actuator(; p_int = 200.0e5, mass = 1000, area = 0.1)
 
         fluid = HydraulicFluid(; density = 876)
     end
 
-    eqs = [connect(fluid, src_a.port)
-           connect(fluid, src_b.port)
-           connect(src_a.port, act.port_a)
-           connect(src_b.port, act.port_b)]
+    eqs = [
+        connect(fluid, src_a.port)
+        connect(fluid, src_b.port)
+        connect(src_a.port, act.port_a)
+        connect(src_b.port, act.port_b)
+    ]
 
-    ODESystem(eqs, t, [], []; systems, name)
+    System(eqs, t, [], []; systems, name)
 end
 
 @named actsys1 = ActuatorSystem1()
@@ -221,10 +232,12 @@ In some cases a component will be defined with 2 connectors of the same domain, 
         port_b = HydraulicPort(; p_int)
     end
 
-    eqs = [port_a.dm ~ (port_a.p - port_b.p) * K
-           0 ~ port_a.dm + port_b.dm]
+    eqs = [
+        port_a.dm ~ (port_a.p - port_b.p) * K
+        0 ~ port_a.dm + port_b.dm
+    ]
 
-    ODESystem(eqs, t, [], pars; systems, name)
+    System(eqs, t, [], pars; systems, name)
 end
 nothing #hide
 ```
@@ -234,30 +247,32 @@ Adding the `Restrictor` to the original system example will cause a break in the
 ```@example domain
 @component function RestrictorSystem(; name)
     systems = @named begin
-        src = FixedPressure(; p = 200e5)
-        res = Restrictor(; p_int = 200e5)
-        vol = FixedVolume(; vol = 0.1, p_int = 200e5)
+        src = FixedPressure(; p = 200.0e5)
+        res = Restrictor(; p_int = 200.0e5)
+        vol = FixedVolume(; vol = 0.1, p_int = 200.0e5)
 
         fluid = HydraulicFluid(; density = 876)
     end
 
-    eqs = [connect(fluid, src.port)
-           connect(src.port, res.port_a)
-           connect(res.port_b, vol.port)]
+    eqs = [
+        connect(fluid, src.port)
+        connect(src.port, res.port_a)
+        connect(res.port_b, vol.port)
+    ]
 
-    ODESystem(eqs, t, [], []; systems, name)
+    System(eqs, t, [], []; systems, name)
 end
 
-@mtkbuild ressys = RestrictorSystem()
+@mtkcompile ressys = RestrictorSystem()
 nothing #hide
 ```
 
-When `structural_simplify()` is applied to this system it can be seen that the defaults are missing for `res.port_b` and `vol.port`.
+When `mtkcompile()` is applied to this system it can be seen that the defaults are missing for `res.port_b` and `vol.port`.
 
 ```@repl domain
-ModelingToolkit.defaults(ressys)[ressys.res.port_a.ρ]
-ModelingToolkit.defaults(ressys)[ressys.res.port_b.ρ]
-ModelingToolkit.defaults(ressys)[ressys.vol.port.ρ]
+ModelingToolkit.bindings(ressys)[ressys.res.port_a.ρ]
+ModelingToolkit.bindings(ressys)[ressys.res.port_b.ρ]
+ModelingToolkit.bindings(ressys)[ressys.vol.port.ρ]
 ```
 
 To ensure that the `Restrictor` component does not disrupt the domain network, the [`domain_connect()`](@ref) function can be used, which explicitly only connects the domain network and not the unknown variables.
@@ -274,21 +289,23 @@ To ensure that the `Restrictor` component does not disrupt the domain network, t
         port_b = HydraulicPort(; p_int)
     end
 
-    eqs = [domain_connect(port_a, port_b) # <-- connect the domain network
-           port_a.dm ~ (port_a.p - port_b.p) * K
-           0 ~ port_a.dm + port_b.dm]
+    eqs = [
+        domain_connect(port_a, port_b) # <-- connect the domain network
+        port_a.dm ~ (port_a.p - port_b.p) * K
+        0 ~ port_a.dm + port_b.dm
+    ]
 
-    ODESystem(eqs, t, [], pars; systems, name)
+    System(eqs, t, [], pars; systems, name)
 end
 
-@mtkbuild ressys = RestrictorSystem()
+@mtkcompile ressys = RestrictorSystem()
 nothing #hide
 ```
 
 Now that the `Restrictor` component is properly defined using `domain_connect()`, the defaults for `res.port_b` and `vol.port` are properly defined.
 
 ```@repl domain
-ModelingToolkit.defaults(ressys)[ressys.res.port_a.ρ]
-ModelingToolkit.defaults(ressys)[ressys.res.port_b.ρ]
-ModelingToolkit.defaults(ressys)[ressys.vol.port.ρ]
+ModelingToolkit.bindings(ressys)[ressys.res.port_a.ρ]
+ModelingToolkit.bindings(ressys)[ressys.res.port_b.ρ]
+ModelingToolkit.bindings(ressys)[ressys.vol.port.ρ]
 ```

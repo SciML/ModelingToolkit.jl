@@ -1,4 +1,6 @@
 using ModelingToolkit, OrdinaryDiffEq
+using SciMLBase
+using Test
 
 t = only(@parameters(t))
 D = Differential(t)
@@ -19,16 +21,21 @@ A simple linear resistor model
     params = @parameters begin
         R = R, [description = "Resistance of this Resistor"]
     end
-    eqs = [v ~ p.v - n.v
-           i ~ p.i
-           p.i + n.i ~ 0
-           # Ohm's Law
-           v ~ i * R]
-    return ODESystem(eqs, t, vars, params; systems, name)
+    eqs = [
+        v ~ p.v - n.v
+        i ~ p.i
+        p.i + n.i ~ 0
+        # Ohm's Law
+        v ~ i * R
+    ]
+    return System(eqs, t, vars, params; systems, name)
 end
-@connector Pin begin
-    v(t)
-    i(t), [connect = Flow]
+@connector function Pin(; name)
+    vars = @variables begin
+        v(t)
+        i(t), [connect = Flow]
+    end
+    System(Equation[], t, vars, []; name)
 end
 @component function ConstantVoltage(; name, V = 1.0)
     systems = @named begin
@@ -42,11 +49,13 @@ end
     params = @parameters begin
         V = 10
     end
-    eqs = [v ~ p.v - n.v
-           i ~ p.i
-           p.i + n.i ~ 0
-           v ~ V]
-    return ODESystem(eqs, t, vars, params; systems, name)
+    eqs = [
+        v ~ p.v - n.v
+        i ~ p.i
+        p.i + n.i ~ 0
+        v ~ V
+    ]
+    return System(eqs, t, vars, params; systems, name)
 end
 
 @component function Capacitor(; name, C = 1.0)
@@ -62,13 +71,15 @@ end
         C = C
     end
     initialization_eqs = [
-        v ~ 0
+        v ~ 0,
     ]
-    eqs = [v ~ p.v - n.v
-           i ~ p.i
-           p.i + n.i ~ 0
-           C * D(v) ~ i]
-    return ODESystem(eqs, t, vars, params; systems, name, initialization_eqs)
+    eqs = [
+        v ~ p.v - n.v
+        i ~ p.i
+        p.i + n.i ~ 0
+        C * D(v) ~ i
+    ]
+    return System(eqs, t, vars, params; systems, name, initialization_eqs)
 end
 
 @component function Ground(; name)
@@ -76,9 +87,9 @@ end
         g = Pin()
     end
     eqs = [
-        g.v ~ 0
+        g.v ~ 0,
     ]
-    return ODESystem(eqs, t, [], []; systems, name)
+    return System(eqs, t, [], []; systems, name)
 end
 
 @component function Inductor(; name, L = 1.0)
@@ -93,11 +104,13 @@ end
     params = @parameters begin
         (L = L)
     end
-    eqs = [v ~ p.v - n.v
-           i ~ p.i
-           p.i + n.i ~ 0
-           L * D(i) ~ v]
-    return ODESystem(eqs, t, vars, params; systems, name)
+    eqs = [
+        v ~ p.v - n.v
+        i ~ p.i
+        p.i + n.i ~ 0
+        L * D(i) ~ v
+    ]
+    return System(eqs, t, vars, params; systems, name)
 end
 
 """
@@ -113,19 +126,21 @@ HTML as well.
         ground = Ground()
     end
     initialization_eqs = [
-        inductor.i ~ 0
+        inductor.i ~ 0,
     ]
-    eqs = [connect(source.p, inductor.n)
-           connect(inductor.p, resistor.p, capacitor.p)
-           connect(resistor.n, ground.g, capacitor.n, source.n)]
-    return ODESystem(eqs, t, [], []; systems, name, initialization_eqs)
+    eqs = [
+        connect(source.p, inductor.n)
+        connect(inductor.p, resistor.p, capacitor.p)
+        connect(resistor.n, ground.g, capacitor.n, source.n)
+    ]
+    return System(eqs, t, [], []; systems, name, initialization_eqs)
 end
 """Run model RLCModel from 0 to 10"""
 function simple()
-    @mtkbuild model = RLCModel()
+    @mtkcompile model = RLCModel()
     u0 = []
     prob = ODEProblem(model, u0, (0.0, 10.0))
-    sol = solve(prob)
+    return sol = solve(prob)
 end
 @test SciMLBase.successful_retcode(simple())
 
@@ -140,7 +155,7 @@ syslist = ModelingToolkit.get_systems(model)
 @test length(ModelingToolkit.initialization_equations(model)) == 2
 
 u0 = []
-prob = ODEProblem(structural_simplify(model), u0, (0.0, 10.0))
+prob = ODEProblem(mtkcompile(model), u0, (0.0, 10.0))
 sol = solve(prob, Rodas5P())
 @test length(sol.u[end]) == 2
 @test length(equations(prob.f.initializeprob.f.sys)) == 0
