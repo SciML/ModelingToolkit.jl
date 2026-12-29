@@ -371,6 +371,7 @@ _positive_part(m) = max(m, 0)
 Symbolics.@register_derivative _positive_part(m) 1 SU.Const{VartypeT}(_positive_part_slope(m))
 # Without a positive `tol` all mixing weights are zero when the flows stop.
 _stream_tol(tol) = _is_positive(tol) ? tol : STREAM_EPS
+_stream_tol(::Nothing) = STREAM_EPS
 _stream_tol(tol::SU.BasicSymbolic) = ifelse(_is_positive(tol), tol, STREAM_EPS)
 # `>` on dual numbers compares the partials when the values are equal.
 _is_positive(x) = x > 0
@@ -391,6 +392,7 @@ Symbolics.@register_derivative _positivemax(m, si, tol) 3 SU.Const{VartypeT}(
     1 - _stream_alpha(si, tol) - si / tol * _positivemax_dsi(m, si, tol)
 )
 # Systems expanded and saved before `tol` was an argument contain the two-argument form.
+SymbolicUtils.promote_symtype(::typeof(_positivemax), ::SU.TypeT, ::SU.TypeT) = Real
 Symbolics.@register_derivative _positivemax(m, si) 1 SU.Const{VartypeT}(
     _stream_alpha(si) * _positive_part_slope(m)
 )

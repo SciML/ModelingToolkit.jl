@@ -69,6 +69,9 @@ end
     for x in ([2.0e-5, 5.0e-5], [-2.0e-5, 5.0e-5], [1.0, 2.0], [0.0, 0.0])
         @test two_args(x) ≈ three_args(x)
     end
+    # Deserializing and substituting rebuild the term.
+    @variables a b
+    @test isequal(substitute(weight(m, si), Dict(m => 2a, si => b + 1)), weight(2a, b + 1))
 end
 
 struct StreamDivisionCounter <: Real

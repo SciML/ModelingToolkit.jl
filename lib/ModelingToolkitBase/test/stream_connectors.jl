@@ -886,7 +886,7 @@ end
         @named port = TolPort()
         @variables x(t) = h0 r(t) = rate
         System(
-            [port.m ~ -r, port.h ~ x, D(x) ~ 0, D(r) ~ 0], t; name, systems = [port]
+            [port.m ~ -r, port.h ~ x, D(x) ~ -x, D(r) ~ -1], t; name, systems = [port]
         )
     end
 
@@ -915,7 +915,9 @@ end
     for model in tol_models(0.01, 0.02)
         y = complete(model; flatten = false).c.y
         # The total flow is 0.03, so `tol = 0.06` gives the weights 0.035 and 0.04.
-        for (kwargs, expected) in (((;), 6.0), ((; tol = 0.02), 6.0), ((; tol = 0.06), 5.2))
+        for (kwargs, expected) in (
+                ((;), 6.0), ((; tol = nothing), 6.0), ((; tol = 0.02), 6.0), ((; tol = 0.06), 5.2),
+            )
             sys = mtkcompile(expand_connections(model; kwargs...))
             prob = ODEProblem(sys, [], (0.0, 1.0))
             @test getu(prob, y)(prob) ≈ expected
@@ -997,7 +999,7 @@ end
     @named c = RevReceiver()
     @variables q(t) = 0.0
     srcs = [s1, s2, s3]
-    rates = [s1.r ~ 1.0e-4 * q, s2.r ~ -2.0e-4 * q, s3.r ~ 5.0e-5, D(q) ~ 0]
+    rates = [s1.r ~ 1.0e-4 * q, s2.r ~ -2.0e-4 * q, s3.r ~ 5.0e-5, D(q) ~ -1]
     @named g = System(
         [connect(gp, s1.port, s2.port, s3.port); rates], t; systems = [gp; srcs]
     )
@@ -1012,6 +1014,18 @@ end
         # Both one-sided slopes of the mixture at `q = 0` are -18/35.
         @test J[variable_index(sys, c.z), variable_index(sys, qvar)] ≈ -18 / 35
     end
+
+    # The same three streams enter through outer connectors.
+    ports = [RevPort(; name) for name in (:o1, :o2, :o3, :o4)]
+    o1, o2, o3, o4 = ports
+    @named box = System([connect(ports...)], t; systems = ports)
+    eq = only(filter(eq -> isequal(eq.lhs, o4.h), equations(expand_connections(box))))
+    vals = Dict(
+        o1.m => 1.0e-4 * q, o2.m => -2.0e-4 * q, o3.m => 5.0e-5,
+        o1.h => 2.0, o2.h => 4.7, o3.h => 3.0
+    )
+    slope = Symbolics.derivative(substitute(eq.rhs, vals), q)
+    @test Symbolics.build_function(slope, q; expression = Val(false))(0.0) ≈ -18 / 35
 end
 
 include("instream_jacobian.jl")
