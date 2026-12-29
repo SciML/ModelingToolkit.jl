@@ -58,6 +58,14 @@ ModelingToolkit.calculate_paramjac
 ModelingToolkit.calculate_A_b
 ```
 
+`calculate_tgrad` holds the unknowns fixed while differentiating explicit dependence
+on the independent variable. Calls to callable parameters are preserved. When a
+callable parameter or a registered function has no derivative rule, the symbolic
+result can contain unexpanded `Differential`s. Pass `throw_no_derivative = true`
+to reject these terms. Numerical generation through `generate_tgrad` or
+`ODEFunction(...; tgrad = true)` rejects them at construction; leave `tgrad = false`
+to let the solver compute the time gradient numerically.
+
 The constraint function and its derivatives are built from the residuals of the
 constraints, with one row per element of each array-valued constraint.
 

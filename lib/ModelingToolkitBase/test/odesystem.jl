@@ -1778,6 +1778,9 @@ end
     fd = (prob.f([1.5], prob.p, 0.4 + 1.0e-6)[1] - prob.f([1.5], prob.p, 0.4 - 1.0e-6)[1]) /
         2.0e-6
     @test prob.f.tgrad([1.5], prob.p, 0.4)[1] ≈ fd rtol = 1.0e-6
+    tg_iip = zeros(1)
+    prob.f.tgrad(tg_iip, [1.5], prob.p, 0.4)
+    @test tg_iip ≈ [6.0]
 
     # arguments which involve only unknowns: they are held fixed, so the gradient is zero
     @named sys2 = System([D(u) ~ fn(u)], t, [u], [fn])
@@ -1785,12 +1788,13 @@ end
     @test iszero(calculate_tgrad(sys2))
     @test ModelingToolkitBase.isautonomous(sys2)
 
-    # called with `t`: no derivative rule, so this must throw rather than return zero
+    # Calls involving `t` retain a symbolic derivative; numerical generation rejects it.
     @named sys3 = System([D(u) ~ fn(t) * u], t, [u], [fn])
     sys3 = mtkcompile(sys3)
     @test_throws ["derivative", "sys3"] calculate_tgrad(sys3; throw_no_derivative = true)
     @test_throws ArgumentError ODEFunction(sys3; tgrad = true)
     tg = calculate_tgrad(sys3)
+    @test isequal(tg[1], Differential(t)(fn(t)) * u)
     @test ModelingToolkitBase.unexpanded_derivative(tg[1]) !== nothing
     @test !ModelingToolkitBase.isautonomous(sys3)
 
@@ -1804,6 +1808,7 @@ end
     @named opaque = System([D(u) ~ tgrad_opaque(t) * u], t, [u], [])
     opaque = mtkcompile(opaque)
     @test isequal(calculate_tgrad(opaque)[1], Differential(t)(tgrad_opaque(t)) * u)
+    @test !ModelingToolkitBase.isautonomous(opaque)
     @test_throws Symbolics.DerivativeNotDefinedError calculate_tgrad(opaque; throw_no_derivative = true)
     @test_throws Symbolics.DerivativeNotDefinedError ODEFunction(opaque; tgrad = true)
 
@@ -1817,6 +1822,22 @@ end
     @named sys5 = System([D(u) ~ u * t + sin(t)], t)
     sys5 = mtkcompile(sys5)
     @test isequal(calculate_tgrad(sys5), [u + cos(t)])
+
+    # Time-dependent discrete parameters are held fixed between events.
+    @discretes k(t)
+    @named discrete = System(
+        [D(u) ~ k * u + t], t, [u], [k];
+        discrete_events = [1.0 => [k ~ k + 1]]
+    )
+    discrete = mtkcompile(discrete)
+    @test isequal(calculate_tgrad(discrete), [1])
+    discrete_prob = ODEProblem(discrete, [u => 2.0, k => 3.0], (0.0, 2.0); tgrad = true)
+    @test discrete_prob.f.tgrad([2.0], discrete_prob.p, 0.4) ≈ [1.0]
+
+    # Delayed unknowns still detime to constants.
+    @variables v(..)
+    @named delayed = System([D(v(t)) ~ -v(t - 1) + t], t, [v(t)], [])
+    @test isequal(calculate_tgrad(delayed), [1])
 end
 
 @testset "Array unknowns on a `complete`d system" begin
