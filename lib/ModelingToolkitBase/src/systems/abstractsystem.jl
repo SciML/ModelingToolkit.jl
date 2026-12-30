@@ -563,26 +563,62 @@ function observed_scope_cache(f, key)
     return get!(f, cache, key), true
 end
 
-_invoke_broadcast_materialize(bc) =
-    invoke(Base.Broadcast.materialize, Tuple{Base.Broadcast.Broadcasted}, bc)
+struct _ObservedBroadcastStyle{N} <: Base.Broadcast.AbstractArrayStyle{N} end
+_ObservedBroadcastStyle(::Val{N}) where {N} = _ObservedBroadcastStyle{N}()
+_ObservedBroadcastStyle{M}(::Val{N}) where {M, N} = _ObservedBroadcastStyle{N}()
 
-_invoke_broadcast_copyto!(dest, bc) =
-    invoke(Base.copyto!, Tuple{AbstractArray, Base.Broadcast.Broadcasted{Nothing}}, dest, bc)
+_to_observed_bc(bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{N}}) where {N} =
+    Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{N}}(bc.f, bc.args, bc.axes)
+_to_observed_bc(bc) = bc
 
-function Base.Broadcast.materialize(
-        bc::Base.Broadcast.Broadcasted{Style, Axes, F}
-    ) where {
-        Style <: Union{Nothing, Base.Broadcast.BroadcastStyle},
-        Axes, F <: OptionalObservedFunction,
-    }
-    return _with_observed_cleanup_scope(_invoke_broadcast_materialize, bc)
+function Base.Broadcast.broadcasted(f::OptionalObservedFunction, args...)
+    return _to_observed_bc(
+        invoke(Base.Broadcast.broadcasted, Tuple{Any, Vararg{Any}}, f, args...)
+    )
+end
+
+_restyle_default_bc(bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{N}}) where {N} =
+    Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{N}}(bc.f, bc.args, bc.axes)
+
+_invoke_default_copy(bc) = Base.copy(_restyle_default_bc(bc))
+_invoke_default_copyto!(dest, bc) = Base.copyto!(dest, _restyle_default_bc(bc))
+_invoke_default_materialize!(dest, bc) =
+    Base.Broadcast.materialize!(dest, _restyle_default_bc(bc))
+
+function Base.copy(bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{0}})
+    return _with_observed_cleanup_scope(_invoke_default_copy, bc)
+end
+
+function Base.copy(bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{N}}) where {N}
+    return _with_observed_cleanup_scope(_invoke_default_copy, bc)
 end
 
 function Base.copyto!(
-        dest::Union{StridedArray, SubArray{<:Any, <:Any, <:StridedArray}},
-        bc::Base.Broadcast.Broadcasted{Nothing, Axes, F}
-    ) where {Axes, F <: OptionalObservedFunction}
-    return _with_observed_cleanup_scope(_invoke_broadcast_copyto!, dest, bc)
+        dest::AbstractArray,
+        bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{0}}
+    )
+    return _with_observed_cleanup_scope(_invoke_default_copyto!, dest, bc)
+end
+
+function Base.copyto!(
+        dest::AbstractArray,
+        bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{N}}
+    ) where {N}
+    return _with_observed_cleanup_scope(_invoke_default_copyto!, dest, bc)
+end
+
+function Base.Broadcast.materialize!(
+        dest::AbstractArray,
+        bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{0}}
+    )
+    return _with_observed_cleanup_scope(_invoke_default_materialize!, dest, bc)
+end
+
+function Base.Broadcast.materialize!(
+        dest::AbstractArray,
+        bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{N}}
+    ) where {N}
+    return _with_observed_cleanup_scope(_invoke_default_materialize!, dest, bc)
 end
 
 function wrap_optional_observed(sys::AbstractSystem, sym, f)

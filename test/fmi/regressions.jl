@@ -4552,19 +4552,116 @@ end
             @test isempty(fmu.components)
             @test host_dest.data ≈ sol_h.t atol = 1.0e-10
 
-            # Fused broadcast preserves semantics and releases temp instance
+            # Fused broadcast preserves semantics and reuses one scoped temp instance
             sol_f = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
             dest_fused = zeros(length(sol_f.t))
+            setups[] = 0
+            frees[] = 0
             dest_fused .= 2.0 .* obsfn.(sol_f.u, Ref(sol_f.prob.p), sol_f.t) .+ 1.0
+            @test setups[] == 1
+            @test frees[] == 1
             @test dest_fused ≈ 2.0 .* sol_f.t .+ 1.0 atol = 1.0e-10
             @test isempty(fmu.components)
 
-            # Exception during in-place broadcast releases the single scoped instance
+            # Fused out-of-place broadcast
+            sol_foop = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            setups[] = 0
+            frees[] = 0
+            res_foop = 2.0 .* obsfn.(sol_foop.u, Ref(sol_foop.prob.p), sol_foop.t) .+ 1.0
+            @test setups[] == 1
+            @test frees[] == 1
+            @test res_foop ≈ 2.0 .* sol_foop.t .+ 1.0 atol = 1.0e-10
+            @test isempty(fmu.components)
+
+            # Multi-outer-op fused broadcast
+            sol_fmulti = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            setups[] = 0
+            frees[] = 0
+            res_fmulti = sin.(obsfn.(sol_fmulti.u, Ref(sol_fmulti.prob.p), sol_fmulti.t)) .+
+                cos.(obsfn.(sol_fmulti.u, Ref(sol_fmulti.prob.p), sol_fmulti.t))
+            @test setups[] == 1
+            @test frees[] == 1
+            @test res_fmulti ≈ sin.(sol_fmulti.t) .+ cos.(sol_fmulti.t) atol = 1.0e-10
+            @test isempty(fmu.components)
+
+            # Fused broadcast into non-strided index-vector SubArray view
+            sol_iv_f = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            buf_iv_f = zeros(length(sol_iv_f.t) + 3)
+            dest_iv_f = view(buf_iv_f, idx_iv)
+            setups[] = 0
+            frees[] = 0
+            dest_iv_f .= 2.0 .* obsfn.(sol_iv_f.u, Ref(sol_iv_f.prob.p), sol_iv_f.t) .+ 1.0
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+            @test dest_iv_f ≈ 2.0 .* sol_iv_f.t .+ 1.0 atol = 1.0e-10
+            @test buf_iv_f[idx_iv] ≈ 2.0 .* sol_iv_f.t .+ 1.0 atol = 1.0e-10
+            @test buf_iv_f[[3, 6, 8]] == zeros(3)
+
+            # Compound .+= broadcast assignment
+            sol_fadd = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            dest_add = ones(length(sol_fadd.t))
+            setups[] = 0
+            frees[] = 0
+            dest_add .+= obsfn.(sol_fadd.u, Ref(sol_fadd.prob.p), sol_fadd.t)
+            @test setups[] == 1
+            @test frees[] == 1
+            @test dest_add ≈ sol_fadd.t .+ 1.0 atol = 1.0e-10
+            @test isempty(fmu.components)
+
+            # FullSpecialize fused in-place and out-of-place
+            sol_fs_fip = solve(prob_fs, Tsit5(); dt = 0.01, adaptive = false)
+            dest_fs_fip = zeros(length(sol_fs_fip.t))
+            setups[] = 0
+            frees[] = 0
+            dest_fs_fip .= 2.0 .* obsfn.(sol_fs_fip.u, Ref(sol_fs_fip.prob.p), sol_fs_fip.t) .+ 1.0
+            @test setups[] == 1
+            @test frees[] == 1
+            @test dest_fs_fip ≈ 2.0 .* sol_fs_fip.t .+ 1.0 atol = 1.0e-10
+            @test isempty(fmu.components)
+
+            sol_fs_foop = solve(prob_fs, Tsit5(); dt = 0.01, adaptive = false)
+            setups[] = 0
+            frees[] = 0
+            res_fs_foop = 2.0 .* obsfn.(sol_fs_foop.u, Ref(sol_fs_foop.prob.p), sol_fs_foop.t) .+ 1.0
+            @test setups[] == 1
+            @test frees[] == 1
+            @test res_fs_foop ≈ 2.0 .* sol_fs_foop.t .+ 1.0 atol = 1.0e-10
+            @test isempty(fmu.components)
+
+            # Custom BroadcastStyle destination with fused broadcast
+            sol_hf = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            host_hits_f = Ref(0)
+            host_dest_f = _HostVecFMI(zeros(length(sol_hf.t)), host_hits_f)
+            setups[] = 0
+            frees[] = 0
+            host_dest_f .= 2.0 .* obsfn.(sol_hf.u, Ref(sol_hf.prob.p), sol_hf.t) .+ 1.0
+            @test host_hits_f[] == 1
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+            @test host_dest_f.data ≈ 2.0 .* sol_hf.t .+ 1.0 atol = 1.0e-10
+
+            # Scalar broadcasts return Float64 and release temp instance
+            sol_sc = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            sc_direct = obsfn.(Ref(sol_sc.u[3]), Ref(sol_sc.prob.p), sol_sc.t[3])
+            @test sc_direct isa Float64
+            @test sc_direct ≈ sol_sc.t[3] atol = 1.0e-10
+            @test isempty(fmu.components)
+            sc_fused = 2.0 .* obsfn.(Ref(sol_sc.u[3]), Ref(sol_sc.prob.p), sol_sc.t[3]) .+ 1.0
+            @test sc_fused isa Float64
+            @test sc_fused ≈ 2.0 * sol_sc.t[3] + 1.0 atol = 1.0e-10
+            @test isempty(fmu.components)
+
+            # Exception during in-place and fused broadcasts releases the single scoped instance
             sol_err = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
             dest_err = zeros(length(sol_err.t))
             sol_iv_err = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
             buf_iv_err = zeros(length(sol_iv_err.t) + 3)
             dest_iv_err = view(buf_iv_err, idx_iv)
+            sol_f_err = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            dest_f_err = zeros(length(sol_f_err.t))
+            sol_foop_err = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
             fmu.cGetReal = Base.unsafe_convert(Ptr{Cvoid}, get_real_hook)
             GC.@preserve get_real_hook begin
                 try
@@ -4581,6 +4678,24 @@ end
                     frees[] = 0
                     @test_throws r"FMU Error in fmi2GetReal" (
                         dest_iv_err .= obsfn.(sol_iv_err.u, Ref(sol_iv_err.prob.p), sol_iv_err.t)
+                    )
+                    @test setups[] == 1
+                    @test frees[] == 1
+                    @test isempty(fmu.components)
+
+                    setups[] = 0
+                    frees[] = 0
+                    @test_throws r"FMU Error in fmi2GetReal" (
+                        dest_f_err .= 2.0 .* obsfn.(sol_f_err.u, Ref(sol_f_err.prob.p), sol_f_err.t) .+ 1.0
+                    )
+                    @test setups[] == 1
+                    @test frees[] == 1
+                    @test isempty(fmu.components)
+
+                    setups[] = 0
+                    frees[] = 0
+                    @test_throws r"FMU Error in fmi2GetReal" (
+                        2.0 .* obsfn.(sol_foop_err.u, Ref(sol_foop_err.prob.p), sol_foop_err.t) .+ 1.0
                     )
                     @test setups[] == 1
                     @test frees[] == 1
