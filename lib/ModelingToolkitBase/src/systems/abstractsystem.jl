@@ -565,35 +565,32 @@ end
 
 struct _ObservedBroadcastStyle{N} <: Base.Broadcast.BroadcastStyle end
 
-_obs_ndims(::Val{Any}, ::Val{Any}) = Any
-_obs_ndims(::Val{Any}, ::Val{N}) where {N} = Any
-_obs_ndims(::Val{M}, ::Val{Any}) where {M} = Any
-_obs_ndims(::Val{M}, ::Val{N}) where {M, N} = max(M, N)
-
-Base.Broadcast.BroadcastStyle(
-    ::_ObservedBroadcastStyle{M}, ::_ObservedBroadcastStyle{N}
-) where {M, N} = _ObservedBroadcastStyle{_obs_ndims(Val(M), Val(N))}()
-
-Base.Broadcast.BroadcastStyle(
-    ::_ObservedBroadcastStyle{M}, ::Base.Broadcast.DefaultArrayStyle{N}
-) where {M, N} = _ObservedBroadcastStyle{_obs_ndims(Val(M), Val(N))}()
+_unwrap_observed_style(::_ObservedBroadcastStyle{N}) where {N} =
+    Base.Broadcast.DefaultArrayStyle{N}()
+_unwrap_observed_style(s) = s
 
 _promote_observed_style(::Base.Broadcast.DefaultArrayStyle{N}) where {N} =
     _ObservedBroadcastStyle{N}()
 _promote_observed_style(s) = s
 
-Base.Broadcast.BroadcastStyle(
-    ::_ObservedBroadcastStyle{M}, b::Base.Broadcast.AbstractArrayStyle
-) where {M} = _promote_observed_style(
-    Base.Broadcast.BroadcastStyle(b, Base.Broadcast.DefaultArrayStyle{M}())
+Base.Broadcast.result_style(
+    s::_ObservedBroadcastStyle{N}, ::_ObservedBroadcastStyle{N}
+) where {N} = s
+Base.Broadcast.result_style(
+    s1::_ObservedBroadcastStyle, s2::_ObservedBroadcastStyle
+) = _promote_observed_style(
+    Base.Broadcast.result_style(_unwrap_observed_style(s1), _unwrap_observed_style(s2))
 )
-
-Base.Broadcast.BroadcastStyle(
-    ::_ObservedBroadcastStyle{0}, b::Base.Broadcast.Style{Tuple}
-) = b
-Base.Broadcast.BroadcastStyle(
-    a::_ObservedBroadcastStyle, ::Base.Broadcast.Style{Tuple}
-) = a
+Base.Broadcast.result_style(
+    s1::_ObservedBroadcastStyle, s2::Base.Broadcast.BroadcastStyle
+) = _promote_observed_style(
+    Base.Broadcast.result_style(_unwrap_observed_style(s1), s2)
+)
+Base.Broadcast.result_style(
+    s1::Base.Broadcast.BroadcastStyle, s2::_ObservedBroadcastStyle
+) = _promote_observed_style(
+    Base.Broadcast.result_style(s1, _unwrap_observed_style(s2))
+)
 
 _to_observed_bc(
     bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{N}}

@@ -109,9 +109,10 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     # UnPack
     :unpack,
     # Base.Broadcast (documented Customizing Broadcasting interface in Julia's Interfaces manual
-    # and `base/broadcast.jl`; `AbstractArrayStyle`, `DefaultArrayStyle`, `Style`, `Broadcasted`,
-    # and `broadcasted` are not declared `public` on Julia 1.10-1.13)
-    :AbstractArrayStyle, :Broadcasted, :DefaultArrayStyle, :Style, :broadcasted,
+    # and `base/broadcast.jl`, with explicit docstrings on `result_style` in Julia 1.10 and 1.13;
+    # `Broadcasted`, `DefaultArrayStyle`, `broadcasted`, and `result_style` are not declared
+    # `public` on Julia 1.10-1.13)
+    :Broadcasted, :DefaultArrayStyle, :broadcasted, :result_style,
     # Base.Iterators (documented APIs not declared public until Julia 1.12)
     :filter, :map, :reverse,
     # Base

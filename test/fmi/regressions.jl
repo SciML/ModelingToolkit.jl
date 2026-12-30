@@ -4368,6 +4368,81 @@ function Base.copyto!(
     return dest
 end
 
+struct _NamedStyleFMI{S <: Base.Broadcast.BroadcastStyle} <: Base.Broadcast.AbstractArrayStyle{1} end
+
+struct _NamedVecFMI{T, L} <: AbstractVector{T}
+    data::Vector{T}
+    label::L
+end
+
+Base.size(v::_NamedVecFMI) = size(v.data)
+Base.axes(v::_NamedVecFMI) = axes(v.data)
+Base.getindex(v::_NamedVecFMI, i::Int) = v.data[i]
+Base.BroadcastStyle(::Type{<:_NamedVecFMI}) =
+    _NamedStyleFMI{Base.Broadcast.DefaultArrayStyle{1}}()
+Base.BroadcastStyle(::_NamedStyleFMI{A}, ::_NamedStyleFMI{B}) where {A, B} =
+    _NamedStyleFMI{typeof(Base.Broadcast.result_style(A(), B()))}()
+Base.BroadcastStyle(a::_NamedStyleFMI, ::Base.Broadcast.DefaultArrayStyle) = a
+Base.BroadcastStyle(::Base.Broadcast.DefaultArrayStyle, b::_NamedStyleFMI) = b
+Base.BroadcastStyle(a::_NamedStyleFMI, ::Base.Broadcast.AbstractArrayStyle) = a
+Base.BroadcastStyle(::Base.Broadcast.AbstractArrayStyle, b::_NamedStyleFMI) = b
+Base.BroadcastStyle(a::_NamedStyleFMI, ::Base.Broadcast.BroadcastStyle) = a
+Base.BroadcastStyle(::Base.Broadcast.BroadcastStyle, b::_NamedStyleFMI) = b
+
+_unwrap_named_fmi(v::_NamedVecFMI) = v.data
+_unwrap_named_fmi(bc::Base.Broadcast.Broadcasted) =
+    Base.Broadcast.Broadcasted(bc.f, map(_unwrap_named_fmi, bc.args), bc.axes)
+_unwrap_named_fmi(x) = x
+
+function _find_label_fmi(x::_NamedVecFMI, rest...)
+    return x.label
+end
+function _find_label_fmi(bc::Base.Broadcast.Broadcasted, rest...)
+    lbl = _find_label_fmi(bc.args...)
+    return lbl === nothing ? _find_label_fmi(rest...) : lbl
+end
+_find_label_fmi(_, rest...) = _find_label_fmi(rest...)
+_find_label_fmi() = nothing
+
+function Base.copy(bc::Base.Broadcast.Broadcasted{<:_NamedStyleFMI})
+    lbl = _find_label_fmi(bc.args...)
+    raw = Base.copy(
+        Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}}(
+            bc.f, map(_unwrap_named_fmi, bc.args), bc.axes
+        )
+    )
+    return _NamedVecFMI(raw, lbl)
+end
+
+struct _TaggedVecFMI <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+
+Base.size(v::_TaggedVecFMI) = size(v.data)
+Base.axes(v::_TaggedVecFMI) = axes(v.data)
+Base.getindex(v::_TaggedVecFMI, i::Int) = v.data[i]
+Base.BroadcastStyle(::Type{_TaggedVecFMI}) = Base.Broadcast.Style{_TaggedVecFMI}()
+Base.BroadcastStyle(
+    ::Base.Broadcast.Style{_TaggedVecFMI}, ::Base.Broadcast.DefaultArrayStyle{0}
+) = Base.Broadcast.Style{_TaggedVecFMI}()
+Base.BroadcastStyle(
+    ::Base.Broadcast.Style{_TaggedVecFMI}, ::Base.Broadcast.DefaultArrayStyle{1}
+) = Base.Broadcast.Style{_TaggedVecFMI}()
+
+_unwrap_tagged_fmi(v::_TaggedVecFMI) = v.data
+_unwrap_tagged_fmi(bc::Base.Broadcast.Broadcasted) =
+    Base.Broadcast.Broadcasted(bc.f, map(_unwrap_tagged_fmi, bc.args), bc.axes)
+_unwrap_tagged_fmi(x) = x
+
+function Base.copy(bc::Base.Broadcast.Broadcasted{Base.Broadcast.Style{_TaggedVecFMI}})
+    raw = Base.copy(
+        Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}}(
+            bc.f, map(_unwrap_tagged_fmi, bc.args), bc.axes
+        )
+    )
+    return _TaggedVecFMI(raw)
+end
+
 @testset "Completed-history query cleanup on error and instance preservation" begin
     fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
@@ -4850,6 +4925,60 @@ end
             @test setups[] == 1
             @test frees[] == 1
             @test isempty(fmu.components)
+
+            # Peer-owned BroadcastStyle (matching NamedDims's signature shape) preserves
+            # container type, axis metadata, label, and cleanup (scalar/fused reuse one
+            # instance; vector forms unwrap to DefaultArrayStyle in the peer's copy and
+            # still release every temporary instance).
+            nv = _NamedVecFMI([2.0, 3.0], :sample)
+            for (single_scope, fn, expected) in (
+                    (true, s -> nv .+ obsfn.(Ref(s.u[3]), Ref(s.prob.p), s.t[3]), [2.02, 3.02]),
+                    (true, s -> obsfn.(Ref(s.u[3]), Ref(s.prob.p), s.t[3]) .+ nv, [2.02, 3.02]),
+                    (true, s -> nv .+ (2.0 .* obsfn.(Ref(s.u[3]), Ref(s.prob.p), s.t[3]) .+ 1.0), [3.04, 4.04]),
+                    (true, s -> (2.0 .* obsfn.(Ref(s.u[3]), Ref(s.prob.p), s.t[3]) .+ 1.0) .+ nv, [3.04, 4.04]),
+                    (false, s -> nv .+ obsfn.(s.u[2:3], Ref(s.prob.p), s.t[2:3]), [2.01, 3.02]),
+                    (false, s -> obsfn.(s.u[2:3], Ref(s.prob.p), s.t[2:3]) .+ nv, [2.01, 3.02]),
+                )
+                s_nv = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+                setups[] = 0
+                frees[] = 0
+                res_nv = fn(s_nv)
+                @test res_nv isa _NamedVecFMI{Float64, Symbol}
+                @test res_nv.label === :sample
+                @test axes(res_nv) == (Base.OneTo(2),)
+                @test res_nv.data ≈ expected atol = 1.0e-10
+                if single_scope
+                    @test setups[] == 1
+                else
+                    @test setups[] >= 1
+                end
+                @test frees[] == setups[]
+                @test isempty(fmu.components)
+            end
+
+            # Custom Style{T} with rule against DefaultArrayStyle preserves container and cleanup
+            tv = _TaggedVecFMI([2.0, 3.0])
+            for (single_scope, fn, expected) in (
+                    (true, s -> tv .+ obsfn.(Ref(s.u[3]), Ref(s.prob.p), s.t[3]), [2.02, 3.02]),
+                    (true, s -> obsfn.(Ref(s.u[3]), Ref(s.prob.p), s.t[3]) .+ tv, [2.02, 3.02]),
+                    (false, s -> tv .+ obsfn.(s.u[2:3], Ref(s.prob.p), s.t[2:3]), [2.01, 3.02]),
+                    (false, s -> obsfn.(s.u[2:3], Ref(s.prob.p), s.t[2:3]) .+ tv, [2.01, 3.02]),
+                )
+                s_tv = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+                setups[] = 0
+                frees[] = 0
+                res_tv = fn(s_tv)
+                @test res_tv isa _TaggedVecFMI
+                @test axes(res_tv) == (Base.OneTo(2),)
+                @test res_tv.data ≈ expected atol = 1.0e-10
+                if single_scope
+                    @test setups[] == 1
+                else
+                    @test setups[] >= 1
+                end
+                @test frees[] == setups[]
+                @test isempty(fmu.components)
+            end
 
             # Exception during in-place and fused broadcasts releases the single scoped instance
             sol_err = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
