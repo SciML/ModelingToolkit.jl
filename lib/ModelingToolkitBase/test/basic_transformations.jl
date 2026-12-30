@@ -3,7 +3,8 @@ using LinearAlgebra, Symbolics
 using ModelingToolkitStandardLibrary.Blocks: RealInput, RealOutput
 using Symbolics: value
 using SymbolicUtils: symtype, _iszero, FnType
-using ModelingToolkitBase: SymbolicContinuousCallback
+using ModelingToolkitBase: SymbolicContinuousCallback, SymbolicDiscreteCallback
+import SciMLBase
 
 @independent_variables t
 D = Differential(t)
@@ -498,6 +499,49 @@ end
     sol = solve(prob, Tsit5(); abstol = 1.0e-10, reltol = 1.0e-10)
     @test sol[x][end] ≈ exp(-2.0) rtol = 1.0e-8
     @test sol[y][end] ≈ exp(-3.0) rtol = 1.0e-8
+end
+
+gain(g::Gain) = g.k
+@register_symbolic gain(g::AbstractFoo)
+
+@testset "`respecialize` with events" begin
+    @parameters (f::AbstractFoo)(..) = Gain(2.0)
+    @variables x(t) = 1.0 y(t) = 1.0
+    @discretes q(t)::AbstractFoo = Gain(3.0) c(t) = 1.0 d(t) = 1.0
+    keep = [x ~ f(Pre(x)) / 2]
+    clock = SciMLBase.Clock(0.5; phase = 0.25)
+    @named sys = System(
+        [D(x) ~ -f(x) / 2, D(y) ~ -y], t, [x, y], [f, q, c, d];
+        continuous_events = [
+            SymbolicContinuousCallback(
+                [f(t - 0.5)^2 ~ 0.16], [x ~ f(Pre(x)), c ~ Pre(c) + 1]; initialize = keep, finalize = keep,
+                discrete_parameters = [c], initialize_save_discretes = false
+            ),
+        ],
+        discrete_events = [
+            SymbolicDiscreteCallback(
+                [0.4], [y ~ f(Pre(y)), d ~ Pre(d) + 1]; initialize = keep, finalize = keep,
+                discrete_parameters = [d], initialize_save_discretes = false
+            ),
+            (f(t) == 1.2) => [y ~ f(Pre(y))],
+            clock => [y ~ gain(Pre(q)) * Pre(y)],
+            [0.5] => [f(y) ~ 4 * Pre(y)],
+        ]
+    )
+    sys = mtkcompile(sys)
+    sys2 = respecialize(sys)
+    newps = Dict(string(p) => symtype(p) for p in ModelingToolkitBase.get_ps(sys2))
+    @test newps["f"] == FnType{Tuple, Real, Gain}
+    @test newps["q(t)"] == Gain
+    sols = map((sys, sys2)) do s
+        solve(ODEProblem(s, [], (0.0, 1.0)), Tsit5(); tstops = [0.6], abstol = 1.0e-10, reltol = 1.0e-10)
+    end
+    @test sols[2][x][end] ≈ 4 * exp(-1.0) rtol = 1.0e-8
+    @test sols[2][y][end] ≈ 72 * exp(-1.0) rtol = 1.0e-8
+    @test sols[1].t == sols[2].t
+    @test sols[1].u == sols[2].u
+    @test sols[1][c] == sols[2][c]
+    @test sols[1][d] == sols[2][d]
 end
 
 @testset "`respecialize` substitutes shared subexpressions once" begin
