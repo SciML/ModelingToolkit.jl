@@ -593,7 +593,8 @@ function isolate_linear_derivatives!(sys::System, eqs::Vector{Equation})
     end
 
     candidate_list = collect(values(candidates))
-    sort!(candidate_list; by = candidate ->
+    sort!(
+        candidate_list; by = candidate ->
         (-(operation(candidate[2])::Differential).order, candidate[1])
     )
     for (i, deriv) in candidate_list
