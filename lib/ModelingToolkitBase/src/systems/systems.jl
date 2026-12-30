@@ -545,6 +545,21 @@ function __mtkcompile(
     return sys
 end
 
+function order_reduction_derivatives!(
+        derivatives::Vector{SymbolicT}, D::Differential, deriv::SymbolicT
+    )
+    empty!(derivatives)
+    cur = only(arguments(deriv))
+    order = (operation(deriv)::Differential).order
+    for _ in 1:(order - 1)
+        lhs = D(cur)
+        push!(derivatives, lhs)
+        cur = default_toterm(lhs)
+    end
+    push!(derivatives, D(cur))
+    return derivatives
+end
+
 function isolate_linear_derivatives!(sys::System, eqs::Vector{Equation})
     vars = SU.IRStructureSearchBuffer(get_irstructure(sys), Set{SymbolicT}())
     candidates = Dict{SymbolicT, Tuple{Int, SymbolicT}}()
@@ -569,16 +584,27 @@ function isolate_linear_derivatives!(sys::System, eqs::Vector{Equation})
         end
     end
 
+    D = Differential(get_iv(sys))
+    defined = Set{SymbolicT}()
+    derivatives = SymbolicT[]
+    for eq in eqs
+        isdifferential(eq.lhs) || continue
+        union!(defined, order_reduction_derivatives!(derivatives, D, eq.lhs))
+    end
+
     for (i, deriv) in values(candidates)
         iszero(i) && continue
         eq = eqs[i]
         order = (operation(deriv)::Differential).order
+        order_reduction_derivatives!(derivatives, D, deriv)
+        any(slot -> slot in defined, derivatives) && continue
         empty!(vars)
         SU.search_variables!(vars, eq.rhs; is_atomic = OnlyOperatorIsAtomic{Differential}())
         any(v -> (operation(v)::Differential).order >= order, vars) && continue
         coeff, offset, islinear = get_linear_expander_for!(sys, deriv, true)(eq.lhs)
         islinear && !_iszero(coeff) || continue
         eqs[i] = deriv ~ (eq.rhs - offset) / coeff
+        union!(defined, derivatives)
     end
     return eqs
 end
