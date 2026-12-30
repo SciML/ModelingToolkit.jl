@@ -4,6 +4,7 @@ using Random, StableRNGs, NonlinearSolve
 using OrdinaryDiffEq, StochasticDiffEq, Statistics
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 using BenchmarkTools
+using Accessors: @reset
 using Symbolics: SymbolicT, unwrap
 import SymbolicIndexingInterface as SII
 MT = ModelingToolkitBase
@@ -124,7 +125,7 @@ mtjumps = jprob.discrete_jump_aggregation
 @test abs(mtjumps.rates[1](u, p, tf) - jump1.rate(u, p, tf)) < 10 * eps()
 @test abs(mtjumps.rates[2](u, p, tf) - jump2.rate(u, p, tf)) < 10 * eps()
 
-ModelingToolkitBase.@set! mtintegrator.p = parameter_values(jprob)
+@reset mtintegrator.p = parameter_values(jprob)
 mtjumps.affects![1](mtintegrator)
 jump1.affect!(integrator)
 @test all(integrator.u .== mtintegrator.u)

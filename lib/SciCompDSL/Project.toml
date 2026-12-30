@@ -1,15 +1,15 @@
 name = "SciCompDSL"
 uuid = "91a8cdf1-4ca6-467b-a780-87fda3fff15e"
 authors = ["Aayush Sabharwal <aayush.sabharwal@gmail.com>"]
-version = "1.0.6"
+version = "1.0.7"
 
 [deps]
+Accessors = "7d9f7c33-5ae7-4f3b-8dc6-eff91059b697"
 DocStringExtensions = "ffbed154-4ef7-542d-bbb7-c09d3a79fcae"
 MLStyle = "d8e11817-5142-5d16-987a-aa16d5891078"
 ModelingToolkitBase = "7771a370-6774-4173-bd38-47e70ca0b839"
 OrderedCollections = "bac558e1-5e72-5ebc-8fee-abe8a469f55d"
 PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
-Setfield = "efcf1570-3423-57d1-acb7-fd33fddbac46"
 SymbolicIndexingInterface = "2efcf032-c050-4f8e-a9bb-153293bab1f5"
 SymbolicUtils = "d1185830-fcd6-423d-90d6-eec64667417b"
 Symbolics = "0c5d862f-8b57-4792-8d23-62f2024744c7"
@@ -26,6 +26,7 @@ ModelingToolkitBase = {path = "../ModelingToolkitBase"}
 SciCompDSLDynamicQuantitiesExt = "DynamicQuantities"
 
 [compat]
+Accessors = "0.1.42"
 Distributions = "0.25.88"
 DocStringExtensions = "0.9.5, 0.10"
 DynamicQuantities = "1.13"
@@ -38,7 +39,6 @@ OrdinaryDiffEqTsit5 = "2"
 Pkg = "1"
 PrecompileTools = "1.2.1"
 SafeTestsets = "0.1"
-Setfield = "1.1"
 SymbolicIndexingInterface = "0.3.46"
 SymbolicUtils = "4.35.3"
 Symbolics = "7.37"

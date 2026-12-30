@@ -287,8 +287,8 @@ function remove_analysis_points(sys::AbstractSystem)
             push!(eqs, eq)
         end
     end
-    @set! sys.eqs = eqs
-    @set! sys.systems = map(remove_analysis_points, get_systems(sys))
+    @reset sys.eqs = eqs
+    @reset sys.systems = map(remove_analysis_points, get_systems(sys))
 
     return sys
 end
@@ -433,7 +433,7 @@ function modify_nested_subsystem(
             # recurse into new subsystem
             newsys, vars = _helper(get_systems(sys)[idx], i + 1)
             # update this system with modified subsystem
-            @set! sys.systems[idx] = newsys
+            @reset sys.systems[idx] = newsys
         end
         # only namespace variables from inner systems
         if i != 1
@@ -576,7 +576,7 @@ function apply_transformation(tf::Break, sys::AbstractSystem)
         ap_idx === nothing &&
             error("Analysis point $(nameof(tf.ap)) not found in system $(nameof(sys)).")
         breaksys_eqs = copy(get_eqs(breaksys))
-        @set! breaksys.eqs = breaksys_eqs
+        @reset breaksys.eqs = breaksys_eqs
 
         ap = value(breaksys_eqs[ap_idx].rhs)::AnalysisPoint
         deleteat!(breaksys_eqs, ap_idx)
@@ -590,9 +590,9 @@ function apply_transformation(tf::Break, sys::AbstractSystem)
                 if tf.outputs_to_params
                     breaksys, (out_var,) = modify_nested_subsystem(breaksys, renamespace(breaksys, out)) do outsys
                         new_dvs = copy(get_unknowns(outsys))
-                        @set! outsys.unknowns = new_dvs
+                        @reset outsys.unknowns = new_dvs
                         new_ps = copy(get_ps(outsys))
-                        @set! outsys.ps = new_ps
+                        @reset outsys.ps = new_ps
 
                         out_var = ap_var(toggle_namespacing(outsys, false))
                         unknown_to_parameter!(new_dvs, new_ps, out_var)
@@ -615,9 +615,9 @@ function apply_transformation(tf::Break, sys::AbstractSystem)
                     insert!(namespace, 1, nameof(breaksys))
                     breaksys, _ = modify_nested_subsystem(breaksys, @view(namespace[1:(end - 1)])) do apsys
                         new_dvs = copy(get_unknowns(apsys))
-                        @set! apsys.unknowns = new_dvs
+                        @reset apsys.unknowns = new_dvs
                         new_ps = copy(get_ps(apsys))
-                        @set! apsys.ps = new_ps
+                        @reset apsys.ps = new_ps
                         var_in_apsys = getvar(apsys, namespace[end]; namespace = false)
                         unknown_to_parameter!(new_dvs, new_ps, unwrap(var_in_apsys))
                         return apsys, ()
@@ -709,7 +709,7 @@ function apply_transformation(tf::PerturbOutput, sys::AbstractSystem)
             error("Analysis point $(nameof(tf.ap)) not found in system $(nameof(sys)).")
         # modified equations
         ap_sys_eqs = copy(get_eqs(ap_sys))
-        @set! ap_sys.eqs = ap_sys_eqs
+        @reset ap_sys.eqs = ap_sys_eqs
         ap = value(ap_sys_eqs[ap_idx].rhs)::AnalysisPoint
         # remove analysis point
         deleteat!(ap_sys_eqs, ap_idx)
@@ -724,11 +724,11 @@ function apply_transformation(tf::PerturbOutput, sys::AbstractSystem)
         # add variable
         unks = copy(get_unknowns(ap_sys))
         push!(unks, new_var)
-        @set! ap_sys.unknowns = unks
+        @reset ap_sys.unknowns = unks
         # add default
         defs = copy(get_initial_conditions(ap_sys))
         defs[new_var] = new_def
-        @set! ap_sys.initial_conditions = defs
+        @reset ap_sys.initial_conditions = defs
 
         tf.with_output || return ap_sys, (new_var,)
 
@@ -792,7 +792,7 @@ function apply_transformation(tf::AddVariable, sys::AbstractSystem)
         # add variable
         unks = copy(get_unknowns(ap_sys))
         push!(unks, new_var)
-        @set! ap_sys.unknowns = unks
+        @reset ap_sys.unknowns = unks
         return ap_sys, (new_var,)
     end
 end
@@ -848,11 +848,11 @@ function apply_transformation(cst::ComplementarySensitivityTransform, sys::Abstr
     # `PerturbOutput` adds the equation `input + _du ~ output`
     # but comp sensitivity wants `output + du ~ input`. Thus, `du ~ -_du`.
     eqs = copy(get_eqs(sys))
-    @set! sys.eqs = eqs
+    @reset sys.eqs = eqs
     push!(eqs, du ~ -wrap(_du))
 
     defs = copy(get_initial_conditions(sys))
-    @set! sys.initial_conditions = defs
+    @reset sys.initial_conditions = defs
     defs[du] = -wrap(_du)
     return sys, (du, u)
 end

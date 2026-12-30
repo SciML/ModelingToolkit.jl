@@ -27,7 +27,7 @@ function extract_top_level_statemachines(sys::System)
             push!(newsubsystems, newsubsys)
             append!(statemachines, sub_statemachines)
         end
-        @set! sys.systems = newsubsystems
+        @reset sys.systems = newsubsystems
         return sys, statemachines
     end
 end
@@ -38,8 +38,8 @@ end
 Return `sys` with all equations (including those in subsystems) removed.
 """
 function remove_child_equations(sys::System)
-    @set! sys.eqs = Equation[]
-    @set! sys.systems = map(remove_child_equations, get_systems(sys))
+    @reset sys.eqs = Equation[]
+    @reset sys.systems = map(remove_child_equations, get_systems(sys))
     return sys
 end
 
@@ -67,8 +67,8 @@ function inputs_to_parameters!(state::TearingState, inputsyms::OrderedSet{Symbol
     (; sys, fullvars) = state
 
     if isempty(inputsyms)
-        @set! sys.inputs = inputsyms
-        @set! sys.outputs = outputsyms
+        @reset sys.inputs = inputsyms
+        @reset sys.outputs = outputsyms
         state.sys = sys
         return state
     end
@@ -89,13 +89,13 @@ function inputs_to_parameters!(state::TearingState, inputsyms::OrderedSet{Symbol
         MTKBase.is_variable_floatingpoint(var) || continue
         binds[split_indexed_var(var)[1]] = COMMON_MISSING
     end
-    @set! sys.unknowns = setdiff(unknowns(sys), inputsyms)
+    @reset sys.unknowns = setdiff(unknowns(sys), inputsyms)
     ps = copy(parameters(sys))
     append!(ps, inputsyms)
-    @set! sys.inputs = inputsyms
-    @set! sys.outputs = outputsyms
-    @set! sys.ps = ps
-    @set! sys.bindings = ROSymmapT(binds)
+    @reset sys.inputs = inputsyms
+    @reset sys.outputs = outputsyms
+    @reset sys.ps = ps
+    @reset sys.bindings = ROSymmapT(binds)
     state.sys = sys
     return state
 end
@@ -221,7 +221,7 @@ function mtkcompile!(
         state.structure.only_discrete = true
         state = MTKTearing.shift_discrete_system(state)
         sys = state.sys
-        @set! sys.is_discrete = true
+        @reset sys.is_discrete = true
         state.sys = sys
     end
 
@@ -261,7 +261,7 @@ function _mtkcompile!(
     # that later passes treat them like the parameters the inputs above are turned into.
     if !isempty(input_parameters)
         sys = state.sys
-        @set! sys.inputs = union(MTKBase.get_inputs(sys), input_parameters)
+        @reset sys.inputs = union(MTKBase.get_inputs(sys), input_parameters)
         state.sys = sys
     end
     eliminate_perfect_aliases!(state; verbose)
@@ -289,7 +289,7 @@ function _mtkcompile!(
         state, sys; fully_determined, dummy_derivative, verbose, kwargs...
     )
     fullunknowns = [observables(sys); unknowns(sys)]
-    @set! sys.observed = MTKBase.topsort_equations(sys, observed(sys), fullunknowns; verbose)
+    @reset sys.observed = MTKBase.topsort_equations(sys, observed(sys), fullunknowns; verbose)
     sys = state.sys = MTKBase.invalidate_cache!(sys)
 
     return sys
