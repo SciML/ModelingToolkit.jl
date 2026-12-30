@@ -4328,6 +4328,24 @@ end
     end
 end
 
+struct _HostStyleFMI <: Base.Broadcast.AbstractArrayStyle{1} end
+
+struct _HostVecFMI{T} <: AbstractVector{T}
+    data::Vector{T}
+    hits::Base.RefValue{Int}
+end
+
+Base.size(v::_HostVecFMI) = size(v.data)
+Base.getindex(v::_HostVecFMI, i::Int) = v.data[i]
+Base.setindex!(v::_HostVecFMI, x, i::Int) = (v.data[i] = x)
+Base.BroadcastStyle(::Type{<:_HostVecFMI}) = _HostStyleFMI()
+function Base.Broadcast.materialize!(
+        ::_HostStyleFMI, dest::_HostVecFMI, bc::Base.Broadcast.Broadcasted
+    )
+    dest.hits[] += 1
+    return copyto!(dest.data, bc)
+end
+
 @testset "Completed-history query cleanup on error and instance preservation" begin
     fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
@@ -4412,12 +4430,130 @@ end
     @test SciMLBase.successful_retcode(solve!(it))
     @test isempty(fmu.components)
 
-    # In-place broadcast cleanup works without extending Base.Broadcast.materialize!
-    sol_ip = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
-    dest_ip = zeros(length(sol_ip.t))
-    dest_ip .= obsfn.(sol_ip.u, (sol_ip.prob.p,), sol_ip.t)
-    @test dest_ip ≈ sol_ip[sys.adder.out] atol = 1.0e-10
-    @test isempty(fmu.components)
+    # Direct broadcasts reuse one scoped replay instance without extending Base.Broadcast.materialize!
+    setups = Ref(0)
+    frees = Ref(0)
+    orig_setup = fmu.cSetupExperiment
+    orig_free = fmu.cFreeInstance
+    function count_setup(inst, tol_def, tol, t0, stop_def, stop)
+        setups[] += 1
+        return ccall(
+            orig_setup, Cuint, (Ptr{Cvoid}, Cint, Cdouble, Cdouble, Cint, Cdouble),
+            inst, tol_def, tol, t0, stop_def, stop
+        )
+    end
+    function count_free(inst)
+        frees[] += 1
+        ccall(orig_free, Cvoid, (Ptr{Cvoid},), inst)
+        return nothing
+    end
+    setup_hook = @cfunction(
+        $count_setup, Cuint, (Ptr{Cvoid}, Cint, Cdouble, Cdouble, Cint, Cdouble)
+    )
+    free_hook = @cfunction($count_free, Cvoid, (Ptr{Cvoid},))
+    fmu.cSetupExperiment = Base.unsafe_convert(Ptr{Cvoid}, setup_hook)
+    fmu.cFreeInstance = Base.unsafe_convert(Ptr{Cvoid}, free_hook)
+    GC.@preserve setup_hook free_hook begin
+        try
+            # In-place Vector
+            sol_ip = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            dest_ip = zeros(length(sol_ip.t))
+            setups[] = 0
+            frees[] = 0
+            dest_ip .= obsfn.(sol_ip.u, (sol_ip.prob.p,), sol_ip.t)
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+            @test dest_ip ≈ sol_ip.t atol = 1.0e-10
+
+            # Out-of-place
+            sol_oop = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            setups[] = 0
+            frees[] = 0
+            res_oop = obsfn.(sol_oop.u, Ref(sol_oop.prob.p), sol_oop.t)
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+            @test res_oop ≈ sol_oop.t atol = 1.0e-10
+
+            # In-place SubArray view (StridedArray)
+            sol_v = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            buf_v = zeros(length(sol_v.t) + 2)
+            dest_view = view(buf_v, 2:(length(sol_v.t) + 1))
+            setups[] = 0
+            frees[] = 0
+            dest_view .= obsfn.(sol_v.u, Ref(sol_v.prob.p), sol_v.t)
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+            @test dest_view ≈ sol_v.t atol = 1.0e-10
+
+            # FullSpecialize in-place and out-of-place
+            prob_fs = ODEProblem{true, SciMLBase.FullSpecialize}(
+                sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04)
+            )
+            sol_fs_ip = solve(prob_fs, Tsit5(); dt = 0.01, adaptive = false)
+            dest_fs = zeros(length(sol_fs_ip.t))
+            setups[] = 0
+            frees[] = 0
+            dest_fs .= obsfn.(sol_fs_ip.u, Ref(sol_fs_ip.prob.p), sol_fs_ip.t)
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+            @test dest_fs ≈ sol_fs_ip.t atol = 1.0e-10
+
+            sol_fs_oop = solve(prob_fs, Tsit5(); dt = 0.01, adaptive = false)
+            setups[] = 0
+            frees[] = 0
+            res_fs_oop = obsfn.(sol_fs_oop.u, Ref(sol_fs_oop.prob.p), sol_fs_oop.t)
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+            @test res_fs_oop ≈ sol_fs_oop.t atol = 1.0e-10
+
+            # Custom BroadcastStyle destination with its own materialize! stays unambiguous
+            sol_h = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            host_hits = Ref(0)
+            host_dest = _HostVecFMI(zeros(length(sol_h.t)), host_hits)
+            setups[] = 0
+            frees[] = 0
+            host_dest .= obsfn.(sol_h.u, Ref(sol_h.prob.p), sol_h.t)
+            @test host_hits[] == 1
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+            @test host_dest.data ≈ sol_h.t atol = 1.0e-10
+
+            # Fused broadcast preserves semantics and releases temp instance
+            sol_f = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            dest_fused = zeros(length(sol_f.t))
+            dest_fused .= 2.0 .* obsfn.(sol_f.u, Ref(sol_f.prob.p), sol_f.t) .+ 1.0
+            @test dest_fused ≈ 2.0 .* sol_f.t .+ 1.0 atol = 1.0e-10
+            @test isempty(fmu.components)
+
+            # Exception during in-place broadcast releases the single scoped instance
+            sol_err = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            dest_err = zeros(length(sol_err.t))
+            fmu.cGetReal = Base.unsafe_convert(Ptr{Cvoid}, get_real_hook)
+            GC.@preserve get_real_hook begin
+                try
+                    setups[] = 0
+                    frees[] = 0
+                    @test_throws r"FMU Error in fmi2GetReal" (
+                        dest_err .= obsfn.(sol_err.u, Ref(sol_err.prob.p), sol_err.t)
+                    )
+                    @test setups[] == 1
+                    @test frees[] == 1
+                    @test isempty(fmu.components)
+                finally
+                    fmu.cGetReal = orig_get_real
+                end
+            end
+        finally
+            fmu.cSetupExperiment = orig_setup
+            fmu.cFreeInstance = orig_free
+        end
+    end
 end
 
 @testset "Lazy Model Exchange replay preserves original native experiment start" begin

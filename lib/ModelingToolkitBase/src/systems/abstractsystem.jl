@@ -507,6 +507,11 @@ end
 
 const _OBSERVED_SCOPE_KEY = :__mtk_observed_scope__
 
+mutable struct _ObservedScope
+    cache::Union{Nothing, IdDict{Any, Any}}
+end
+_ObservedScope() = _ObservedScope(nothing)
+
 function _close_observed_scope!(scope::IdDict{Any, Any})
     failures = Any[]
     for val in values(scope)
@@ -523,16 +528,17 @@ function _close_observed_scope!(scope::IdDict{Any, Any})
     return nothing
 end
 
-function _with_observed_cleanup_scope(f::F) where {F}
-    existing = get(task_local_storage(), _OBSERVED_SCOPE_KEY, nothing)
-    existing !== nothing && return f()
-    scope = IdDict{Any, Any}()
-    return task_local_storage(_OBSERVED_SCOPE_KEY, scope) do
-        try
-            return f()
-        finally
-            _close_observed_scope!(scope)
-        end
+function _with_observed_cleanup_scope(f::F, args::Vararg{Any, N}) where {F, N}
+    tls = task_local_storage()
+    get(tls, _OBSERVED_SCOPE_KEY, nothing) !== nothing && return f(args...)
+    scope = _ObservedScope()
+    tls[_OBSERVED_SCOPE_KEY] = scope
+    try
+        return f(args...)
+    finally
+        delete!(tls, _OBSERVED_SCOPE_KEY)
+        cache = scope.cache
+        cache === nothing || _close_observed_scope!(cache)
     end
 end
 
@@ -540,16 +546,28 @@ end
     observed_scope_cache(f, key)
 
 When called inside a batched observed evaluation (such as indexing a timeseries
-solution over all saved points), return `(value, true)` from the scope-local cache for
-`key`, creating and storing `value = f()` on first access. Every cached value is
-closed via `Base.close` when the enclosing batched evaluation finishes or throws.
-Outside a batched evaluation, return `(nothing, false)`.
+solution over saved points or broadcasting an observed function), return `(value, true)`
+from the scope-local cache for `key`, creating and storing `value = f()` on first access.
+Every cached value is closed via `Base.close` when the enclosing batched evaluation
+finishes or throws. Outside a batched evaluation, return `(nothing, false)`.
 """
 function observed_scope_cache(f, key)
     scope = get(task_local_storage(), _OBSERVED_SCOPE_KEY, nothing)
     scope === nothing && return nothing, false
-    return get!(f, scope::IdDict{Any, Any}, key), true
+    obs_scope = scope::_ObservedScope
+    cache = obs_scope.cache
+    if cache === nothing
+        cache = IdDict{Any, Any}()
+        obs_scope.cache = cache
+    end
+    return get!(f, cache, key), true
 end
+
+_invoke_broadcast_materialize(bc) =
+    invoke(Base.Broadcast.materialize, Tuple{Base.Broadcast.Broadcasted}, bc)
+
+_invoke_broadcast_copyto!(dest, bc) =
+    invoke(Base.copyto!, Tuple{AbstractArray, Base.Broadcast.Broadcasted{Nothing}}, dest, bc)
 
 function Base.Broadcast.materialize(
         bc::Base.Broadcast.Broadcasted{Style, Axes, F}
@@ -557,9 +575,14 @@ function Base.Broadcast.materialize(
         Style <: Union{Nothing, Base.Broadcast.BroadcastStyle},
         Axes, F <: OptionalObservedFunction,
     }
-    return _with_observed_cleanup_scope() do
-        invoke(Base.Broadcast.materialize, Tuple{Base.Broadcast.Broadcasted}, bc)
-    end
+    return _with_observed_cleanup_scope(_invoke_broadcast_materialize, bc)
+end
+
+function Base.copyto!(
+        dest::StridedArray,
+        bc::Base.Broadcast.Broadcasted{Nothing, Axes, F}
+    ) where {Axes, F <: OptionalObservedFunction}
+    return _with_observed_cleanup_scope(_invoke_broadcast_copyto!, dest, bc)
 end
 
 function wrap_optional_observed(sys::AbstractSystem, sym, f)
