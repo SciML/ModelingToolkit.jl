@@ -456,3 +456,93 @@ end
         @test getp(sys, sym)(initial_prob) == value
     end
 end
+
+@testset "partial array slices without full parent array" begin
+    @independent_variables t
+    D = Differential(t)
+
+    @testset "DAE residual with selected 1D slice (split=$split)" for split in (true, false)
+        @variables x(t)[1:4] z(t)
+        xs = collect(x)
+        vars = [xs[1], z, xs[3]]
+        sys = complete(
+            System([D(x[1:2:3]) ~ -x[1:2:3], D(z) ~ -z], t, vars, []; name = :partial);
+            split
+        )
+        iv = [x[i] => Float64(i) for i in [1, 3]]
+        dv = [D(x[i]) => Float64(10 + i) for i in [1, 3]]
+        op = [iv; dv; z => 20.0; D(z) => 30.0]
+        expected = [-12.0, -16.0, -50.0]
+
+        prob = DAEProblem(sys, op, (0.0, 1.0); build_initializeprob = false)
+        out = zeros(3)
+        prob.f(out, prob.du0, prob.u0, prob.p, 0.0)
+        @test out == expected
+
+        prob_oop = DAEProblem{false}(sys, op, (0.0, 1.0); build_initializeprob = false)
+        @test prob_oop.f(prob_oop.du0, prob_oop.u0, prob_oop.p, 0.0) == expected
+
+        Ju = ModelingToolkitBase.ForwardDiff.jacobian(
+            u -> prob_oop.f(prob_oop.du0, u, prob_oop.p, 0.0), prob_oop.u0
+        )
+        Jdu = ModelingToolkitBase.ForwardDiff.jacobian(
+            du -> prob_oop.f(du, prob_oop.u0, prob_oop.p, 0.0), prob_oop.du0
+        )
+        expected_J = [-1.0 0.0 0.0; 0.0 0.0 -1.0; 0.0 -1.0 0.0]
+        @test Ju == expected_J
+        @test Jdu == expected_J
+    end
+
+    @testset "DAE residual with selected 2D slice" begin
+        @variables M(t)[1:3, 1:3]
+        vars = [M[1, 1], M[3, 1], M[1, 3], M[3, 3]]
+        sys = complete(
+            System([D(M[1:2:3, 1:2:3]) ~ -2 * M[1:2:3, 1:2:3]], t, vars, []; name = :partial2d)
+        )
+        iv = [M[1, 1] => 1.0, M[3, 1] => 2.0, M[1, 3] => 3.0, M[3, 3] => 4.0]
+        dv = [D(M[1, 1]) => 10.0, D(M[3, 1]) => 20.0, D(M[1, 3]) => 30.0, D(M[3, 3]) => 40.0]
+        prob = DAEProblem(sys, [iv; dv], (0.0, 1.0); build_initializeprob = false)
+        out = zeros(4)
+        prob.f(out, prob.du0, prob.u0, prob.p, 0.0)
+        @test out == [-12.0, -24.0, -36.0, -48.0]
+    end
+
+    @testset "ODE RHS with partial slice in registered call" begin
+        @variables x(t)[1:4] z(t)
+        partial_sum(v::AbstractVector) = sum(v)
+        @register_symbolic partial_sum(v::AbstractVector)::Float64
+        vars = [x[1], z, x[3]]
+        sys = complete(
+            System(
+                [D(x[1]) ~ -x[1], D(x[3]) ~ -x[3], D(z) ~ partial_sum(x[1:2:3])],
+                t, vars, []; name = :partial_ode
+            )
+        )
+        prob = ODEProblem(
+            sys, [x[1] => 1.0, x[3] => 3.0, z => 20.0], (0.0, 1.0);
+            build_initializeprob = false
+        )
+        out = zeros(3)
+        prob.f(out, prob.u0, prob.p, 0.0)
+        @test out == [-1.0, -3.0, 4.0]
+    end
+
+    @testset "slice referencing omitted elements is not fabricated" begin
+        @variables x(t)[1:4] z(t)
+        partial_sum2(v::AbstractVector) = sum(v)
+        @register_symbolic partial_sum2(v::AbstractVector)::Float64
+        vars = [x[1], z, x[3]]
+        sys = complete(
+            System(
+                [D(x[1]) ~ -x[1], D(x[3]) ~ -x[3], D(z) ~ partial_sum2(x[1:3])],
+                t, vars, []; name = :partial_missing
+            )
+        )
+        prob = ODEProblem(
+            sys, [x[1] => 1.0, x[3] => 3.0, z => 20.0], (0.0, 1.0);
+            build_initializeprob = false
+        )
+        out = zeros(3)
+        @test_throws UndefVarError prob.f(out, prob.u0, prob.p, 0.0)
+    end
+end
