@@ -17,8 +17,8 @@ using Reexport: Reexport, @reexport
     import ImplicitDiscreteSolve
     using ImplicitDiscreteSolve: IDSolve
     import JumpProcesses
-    using JumpProcesses: ConstantRateJump, JumpProblem, JumpSet, MassActionJump,
-        VariableRateJump, needs_depgraph, needs_vartojumps_map,
+    using JumpProcesses: ConstantRateJump, ExtendedJumpArray, JumpProblem, JumpSet,
+        MassActionJump, VariableRateJump, needs_depgraph, needs_vartojumps_map,
         reset_aggregated_jumps!
     # ONLY here for the invalidations
     import REPL
@@ -110,7 +110,7 @@ using SciMLLogging: SciMLLogging, @verbosity_specifier, @SciMLMessage,
     verbosity_to_bool
 import Moshi
 import RecursiveArrayTools
-using RecursiveArrayTools: ArrayPartition, DiffEqArray
+using RecursiveArrayTools: ArrayPartition, DiffEqArray, NamedArrayPartition
 import Graphs: SimpleDiGraph, add_edge!
 import CommonSolve
 using CommonSolve: init, solve
