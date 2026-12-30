@@ -110,10 +110,10 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     :unpack,
     # Base.Iterators (documented APIs not declared public until Julia 1.12)
     :filter, :map, :reverse,
-    # Base
+    # Base (`mightalias` is documented but not declared public)
     Symbol("@__doc__"), :Callable, :Cartesian, :deepcopy_internal, :Experimental,
-    :HasEltype, :JLOptions, :literal_pow, Symbol("@nospecializeinfer"), Symbol("@ntuple"),
-    :ReinterpretArray, :ReshapedArray, :setindex,
+    :HasEltype, :JLOptions, :literal_pow, :mightalias, Symbol("@nospecializeinfer"),
+    Symbol("@ntuple"), :ReinterpretArray, :ReshapedArray, :setindex,
     # Base.Cartesian
     :poplinenum,
     # Base.Experimental
