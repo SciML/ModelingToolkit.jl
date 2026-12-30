@@ -110,6 +110,45 @@ end
     @test du_prob == expected
 end
 
+@testset "automatic mode splits a grid whose outputs only share reads" begin
+    m = 60
+    @variables x(t)[1:m, 1:m]
+    scalars = [only(@variables $(Symbol(:x_, i, :_, j))(t)) for i in 1:m, j in 1:m]
+    @testset "$name" for (name, states) in ("array states" => collect(x), "scalar states" => scalars)
+        at(i, j) = states[mod1(i, m), mod1(j, m)]
+        eqs = [D(at(i, j)) ~ (at(i + 1, j) + at(i - 1, j) + at(i, j + 1) + at(i, j - 1) - 4at(i, j)) * (1 + at(i, j)^2) for i in 1:m for j in 1:m]
+        grid = mtkcompile(System(eqs, t; name = :grid))
+        grid_rhss = [eq.rhs for eq in equations(grid)]
+        grid_p = MTKB.MTKParameters(grid, [])
+        x0 = rand(m^2)
+        iip = build_rhs(grid, grid_rhss; chunk_size = -1)[2]
+        @test expect_chunked(iip)
+        out, whole = zeros(m^2), zeros(m^2)
+        run_expr(iip, out, x0, grid_p, 0.0)
+        run_expr(build_rhs(grid, grid_rhss)[2], whole, x0, grid_p, 0.0)
+        @test out == whole
+    end
+end
+
+@testset "large observed functions are split" begin
+    m = 60
+    @variables x(t)[1:m, 1:m] y(t)[1:m, 1:m]
+    eqs = [
+        [D(x[i, j]) ~ -y[i, j] for i in 1:m for j in 1:m];
+        [y[i, j] ~ (x[mod1(i + 1, m), j] - 2x[i, j] + x[i, mod1(j + 1, m)])^2 / (1 + x[i, j]^2) for i in 1:m for j in 1:m]
+    ]
+    obssys = mtkcompile(System(eqs, t; name = :obssys))
+    x0 = rand(m, m)
+    prob = ODEProblem(obssys, [x => x0], (0.0, 1.0))
+    expected = [(x0[mod1(i + 1, m), j] - 2x0[i, j] + x0[i, mod1(j + 1, m)])^2 / (1 + x0[i, j]^2) for i in 1:m, j in 1:m]
+    opts = MTKB.GeneratedFunctionOptions(; expression = Val{true})
+    @test expect_chunked(MTKB.build_explicit_observed_function(obssys, vec(collect(y)), opts))
+    @test prob[vec(collect(y))] ≈ vec(expected)
+    @test prob[y] isa Matrix{Float64}
+    @test prob[y] ≈ expected
+    @test prob[y[1:2, 3]] ≈ expected[1:2, 3]
+end
+
 @testset "aliased output still works without chunking; chunked with separate buffers is bitwise equal" begin
     @variables y(t)[1:4]
     ring = mtkcompile(System([D(y[i]) ~ y[mod1(i + 1, 4)]^2 for i in 1:4], t; name = :small))

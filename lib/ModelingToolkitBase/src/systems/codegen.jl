@@ -2258,7 +2258,7 @@ Base.@nospecializeinfer function build_explicit_observed_function(
     fns = build_function_wrapper(
         sys, ts, collect(Any, args), BuildFunctionWrapperOptions(;
             p_start, p_end,
-            output_type, wrap_delays, codegen_function_options = opts.codegen
+            output_type, wrap_delays, chunk_size = -1, codegen_function_options = opts.codegen
         )
     )::NTuple{2, Expr}
     if expression === Val{true}
