@@ -121,6 +121,10 @@ function (s::SymbolicUtils.Substituter)(aff::AffectSystem)
     @reset sys.guesses = Dict(s(k) => s(v) for (k, v) in get_guesses(sys))
     @reset sys.unknowns = s(get_unknowns(sys))
     @reset sys.ps = s(get_ps(sys))
+    if is_split(sys)
+        @reset sys.index_cache = nothing
+        @reset sys.index_cache = IndexCache(sys)
+    end
     return AffectSystem(sys, s(aff.unknowns), s(aff.parameters), s(aff.discretes))
 end
 
