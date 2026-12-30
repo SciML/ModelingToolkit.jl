@@ -45,3 +45,17 @@ end
     @test isequal(first(equations(residual)), D(x) ~ p)
     @test isequal(last(equations(residual)), 0 ~ y - p / 2)
 end
+
+@testset "Order reduction preserves colliding residuals" begin
+    @variables x(t) xˍt(t) y(t)
+    @parameters p
+    D2 = Differential(t, 2)
+    raw = System([D2(x) ~ p, D(xˍt) / 2 ~ y], t; name = :osc)
+    sys = mtkcompile(raw; fully_determined = false)
+    @test count(eq -> isequal(eq.lhs, D(xˍt)), equations(sys)) == 1
+    @test any(eq -> isequal(eq, 0 ~ y - p / 2), equations(sys))
+    prob = ODEProblem(sys, [x => 0.0, xˍt => 4.0, y => 3.0, p => 6.0], (0.0, 1.0))
+    du = similar(prob.u0)
+    prob.f(du, prob.u0, prob.p, 0.0)
+    @test du == [6.0, 4.0, 0.0]
+end
