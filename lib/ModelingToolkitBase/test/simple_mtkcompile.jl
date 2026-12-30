@@ -58,4 +58,11 @@ end
     du = similar(prob.u0)
     prob.f(du, prob.u0, prob.p, 0.0)
     @test du == [6.0, 4.0, 0.0]
+
+    promoted = mtkcompile(
+        System([D2(x) / 2 ~ p, D(xˍt) / 2 ~ y], t; name = :promoted);
+        fully_determined = false
+    )
+    @test count(eq -> isequal(eq.lhs, D(xˍt)), equations(promoted)) == 1
+    @test any(eq -> isequal(eq, 0 ~ y - p), equations(promoted))
 end

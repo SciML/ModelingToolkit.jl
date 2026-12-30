@@ -592,7 +592,11 @@ function isolate_linear_derivatives!(sys::System, eqs::Vector{Equation})
         union!(defined, order_reduction_derivatives!(derivatives, D, eq.lhs))
     end
 
-    for (i, deriv) in values(candidates)
+    candidate_list = collect(values(candidates))
+    sort!(candidate_list; by = candidate ->
+        (-(operation(candidate[2])::Differential).order, candidate[1])
+    )
+    for (i, deriv) in candidate_list
         iszero(i) && continue
         eq = eqs[i]
         order = (operation(deriv)::Differential).order
