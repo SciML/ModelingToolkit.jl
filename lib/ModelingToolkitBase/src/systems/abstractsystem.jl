@@ -579,7 +579,7 @@ function Base.Broadcast.materialize(
 end
 
 function Base.copyto!(
-        dest::StridedArray,
+        dest::Union{StridedArray, SubArray{<:Any, <:Any, <:StridedArray}},
         bc::Base.Broadcast.Broadcasted{Nothing, Axes, F}
     ) where {Axes, F <: OptionalObservedFunction}
     return _with_observed_cleanup_scope(_invoke_broadcast_copyto!, dest, bc)

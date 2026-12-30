@@ -4488,6 +4488,21 @@ end
             @test isempty(fmu.components)
             @test dest_view ≈ sol_v.t atol = 1.0e-10
 
+            # In-place non-strided index-vector SubArray view
+            sol_iv = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            buf_iv = zeros(length(sol_iv.t) + 3)
+            idx_iv = [7, 2, 5, 1, 4]
+            dest_iv = view(buf_iv, idx_iv)
+            setups[] = 0
+            frees[] = 0
+            dest_iv .= obsfn.(sol_iv.u, Ref(sol_iv.prob.p), sol_iv.t)
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+            @test dest_iv ≈ sol_iv.t atol = 1.0e-10
+            @test buf_iv[idx_iv] ≈ sol_iv.t atol = 1.0e-10
+            @test buf_iv[[3, 6, 8]] == zeros(3)
+
             # FullSpecialize in-place and out-of-place
             prob_fs = ODEProblem{true, SciMLBase.FullSpecialize}(
                 sys, [sys.adder.c => 0.0, sys.adder.value => 0.0], (0.0, 0.04)
@@ -4510,6 +4525,19 @@ end
             @test frees[] == 1
             @test isempty(fmu.components)
             @test res_fs_oop ≈ sol_fs_oop.t atol = 1.0e-10
+
+            sol_fs_iv = solve(prob_fs, Tsit5(); dt = 0.01, adaptive = false)
+            buf_fs_iv = zeros(length(sol_fs_iv.t) + 3)
+            dest_fs_iv = view(buf_fs_iv, idx_iv)
+            setups[] = 0
+            frees[] = 0
+            dest_fs_iv .= obsfn.(sol_fs_iv.u, Ref(sol_fs_iv.prob.p), sol_fs_iv.t)
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+            @test dest_fs_iv ≈ sol_fs_iv.t atol = 1.0e-10
+            @test buf_fs_iv[idx_iv] ≈ sol_fs_iv.t atol = 1.0e-10
+            @test buf_fs_iv[[3, 6, 8]] == zeros(3)
 
             # Custom BroadcastStyle destination with its own materialize! stays unambiguous
             sol_h = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
@@ -4534,6 +4562,9 @@ end
             # Exception during in-place broadcast releases the single scoped instance
             sol_err = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
             dest_err = zeros(length(sol_err.t))
+            sol_iv_err = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            buf_iv_err = zeros(length(sol_iv_err.t) + 3)
+            dest_iv_err = view(buf_iv_err, idx_iv)
             fmu.cGetReal = Base.unsafe_convert(Ptr{Cvoid}, get_real_hook)
             GC.@preserve get_real_hook begin
                 try
@@ -4541,6 +4572,15 @@ end
                     frees[] = 0
                     @test_throws r"FMU Error in fmi2GetReal" (
                         dest_err .= obsfn.(sol_err.u, Ref(sol_err.prob.p), sol_err.t)
+                    )
+                    @test setups[] == 1
+                    @test frees[] == 1
+                    @test isempty(fmu.components)
+
+                    setups[] = 0
+                    frees[] = 0
+                    @test_throws r"FMU Error in fmi2GetReal" (
+                        dest_iv_err .= obsfn.(sol_iv_err.u, Ref(sol_iv_err.prob.p), sol_iv_err.t)
                     )
                     @test setups[] == 1
                     @test frees[] == 1
