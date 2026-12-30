@@ -210,7 +210,7 @@ function define_params(p::MTKParameters, t, names = nothing)
         return identity.(ps)
     else
         new_p = as_any_buffer(p)
-        @set! new_p.initials = []
+        @reset new_p.initials = []
         for (k, v) in names
             val = p[k]
             shape = val isa AbstractArray ? axes(val) : nothing

@@ -181,7 +181,7 @@ function mtkcompile(
     end
     # a pass can return a system without this metadata
     newsys = _set_system_verbosity(newsys, verbose)
-    @set! newsys.parent = toggle_namespacing(sys, false)
+    @reset newsys.parent = toggle_namespacing(sys, false)
     # Record the choice so systems derived from `newsys` (initialization system, event
     # affect systems) are compiled with the same `homotopy` setting.
     if !homotopy
@@ -366,12 +366,12 @@ function __mtkcompile(
         sys = with_reversible_transformation(sys, tf)
         obseqs = topsort_equations(sys, obseqs, [eq.lhs for eq in obseqs]; verbose)
         new_ps = [get_ps(sys); collect(inputs)]
-        @set! sys.eqs = eqs
-        @set! sys.unknowns = flat_dvs
-        @set! sys.observed = obseqs
-        @set! sys.ps = new_ps
-        @set! sys.inputs = inputs
-        @set! sys.outputs = outputs
+        @reset sys.eqs = eqs
+        @reset sys.unknowns = flat_dvs
+        @reset sys.observed = obseqs
+        @reset sys.ps = new_ps
+        @reset sys.inputs = inputs
+        @reset sys.outputs = outputs
         return sys
     end
     iv = get_iv(sys)::SymbolicT
@@ -529,16 +529,16 @@ function __mtkcompile(
     var_sccs = [collect(eachindex(new_eqs))]
     schedule = Schedule(var_sccs, dummy_sub)
 
-    @set! sys.eqs = new_eqs
-    @set! sys.observed = obseqs
-    @set! sys.unknowns = new_dvs
-    @set! sys.ps = new_ps
-    @set! sys.inputs = inputs
-    @set! sys.outputs = outputs
-    @set! sys.schedule = schedule
-    @set! sys.isscheduled = true
-    @set! sys.bindings = new_binds
-    @set! sys.initial_conditions = new_ics
+    @reset sys.eqs = new_eqs
+    @reset sys.observed = obseqs
+    @reset sys.unknowns = new_dvs
+    @reset sys.ps = new_ps
+    @reset sys.inputs = inputs
+    @reset sys.outputs = outputs
+    @reset sys.schedule = schedule
+    @reset sys.isscheduled = true
+    @reset sys.bindings = new_binds
+    @reset sys.initial_conditions = new_ics
     return sys
 end
 
@@ -711,7 +711,7 @@ end
 function reverse_transformation(sys::AbstractSystem, tf::ScalarizedArrayObserved)
     obs = copy(observed(sys))
     filter!(eq -> !(eq.lhs in tf.arrvars), obs)
-    return @set! sys.observed = obs
+    return @reset sys.observed = obs
 end
 
 """
@@ -780,9 +780,9 @@ function extract_brownians_to_noise_eqs(sys::AbstractSystem)
     brown_vars = brownians(sys)
     new_eqs, noise_eqs = _brownians_to_noise_eqs(equations(sys), brown_vars)
 
-    @set! sys.eqs = new_eqs
-    @set! sys.noise_eqs = noise_eqs
-    @set! sys.brownians = SymbolicT[]
+    @reset sys.eqs = new_eqs
+    @reset sys.noise_eqs = noise_eqs
+    @reset sys.brownians = SymbolicT[]
 
     return sys
 end
@@ -938,9 +938,9 @@ function extract_poissonians_to_jumps(sys::AbstractSystem; save_positions = (fal
     # Merge generated jumps with existing jumps
     all_jumps = vcat(generated_jumps, existing_jumps)
 
-    @set! sys.eqs = final_eqs
-    @set! sys.jumps = all_jumps
-    @set! sys.poissonians = SymbolicT[]
+    @reset sys.eqs = final_eqs
+    @reset sys.jumps = all_jumps
+    @reset sys.poissonians = SymbolicT[]
 
     return sys
 end
@@ -949,7 +949,7 @@ function simplify_sde_system(
         sys::AbstractSystem; verbose::MTKVerbosity = DEFAULT_MTK_VERBOSE, kwargs...
     )
     brown_vars = brownians(sys)
-    @set! sys.brownians = SymbolicT[]
+    @reset sys.brownians = SymbolicT[]
     sys = __mtkcompile(sys; verbose, kwargs...)
 
     new_eqs, noise_eqs = _brownians_to_noise_eqs(equations(sys), brown_vars)
@@ -962,9 +962,9 @@ function simplify_sde_system(
     var_sccs = [collect(eachindex(new_eqs))]
     schedule = Schedule(var_sccs, dummy_sub)
 
-    @set! sys.eqs = new_eqs
-    @set! sys.noise_eqs = noise_eqs
-    @set! sys.schedule = schedule
+    @reset sys.eqs = new_eqs
+    @reset sys.noise_eqs = noise_eqs
+    @reset sys.schedule = schedule
     return sys
 end
 
@@ -1021,16 +1021,16 @@ function simplify_optimization_system(
     end
     setdiff!(dvs, keys(subs))
     newsts = dvs
-    @set! sys.constraints = cons_simplified
+    @reset sys.constraints = cons_simplified
     newobs = copy(observed(sys))
     append!(newobs, obs)
-    @set! sys.observed = newobs
+    @reset sys.observed = newobs
     newcosts = copy(get_costs(sys))
     for i in eachindex(newcosts)
         newcosts[i] = fixpoint_sub(newcosts[i], subs)
     end
-    @set! sys.costs = newcosts
-    @set! sys.unknowns = newsts
+    @reset sys.costs = newcosts
+    @reset sys.unknowns = newsts
     return sys
 end
 

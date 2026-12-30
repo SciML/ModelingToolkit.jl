@@ -610,11 +610,13 @@ function add_initialization_parameters(sys::AbstractSystem; split = true, _unhac
     for (i, v) in enumerate(initials)
         initials[i] = Initial()(v)
     end
-    @set! sys.ps = unique!([filter(!isinitial, get_ps(sys)); initials])
+    @reset sys.ps = unique!([filter(!isinitial, get_ps(sys)); initials])
     return sys
 end
 
 """
+    isinitial(p)
+
 Returns true if the parameter `p` is of the form `Initial(x)`.
 """
 function isinitial(p::SymbolicT)
@@ -650,8 +652,8 @@ function discover_globalscoped(sys::AbstractSystem)
     end
     # Remove indexed parameters
     filter!(!last ∘ split_indexed_var, newparams)
-    @set! sys.ps = unique!(vcat(get_ps(sys), collect(newparams)))
-    @set! sys.unknowns = unique!(vcat(get_unknowns(sys), collect(newunknowns)))
+    @reset sys.ps = unique!(vcat(get_ps(sys), collect(newparams)))
+    @reset sys.unknowns = unique!(vcat(get_unknowns(sys), collect(newunknowns)))
     return sys
 end
 
@@ -680,13 +682,13 @@ function complete(
         newsys = ModelingToolkitBase.flatten(newsys)
         newsys = discrete_unknowns_to_parameters(newsys)
         if split
-            @set! newsys.ps = gather_array_param_elements(get_ps(newsys))
+            @reset newsys.ps = gather_array_param_elements(get_ps(newsys))
         end
-        @set! newsys.parameter_bindings_graph = ParameterBindingsGraph(newsys)
+        @reset newsys.parameter_bindings_graph = ParameterBindingsGraph(newsys)
         newsys = remove_bound_parameters_from_ps(newsys)
         check_no_bound_initial_conditions(newsys)
         if has_parent(newsys) && get_parent(sys) === nothing
-            @set! newsys.parent = complete(sys; split = false, flatten = false)::T
+            @reset newsys.parent = complete(sys; split = false, flatten = false)::T
         end
         sys = newsys
         allow_parameter_eqs || check_no_parameter_equations(sys)
@@ -703,7 +705,7 @@ function complete(
                 )
                 push!(cevts, ev)
             end
-            @set! sys.continuous_events = cevts
+            @reset sys.continuous_events = cevts
         end
         if has_discrete_events(sys) && is_time_dependent(sys)
             devts = SymbolicDiscreteCallback[]
@@ -713,17 +715,17 @@ function complete(
                 )
                 push!(devts, ev)
             end
-            @set! sys.discrete_events = devts
+            @reset sys.discrete_events = devts
         end
     else
         # reduce the potential for outdated information
-        @set! sys.parameter_bindings_graph = nothing
+        @reset sys.parameter_bindings_graph = nothing
     end
     if split && has_index_cache(sys)
         # The `IndexCache` constructor uses `is_parameter` and family. If the system already
         # contains an index cache, it'll get wrong results.
-        @set! sys.index_cache = nothing
-        @set! sys.index_cache = IndexCache(sys)
+        @reset sys.index_cache = nothing
+        @reset sys.index_cache = IndexCache(sys)
         # Ideally we'd do `get_ps` but if `flatten = false`
         # we don't get all of them. So we call `parameters`.
         all_ps = parameters(sys; initial_parameters = true)
@@ -763,19 +765,19 @@ function complete(
                     last_idx = idx
                 end
             end
-            @set! sys.ps = ordered_ps
+            @reset sys.ps = ordered_ps
         end
     elseif has_index_cache(sys)
-        @set! sys.index_cache = nothing
+        @reset sys.index_cache = nothing
     end
     if has_initializesystem(sys)
         isys = get_initializesystem(sys)
         if isys isa T
-            @set! sys.initializesystem = complete(isys::T; split)
+            @reset sys.initializesystem = complete(isys::T; split)
         end
     end
     sys = toggle_namespacing(sys, false; safe = true)
-    return isdefined(sys, :complete) ? (@set! sys.complete = true) : sys
+    return isdefined(sys, :complete) ? (@reset sys.complete = true) : sys
 end
 
 """
@@ -845,8 +847,8 @@ function discrete_unknowns_to_parameters(sys::AbstractSystem)
         push!(new_dvs, v)
     end
 
-    @set! sys.unknowns = new_dvs
-    @set! sys.ps = [get_ps(sys); collect(all_discretes)]
+    @reset sys.unknowns = new_dvs
+    @reset sys.ps = [get_ps(sys); collect(all_discretes)]
 
     return sys
 end
@@ -856,7 +858,7 @@ function remove_bound_parameters_from_ps(sys::AbstractSystem)
     ps = OrderedSet{SymbolicT}(get_ps(sys))
     filterer = !in(bgraph.bound_ps) ∘ first ∘ split_indexed_var
     filter!(filterer, ps)
-    return @set! sys.ps = collect(ps)
+    return @reset sys.ps = collect(ps)
 end
 
 """
@@ -1060,9 +1062,11 @@ function refreshed_metadata(meta::Base.ImmutableDict, patch = nothing; preserve_
     return newmeta
 end
 
-function Setfield.get(obj::AbstractSystem, ::Setfield.PropertyLens{field}) where {field}
-    return getfield(obj, field)
+# Nested updates read stored fields, while sys.x normally looks up a symbolic variable.
+function (::Accessors.PropertyLens{field})(obj::AbstractSystem) where {field}
+    return hasfield(typeof(obj), field) ? getfield(obj, field) : getproperty(obj, field)
 end
+
 """
     ConstructionBase.setproperties(sys::AbstractSystem, patch::NamedTuple)
 
@@ -1202,7 +1206,7 @@ function Base.setproperty!(sys::AbstractSystem, prop::Symbol, val)
         """
         `setproperty!` on systems is invalid. Systems are immutable data structures, and \
         modifications to fields should be made by constructing a new system. This can be done \
-        easily using packages such as Setfield.jl.
+        easily using packages such as Accessors.jl.
 
         If you are looking for the old behavior of updating the default of a variable via \
         `setproperty!`, this should now be done by mutating `ModelingToolkitBase.get_initial_conditions(sys)`.
@@ -1944,10 +1948,10 @@ function set_defaults(sys::AbstractSystem, pairs)
         end
     end
 
-    @set! sys.initial_conditions = ics
-    @set! sys.bindings = ROSymmapT(binds)
+    @reset sys.initial_conditions = ics
+    @reset sys.bindings = ROSymmapT(binds)
     # the cached dependency graph is stale now that bindings have changed
-    @set! sys.parameter_bindings_graph = nothing
+    @reset sys.parameter_bindings_graph = nothing
     return sys
 end
 
@@ -2505,16 +2509,28 @@ struct ObservedFunctionCache{S, O}
     eval_module::Module
     checkbounds::Bool
     optimize::O
+    lock::ReentrantLock
+end
+
+function ObservedFunctionCache(
+        sys::S, dict, steady_state, eval_expression, eval_module, checkbounds, optimize::O
+    ) where {S, O}
+    return ObservedFunctionCache{S, O}(
+        sys, dict, steady_state, eval_expression, eval_module, checkbounds, optimize,
+        ReentrantLock()
+    )
 end
 
 # Constructors (taking a `GeneratedFunctionOptions` directly, and a backward-compatible
 # keyword wrapper around it) are defined in `codegen_utils.jl`, since they need
 # `GeneratedFunctionOptions` to already exist.
 
-# This is hit because ensemble problems do a deepcopy
+# This is hit because ensemble problems do a deepcopy. Pass `stackdict` on: a callback in
+# the system can hold the problem or integrator that owns this cache.
 function Base.deepcopy_internal(ofc::ObservedFunctionCache, stackdict::IdDict)
-    sys = deepcopy(ofc.sys)
-    dict = deepcopy(ofc.dict)
+    sys = Base.deepcopy_internal(ofc.sys, stackdict)
+    snapshot = @lock ofc.lock copy(ofc.dict)
+    dict = Base.deepcopy_internal(snapshot, stackdict)
     steady_state = ofc.steady_state
     eval_expression = ofc.eval_expression
     eval_module = ofc.eval_module
@@ -2527,13 +2543,26 @@ function Base.deepcopy_internal(ofc::ObservedFunctionCache, stackdict::IdDict)
     return newofc
 end
 
+function get_observed_function(ofc::ObservedFunctionCache, key)
+    return @lock ofc.lock get(ofc.dict, key, nothing)
+end
+
+function insert_observed_function!(ofc::ObservedFunctionCache, key, newobs)
+    return @lock ofc.lock get!(ofc.dict, key, newobs)
+end
+
 function (ofc::ObservedFunctionCache)(obsvar, args...)
-    obs = get!(ofc.dict, value(obsvar)) do
-        SymbolicIndexingInterface.observed(
+    key = value(obsvar)
+    obs = get_observed_function(ofc, key)
+    if obs === nothing
+        # Built outside the lock, so that threads asking for different expressions do not
+        # wait on each other's code generation. The first insert wins.
+        newobs = SymbolicIndexingInterface.observed(
             ofc.sys, obsvar; eval_expression = ofc.eval_expression,
             eval_module = ofc.eval_module, checkbounds = ofc.checkbounds,
             optimize = ofc.optimize
         )
+        obs = insert_observed_function!(ofc, key, newobs)
     end
     if ofc.steady_state
         obs = let fn = obs
@@ -3107,9 +3136,9 @@ function component_post_processing(__source__, expr, isconnector)
             if $isdefined(res, :gui_metadata) && $getfield(res, :gui_metadata) === nothing
                 __mtk_gui_name = $(Meta.quot(fname))
                 if $isconnector
-                    $Setfield.@set!(res.connector_type = $connector_type(res))
+                    $Accessors.@reset(res.connector_type = $connector_type(res))
                 end
-                $Setfield.@set!(
+                $Accessors.@reset(
                     res.gui_metadata = $GUIMetadata(
                         $GlobalRef(
                             @__MODULE__, __mtk_gui_name
@@ -3270,12 +3299,12 @@ function debug_system(
     end
     if has_eqs(sys)
         eqs = debug_sub.(equations(sys), Ref(functions); kw...)
-        @set! sys.eqs = eqs
-        @set! sys.ps = unique!([get_ps(sys); ASSERTION_LOG_VARIABLE])
-        @set! sys.initial_conditions = merge(get_initial_conditions(sys), Dict(ASSERTION_LOG_VARIABLE => true))
+        @reset sys.eqs = eqs
+        @reset sys.ps = unique!([get_ps(sys); ASSERTION_LOG_VARIABLE])
+        @reset sys.initial_conditions = merge(get_initial_conditions(sys), Dict(ASSERTION_LOG_VARIABLE => true))
     end
     if has_observed(sys)
-        @set! sys.observed = debug_sub.(observed(sys), Ref(functions); kw...)
+        @reset sys.observed = debug_sub.(observed(sys), Ref(functions); kw...)
     end
     if iscomplete(sys)
         sys = complete(sys; split = is_split(sys))
@@ -3532,10 +3561,10 @@ See also [`extend`](@ref).
 function compose(sys::AbstractSystem, systems::AbstractArray; name = nameof(sys))
     nsys = length(systems)
     nsys == 0 && return sys
-    @set! sys.name = name
-    @set! sys.systems = [get_systems(sys); systems]
+    @reset sys.name = name
+    @reset sys.systems = [get_systems(sys); systems]
     if has_is_dde(sys)
-        @set! sys.is_dde = _check_if_dde(equations(sys), get_iv(sys), get_systems(sys))
+        @reset sys.is_dde = _check_if_dde(equations(sys), get_iv(sys), get_systems(sys))
     end
     newunknowns = OrderedSet{SymbolicT}()
     newparams = OrderedSet{SymbolicT}()
@@ -3543,8 +3572,8 @@ function compose(sys::AbstractSystem, systems::AbstractArray; name = nameof(sys)
     for ssys in systems
         collect_scoped_vars!(newunknowns, newparams, ssys, iv)
     end
-    @set! sys.unknowns = unique!(vcat(get_unknowns(sys), collect(newunknowns)))
-    @set! sys.ps = unique!(vcat(get_ps(sys), collect(newparams)))
+    @reset sys.unknowns = unique!(vcat(get_unknowns(sys), collect(newunknowns)))
+    @reset sys.ps = unique!(vcat(get_ps(sys), collect(newparams)))
 
     newinputs = map(systems) do sys
         map(x -> namespace_expr(x, sys), inputs(sys))
@@ -3556,8 +3585,8 @@ function compose(sys::AbstractSystem, systems::AbstractArray; name = nameof(sys)
     newinputs = reduce(vcat, newinputs)
     newoutputs = reduce(vcat, newoutputs)
 
-    @set! sys.inputs = OrderedSet(vcat(inputs(sys), newinputs))
-    @set! sys.outputs = OrderedSet(vcat(outputs(sys), newoutputs))
+    @reset sys.inputs = OrderedSet(vcat(inputs(sys), newinputs))
+    @reset sys.outputs = OrderedSet(vcat(outputs(sys), newoutputs))
     return sys
 end
 """
@@ -3599,7 +3628,7 @@ function Symbolics.substitute(
         dict = todict(rules)
         systems = get_systems(sys)
         # post-walk to avoid infinite recursion
-        @set! sys.systems = map(s -> substitute(s, dict; verbose), systems)
+        @reset sys.systems = map(s -> substitute(s, dict; verbose), systems)
         something(get(rules, nameof(sys), nothing), sys)
     elseif sys isa System
         rules = todict(
@@ -3609,36 +3638,36 @@ function Symbolics.substitute(
             )
         )
         newsys = @set sys.eqs = substitute(get_eqs(sys), rules)
-        @set! newsys.unknowns = map(get_unknowns(sys)) do var
+        @reset newsys.unknowns = map(get_unknowns(sys)) do var
             get(rules, var, var)
         end
-        @set! newsys.ps = map(get_ps(sys)) do var
+        @reset newsys.ps = map(get_ps(sys)) do var
             get(rules, var, var)
         end
-        @set! newsys.bindings = Dict(
+        @reset newsys.bindings = Dict(
             substitute(k, rules) => substitute(v, rules)
                 for (k, v) in get_bindings(sys)
         )
-        @set! newsys.initial_conditions = Dict(
+        @reset newsys.initial_conditions = Dict(
             substitute(k, rules) => substitute(v, rules)
                 for (k, v) in get_initial_conditions(sys)
         )
-        @set! newsys.guesses = Dict(
+        @reset newsys.guesses = Dict(
             substitute(k, rules) => substitute(v, rules)
                 for (k, v) in get_guesses(sys)
         )
-        @set! newsys.noise_eqs = substitute(get_noise_eqs(sys), rules)
-        @set! newsys.costs = Vector{Union{Real, BasicSymbolic}}(
+        @reset newsys.noise_eqs = substitute(get_noise_eqs(sys), rules)
+        @reset newsys.costs = Vector{Union{Real, BasicSymbolic}}(
             substitute(
                 get_costs(sys), rules
             )
         )
-        @set! newsys.observed = substitute(get_observed(sys), rules)
-        @set! newsys.initialization_eqs = substitute(
+        @reset newsys.observed = substitute(get_observed(sys), rules)
+        @reset newsys.initialization_eqs = substitute(
             get_initialization_eqs(sys), rules
         )
-        @set! newsys.constraints = substitute(get_constraints(sys), rules)
-        @set! newsys.systems = map(s -> substitute(s, rules; verbose), get_systems(sys))
+        @reset newsys.constraints = substitute(get_constraints(sys), rules)
+        @reset newsys.systems = map(s -> substitute(s, rules; verbose), get_systems(sys))
     else
         error("substituting symbols is not supported for $(typeof(sys))")
     end
