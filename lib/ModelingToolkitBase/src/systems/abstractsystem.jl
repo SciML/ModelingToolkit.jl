@@ -563,12 +563,35 @@ function observed_scope_cache(f, key)
     return get!(f, cache, key), true
 end
 
-struct _ObservedBroadcastStyle{N} <: Base.Broadcast.AbstractArrayStyle{N} end
-_ObservedBroadcastStyle(::Val{N}) where {N} = _ObservedBroadcastStyle{N}()
-_ObservedBroadcastStyle{M}(::Val{N}) where {M, N} = _ObservedBroadcastStyle{N}()
+struct _ObservedBroadcastStyle{N} <: Base.Broadcast.BroadcastStyle end
 
-_to_observed_bc(bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{N}}) where {N} =
-    Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{N}}(bc.f, bc.args, bc.axes)
+_obs_ndims(::Val{Any}, ::Val{Any}) = Any
+_obs_ndims(::Val{Any}, ::Val{N}) where {N} = Any
+_obs_ndims(::Val{M}, ::Val{Any}) where {M} = Any
+_obs_ndims(::Val{M}, ::Val{N}) where {M, N} = max(M, N)
+
+Base.Broadcast.BroadcastStyle(
+    ::_ObservedBroadcastStyle{M}, ::_ObservedBroadcastStyle{N}
+) where {M, N} = _ObservedBroadcastStyle{_obs_ndims(Val(M), Val(N))}()
+
+Base.Broadcast.BroadcastStyle(
+    ::_ObservedBroadcastStyle{M}, ::Base.Broadcast.DefaultArrayStyle{N}
+) where {M, N} = _ObservedBroadcastStyle{_obs_ndims(Val(M), Val(N))}()
+
+Base.Broadcast.BroadcastStyle(
+    ::_ObservedBroadcastStyle{M}, b::Base.Broadcast.AbstractArrayStyle
+) where {M} = Base.Broadcast.BroadcastStyle(b, Base.Broadcast.DefaultArrayStyle{M}())
+
+Base.Broadcast.BroadcastStyle(
+    ::_ObservedBroadcastStyle{0}, b::Base.Broadcast.Style{Tuple}
+) = b
+Base.Broadcast.BroadcastStyle(
+    a::_ObservedBroadcastStyle, ::Base.Broadcast.Style{Tuple}
+) = a
+
+_to_observed_bc(
+    bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{N}}
+) where {N} = Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{N}}(bc.f, bc.args, bc.axes)
 _to_observed_bc(bc) = bc
 
 function Base.Broadcast.broadcasted(f::OptionalObservedFunction, args...)
@@ -577,17 +600,14 @@ function Base.Broadcast.broadcasted(f::OptionalObservedFunction, args...)
     )
 end
 
-_restyle_default_bc(bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{N}}) where {N} =
-    Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{N}}(bc.f, bc.args, bc.axes)
+_restyle_default_bc(
+    bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{N}}
+) where {N} = Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{N}}(
+    bc.f, bc.args, bc.axes
+)
 
 _invoke_default_copy(bc) = Base.copy(_restyle_default_bc(bc))
 _invoke_default_copyto!(dest, bc) = Base.copyto!(dest, _restyle_default_bc(bc))
-_invoke_default_materialize!(dest, bc) =
-    Base.Broadcast.materialize!(dest, _restyle_default_bc(bc))
-
-function Base.copy(bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{0}})
-    return _with_observed_cleanup_scope(_invoke_default_copy, bc)
-end
 
 function Base.copy(bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{N}}) where {N}
     return _with_observed_cleanup_scope(_invoke_default_copy, bc)
@@ -595,30 +615,9 @@ end
 
 function Base.copyto!(
         dest::AbstractArray,
-        bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{0}}
-    )
-    return _with_observed_cleanup_scope(_invoke_default_copyto!, dest, bc)
-end
-
-function Base.copyto!(
-        dest::AbstractArray,
         bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{N}}
     ) where {N}
     return _with_observed_cleanup_scope(_invoke_default_copyto!, dest, bc)
-end
-
-function Base.Broadcast.materialize!(
-        dest::AbstractArray,
-        bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{0}}
-    )
-    return _with_observed_cleanup_scope(_invoke_default_materialize!, dest, bc)
-end
-
-function Base.Broadcast.materialize!(
-        dest::AbstractArray,
-        bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{N}}
-    ) where {N}
-    return _with_observed_cleanup_scope(_invoke_default_materialize!, dest, bc)
 end
 
 function wrap_optional_observed(sys::AbstractSystem, sym, f)

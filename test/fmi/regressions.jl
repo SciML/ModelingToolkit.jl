@@ -4346,6 +4346,26 @@ function Base.Broadcast.materialize!(
     return copyto!(dest.data, bc)
 end
 
+struct _ExternalDenseFMI{T} <: DenseVector{T}
+    data::Vector{T}
+    hits::Base.RefValue{Int}
+end
+
+Base.size(v::_ExternalDenseFMI) = size(v.data)
+Base.getindex(v::_ExternalDenseFMI, i::Int) = v.data[i]
+Base.setindex!(v::_ExternalDenseFMI, x, i::Int) = (v.data[i] = x)
+function Base.copyto!(
+        dest::SubArray{T, 1, <:_ExternalDenseFMI{T}, Tuple{Vector{Int}}, false},
+        bc::Base.Broadcast.Broadcasted{Nothing}
+    ) where {T}
+    parent(dest).hits[] += 1
+    bc_inst = Base.Broadcast.instantiate(bc)
+    for (i, I) in enumerate(eachindex(bc_inst))
+        dest[i] = bc_inst[I]
+    end
+    return dest
+end
+
 @testset "Completed-history query cleanup on error and instance preservation" begin
     fmu = loadFMU(joinpath(FIXTURE_FMUS, "SimpleAdder.fmu"); type = :ME)
     @named adder = MTK.FMIComponent(Val(2); fmu, type = :ME)
@@ -4551,6 +4571,85 @@ end
             @test frees[] == 1
             @test isempty(fmu.components)
             @test host_dest.data ≈ sol_h.t atol = 1.0e-10
+
+            # External DenseVector index-vector view keeps its destination-specific copyto!
+            sol_ed = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            ed_plain_hits = Ref(0)
+            ed_plain = _ExternalDenseFMI(fill(-1.0, 3), ed_plain_hits)
+            view(ed_plain, [3, 1]) .= identity.(sol_ed.t[2:3])
+            @test ed_plain_hits[] == 1
+            @test ed_plain.data ≈ [0.02, -1.0, 0.01] atol = 1.0e-10
+
+            sol_ed_dir = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            ed_dir_hits = Ref(0)
+            ed_dir = _ExternalDenseFMI(fill(-1.0, 3), ed_dir_hits)
+            setups[] = 0
+            frees[] = 0
+            view(ed_dir, [3, 1]) .= obsfn.(sol_ed_dir.u[2:3], Ref(sol_ed_dir.prob.p), sol_ed_dir.t[2:3])
+            @test ed_dir_hits[] == 1
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+            @test ed_dir.data ≈ [0.02, -1.0, 0.01] atol = 1.0e-10
+
+            sol_ed_fus = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            ed_fus_hits = Ref(0)
+            ed_fus = _ExternalDenseFMI(fill(-1.0, 3), ed_fus_hits)
+            setups[] = 0
+            frees[] = 0
+            view(ed_fus, [3, 1]) .=
+                2.0 .* obsfn.(sol_ed_fus.u[2:3], Ref(sol_ed_fus.prob.p), sol_ed_fus.t[2:3]) .+ 1.0
+            @test ed_fus_hits[] == 1
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+            @test ed_fus.data ≈ [1.04, -1.0, 1.02] atol = 1.0e-10
+
+            sol_fs_ed = solve(prob_fs, Tsit5(); dt = 0.01, adaptive = false)
+            ed_fs_hits = Ref(0)
+            ed_fs = _ExternalDenseFMI(fill(-1.0, 3), ed_fs_hits)
+            setups[] = 0
+            frees[] = 0
+            view(ed_fs, [3, 1]) .= obsfn.(sol_fs_ed.u[2:3], Ref(sol_fs_ed.prob.p), sol_fs_ed.t[2:3])
+            @test ed_fs_hits[] == 1
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+            @test ed_fs.data ≈ [0.02, -1.0, 0.01] atol = 1.0e-10
+
+            sol_fs_edf = solve(prob_fs, Tsit5(); dt = 0.01, adaptive = false)
+            ed_fsf_hits = Ref(0)
+            ed_fsf = _ExternalDenseFMI(fill(-1.0, 3), ed_fsf_hits)
+            setups[] = 0
+            frees[] = 0
+            view(ed_fsf, [3, 1]) .=
+                2.0 .* obsfn.(sol_fs_edf.u[2:3], Ref(sol_fs_edf.prob.p), sol_fs_edf.t[2:3]) .+ 1.0
+            @test ed_fsf_hits[] == 1
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+            @test ed_fsf.data ≈ [1.04, -1.0, 1.02] atol = 1.0e-10
+
+            # Tuple + vector fused broadcasts preserve Vector result and single replay scope
+            sol_tp1 = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            setups[] = 0
+            frees[] = 0
+            res_tp1 = obsfn.(sol_tp1.u, Ref(sol_tp1.prob.p), sol_tp1.t) .+ (1.0,)
+            @test res_tp1 isa Vector{Float64}
+            @test res_tp1 ≈ sol_tp1.t .+ 1.0 atol = 1.0e-10
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+
+            sol_tp2 = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            setups[] = 0
+            frees[] = 0
+            res_tp2 = (1.0,) .+ obsfn.(sol_tp2.u, Ref(sol_tp2.prob.p), sol_tp2.t)
+            @test res_tp2 isa Vector{Float64}
+            @test res_tp2 ≈ sol_tp2.t .+ 1.0 atol = 1.0e-10
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
 
             # Fused broadcast preserves semantics and reuses one scoped temp instance
             sol_f = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
