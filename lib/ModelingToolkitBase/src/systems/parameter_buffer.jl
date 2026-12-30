@@ -240,7 +240,7 @@ function MTKParameters(
     if !iszero(diffcaches_buffer_idx)
         cache_elT = eltype(initials_buffer)
         diffcaches_elT = DiffCacheAllocatorAPIWrapper{cache_elT}
-        @set! caches_buffer[diffcaches_buffer_idx] = Vector{diffcaches_elT}(caches_buffer[diffcaches_buffer_idx])
+        @reset caches_buffer[diffcaches_buffer_idx] = Vector{diffcaches_elT}(caches_buffer[diffcaches_buffer_idx])
         for (i, len) in enumerate(diffcache_sizes)
             caches_buffer[diffcaches_buffer_idx][i] = DiffCacheAllocatorAPIWrapper(DiffCache(zeros(cache_elT, len)))
         end
@@ -449,7 +449,7 @@ storable_numeric_buffer(buffer) = buffer
 storable_numeric_buffer(buffer::Base.ReinterpretArray) = collect(buffer)
 
 function SciMLStructures.replace(::SciMLStructures.Tunable, p::MTKParameters, newvals)
-    @set! p.tunable = storable_numeric_buffer(newvals)
+    @reset p.tunable = storable_numeric_buffer(newvals)
     return p
 end
 
@@ -469,7 +469,7 @@ function SciMLStructures.canonicalize(::SciMLStructures.Initials, p::MTKParamete
 end
 
 function SciMLStructures.replace(::SciMLStructures.Initials, p::MTKParameters, newvals)
-    @set! p.initials = storable_numeric_buffer(newvals)
+    @reset p.initials = storable_numeric_buffer(newvals)
     return p
 end
 
@@ -495,7 +495,7 @@ for (Portion, field, recurse) in [
     end
 
     @eval function SciMLStructures.replace(::$Portion, p::MTKParameters, newvals)
-        @set! p.$field = split_into_buffers(newvals, p.$field, Val($recurse))
+        @reset p.$field = split_into_buffers(newvals, p.$field, Val($recurse))
         return p
     end
 
@@ -761,10 +761,10 @@ end
 
 function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = true)
     newbuf = @set oldbuf.tunable = similar(oldbuf.tunable, Any)
-    @set! newbuf.initials = similar(oldbuf.initials, Any)
-    @set! newbuf.discrete = Tuple(similar(buf, Any) for buf in newbuf.discrete)
-    @set! newbuf.constant = Tuple(similar(buf, Any) for buf in newbuf.constant)
-    @set! newbuf.nonnumeric = Tuple(similar(buf, Any) for buf in newbuf.nonnumeric)
+    @reset newbuf.initials = similar(oldbuf.initials, Any)
+    @reset newbuf.discrete = Tuple(similar(buf, Any) for buf in newbuf.discrete)
+    @reset newbuf.constant = Tuple(similar(buf, Any) for buf in newbuf.constant)
+    @reset newbuf.nonnumeric = Tuple(similar(buf, Any) for buf in newbuf.nonnumeric)
 
     function handle_parameter(ic, sym, idx, val)
         if validate
@@ -838,24 +838,24 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
         end
     end
 
-    @set! newbuf.tunable = narrow_buffer_type_and_fallback_undefs(
+    @reset newbuf.tunable = narrow_buffer_type_and_fallback_undefs(
         oldbuf.tunable, newbuf.tunable
     )
     if eltype(newbuf.tunable) <: Integer
         T = promote_type(eltype(newbuf.tunable), Float64)
-        @set! newbuf.tunable = T.(newbuf.tunable)
+        @reset newbuf.tunable = T.(newbuf.tunable)
     end
-    @set! newbuf.initials = narrow_buffer_type_and_fallback_undefs(
+    @reset newbuf.initials = narrow_buffer_type_and_fallback_undefs(
         oldbuf.initials, newbuf.initials
     )
     if eltype(newbuf.initials) <: Integer
         T = promote_type(eltype(newbuf.initials), Float64)
-        @set! newbuf.initials = T.(newbuf.initials)
+        @reset newbuf.initials = T.(newbuf.initials)
     end
-    @set! newbuf.discrete = narrow_buffer_type_and_fallback_undefs.(
+    @reset newbuf.discrete = narrow_buffer_type_and_fallback_undefs.(
         oldbuf.discrete, newbuf.discrete
     )
-    @set! newbuf.constant = narrow_buffer_type_and_fallback_undefs.(
+    @reset newbuf.constant = narrow_buffer_type_and_fallback_undefs.(
         oldbuf.constant, newbuf.constant
     )
     for (oldv, newv) in zip(oldbuf.nonnumeric, newbuf.nonnumeric)
@@ -864,17 +864,56 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
             newv[i] = oldv[i]
         end
     end
-    @set! newbuf.nonnumeric = Tuple(
+    @reset newbuf.nonnumeric = Tuple(
         typeof(oldv)(newv) for (oldv, newv) in zip(oldbuf.nonnumeric, newbuf.nonnumeric)
     )
     if !ArrayInterface.ismutable(oldbuf)
-        @set! newbuf.tunable = similar_type(oldbuf.tunable, eltype(newbuf.tunable))(newbuf.tunable)
-        @set! newbuf.initials = similar_type(oldbuf.initials, eltype(newbuf.initials))(newbuf.initials)
-        @set! newbuf.discrete = restore_static_buffers(oldbuf.discrete, newbuf.discrete)
-        @set! newbuf.constant = restore_static_buffers(oldbuf.constant, newbuf.constant)
-        @set! newbuf.nonnumeric = restore_static_buffers(oldbuf.nonnumeric, newbuf.nonnumeric)
+        @reset newbuf.tunable = similar_type(oldbuf.tunable, eltype(newbuf.tunable))(newbuf.tunable)
+        @reset newbuf.initials = similar_type(oldbuf.initials, eltype(newbuf.initials))(newbuf.initials)
+        @reset newbuf.discrete = restore_static_buffers(oldbuf.discrete, newbuf.discrete)
+        @reset newbuf.constant = restore_static_buffers(oldbuf.constant, newbuf.constant)
+        @reset newbuf.nonnumeric = restore_static_buffers(oldbuf.nonnumeric, newbuf.nonnumeric)
     end
     return newbuf
+end
+
+# Tuple setters read by position. Array setters pair values by iteration.
+parameter_update_pairs(idxs::Tuple, vals) = ((idxs[i], vals[i]) for i in eachindex(idxs))
+parameter_update_pairs(idxs::AbstractArray, vals) = zip(idxs, vals)
+
+function check_scalar_bigfloat_updates(indp::AbstractSystem, oldbuf::MTKParameters, updates)
+    has_index_cache(indp) || return nothing
+    ic = get_index_cache(indp)
+    ic isa IndexCache || return nothing
+
+    lossy = nothing
+    for (idx, val) in updates
+        (val isa BigFloat || lossy !== nothing) && idx.idx isa Tuple{Int, Int} || continue
+        discrete = idx.portion isa SciMLStructures.Discrete
+        discrete || idx.portion isa SciMLStructures.Constants || continue
+        buffer, slot = idx.idx
+        key = (discrete, buffer, slot)
+        # Any later write supersedes the earlier one, even when it is not a BigFloat.
+        lossy === nothing || delete!(lossy, key)
+        val isa BigFloat || continue
+        get_buffer_template(ic, idx).type === Real || continue
+        buffers = discrete ? oldbuf.discrete : oldbuf.constant
+        T = eltype(buffers[buffer])
+        T <: Union{Float16, Float32, Float64} || continue
+        isequal(convert(T, val), val) && continue
+
+        if lossy === nothing
+            lossy = OrderedDict{Tuple{Bool, Int, Int}, BigFloat}()
+        end
+        lossy[key] = val
+    end
+    if lossy !== nothing && !isempty(lossy)
+        (discrete, buffer, _), val = first(lossy)
+        buffers = discrete ? oldbuf.discrete : oldbuf.constant
+        T = eltype(buffers[buffer])
+        throw(InexactError(:setp_oop, T, val))
+    end
+    return nothing
 end
 
 # Element writes need independent backing even when the entry came from a
@@ -1050,7 +1089,23 @@ end
         bufT
     end
 
+    scalar_indices = Union{
+        ParameterIndex{SciMLStructures.Constants, Tuple{Int, Int}},
+        ParameterIndex{SciMLStructures.Discrete, Tuple{Int, Int}},
+    }
+    check_bigfloat = indp <: AbstractSystem &&
+        any(idxT -> typeintersect(idxT, scalar_indices) !== Union{}, idxtypes) &&
+        (vals <: AbstractArray ? eltype(vals) === BigFloat : any(T -> BigFloat <: T, fieldtypes(vals)))
+    cache_updates = check_bigfloat && !(idxs <: Union{Array, Tuple} && vals <: Union{Array, Tuple})
     expr = quote
+        if $check_bigfloat
+            updates = $parameter_update_pairs(idxs, vals)
+            if $cache_updates
+                # Collect by iteration to reuse validated values from arrays with custom indexing.
+                updates = collect(Iterators.filter(Returns(true), updates))
+            end
+            $check_scalar_bigfloat_updates(indp, oldbuf, updates)
+        end
         tunables = $similar(oldbuf.tunable, $tunablesT)
         copyto!(tunables, oldbuf.tunable)
         initials = $similar(oldbuf.initials, $initialsT)
@@ -1107,10 +1162,11 @@ end
     end
     push!(expr.args, :(track_replacements = $_tracks_array_replacements(idxs)))
     push!(expr.args, :(replacements = nothing))
-    if idxs <: AbstractArray
+    if idxs <: AbstractArray || cache_updates
+        writes = cache_updates ? :updates : :(zip(idxs, vals))
         push!(
             expr.args, :(
-                for (idx, val) in zip(idxs, vals)
+                for (idx, val) in $writes
                     replacements = $_remake_setindex!(
                         newbuf, oldbuf, val, idx, replacements, track_replacements
                     )
@@ -1188,12 +1244,12 @@ end
 end
 
 function as_any_buffer(p::MTKParameters)
-    @set! p.tunable = similar(p.tunable, Any)
-    @set! p.initials = similar(p.initials, Any)
-    @set! p.discrete = Tuple(similar(buf, Any) for buf in p.discrete)
-    @set! p.constant = Tuple(similar(buf, Any) for buf in p.constant)
-    @set! p.nonnumeric = Tuple(similar(buf, Any) for buf in p.nonnumeric)
-    @set! p.caches = Tuple(similar(buf, Any) for buf in p.caches)
+    @reset p.tunable = similar(p.tunable, Any)
+    @reset p.initials = similar(p.initials, Any)
+    @reset p.discrete = Tuple(similar(buf, Any) for buf in p.discrete)
+    @reset p.constant = Tuple(similar(buf, Any) for buf in p.constant)
+    @reset p.nonnumeric = Tuple(similar(buf, Any) for buf in p.nonnumeric)
+    @reset p.caches = Tuple(similar(buf, Any) for buf in p.caches)
     return p
 end
 

@@ -65,21 +65,21 @@ Almost all fields of `System` should be considered immutable. Internal mutation 
 the specific exceptions of
 [`ModelingToolkitBase.get_initial_conditions`](@ref ModelingToolkit.get_initial_conditions)(sys) and
 [`ModelingToolkitBase.get_guesses`](@ref ModelingToolkit.get_guesses)(sys). Outside of these two
-fields, no other field may be mutated. To change fields of a system, use `Setfield.@set` or
-`Setfield.@set!`.
-This may be changed in the future to `Accessors.@set` and `Accessors.@reset` respectively, without breaking
-backward compatibility. For example, to add a parameter `p` to a system, do
+fields, no other field may be mutated. Use `Accessors.@set` to return a modified copy or
+`Accessors.@reset` to reassign the copy to the original variable. For example, to add a parameter
+`p` to a system, use
 
 ```julia
+using Accessors: @reset
 sys # The system
 ps = copy(get_ps(sys)) # note the `copy`
 push!(ps, p)
-@set! sys.ps = ps
+@reset sys.ps = ps
 ```
 
 In case multiple such fields need to be set in quick succession, using `ConstructionBase.setproperties`
 directly generates better code after compilation. This function is implemented for `AbstractSystem` as
-an `@generated` function which performs additional validation/updates and is what `@set`/`@set!` eventually
+an `@generated` function which performs additional validation/updates and is what `@set`/`@reset` eventually
 call.
 
 ## Constructors

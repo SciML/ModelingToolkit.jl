@@ -121,6 +121,9 @@ end
         @safetestset "Debugging Test" include("debugging.jl")
         @safetestset "Namespacing test" include("namespacing.jl")
         @safetestset "LinearProblem Tests" include("linearproblem.jl")
+    end
+
+    if GROUP == "All" || GROUP == "BVP"
         @safetestset "Optimal Control + Constraints Tests" include("bvproblem.jl")
     end
 
@@ -135,10 +138,16 @@ end
         @safetestset "Test Big System Usage" include("bigsystem.jl")
         println("C compilation test requires gcc available in the path!")
         @safetestset "C Compilation Test" include("ccompile.jl")
-        @safetestset "Multithreading test" include("multithreading.jl")
         @safetestset "PerTaskValue test" include("per_task_value.jl")
         @testset "Distributed Test" include("distributed.jl")
         @testset "Serialization" include("serialization.jl")
+    end
+
+    if GROUP == "All" || GROUP == "Multithreading"
+        if GROUP == "Multithreading"
+            @assert Threads.nthreads() >= 2 "The Multithreading group requires at least two threads"
+        end
+        @safetestset "Multithreading test" include("multithreading.jl")
     end
 
     if GROUP == "All" || GROUP == "RegressionI"
@@ -153,6 +162,9 @@ end
         @safetestset "Despecialized MTKParameters AD Test" include("extensions/despecialized_parameters_ad.jl")
         @safetestset "Initialization maps AD" include("extensions/initialization_maps_ad.jl")
         @safetestset "Auto Differentiation Test" include("extensions/ad.jl")
+        if VERSION < v"1.14-" # Mooncake does not support Julia 1.14 yet
+            @safetestset "Mooncake Extension Test" include("extensions/mooncake.jl")
+        end
     end
 
     if GROUP == "All" || GROUP == "Optimization"
