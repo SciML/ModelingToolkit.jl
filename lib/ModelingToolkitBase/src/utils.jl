@@ -1581,9 +1581,11 @@ function subexpressions_not_involving_vars!(
             # If an `inneighbor` is atomic, it means `ir[i]` is an array variable and
             # the neighbor is a scalarized element. We want to cache specific parts of
             # symbolic arrays that are unbanned, and only ban usages of the full symbolic
-            # array.
+            # array. An element with a non-constant index (`x[k]`) can be any element, so
+            # it uses the full array.
             return Iterators.filter(
-                j -> j in unbanned_subexprs && !SU.default_is_atomic(ir[j]),
+                j -> j in unbanned_subexprs &&
+                    (!SU.default_is_atomic(ir[j]) || is_symbolically_indexed(ir[j])),
                 Graphs.inneighbors(graph, i)
             )
         end
@@ -1604,6 +1606,8 @@ function subexpressions_not_involving_vars!(
     # `setdiff(reachable_nodes, unbanned_subexprs)`. All of `setdiff!`, the subsequent
     # `filter!`, and then populating `state` will iterate over `unbanned_subexprs`. We
     # might as well combine this into one loop.
+    reserved = nothing
+    cache_id = length(state)
     for node in unbanned_subexprs
         nbors = Graphs.inneighbors(ir.dependency_graph, node)
         is_valid_node = false
@@ -1617,11 +1621,26 @@ function subexpressions_not_involving_vars!(
 
         expr = ir[node]
         haskey(state, expr) && continue
-        anon_sym = Symbolics.SSym(
-            Symbol(:__cached_, length(state));
-            type = SU.symtype(expr), shape = SU.shape(expr)
-        )
-        state[expr] = anon_sym
+        # A free loop index cannot be evaluated outside its ArrayOp.
+        SU.query(is_arrayop_index, expr; recurse = !SU.isarrayop) && continue
+        while true
+            anon_sym = Symbolics.SSym(
+                Symbol(:__cached_, cache_id);
+                type = SU.symtype(expr), shape = SU.shape(expr)
+            )
+            cache_id += 1
+            # The shared IR includes old cache entries. Reserve only model symbols,
+            # including parameters inside atomic reads such as x[k].
+            if haskey(ir.weak_definitions, anon_sym)
+                if reserved === nothing
+                    reserved = Set{SymbolicT}()
+                    SU.search_variables!(reserved, exprs; is_atomic = SU.issym)
+                end
+                anon_sym in reserved && continue
+            end
+            state[expr] = anon_sym
+            break
+        end
     end
     return
 end
@@ -1936,6 +1955,41 @@ function has_const_int_indices(x::SymbolicT)
             return has_const_int_indices(args[1]::SymbolicT)
         end
         _ => return false
+    end
+end
+
+# SymbolicUtils excludes the internal ArrayOp index symbol from atomic variables.
+function is_arrayop_index(x::SymbolicT)
+    return Moshi.Match.@match x begin
+        BSImpl.Term(; f, args) && if f === getindex end => begin
+            array = first(args)
+            SU.issym(array) && !SU.default_is_atomic(array) &&
+                SU.symtype(array) === Vector{Int} && SU.shape(array) == SU.Unknown(1)
+        end
+        _ => false
+    end
+end
+
+# An index computed only from a loop variable, such as 4 - i, is fixed.
+function is_runtime_index(idx::SymbolicT)
+    return SU.query(
+        u -> SU.issym(u) || (iscall(u) && operation(u) isa SymbolicT), idx;
+        recurse = !is_arrayop_index
+    )
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Check if `x` is an element of an array indexed by at least one non-constant index, such
+as `x[k]` for a parameter `k`.
+"""
+function is_symbolically_indexed(x::SymbolicT)
+    return Moshi.Match.@match x begin
+        BSImpl.Term(; f, args) && if f === getindex end =>
+            any(i -> !SU.isconst(i) && !is_arrayop_index(i), Iterators.drop(args, 1))
+        BSImpl.ArrayOp(; term) && if term isa SymbolicT end => is_symbolically_indexed(term)
+        _ => false
     end
 end
 
