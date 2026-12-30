@@ -1,4 +1,6 @@
 using Test, ModelingToolkit, FMI, FMIZoo, OrdinaryDiffEq, NonlinearSolve, Sundials
+using LinearAlgebra: Diagonal, diag
+using StaticArrays: SVector
 using ModelingToolkit: SciMLBase, t_nounits as t, D_nounits as D
 import ModelingToolkit as MTK
 import ModelingToolkitBase as MTKBase
@@ -4750,6 +4752,103 @@ end
             sc_fused = 2.0 .* obsfn.(Ref(sol_sc.u[3]), Ref(sol_sc.prob.p), sol_sc.t[3]) .+ 1.0
             @test sc_fused isa Float64
             @test sc_fused ≈ 2.0 * sol_sc.t[3] + 1.0 atol = 1.0e-10
+            @test isempty(fmu.components)
+
+            # Static and structured array broadcasts preserve container types and scope cleanup
+            consume_svector(v::SVector{2, Float64}) = v
+            typed_mul(a, b) = (a * b)::Float64
+
+            sol_sv1 = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            setups[] = 0
+            frees[] = 0
+            res_sv1 = SVector(2.0, 3.0) .+ obsfn.(Ref(sol_sv1.u[3]), Ref(sol_sv1.prob.p), sol_sv1.t[3])
+            @test consume_svector(res_sv1) isa SVector{2, Float64}
+            @test res_sv1 ≈ SVector(2.02, 3.02) atol = 1.0e-10
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+
+            sol_sv2 = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            setups[] = 0
+            frees[] = 0
+            res_sv2 = obsfn.(Ref(sol_sv2.u[3]), Ref(sol_sv2.prob.p), sol_sv2.t[3]) .+ SVector(2.0, 3.0)
+            @test consume_svector(res_sv2) isa SVector{2, Float64}
+            @test res_sv2 ≈ SVector(2.02, 3.02) atol = 1.0e-10
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+
+            sol_svf1 = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            setups[] = 0
+            frees[] = 0
+            res_svf1 = SVector(2.0, 3.0) .+
+                (2.0 .* obsfn.(Ref(sol_svf1.u[3]), Ref(sol_svf1.prob.p), sol_svf1.t[3]) .+ 1.0)
+            @test consume_svector(res_svf1) isa SVector{2, Float64}
+            @test res_svf1 ≈ SVector(3.04, 4.04) atol = 1.0e-10
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+
+            sol_svf2 = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            setups[] = 0
+            frees[] = 0
+            res_svf2 = (2.0 .* obsfn.(Ref(sol_svf2.u[3]), Ref(sol_svf2.prob.p), sol_svf2.t[3]) .+ 1.0) .+
+                SVector(2.0, 3.0)
+            @test consume_svector(res_svf2) isa SVector{2, Float64}
+            @test res_svf2 ≈ SVector(3.04, 4.04) atol = 1.0e-10
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+
+            sol_d1 = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            setups[] = 0
+            frees[] = 0
+            res_d1 = typed_mul.(Diagonal(fill(2.0, 4)), obsfn.(Ref(sol_d1.u[3]), Ref(sol_d1.prob.p), sol_d1.t[3]))
+            @test res_d1 isa Diagonal{Float64, Vector{Float64}}
+            @test diag(res_d1) ≈ fill(0.04, 4) atol = 1.0e-10
+            @test res_d1[1, 2] == 0.0
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+
+            sol_d2 = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            setups[] = 0
+            frees[] = 0
+            res_d2 = typed_mul.(obsfn.(Ref(sol_d2.u[3]), Ref(sol_d2.prob.p), sol_d2.t[3]), Diagonal(fill(2.0, 4)))
+            @test res_d2 isa Diagonal{Float64, Vector{Float64}}
+            @test diag(res_d2) ≈ fill(0.04, 4) atol = 1.0e-10
+            @test res_d2[1, 2] == 0.0
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+
+            sol_svv1 = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            setups[] = 0
+            frees[] = 0
+            res_svv1 = SVector(1.0) .+ obsfn.(sol_svv1.u, Ref(sol_svv1.prob.p), sol_svv1.t)
+            @test res_svv1 isa Vector{Float64}
+            @test res_svv1 ≈ sol_svv1.t .+ 1.0 atol = 1.0e-10
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+
+            sol_svv2 = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            setups[] = 0
+            frees[] = 0
+            res_svv2 = SVector(2.0, 3.0) .+ obsfn.(sol_svv2.u[2:3], Ref(sol_svv2.prob.p), sol_svv2.t[2:3])
+            @test res_svv2 ≈ [2.01, 3.02] atol = 1.0e-10
+            @test setups[] == 1
+            @test frees[] == 1
+            @test isempty(fmu.components)
+
+            sol_og = solve(prob, Tsit5(); dt = 0.01, adaptive = false)
+            setups[] = 0
+            frees[] = 0
+            res_og = ones(5) .+ obsfn.(Ref(sol_og(0.025)), Ref(sol_og.prob.p), 0.025)
+            @test res_og isa Vector{Float64}
+            @test res_og ≈ fill(1.025, 5) atol = 1.0e-10
+            @test setups[] == 1
+            @test frees[] == 1
             @test isempty(fmu.components)
 
             # Exception during in-place and fused broadcasts releases the single scoped instance

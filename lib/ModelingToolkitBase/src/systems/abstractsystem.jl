@@ -578,9 +578,15 @@ Base.Broadcast.BroadcastStyle(
     ::_ObservedBroadcastStyle{M}, ::Base.Broadcast.DefaultArrayStyle{N}
 ) where {M, N} = _ObservedBroadcastStyle{_obs_ndims(Val(M), Val(N))}()
 
+_promote_observed_style(::Base.Broadcast.DefaultArrayStyle{N}) where {N} =
+    _ObservedBroadcastStyle{N}()
+_promote_observed_style(s) = s
+
 Base.Broadcast.BroadcastStyle(
     ::_ObservedBroadcastStyle{M}, b::Base.Broadcast.AbstractArrayStyle
-) where {M} = Base.Broadcast.BroadcastStyle(b, Base.Broadcast.DefaultArrayStyle{M}())
+) where {M} = _promote_observed_style(
+    Base.Broadcast.BroadcastStyle(b, Base.Broadcast.DefaultArrayStyle{M}())
+)
 
 Base.Broadcast.BroadcastStyle(
     ::_ObservedBroadcastStyle{0}, b::Base.Broadcast.Style{Tuple}
