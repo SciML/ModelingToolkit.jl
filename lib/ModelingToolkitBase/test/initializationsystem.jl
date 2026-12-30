@@ -2942,3 +2942,55 @@ end
         @test sol(0.1; idxs = x) ≈ 1.2 atol = 1.0e-6
     end
 end
+
+@testset "Parameter-only remake keeps eliminated initialization constraints" begin
+    @testset "affine initialization equation" begin
+        @parameters a b
+        @variables x(t)
+        @named mdl = System(
+            [D(x) ~ -a * x + b], t; initial_conditions = [x => b],
+            bindings = [b => missing], initialization_eqs = [b ~ a], guesses = [b => 1.0]
+        )
+        prob = ODEProblem(complete(mdl), [a => 1.0], (0.0, 0.1))
+        sol = solve(remake(prob; p = [a => 2.0]), Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+        @test first(sol[x]) ≈ sol.ps[b] ≈ 2.0
+    end
+
+    @testset "derivative condition from the problem constructor" begin
+        @parameters a
+        @variables x(t)
+        @mtkcomplete sys = System([D(x) ~ a - x], t; initial_conditions = [x => a])
+        for (op, initialization_eqs) in (([a => 1.0], [D(x) ~ 0]), ([a => 1.0, D(x) => 0.0], Equation[]))
+            prob = ODEProblem(sys, op, (0.0, 0.1); initialization_eqs)
+            sol = solve(remake(prob; p = [a => 2.0]), Tsit5())
+            @test SciMLBase.successful_retcode(sol)
+            @test first(sol[x]) ≈ 2.0
+        end
+    end
+
+    if @isdefined(ModelingToolkit)
+        @testset "initial condition on an eliminated algebraic variable" begin
+            @parameters a
+            @variables x(t) [state_priority = 10] y(t)
+            @mtkcompile sys = System([D(x) ~ a - x, 0 ~ x - y], t; initial_conditions = [x => a])
+            prob = ODEProblem(sys, [a => 1.0, y => a], (0.0, 0.1))
+            sol = solve(remake(prob; p = [a => 2.0]), Tsit5())
+            @test SciMLBase.successful_retcode(sol)
+            @test first(sol[x]) ≈ first(sol[y]) ≈ 2.0
+        end
+    end
+end
+
+@testset "Parameter-only remake retains the derivative of the incoming state" begin
+    @parameters a
+    @variables x(t)
+    @mtkcomplete sys = System([D(x) ~ -a * x], t; initial_conditions = [x => a])
+    prob = ODEProblem(sys, [a => 1.0], (0.0, 0.1))
+    function remade_state(z)
+        staged = remake(prob; u0 = [z], lazy_initialization = true)
+        return remake(staged; p = [a => 2.0])[x]
+    end
+    @test remade_state(3.0) == 3.0
+    @test ForwardDiff.derivative(remade_state, 3.0) == 1.0
+end

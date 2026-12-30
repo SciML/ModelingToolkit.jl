@@ -746,12 +746,12 @@ function _remake_initialization_data_impl(
 
     dvs = flat_unknowns(sys)
     ps = parameters(sys)
-    # `newu0` is only final when the old initialization has nothing left to solve and no
-    # algebraic equation can pull a state away from it.
     old_init_unknowns = oldinitdata.initializeprob === nothing ? nothing :
         state_values(oldinitdata.initializeprob)
+    initialization_eqs = meta.additional_initialization_eqs
     preserve_u0 = u0 === missing && newu0 !== nothing && !has_alg_equations(sys) &&
-        (old_init_unknowns === nothing || isempty(old_init_unknowns))
+        (old_init_unknowns === nothing || isempty(old_init_unknowns)) &&
+        isempty(get_initialization_eqs(sys)) && isempty(initialization_eqs)
     if eltype(u0) <: Pair
         if u0 isa Union{AbstractArray, Tuple}
             u0 = Dict(u0)
@@ -781,12 +781,13 @@ function _remake_initialization_data_impl(
     op = merge!(u0map, pmap)
     guesses = SymmapT()
     use_scc = true
-    initialization_eqs = Equation[]
 
     left_merge!(op, meta.op)
     filter!(Base.Fix2(!==, COMMON_NOTHING) ∘ last, op)
     initialization_op = op
-    if preserve_u0
+    # Derivative and observed-variable conditions can constrain retained states.
+    if preserve_u0 && !any(isdifferential ∘ first ∘ split_indexed_var, keys(op)) &&
+            !any(eq -> has_possibly_indexed_value(op, eq.lhs), observed(sys))
         retained = Dict{SymbolicT, SymbolicT}()
         for (var, val) in zip(dvs, newu0)
             SU.isconst(get_possibly_indexed(op, var, COMMON_NOTHING)) && continue
@@ -799,14 +800,13 @@ function _remake_initialization_data_impl(
     end
     merge!(guesses, meta.guesses)
     use_scc = meta.use_scc
-    initialization_eqs = meta.additional_initialization_eqs
     time_dependent_init = meta.time_dependent_init
 
     if t0 === nothing && is_time_dependent(sys)
         t0 = 0.0
     end
 
-    floatT = float_type_from_varmap(op)
+    floatT = float_type_from_varmap(initialization_op)
     u0_constructor = get_u0_constructor(identity, typeof(newu0), floatT, false)
     p_constructor = get_p_constructor(identity, typeof(newu0), floatT)
     # `remake` has no `verbose` keyword, so use the verbosity stored on the system.
@@ -824,7 +824,7 @@ function _remake_initialization_data_impl(
     )
     if initialization_op !== op
         # Keep the symbolic conditions available to later remakes with explicit u0.
-        @set! kws.initialization_data.metadata.op = op
+        kws = @set kws.initialization_data.metadata.op = op
     end
 
     odefn = remake(odefn; kws...)
