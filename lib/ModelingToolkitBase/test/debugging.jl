@@ -1,5 +1,6 @@
 using ModelingToolkitBase, OrdinaryDiffEq, StochasticDiffEq, SymbolicIndexingInterface
 using OrdinaryDiffEqBDF: DFBDF
+using OrdinaryDiffEqFunctionMap: FunctionMap
 using OffsetArrays: OffsetArray
 import Logging
 using ModelingToolkitBase: t_nounits as t, D_nounits as D, ASSERTION_LOG_VARIABLE
@@ -67,6 +68,31 @@ end
         prob.ps[ASSERTION_LOG_VARIABLE] = false
         sol = @test_logs min_level = Logging.Error solve(prob, alg)
         @test !SciMLBase.successful_retcode(sol)
+    end
+end
+
+@testset "Issue#3500: assertions of a subsystem in a discrete system" begin
+    k = ShiftIndex(t)
+    @variables x(t) = 1.0 u(t) y(t)::Bool
+    @named conversion = System(
+        [y ~ u != 0], t, [u, y], [];
+        assertions = [((u == 1.0) | (u == 0.0)) => "not a Boolean"]
+    )
+    # `x` stays at `1.0` and satisfies the assertion only if `rate == 1.0`
+    @testset "rate = $rate" for (rate, valid) in [(1.0, true), (0.99, false)]
+        @mtkcompile sys = System(
+            [x(k) ~ rate * x(k - 1), conversion.u ~ x], t; systems = [conversion]
+        )
+        sol = solve(DiscreteProblem(sys, [], (0, 10)), FunctionMap())
+        @test SciMLBase.successful_retcode(sol) == valid
+
+        prob = DiscreteProblem(debug_system(sys; functions = []), [], (0, 10))
+        sol = if valid
+            @test_logs min_level = Logging.Error solve(prob, FunctionMap())
+        else
+            @test_logs (:error, r"not a Boolean") match_mode = :any solve(prob, FunctionMap())
+        end
+        @test SciMLBase.successful_retcode(sol) == valid
     end
 end
 

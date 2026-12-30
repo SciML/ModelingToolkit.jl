@@ -490,7 +490,7 @@ function find_perfect_aliases!(
         removed_additional_eqs && sort!(eqs_to_rm)
     end
 
-    @set! sys.eqs = eqs
+    @reset sys.eqs = eqs
     state.sys = sys
 
     return aliases
@@ -1004,7 +1004,7 @@ function alias_elimination!(
         end
     end
 
-    @set! sys.eqs = eqs
+    @reset sys.eqs = eqs
     state.sys = sys
 
     old_to_new_eq, old_to_new_var = StateSelection.rm_eqs_vars!(state, eqs_to_rm, vars_to_rm)

@@ -18,7 +18,7 @@ using Test
     prob = ODEProblem(sys, [], (0.0, 1.0))
     p0 = parameter_values(prob)
 
-    # `setproperties`/`@set!` on an `MTKParameters` goes through its positional
+    # `setproperties`/`@reset` on an `MTKParameters` goes through its positional
     # constructor. `promote_u0_p` does exactly this inside `remake`, so a rebuild
     # that drops the non-tunable cotangents silently zeroes every `Initial(x)`
     # gradient downstream.

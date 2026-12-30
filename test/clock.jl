@@ -1,4 +1,4 @@
-using ModelingToolkit, Test, Setfield, OrdinaryDiffEq, DiffEqCallbacks
+using ModelingToolkit, Test, OrdinaryDiffEq, DiffEqCallbacks
 using SciMLBase
 using OrderedCollections
 using ModelingToolkit: ContinuousClock
