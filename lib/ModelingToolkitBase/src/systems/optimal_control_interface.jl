@@ -678,7 +678,7 @@ function process_DynamicOptProblem(
         setp(sys, sym)(p, reg_op)
     end
     narrow_nn = Tuple(map(identity, v) for v in p.nonnumeric)
-    @set! p.nonnumeric = narrow_nn
+    @reset p.nonnumeric = narrow_nn
 
     set_variable_bounds!(fullmodel, sys, pmap, tspan, tunable_params, bounds)
     add_observed_bounds!(

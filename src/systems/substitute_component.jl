@@ -138,8 +138,8 @@ function recreate_connections(sys::AbstractSystem)
             return eq.lhs ~ AnalysisPoint(newargs[1], eq.rhs.name, newargs[2:end])
         end
     end
-    @set! sys.eqs = eqs
-    @set! sys.systems = map(recreate_connections, get_systems(sys))
+    @reset sys.eqs = eqs
+    @reset sys.systems = map(recreate_connections, get_systems(sys))
     return sys
 end
 
