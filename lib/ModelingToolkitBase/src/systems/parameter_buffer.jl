@@ -682,7 +682,8 @@ function validate_parameter_type(ic::IndexCache, idx::ParameterIndex, val)
                 idx.portion == SciMLStructures.Initials()
         )
         idx.idx isa Int || (stype = AbstractArray{<:stype})
-    elseif idx.idx isa Tuple && length(idx.idx) > 2 && stype <: AbstractArray
+    elseif idx.idx isa Tuple && length(idx.idx) > 2 && stype <: AbstractArray &&
+            all(k -> idx.idx[k] isa Union{Integer, CartesianIndex}, 3:length(idx.idx))
         # `(buffer, position, element...)` addresses one element of an array parameter,
         # so the value must match the element type rather than the whole array.
         stype = eltype(stype)

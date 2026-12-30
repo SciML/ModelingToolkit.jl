@@ -984,4 +984,17 @@ end
     @test_throws TypeError remake_buffer(sys, newps(), [elt], Any["a"])
     @test_throws TypeError remake_buffer(sys, newps(), [elt], Any[[1.0, 2.0]])
     @test_throws TypeError remake_buffer(sys, newps(), [whole], Any[3.0])
+
+    @testset "Slice indices keep array validation" begin
+        @parameters c[1:3] [tunable = false]
+        @named sys = System([D(x) ~ sum(c)], t, [x], [c])
+        sys = mtkcompile(sys)
+        ps = MTKParameters(sys, Dict(c => [1.0, 2.0, 3.0]))
+        whole = parameter_index(sys, sys.c)
+        slice = parameter_index(sys, sys.c[1:2])
+        remade = remake_buffer(sys, ps, [whole, slice], Any[[4.0, 5.0, 6.0], [8.0, 9.0]])
+        @test getp(sys, c)(remade) == [8.0, 9.0, 6.0]
+        @test getp(sys, c)(ps) == [1.0, 2.0, 3.0]
+        @test_throws TypeError remake_buffer(sys, ps, [slice], Any[8.0])
+    end
 end
