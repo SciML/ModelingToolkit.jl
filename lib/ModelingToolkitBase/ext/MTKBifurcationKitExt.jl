@@ -126,7 +126,10 @@ function BifurcationKit.BifurcationProblem(
         )
     end
     ofun = NonlinearFunction(residual_sys; jac)
-    F = (resid, u, p) -> (ofun.f(resid, u, p); resid)
+    F = let f = ofun.f
+        _f(resid, u, p) = (f(resid, u, p); resid)
+        _f(u, p) = f(u, p)
+    end
     J = jac ? ofun.jac : nothing
 
     # Converts the input state guess.
@@ -135,10 +138,13 @@ function BifurcationKit.BifurcationProblem(
     bif_par = ModelingToolkitBase.symbol_to_symbolic(nsys, bif_par)
     plot_var = ModelingToolkitBase.symbol_to_symbolic(nsys, plot_var)
     op = merge(u0_bif, ps)
-    initialize_states = any(bindings(nsys)) do (p, v)
-        v === ModelingToolkitBase.COMMON_MISSING && get(ps, p, v) === v
+    initialize_states = if isempty(initialization_equations(nsys))
+        any(bindings(nsys)) do (p, v)
+            v === ModelingToolkitBase.COMMON_MISSING && get(ps, p, v) === v
+        end
+    else
+        time_dependent
     end
-    initialize_states |= time_dependent && !isempty(initialization_equations(nsys))
     if time_dependent && !initialize_states
         nsys = residual_sys
     end

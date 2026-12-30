@@ -12,9 +12,8 @@ only solve for solvable parameters of the system.
 
 # Keyword arguments
 
-- `time_dependent_init`: Whether to create an initialization system for a time-dependent
-  system. A time-dependent initialization requires a time-dependent `sys`, but a time-
-  independent initialization can be created regardless.
+- `time_dependent_init`: Set to `true` to solve for unknowns and solvable parameters,
+  including in algebraic systems. Set to `false` to solve only for solvable parameters.
 - `op`: The operating point of user-specified initial conditions of variables in `sys`.
 - `initialization_eqs`: Additional initialization equations to use apart from those in
   `initialization_equations(sys)`.

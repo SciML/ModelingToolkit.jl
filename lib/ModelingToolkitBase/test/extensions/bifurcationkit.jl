@@ -266,6 +266,22 @@ end
     @test prob.params[findfirst(isequal(Γ), parameters(sys))] ≈ 2.0
 end
 
+@testset "Explicit parameter initialization preserves the continuation seed" begin
+    @variables x
+    @parameters a b
+    @named sys = System(
+        [0 ~ b - a * x], [x], [a, b]; bindings = [b => missing],
+        guesses = [b => 1.0], initialization_eqs = [b ~ 3.0]
+    )
+    sys = complete(sys)
+    prob = BifurcationProblem(sys, [x => 0.5], [a => 2.0], a)
+    u0 = BifurcationKit.getu0(prob)
+    p = BifurcationKit.getparams(prob)
+    @test u0 == [0.5]
+    @test p[findfirst(isequal(b), parameters(sys))] ≈ 3.0
+    @test BifurcationKit.residual(prob, u0, p) ≈ [2.0]
+end
+
 @testset "Initialize conservation parameter from a supplied observable" begin
     @variables X1(t) X2(t)
     @parameters k1 k2 Γ
@@ -308,10 +324,12 @@ end
     @parameters a
     @named sys = System([D(D(x)) ~ a - x], t, [x], [a])
     sys = complete(sys)
-    prob = BifurcationProblem(sys, [x => 0.5], [a => 2.0], a)
-    u0 = BifurcationKit.getu0(prob)
-    @test length(u0) == 1
-    @test BifurcationKit.residual(prob, u0, BifurcationKit.getparams(prob)) ≈ [1.5]
+    for inplace in (true, false)
+        prob = BifurcationProblem(sys, [x => 0.5], [a => 2.0], a; inplace)
+        u0 = BifurcationKit.getu0(prob)
+        @test length(u0) == 1
+        @test BifurcationKit.residual(prob, u0, BifurcationKit.getparams(prob)) ≈ [1.5]
+    end
 end
 
 @testset "Initialize parameter from an observed array system" begin
