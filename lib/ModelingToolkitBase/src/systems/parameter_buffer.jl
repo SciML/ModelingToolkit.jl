@@ -767,12 +767,29 @@ end
 """
     $(TYPEDSIGNATURES)
 
+Copy an array entry of a parameter buffer so that writes to the copy do not reach `entry`.
+A view over a dense array stays a view with the same indices over a copied parent, so
+repeated indices keep referring to the same element. Return `nothing` for other entries.
+"""
+_copy_array_entry(entry::Union{Array, BitArray}) = copy(entry)
+function _copy_array_entry(entry::SubArray)
+    parent(entry) isa Union{Array, BitArray} || return nothing
+    return view(copy(parent(entry)), parentindices(entry)...)
+end
+_copy_array_entry(entry) = nothing
+
+"""
+    $(TYPEDSIGNATURES)
+
 Before one element of an array parameter is written into `newbuf` (whose discrete, constant
 and nonnumeric buffers start out unassigned in `__remake_buffer`), store a copy of the
-whole array from `oldbuf` in its slot so the remaining elements are kept and `oldbuf` is
-not mutated.
+whole array in its slot. The copy is taken from `newbuf` if the whole array was already
+replaced, and from `oldbuf` otherwise, so neither the replacement nor `oldbuf` is mutated.
+`owned` holds the copies made so far, which can be written to directly.
 """
-function seed_array_element_slot!(newbuf::MTKParameters, oldbuf::MTKParameters, idx::ParameterIndex)
+function seed_array_element_slot!(
+        newbuf::MTKParameters, oldbuf::MTKParameters, idx::ParameterIndex, owned::Base.IdSet{Any}
+    )
     (; portion) = idx
     pidx = idx.idx
     pidx isa Tuple && length(pidx) > 2 || return nothing
@@ -787,7 +804,12 @@ function seed_array_element_slot!(newbuf::MTKParameters, oldbuf::MTKParameters, 
     end
     i, j = pidx[1], pidx[2]
     newb = bufs_new[i]
-    isassigned(newb, j) || (newb[j] = copy(bufs_old[i][j]))
+    entry = isassigned(newb, j) ? newb[j] : bufs_old[i][j]
+    entry in owned && return nothing
+    copied = _copy_array_entry(entry)
+    copied === nothing && (copied = copy(entry))
+    newb[j] = copied
+    push!(owned, copied)
     return nothing
 end
 
@@ -798,6 +820,7 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
     @reset newbuf.constant = Tuple(similar(buf, Any) for buf in newbuf.constant)
     @reset newbuf.nonnumeric = Tuple(similar(buf, Any) for buf in newbuf.nonnumeric)
 
+    owned = Base.IdSet{Any}()
     function handle_parameter(ic, sym, idx, val)
         if validate
             if sym === nothing
@@ -807,7 +830,7 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
             end
         end
         pidx = idx isa ParameterIndex ? idx : parameter_index(ic, idx)
-        pidx isa ParameterIndex && seed_array_element_slot!(newbuf, oldbuf, pidx)
+        pidx isa ParameterIndex && seed_array_element_slot!(newbuf, oldbuf, pidx, owned)
         # `ParameterIndex(idx)` turns off size validation since it relies on there
         # being an existing value
         return set_parameter!(newbuf, val, ParameterIndex(idx))
@@ -958,13 +981,8 @@ end
         buf = first(newbufs)
         entry = buf[j]
         if supplied || entry === first(oldbufs)[j]
-            copied = if entry isa SubArray && parent(entry) isa Union{Array, BitArray}
-                view(copy(parent(entry)), parentindices(entry)...)
-            elseif entry isa Union{Array, BitArray}
-                copy(entry)
-            else
-                return nothing
-            end
+            copied = _copy_array_entry(entry)
+            copied === nothing && return nothing
             copied isa eltype(buf) && (buf[j] = copied)
         end
         return nothing

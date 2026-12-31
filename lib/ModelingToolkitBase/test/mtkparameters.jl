@@ -906,6 +906,14 @@ end
     @test read_a(source) == [1.0, 2.0, 1.0]
     @test read_a(output) == [9.0, 2.0, 9.0]
     @test typeof(read_a(output)) === typeof(read_a(source))
+
+    # Abstractly typed values take the non-generated path
+    @testset "index = $idx" for idx in (parameter_index(sys, a[1]), a[1])
+        output = remake_buffer(sys, source, [idx], Any[9.0])
+        @test read_a(source) == [1.0, 2.0, 1.0]
+        @test read_a(output) == [9.0, 2.0, 9.0]
+        @test typeof(read_a(output)) === typeof(read_a(source))
+    end
 end
 
 @testset "Discrete parameter timeseries are inferred" begin
@@ -984,6 +992,23 @@ end
     @test_throws TypeError remake_buffer(sys, newps(), [elt], Any["a"])
     @test_throws TypeError remake_buffer(sys, newps(), [elt], Any[[1.0, 2.0]])
     @test_throws TypeError remake_buffer(sys, newps(), [whole], Any[3.0])
+
+    @testset "Whole array replacements are not mutated" begin
+        elt2 = parameter_index(sys, sys.c[2])
+        @testset "idxs = $idxs" for idxs in ([whole, elt, elt2], [sys.c, sys.c[1], sys.c[2]])
+            ps = newps()
+            replacement = [3.0, 4.0]
+            remade = remake_buffer(sys, ps, idxs, Any[replacement, 9.0, 8.0])
+            @test getp(sys, c)(remade) == [9.0, 8.0]
+            @test replacement == [3.0, 4.0]
+            @test getp(sys, c)(ps) == [1.0, 2.0]
+        end
+        # a whole array given after an element replaces it, and is copied again
+        replacement = [3.0, 4.0]
+        remade = remake_buffer(sys, newps(), [elt, whole, elt2], Any[9.0, replacement, 8.0])
+        @test getp(sys, c)(remade) == [3.0, 8.0]
+        @test replacement == [3.0, 4.0]
+    end
 
     @testset "Slice indices keep array validation" begin
         @parameters c[1:3] [tunable = false]
