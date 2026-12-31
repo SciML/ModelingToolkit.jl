@@ -10,7 +10,6 @@ using PrecompileTools: @recompile_invalidations
     import Symbolics
     # ONLY here for the invalidations
     import REPL
-    import BlockArrays: BlockVector, undef_blocks
 end
 
 import SymbolicUtils
