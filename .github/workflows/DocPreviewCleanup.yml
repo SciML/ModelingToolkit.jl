@@ -5,8 +5,8 @@ on:
     types: [closed]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: gh-pages
+  cancel-in-progress: false
 
 permissions:
   contents: write
