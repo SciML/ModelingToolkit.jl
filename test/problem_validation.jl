@@ -14,6 +14,7 @@ using ModelingToolkit: t_nounits as t, D_nounits as D
     @test_throws InvalidKeyError oprob = ODEProblem(osys, merge(Dict(u0), Dict(ps)), (0.0, 1.0))
 
     @test_throws MissingParametersError MTKParameters(osys, [d => 0.5])
+    @test_throws MissingParametersError ODEProblem(osys, merge(Dict(u0), Dict([d => 0.5])), (0.0, 1.0))
 
     @parameters p d
     ps = [p => 1.0, d => 0.5, "Random stuff" => 3.0]
