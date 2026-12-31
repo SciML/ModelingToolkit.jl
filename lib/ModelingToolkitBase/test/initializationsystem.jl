@@ -3010,6 +3010,15 @@ end
     sol = solve(remake(prob; p = [a => 2.0], tspan = (2.0, 2.1)), Tsit5())
     @test SciMLBase.successful_retcode(sol)
     @test first(sol[x]) == 2.0
+
+    symbolic = remake(prob; u0 = [x => a])
+    sol = solve(remake(symbolic; p = [a => 3.0]), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test first(sol[x]) == 3.0
+    numeric = remake(symbolic; u0 = [x => 4.0])
+    sol = solve(remake(numeric; p = [a => 5.0]), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test first(sol[x]) == 4.0
 end
 
 @testset "Parameter-only remake retains the derivative of the incoming state" begin
