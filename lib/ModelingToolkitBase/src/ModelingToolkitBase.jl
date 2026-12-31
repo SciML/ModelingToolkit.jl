@@ -17,8 +17,8 @@ using Reexport: Reexport, @reexport
     import ImplicitDiscreteSolve
     using ImplicitDiscreteSolve: IDSolve
     import JumpProcesses
-    using JumpProcesses: ConstantRateJump, JumpProblem, JumpSet, MassActionJump,
-        VariableRateJump, needs_depgraph, needs_vartojumps_map,
+    using JumpProcesses: ConstantRateJump, ExtendedJumpArray, JumpProblem, JumpSet,
+        MassActionJump, VariableRateJump, needs_depgraph, needs_vartojumps_map,
         reset_aggregated_jumps!
     # ONLY here for the invalidations
     import REPL
@@ -88,8 +88,8 @@ import DataStructures
 using DataStructures: Queue, dequeue!, enqueue!
 using Base.Threads
 import ArrayInterface
-import Setfield
-using Setfield: @set, @set!
+import Accessors
+using Accessors: @set, @reset
 import ConstructionBase
 using ConstructionBase: constructorof, setproperties
 import Libdl
@@ -110,7 +110,7 @@ using SciMLLogging: SciMLLogging, @verbosity_specifier, @SciMLMessage,
     verbosity_to_bool
 import Moshi
 import RecursiveArrayTools
-using RecursiveArrayTools: ArrayPartition, DiffEqArray
+using RecursiveArrayTools: ArrayPartition, DiffEqArray, NamedArrayPartition
 import Graphs: SimpleDiGraph, add_edge!
 import CommonSolve
 using CommonSolve: init, solve
@@ -573,6 +573,8 @@ EnzymeCore.EnzymeRules.inactive_type(::Type{<:AbstractSystem}) = true
 # metadata: ~100 µs per call against a ~5 ns RHS for a 32-state linear ODE,
 # an 8x slowdown of `GaussAdjoint(EnzymeVJP)` gradients.
 EnzymeCore.EnzymeRules.inactive_type(::Type{<:InitializationMetadata}) = true
+# Cached functions and their mutex are metadata shared by the primal and shadow.
+EnzymeCore.EnzymeRules.inactive_type(::Type{<:ObservedFunctionCache}) = true
 
 function __init__()
     SU.hashcons(unwrap(t_nounits), true)

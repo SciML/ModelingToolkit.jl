@@ -561,7 +561,7 @@ Lifting proceeds through the following process:
 `IfLifting(sys)` uses the [`MTKVerbosity`](@ref) stored on `sys`, which `mtkcompile` sets
 before it runs `additional_passes`. `IfLifting(sys, verbose::MTKVerbosity)` uses `verbose`.
 
-!!! warn
+!!! warning
 
     This is an experimental simplification pass. It may have bugs. Please open issues with
     MWEs for any bugs encountered while using this.
@@ -665,11 +665,11 @@ function IfLifting(sys::System, verbose::MTKVerbosity)
         push!(new_ps, var)
     end
 
-    @set! sys.initial_conditions = new_initial_conditions
-    @set! sys.eqs = eqs
+    @reset sys.initial_conditions = new_initial_conditions
+    @reset sys.eqs = eqs
     # do not need to topsort because we didn't modify the order
-    @set! sys.observed = obs
-    @set! sys.continuous_events = new_callbacks
-    @set! sys.ps = new_ps
+    @reset sys.observed = obs
+    @reset sys.continuous_events = new_callbacks
+    @reset sys.ps = new_ps
     return sys
 end
