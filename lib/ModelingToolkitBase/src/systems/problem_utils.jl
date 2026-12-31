@@ -2268,6 +2268,7 @@ function build_operating_point(sys::AbstractSystem, op; fast_path = false)
     if !fast_path
         op = operating_point_preprocess(sys, op)
     end
+    check_inputmap_keys(sys, op)
     # Replace `nothing`s with sentinels so that `left_merge!` thinks they're values
     # and doesn't override them. This is because explicit `nothing` values in `op`
     # should be considered as overrides for initial conditions in `ics`.
@@ -2991,16 +2992,16 @@ accepts_array_equations(::Type{<:SciMLBase.DAEFunction}) = true
 accepts_array_equations(::Type{<:SciMLBase.NonlinearFunction}) = true
 accepts_array_equations(::Any) = false
 
-# Check that the keys of a u0map or pmap are valid
-# (i.e. are symbolic keys, and are defined for the system.)
+# Check that the keys of a u0map or pmap are valid (i.e. cannot be symbolic
+# variables, such as non-symbolic keys or symbolic constants).
 function check_inputmap_keys(sys, op)
     badvarkeys = Any[]
     for k in keys(op)
-        if symbolic_type(k) === NotSymbolic()
+        kk = k isa Num ? unwrap(k) : k
+        if symbolic_type(k) === NotSymbolic() || (kk isa SymbolicT && SU.isconst(kk))
             push!(badvarkeys, k)
         end
     end
-
     return if !isempty(badvarkeys)
         throw(InvalidKeyError(collect(badvarkeys)))
     end
