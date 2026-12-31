@@ -1,3 +1,6 @@
+[default]
+extend-ignore-re = ['(?m)^<!-- sciml-agents-repo v[0-9]+\.[0-9]+\.[0-9]+ sha256:[0-9a-f]{12}\b']
+
 [default.extend-identifiers]
 LambaEulerHeun = "LambaEulerHeun"
 
