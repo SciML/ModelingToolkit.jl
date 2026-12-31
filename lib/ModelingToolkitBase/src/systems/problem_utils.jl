@@ -1251,7 +1251,7 @@ function (recon::MTKParametersReconstructor)(src, dst_ps::MTKParameters)
     # match the value type of the reconstructed parameters.
     (; diffcache_buffer_idx) = recon
     if !iszero(diffcache_buffer_idx)
-        @set! caches[diffcache_buffer_idx] = DiffCacheAllocatorAPIWrapper{ForwardDiff.valtype(eltype(initialvals))}.(caches[diffcache_buffer_idx])
+        @reset caches[diffcache_buffer_idx] = DiffCacheAllocatorAPIWrapper{ForwardDiff.valtype(eltype(initialvals))}.(caches[diffcache_buffer_idx])
     end
     # This `convert` exists because a `Real` discrete might get its value from an
     # integer function of integer parameters/discretes. This ends up creating a
@@ -1680,9 +1680,9 @@ function (siu::SetInitialUnknowns)(p::MTKParameters, u0)
         siu.setter!(p, u0)
     else
         originalT = similar_type(p.initials)
-        @set! p.initials = MVector{length(p.initials), eltype(p.initials)}(p.initials)
+        @reset p.initials = MVector{length(p.initials), eltype(p.initials)}(p.initials)
         siu.setter!(p, u0)
-        @set! p.initials = originalT(p.initials)
+        @reset p.initials = originalT(p.initials)
     end
     return p
 end
