@@ -15,6 +15,8 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-build-${{ github.ref }}
       cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref_type != 'tag' }}
+    outputs:
+      docs-artifact-id: ${{ steps.upload-docs.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@latest
@@ -28,27 +30,29 @@ jobs:
           MTK_SKIP_DEPLOY: "true"
           JULIA_DEBUG: "Documenter"
         run: DISPLAY=:0 xvfb-run -s '-screen 0 1024x768x24' julia --project=docs/ --code-coverage=user docs/make.jl
-      - uses: julia-actions/julia-processcoverage@v1
-      - uses: codecov/codecov-action@v7
-        with:
-          files: lcov.info
-          token: ${{ secrets.CODECOV_TOKEN }}
-          fail_ci_if_error: true
       - uses: actions/upload-artifact@v4
+        id: upload-docs
         if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         with:
           name: docs-build
           path: docs/build
           retention-days: 1
           include-hidden-files: true
+      - uses: julia-actions/julia-processcoverage@v1
+      - uses: codecov/codecov-action@v7
+        with:
+          files: lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: true
 
   deploy:
     needs: build
-    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    if: ${{ !cancelled() && needs.build.outputs.docs-artifact-id != '' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
     runs-on: ubuntu-latest
     concurrency:
       group: gh-pages
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
@@ -58,7 +62,7 @@ jobs:
       - uses: julia-actions/setup-julia@latest
         with:
           version: 'lts'
-      - run: julia -e 'using Pkg; Pkg.add("Documenter")'
+      - run: julia -e 'using Pkg; Pkg.add(; name = "Documenter", version = "1")'
       - name: Deploy
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # For authentication with GitHub Actions token
