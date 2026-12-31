@@ -45,8 +45,8 @@ import InteractiveUtils
 import DataStructures
 using DataStructures: Queue
 import Base.Threads
-import Setfield, ConstructionBase
-using Setfield: @set!, @set
+import ConstructionBase
+using Accessors: @reset, @set
 import Libdl
 import Combinatorics
 using SciMLBase: TimeDomain, Clock, SolverStepClock, ContinuousClock, OverrideInit, NoInit,
