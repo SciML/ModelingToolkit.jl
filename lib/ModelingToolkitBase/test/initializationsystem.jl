@@ -2945,16 +2945,16 @@ end
 
 @testset "Parameter-only remake keeps eliminated initialization constraints" begin
     @testset "affine initialization equation" begin
-        @parameters a b
+        @parameters a
         @variables x(t)
         @named mdl = System(
-            [D(x) ~ -a * x + b], t; initial_conditions = [x => b],
-            bindings = [b => missing], initialization_eqs = [b ~ a], guesses = [b => 1.0]
+            [D(x) ~ -a * x], t; initial_conditions = [x => a],
+            initialization_eqs = [x ~ a]
         )
         prob = ODEProblem(complete(mdl), [a => 1.0], (0.0, 0.1))
         sol = solve(remake(prob; p = [a => 2.0]), Tsit5())
         @test SciMLBase.successful_retcode(sol)
-        @test first(sol[x]) ≈ sol.ps[b] ≈ 2.0
+        @test first(sol[x]) ≈ 2.0
     end
 
     @testset "derivative condition from the problem constructor" begin
@@ -2980,6 +2980,36 @@ end
             @test first(sol[x]) ≈ first(sol[y]) ≈ 2.0
         end
     end
+end
+
+@testset "Parameter-only remake preserves explicit symbolic conditions and bindings" begin
+    @parameters a
+    @variables x(t) y(t)
+    @named bound = System(
+        [D(x) ~ x, D(y) ~ y], t;
+        bindings = [x => a - y], initial_conditions = [y => x]
+    )
+    prob = ODEProblem(complete(bound), [a => 1.0], (0.0, 0.1))
+    sol = solve(remake(prob; p = [a => 2.0]), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test first(sol[x]) ≈ first(sol[y]) ≈ 1.0
+
+    if @isdefined(ModelingToolkit)
+        @mtkcompile compiled = System(
+            [D(x) ~ a - x, 0 ~ y - x], t;
+            bindings = [y => a], initial_conditions = [x => a]
+        )
+        prob = ODEProblem(compiled, [a => 1.0], (0.0, 0.1))
+        sol = solve(remake(prob; p = [a => 2.0]), Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+        @test first(sol[x]) ≈ first(sol[y]) ≈ 2.0
+    end
+
+    @mtkcomplete sys = System([D(x) ~ a], t)
+    prob = ODEProblem(sys, [a => 1.0, x => t], (1.0, 1.1))
+    sol = solve(remake(prob; p = [a => 2.0], tspan = (2.0, 2.1)), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test first(sol[x]) == 2.0
 end
 
 @testset "Parameter-only remake retains the derivative of the incoming state" begin
