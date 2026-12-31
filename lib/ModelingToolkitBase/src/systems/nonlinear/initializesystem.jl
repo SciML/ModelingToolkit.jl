@@ -850,7 +850,9 @@ function _remake_initialization_data_impl(
     end
 
     odefn = remake(odefn; kws...)
-    return SciMLBase.remake_initialization_data(sys, odefn, newu0, t0, newp, newu0, newp)
+    initdata = SciMLBase.remake_initialization_data(sys, odefn, newu0, t0, newp, newu0, newp)
+    initdata === nothing && return nothing
+    return @set initdata.metadata.explicit_op = explicit_op
 end
 
 promote_type_with_nothing(::Type{T}, ::Nothing) where {T} = T
