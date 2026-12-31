@@ -4324,6 +4324,104 @@ end
             @test sol(0.505; idxs = out) ≈ 0.505 atol = 1.0e-10
             @test freed[] == 1
             @test isempty(live_instances)
+
+            # Fresh uncached range, vector, repeated/arbitrary, and boolean mask batches
+            # reuse one native setup/free per batch across both specialization modes.
+            if version == 2
+                setups = Ref(0)
+                orig_setup = fmu.cSetupExperiment
+                function counted_setup(inst, tol_def, tol, t0, stop_def, stop)
+                    setups[] += 1
+                    return ccall(
+                        orig_setup, Cuint,
+                        (Ptr{Cvoid}, Cint, Cdouble, Cdouble, Cint, Cdouble),
+                        inst, tol_def, tol, t0, stop_def, stop
+                    )
+                end
+                setup_hook = @cfunction(
+                    $counted_setup, Cuint,
+                    (Ptr{Cvoid}, Cint, Cdouble, Cdouble, Cint, Cdouble)
+                )
+                fmu.cSetupExperiment = Base.unsafe_convert(Ptr{Cvoid}, setup_hook)
+                GC.@preserve setup_hook begin
+                    try
+                        for spec in (SciMLBase.AutoDespecialize, SciMLBase.FullSpecialize)
+                            prob_s = ODEProblem{true, spec}(sys, u0, (0.0, 1.0))
+                            ids_rng = 3:2:length(sol.t)
+                            sol_rng = solve(prob_s, Tsit5(); dt = 0.01, adaptive = false, saveat = 0.0:0.01:1.0)
+                            setups[] = 0; freed[] = 0
+                            @test sol_rng[out, ids_rng] ≈ sol_rng.t[ids_rng] atol = 1.0e-10
+                            @test setups[] == 1 && freed[] == 1 && isempty(live_instances)
+
+                            ids_vec = collect(3:2:length(sol.t))
+                            sol_vec = solve(prob_s, Tsit5(); dt = 0.01, adaptive = false, saveat = 0.0:0.01:1.0)
+                            setups[] = 0; freed[] = 0
+                            @test sol_vec[out, ids_vec] ≈ sol_vec.t[ids_vec] atol = 1.0e-10
+                            @test setups[] == 1 && freed[] == 1 && isempty(live_instances)
+
+                            ids_arb = [71, 3, 71, 95, 11, 3]
+                            sol_arb = solve(prob_s, Tsit5(); dt = 0.01, adaptive = false, saveat = 0.0:0.01:1.0)
+                            setups[] = 0; freed[] = 0
+                            @test sol_arb[out, ids_arb] ≈ sol_arb.t[ids_arb] atol = 1.0e-10
+                            @test setups[] == 1 && freed[] == 1 && isempty(live_instances)
+
+                            ids_rev = collect(length(sol.t):-2:3)
+                            sol_rev = solve(prob_s, Tsit5(); dt = 0.01, adaptive = false, saveat = 0.0:0.01:1.0)
+                            setups[] = 0; freed[] = 0
+                            @test sol_rev[out, ids_rev] ≈ sol_rev.t[ids_rev] atol = 1.0e-10
+                            @test setups[] == 1 && freed[] == 1 && isempty(live_instances)
+
+                            mask = iseven.(eachindex(sol.t))
+                            sol_msk = solve(prob_s, Tsit5(); dt = 0.01, adaptive = false, saveat = 0.0:0.01:1.0)
+                            setups[] = 0; freed[] = 0
+                            @test sol_msk[out, mask] ≈ sol_msk.t[mask] atol = 1.0e-10
+                            @test setups[] == 1 && freed[] == 1 && isempty(live_instances)
+
+                            sol_og = solve(prob_s, Tsit5(); dt = 0.01, adaptive = false, saveat = 0.0:0.01:1.0)
+                            ts_og = [0.155, 0.455, 0.855]
+                            setups[] = 0; freed[] = 0
+                            @test collect(sol_og(ts_og; idxs = out)) ≈ ts_og atol = 1.0e-10
+                            @test setups[] == 1 && freed[] == 1 && isempty(live_instances)
+                        end
+
+                        # Cleanup after injected getter error on range, reversed vector, and mask
+                        orig_get_real = fmu.cGetReal
+                        function fail_batch_get_real(instance, vrs, nvr, values)
+                            return Cuint(FMI.fmi2StatusError)
+                        end
+                        get_real_hook = @cfunction(
+                            $fail_batch_get_real, Cuint,
+                            (Ptr{Cvoid}, Ptr{Cuint}, Csize_t, Ptr{Cdouble})
+                        )
+                        ids_rng_err = 3:2:length(sol.t)
+                        ids_rev_err = collect(length(sol.t):-2:3)
+                        mask_err = iseven.(eachindex(sol.t))
+                        sol_rng_err = solve(prob, Tsit5(); dt = 0.01, adaptive = false, saveat = 0.0:0.01:1.0)
+                        sol_rev_err = solve(prob, Tsit5(); dt = 0.01, adaptive = false, saveat = 0.0:0.01:1.0)
+                        sol_msk_err = solve(prob, Tsit5(); dt = 0.01, adaptive = false, saveat = 0.0:0.01:1.0)
+                        fmu.cGetReal = Base.unsafe_convert(Ptr{Cvoid}, get_real_hook)
+                        GC.@preserve get_real_hook begin
+                            try
+                                setups[] = 0; freed[] = 0
+                                @test_throws r"FMU Error in fmi2GetReal" sol_rng_err[out, ids_rng_err]
+                                @test setups[] == 1 && freed[] == 1 && isempty(live_instances)
+
+                                setups[] = 0; freed[] = 0
+                                @test_throws r"FMU Error in fmi2GetReal" sol_rev_err[out, ids_rev_err]
+                                @test setups[] == 1 && freed[] == 1 && isempty(live_instances)
+
+                                setups[] = 0; freed[] = 0
+                                @test_throws r"FMU Error in fmi2GetReal" sol_msk_err[out, mask_err]
+                                @test setups[] == 1 && freed[] == 1 && isempty(live_instances)
+                            finally
+                                fmu.cGetReal = orig_get_real
+                            end
+                        end
+                    finally
+                        fmu.cSetupExperiment = orig_setup
+                    end
+                end
+            end
         finally
             fmu.cFreeInstance = orig_free
         end
@@ -5148,6 +5246,71 @@ end
             sol_r2 = solve(remake(prob_r; tspan = (0.5, 0.54)), Tsit5(); dt = 0.01, adaptive = false)
             @test sol_r1[sys_r.adder_r.out2] ≈ expected atol = 1.0e-12
             @test sol_r2[sys_r.adder_r.out2] ≈ expected atol = 1.0e-12
+            @test isempty(fmu_r.components)
+
+            # Physical-only save_idxs preserves original native experiment start for series,
+            # saved indices, scalar-first off-grid, vector off-grid, interleaved overlapping
+            # shifted runs, and NoInit + aliased parameters.
+            sol_p = solve(
+                prob_r, Tsit5(); dt = 0.01, adaptive = false,
+                save_idxs = [sys_r.adder_r.c]
+            )
+            @test SciMLBase.successful_retcode(sol_p)
+            @test sol_p[sys_r.adder_r.out2] ≈ expected atol = 1.0e-12
+            @test sol_p[sys_r.adder_r.out2, 3] ≈ 0.02 atol = 1.0e-12
+            @test isempty(fmu_r.components)
+
+            sol_psf = solve(
+                prob_r, Tsit5(); dt = 0.01, adaptive = false,
+                save_idxs = [sys_r.adder_r.c]
+            )
+            @test sol_psf(0.025; idxs = sys_r.adder_r.out2) ≈ 0.025 atol = 1.0e-12
+            @test collect(sol_psf([0.015, 0.025]; idxs = sys_r.adder_r.out2)) ≈ [0.015, 0.025] atol = 1.0e-12
+            @test isempty(fmu_r.components)
+
+            # Both-order saved-index and whole-series reads after scalar-first clock query
+            sol_psf_is = solve(
+                prob_r, Tsit5(); dt = 0.01, adaptive = false,
+                save_idxs = [sys_r.adder_r.c]
+            )
+            @test sol_psf_is(0.025; idxs = sys_r.adder_r.out2) ≈ 0.025 atol = 1.0e-12
+            @test sol_psf_is[sys_r.adder_r.out2, 3] ≈ 0.02 atol = 1.0e-12
+            @test sol_psf_is[sys_r.adder_r.out2] ≈ expected atol = 1.0e-12
+            @test isempty(fmu_r.components)
+
+            sol_psf_si = solve(
+                prob_r, Tsit5(); dt = 0.01, adaptive = false,
+                save_idxs = [sys_r.adder_r.c]
+            )
+            @test sol_psf_si(0.025; idxs = sys_r.adder_r.out2) ≈ 0.025 atol = 1.0e-12
+            @test sol_psf_si[sys_r.adder_r.out2] ≈ expected atol = 1.0e-12
+            @test sol_psf_si[sys_r.adder_r.out2, 3] ≈ 0.02 atol = 1.0e-12
+            @test isempty(fmu_r.components)
+
+            # Interleaved overlapping shifted projected runs (including NoInit + alias_p)
+            prob_ov1 = remake(prob_r; tspan = (0.0, 0.06))
+            prob_ov2 = remake(prob_ov1; tspan = (0.02, 0.08))
+            for init_kw in (NamedTuple(), (initializealg = SciMLBase.NoInit(), alias = ODEAliasSpecifier(alias_p = true)))
+                sol_o1 = solve(prob_ov1, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys_r.adder_r.c], init_kw...)
+                sol_o2 = solve(prob_ov2, Tsit5(); dt = 0.01, adaptive = false, save_idxs = [sys_r.adder_r.c], init_kw...)
+                @test sol_o1(0.035; idxs = sys_r.adder_r.out2) ≈ 0.035 atol = 1.0e-12
+                @test sol_o2(0.035; idxs = sys_r.adder_r.out2) ≈ 0.015 atol = 1.0e-12
+                @test sol_o1[sys_r.adder_r.out2][1:5] ≈ expected atol = 1.0e-12
+                @test sol_o2[sys_r.adder_r.out2][1:5] ≈ expected atol = 1.0e-12
+                @test isempty(fmu_r.components)
+            end
+
+            # Eventful physical-only projection still rejects replay
+            set_pr! = MTKBase.setp(sys_r, p_r)
+            cb_pe = DiscreteCallback(
+                (u, tm, integ) -> tm == 0.02, integ -> set_pr!(integ, 3.0);
+                save_positions = (true, true)
+            )
+            sol_pe = solve(
+                prob_r, Tsit5(); dt = 0.01, adaptive = false, tstops = [0.02],
+                callback = cb_pe, save_idxs = [sys_r.adder_r.c]
+            )
+            @test_throws r"tracking states" sol_pe[sys_r.adder_r.out2]
             @test isempty(fmu_r.components)
         finally
             fmu_r.cSetupExperiment, fmu_r.cSetTime, fmu_r.cGetReal = origs_r

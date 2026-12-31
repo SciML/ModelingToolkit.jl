@@ -2,8 +2,8 @@ module MTKFMIExt
 
 using ModelingToolkit
 using SymbolicIndexingInterface: NotSymbolic, symbolic_type, parameter_index, parameter_values,
-    is_parameter_timeseries, Timeseries, get_parameter_timeseries_collection, state_values,
-    symbolic_container
+    is_parameter_timeseries, is_timeseries, Timeseries, current_time,
+    get_parameter_timeseries_collection, state_values, symbolic_container
 using ModelingToolkitBase: t_nounits, D_nounits
 using DocStringExtensions: TYPEDEF, TYPEDFIELDS, TYPEDSIGNATURES
 import ModelingToolkit as MTK
@@ -1899,11 +1899,23 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, run_tok, epoch, ph
     if isnan(run_val) || isnan(epoch_val) || isnan(phase_val)
         history = !isnan(snapped_run) && isinteger(snapped_run) && 0.0 < snapped_run <= max_run ?
             get(wrapper.archive.histories, round(Int, snapped_run), nothing) : nothing
+        if history === nothing
+            src = MTKBase.observed_source()
+            if src !== nothing && is_timeseries(src) === Timeseries()
+                box = find_sol_box(wrapper.archive, current_time(src))
+                if box !== nothing
+                    if length(box.histories) > 1 || any(has_me_output_history, box.histories)
+                        throw(ArgumentError("FMI Model Exchange output replay after events requires saving the FMU's internal tracking states in save_idxs."))
+                    end
+                    history = isempty(box.histories) ? nothing : only(box.histories)
+                end
+            end
+        end
         if (history !== nothing && has_me_output_history(history)) ||
                 (history === nothing && has_untracked_eventful_history(wrapper.archive))
             throw(ArgumentError("FMI Model Exchange output replay after events requires saving the FMU's internal tracking states in save_idxs."))
         end
-        is_completed_query = !wrapper.in_solve
+        is_completed_query = !wrapper.in_solve && (history === nothing || !history.active)
     else
         if is_active_run
             run_id = wrapper.archive.active_run_id

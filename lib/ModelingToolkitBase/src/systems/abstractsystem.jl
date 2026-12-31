@@ -480,7 +480,9 @@ _is_unsaved_state_error(err) = err isa ArgumentError && occursin("was not saved"
             end
         end
         isempty(missing_idxs) && rethrow()
-        return call_with_u(OptionalStateOverlay(u, missing_idxs, missing_sentinels))
+        return _with_observed_source(_observed_source(u)) do
+            call_with_u(OptionalStateOverlay(u, missing_idxs, missing_sentinels))
+        end
     end
 end
 
@@ -506,6 +508,7 @@ SciMLBase.numargs(oof::OptionalObservedFunction) = SciMLBase.numargs(oof.f)
 end
 
 const _OBSERVED_SCOPE_KEY = :__mtk_observed_scope__
+const _OBSERVED_SOURCE_KEY = :__mtk_observed_source__
 
 mutable struct _ObservedScope
     cache::Union{Nothing, IdDict{Any, Any}}
@@ -621,6 +624,43 @@ function Base.copyto!(
         bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{N}}
     ) where {N}
     return _with_observed_cleanup_scope(_invoke_default_copyto!, dest, bc)
+end
+
+function _observed_source(u)
+    applicable(SymbolicIndexingInterface.symbolic_container, u) || return nothing
+    return SymbolicIndexingInterface.symbolic_container(u)
+end
+
+function _with_observed_source(f::F, src) where {F}
+    src === nothing && return f()
+    tls = task_local_storage()
+    has_prev = haskey(tls, _OBSERVED_SOURCE_KEY)
+    prev = has_prev ? tls[_OBSERVED_SOURCE_KEY] : nothing
+    tls[_OBSERVED_SOURCE_KEY] = src
+    try
+        return f()
+    finally
+        if has_prev
+            tls[_OBSERVED_SOURCE_KEY] = prev
+        else
+            delete!(tls, _OBSERVED_SOURCE_KEY)
+        end
+    end
+end
+
+"""
+    observed_source()
+
+Return the originating symbolic container (such as an `ODESolution`) when evaluating
+an observed function on a projected state view that exposes
+`SymbolicIndexingInterface.symbolic_container`, or `nothing` otherwise.
+"""
+observed_source() = get(task_local_storage(), _OBSERVED_SOURCE_KEY, nothing)
+
+function SymbolicIndexingInterface.with_concrete_parameters(
+        f::F, p::MTKParameters, args::Vararg{Any, N}
+    ) where {F, N}
+    return _with_observed_cleanup_scope(f, p, args...)
 end
 
 function wrap_optional_observed(sys::AbstractSystem, sym, f)
