@@ -21,4 +21,5 @@ include("shared/mtktestset.jl")
     @mtktestset("Modelingtoolkitize Test", "modelingtoolkitize.jl")
     @mtktestset("Constants Test", "constants.jl")
     @mtktestset("System Accessor Functions Test", "accessor_functions.jl")
+    @safetestset "Input map validation" include("problem_validation.jl")
 end
