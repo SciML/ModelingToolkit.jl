@@ -273,18 +273,18 @@ function strip_homotopy(sys::System)
         end
         return newd
     end
-    @set! sys.eqs = rew(get_eqs(sys))
-    @set! sys.observed = rew(get_observed(sys))
-    @set! sys.initialization_eqs = rew(get_initialization_eqs(sys))
-    @set! sys.noise_eqs = rew(get_noise_eqs(sys))
-    @set! sys.costs = rew(get_costs(sys))
-    @set! sys.constraints = map(get_constraints(sys)) do c
+    @reset sys.eqs = rew(get_eqs(sys))
+    @reset sys.observed = rew(get_observed(sys))
+    @reset sys.initialization_eqs = rew(get_initialization_eqs(sys))
+    @reset sys.noise_eqs = rew(get_noise_eqs(sys))
+    @reset sys.costs = rew(get_costs(sys))
+    @reset sys.constraints = map(get_constraints(sys)) do c
         c isa Equation ? rew(c) : c
     end
-    @set! sys.bindings = rew_map(parent(get_bindings(sys)))
-    @set! sys.initial_conditions = rew_map(get_initial_conditions(sys))
-    @set! sys.guesses = rew_map(get_guesses(sys))
-    @set! sys.systems = map(strip_homotopy, get_systems(sys))
+    @reset sys.bindings = rew_map(parent(get_bindings(sys)))
+    @reset sys.initial_conditions = rew_map(get_initial_conditions(sys))
+    @reset sys.guesses = rew_map(get_guesses(sys))
+    @reset sys.systems = map(strip_homotopy, get_systems(sys))
     return sys
 end
 
