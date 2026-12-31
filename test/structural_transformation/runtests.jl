@@ -12,3 +12,6 @@ end
 @safetestset "Stationary linear tearing" begin
     include("stationary_linear_tearing.jl")
 end
+@safetestset "Error growth in tearing" begin
+    include("error_growth.jl")
+end
