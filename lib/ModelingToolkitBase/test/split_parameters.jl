@@ -113,6 +113,34 @@ prob = ODEProblem(
 sol = solve(prob, ImplicitEuler());
 @test sol.retcode == ReturnCode.Success
 
+# ------------------------ Heterogeneous parameters in a non-split problem
+
+@testset "non-split problems keep callable and numeric parameters" begin
+    using ForwardDiff
+    interp = Interpolator(x, dt)
+    @variables w(t)
+    hetpars = @parameters begin
+        ip::Interpolator = interp
+        g = 3.0
+    end
+    @named hetsys = System([D(w) ~ g * w + get_value(ip, t)], t, [w], hetpars)
+    hetsys = mtkcompile(hetsys; split = false)
+
+    op = [w => 2.0, D(w) => 7.0, ip => interp, g => 3.0]
+    prob = DAEProblem{false}(hetsys, op, (0.0, 1.0); build_initializeprob = false)
+
+    @test eltype(prob.p) == Union{Float64, Interpolator}
+    # residual of `0 = g*w + interp(t) - D(w)`, computed independently of the codegen
+    @test only(prob.f(prob.du0, prob.u0, prob.p, 0.0)) ≈ 3.0 * 2.0 + interp(0.0) - 7.0
+    # the residual differentiates in the state: d/dw of the above is `g`
+    @test ForwardDiff.derivative(
+        u -> only(prob.f(prob.du0, [u], prob.p, 0.0)), 2.0
+    ) ≈ 3.0
+    # the same path is used by every non-split constructor, not just DAEs
+    @test eltype(ODEProblem(hetsys, op, (0.0, 1.0); build_initializeprob = false).p) ==
+        Union{Float64, Interpolator}
+end
+
 # ------------------------- Bug
 if @isdefined(ModelingToolkit)
     using ModelingToolkitBase, LinearAlgebra

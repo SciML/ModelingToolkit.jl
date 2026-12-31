@@ -1336,8 +1336,10 @@ function promote_to_concrete(vs; tofloat = true, use_union = true)
             C = Union{C, E}
         else
             C2 = promote_type(C, E)
-            @assert C2 == E||C2 == C "`promote_to_concrete` can't make type $E uniform with $C"
-            C = C2
+            # `promote_type` falls back to an abstract type (usually `Any`) when the
+            # values share no concrete type, as a non-split system does when it mixes
+            # callable parameters with numeric ones.
+            C = Base.isconcretetype(C2) ? C2 : Union{C, E}
         end
     end
 
