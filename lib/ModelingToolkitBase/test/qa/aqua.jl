@@ -101,7 +101,7 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     # EnzymeCore.EnzymeRules
     :inactive_noinl, :inactive_type,
     # ForwardDiff
-    :Dual, :valtype,
+    :Dual, :valtype, :value,
     # Moshi
     :Data, :Derive, :Match,
     # StaticArraysCore
