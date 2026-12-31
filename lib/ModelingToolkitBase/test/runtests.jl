@@ -141,6 +141,7 @@ end
         @safetestset "PerTaskValue test" include("per_task_value.jl")
         @testset "Distributed Test" include("distributed.jl")
         @testset "Serialization" include("serialization.jl")
+        @safetestset "Latexify recipes Test" include("latexify.jl")
     end
 
     if GROUP == "All" || GROUP == "Multithreading"
@@ -148,10 +149,6 @@ end
             @assert Threads.nthreads() >= 2 "The Multithreading group requires at least two threads"
         end
         @safetestset "Multithreading test" include("multithreading.jl")
-    end
-
-    if GROUP == "All" || GROUP == "RegressionI"
-        @safetestset "Latexify recipes Test" include("latexify.jl")
     end
 
     if GROUP == "All" || GROUP == "Extensions"
@@ -172,6 +169,12 @@ end
         @safetestset "OptimizationSystem Test" include("optimization/optimizationsystem.jl")
         @safetestset "MultiObjective Optimization" include("optimization/multiobjective.jl")
         @safetestset "InfiniteOpt Extension Test" include("optimization/test_infiniteopt.jl")
+    end
+
+    if GROUP == "All" || GROUP == "DynamicOptimization"
+        if GROUP == "DynamicOptimization"
+            activate_optimization_env()
+        end
         @safetestset "Dynamic Optimization Collocation Solvers" include("optimization/dynamic_optimization.jl")
     end
 
