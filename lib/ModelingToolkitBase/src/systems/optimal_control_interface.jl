@@ -214,6 +214,12 @@ Configure the collocation descriptor used to solve a [`PyomoDynamicOptProblem`](
 
 - `AbstractCollocation`: a descriptor accepted by `solve` for a `PyomoDynamicOptProblem`.
 
+# Threading
+
+When `solver` is `"ipopt"` (or a path to an `ipopt` executable), the solver subprocess
+runs with `OMP_NUM_THREADS=1` unless `OMP_NUM_THREADS` is already set. To use more
+threads, set it before solving, e.g. `ENV["OMP_NUM_THREADS"] = "4"`.
+
 # Examples
 
 ```julia
