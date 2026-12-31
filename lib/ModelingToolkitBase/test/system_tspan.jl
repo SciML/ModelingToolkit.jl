@@ -3,7 +3,7 @@ using ModelingToolkitBase: t_nounits as t, D_nounits as D
 using ModelingToolkitBase: MissingTspanError, get_tspan, has_tspan
 using SciMLBase
 import DiffEqNoiseProcess
-using Setfield: @set
+using Accessors: @set
 
 @testset "`tspan` is stored on and retrieved from the system" begin
     @variables x(t) = 1.0

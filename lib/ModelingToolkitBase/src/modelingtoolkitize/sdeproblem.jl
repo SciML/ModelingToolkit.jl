@@ -51,7 +51,7 @@ function modelingtoolkitize(
         end
     end
 
-    @set! sys.noise_eqs = unwrap_vars(neqs)
+    @reset sys.noise_eqs = unwrap_vars(neqs)
 
     return sys
 end

@@ -880,8 +880,8 @@ function _generate_connection_set!(
         push!(new_systems, news)
     end
     # recurse down the hierarchy
-    @set! sys.systems = new_systems
-    @set! sys.eqs = eqs
+    @reset sys.systems = new_systems
+    @reset sys.eqs = eqs
     # Remember to pop the name at the end!
     does_namespacing(sys) && pop!(namespace)
     return sys
@@ -1179,7 +1179,7 @@ function expand_record_equations(
         source_info = EquationSourceInformation(
             new_source, new_is_connection, source_info.init_eqs_source
         )
-        @set! sys.eqs = new_eqs
+        @reset sys.eqs = new_eqs
         eqs = new_eqs
     end
     if lower_arguments && any(v -> Symbolics.issymstruct(v) || is_symstruct_field(v), unknowns(sys))
@@ -1189,7 +1189,7 @@ function expand_record_equations(
         filter!(!isparameter, records)
         if !isempty(records)
             rules = Dict{SymbolicT, SymbolicT}(r => record_as_literal(r) for r in records)
-            @set! sys.eqs = substitute_record_arguments(ir, eqs, rules)
+            @reset sys.eqs = substitute_record_arguments(ir, eqs, rules)
         end
     end
     return sys, source_info
@@ -1257,12 +1257,12 @@ function expand_connections(sys::AbstractSystem, ::Val{with_source_info} = Val(f
     # build the new system
     _sys = sys
     sys = flatten(sys, true)
-    @set! sys.eqs = eqs
-    @set! sys.bindings = newbinds
-    @set! sys.parent = _sys
+    @reset sys.eqs = eqs
+    @reset sys.bindings = newbinds
+    @reset sys.parent = _sys
     # Reuse the initialization equations that the source information was collected from,
     # so that the two are aligned by construction.
-    init_eqs === nothing || (@set! sys.initialization_eqs = init_eqs)
+    init_eqs === nothing || (@reset sys.initialization_eqs = init_eqs)
 
     if with_source_info
         return sys, source_info
@@ -1468,22 +1468,29 @@ function expand_instream(
 end
 
 # instream runtime
-@generated function _instream_split(
+@generated function _instream_mix(
         ::Val{inner_n}, ::Val{outer_n},
         vars::NTuple{N, Any}
     ) where {inner_n, outer_n, N}
     #instream_rt(innerfvs..., innersvs..., outerfvs..., outersvs...)
-    ret = Expr(:tuple)
-    # mj.c.m_flow
-    inner_f = :(Base.@ntuple $inner_n i -> vars[i])
-    offset = inner_n
-    inner_s = :(Base.@ntuple $inner_n i -> vars[$offset + i])
-    offset += inner_n
-    # ck.m_flow
-    outer_f = :(Base.@ntuple $outer_n i -> vars[$offset + i])
-    offset += outer_n
-    outer_s = :(Base.@ntuple $outer_n i -> vars[$offset + i])
-    return Expr(:tuple, inner_f, inner_s, outer_f, outer_s)
+    body = Expr(:block, :(si = num = den = zero(float(vars[1]))))
+    mix = Expr(:block)
+    for i in 1:(inner_n + outer_n)
+        if i <= inner_n
+            # mj.c.m_flow
+            f, s = :(-vars[$i]), :(vars[$(inner_n + i)])
+        else
+            # ck.m_flow
+            f, s = :(vars[$(inner_n + i)]), :(vars[$(inner_n + outer_n + i)])
+        end
+        push!(body.args, :(si += max($f, 0)))
+        push!(mix.args, :(weight = _positivemax($f, si)))
+        push!(mix.args, :(num += weight * $s))
+        push!(mix.args, :(den += weight))
+    end
+    push!(body.args, mix)
+    push!(body.args, :(return num / den))
+    return body
 end
 
 function instream_rt(
@@ -1501,32 +1508,7 @@ function instream_rt(
 
     # inner: mj.c.m_flow
     # outer: ck.m_flow
-    inner_f, inner_s, outer_f, outer_s = _instream_split(ins, outs, vars)
-
-    T = float(first(isempty(inner_f) ? outer_f : inner_f))
-    si = zero(T)
-    num = den = zero(T)
-    for f in inner_f
-        si += max(-f, 0)
-    end
-    for f in outer_f
-        si += max(f, 0)
-    end
-    #for (f, s) in zip(inner_f, inner_s)
-    for j in 1:inner_n
-        @inbounds f = inner_f[j]
-        @inbounds s = inner_s[j]
-        num += _positivemax(-f, si) * s
-        den += _positivemax(-f, si)
-    end
-    #for (f, s) in zip(outer_f, outer_s)
-    for j in 1:outer_n
-        @inbounds f = outer_f[j]
-        @inbounds s = outer_s[j]
-        num += _positivemax(f, si) * s
-        den += _positivemax(f, si)
-    end
-    return num / den
+    return _instream_mix(ins, outs, vars)
     #=
     si = sum(max(-mj.c.m_flow,0) for j in cat(1,1:i-1, i+1:N)) +
             sum(max(ck.m_flow ,0) for k  in 1:M)
