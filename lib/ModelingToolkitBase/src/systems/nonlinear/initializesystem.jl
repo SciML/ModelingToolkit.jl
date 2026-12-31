@@ -741,7 +741,15 @@ function _remake_initialization_data_impl(
             )
         end
         initprob = remake(oldinitprob; f = newf, u0 = new_initu0, p = new_initp)
-        return @set oldinitdata.initializeprob = initprob
+        newinitdata = @set oldinitdata.initializeprob = initprob
+        if u0 !== missing && newu0 !== nothing
+            explicit_op = copy(meta.explicit_op)
+            for (var, val) in zip(flat_unknowns(sys), newu0)
+                write_possibly_indexed_array!(explicit_op, var, SConst(val), COMMON_NOTHING)
+            end
+            newinitdata = @set newinitdata.metadata.explicit_op = explicit_op
+        end
+        return newinitdata
     end
 
     dvs = flat_unknowns(sys)
@@ -752,6 +760,15 @@ function _remake_initialization_data_impl(
     preserve_u0 = u0 === missing && newu0 !== nothing && !has_alg_equations(sys) &&
         (old_init_unknowns === nothing || isempty(old_init_unknowns)) &&
         isempty(get_initialization_eqs(sys)) && isempty(initialization_eqs)
+    if preserve_u0
+        original_sys = reverse_all_default_reversible_transformations(sys)
+        initvars = as_atomic_array_set(unknowns(original_sys))
+        obsvars = as_atomic_array_set(observables(original_sys))
+        preserve_u0 = !any(keys(bindings(sys))) do var
+            var in initvars || var in obsvars
+        end
+    end
+    explicit_op = copy(meta.explicit_op)
     if eltype(u0) <: Pair
         if u0 isa Union{AbstractArray, Tuple}
             u0 = Dict(u0)
@@ -763,6 +780,9 @@ function _remake_initialization_data_impl(
     else
         u0 = to_varmap(u0, dvs)
         symbols_to_symbolics!(sys, u0)
+    end
+    for (var, val) in Dict{SymbolicT, SymbolicT}(u0)
+        write_possibly_indexed_array!(explicit_op, var, val, COMMON_NOTHING)
     end
     u0map = as_atomic_dict_with_defaults(Dict{SymbolicT, SymbolicT}(u0), COMMON_NOTHING)
     if eltype(p) <: Pair
@@ -791,6 +811,7 @@ function _remake_initialization_data_impl(
         retained = Dict{SymbolicT, SymbolicT}()
         for (var, val) in zip(dvs, newu0)
             SU.isconst(get_possibly_indexed(op, var, COMMON_NOTHING)) && continue
+            SU.isconst(get_possibly_indexed(explicit_op, var, COMMON_NOTHING)) || continue
             retained[var] = SConst(val)
         end
         if !isempty(retained)
@@ -820,7 +841,8 @@ function _remake_initialization_data_impl(
     )
     kws = maybe_build_initialization_problem(
         sys, SciMLBase.isinplace(odefn), initialization_op, t0, guesses, opts;
-        specialize = initialization_specialization(SciMLBase.specialization(typeof(odefn)))
+        specialize = initialization_specialization(SciMLBase.specialization(typeof(odefn))),
+        explicit_op
     )
     if initialization_op !== op
         # Keep the symbolic conditions available to later remakes with explicit u0.

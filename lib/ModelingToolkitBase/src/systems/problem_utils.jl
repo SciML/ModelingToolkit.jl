@@ -1634,6 +1634,8 @@ struct InitializationMetadata{R <: ReconstructInitializeprob, GUU, SIU}
     The operating point used to construct the initialization.
     """
     op::SymmapT
+    """The operating-point entries supplied explicitly by the caller."""
+    explicit_op::SymmapT
     """
     The `guesses` used to construct the initialization.
     """
@@ -2464,6 +2466,7 @@ function maybe_build_initialization_problem(
         opts::SciMLProblemOptions;
         specialize = SciMLBase.AutoDespecialize,
         map_specialize = specialize,
+        explicit_op = SymmapT(),
         # Intercept `expression` because we don't support it here yet
         expression = Val{false}, kwargs...
     )
@@ -2547,7 +2550,7 @@ function maybe_build_initialization_problem(
         nothing
     end
     meta = InitializationMetadata(
-        orig_op,
+        orig_op, explicit_op,
         as_atomic_dict_with_defaults(Dict{SymbolicT, SymbolicT}(guesses), COMMON_NOTHING),
         Vector{Equation}(initialization_eqs),
         use_scc, time_dependent_init,
@@ -2829,6 +2832,10 @@ function __process_SciMLProblem(
     accepts_array_equations(constructor) || check_array_equations(eqs)
     dvs = flat_unknowns(sys)
 
+    explicit_op = as_atomic_dict_with_defaults(
+        Dict{SymbolicT, SymbolicT}(k => something(v, COMMON_NOTHING) for (k, v) in op),
+        COMMON_NOTHING
+    )
     op = build_operating_point(sys, op; fast_path = true)
 
     check_inputmap_keys(sys, op)
@@ -2855,7 +2862,7 @@ function __process_SciMLProblem(
             sys, constructor <: SciMLBase.AbstractSciMLFunction{true},
             op, t, guesses, opts;
             specialize = initialization_specialization(problem_specialize),
-            map_specialize = problem_specialize, kwargs...
+            map_specialize = problem_specialize, explicit_op, kwargs...
         )
 
         kwargs = merge(kwargs, kws)
