@@ -54,7 +54,12 @@ function limit_error_growth!(state::TearingState, structure, tearing_result, lim
                 factor = 10.0
                 if islinear
                     expr = rest
-                    ratio = SU.unwrap_const(subber(coeff / pivot))
+                    ratio = try
+                        SU.unwrap_const(subber(coeff / pivot))
+                    catch
+                        # A default value can be outside of a function's domain, like in `sqrt(-1.0)`.
+                        nothing
+                    end
                     ratio isa Real && !isnan(ratio) && (factor = abs(Float64(ratio)))
                 end
                 growth[v] += factor * growth[u]
@@ -234,7 +239,8 @@ For systems without an independent variable, strongly connected components of mo
 `max_linear_scc_tearing` (default 16) equations that are all linear in their own unknowns
 are not torn, see `LinearBlockTearing`. Pass `max_linear_scc_tearing = typemax(Int)` to
 tear them as before. The algorithm used for the remaining equations is the keyword
-`tearing_alg` (default `StateSelection.DummyDerivativeTearing()`).
+`tearing_alg` (default `StateSelection.DummyDerivativeTearing()`); it is only used for systems
+without an independent variable.
 
 Solving equations one after the other can amplify rounding errors. A variable for which the
 factor would exceed `max_error_growth` (default 100) stays an unknown. Pass
@@ -268,8 +274,12 @@ function dummy_derivative(
         end
     end
     state_priority = Base.Fix1(getindex, state.structure.state_priorities)
-    tearing_alg = LimitedGrowthTearing(state, Float64(max_error_growth), tearing_alg)
-    if get_iv(sys) === nothing
+    is_stationary = get_iv(sys) === nothing
+    is_stationary || (tearing_alg = StateSelection.DummyDerivativeTearing())
+    if max_error_growth < Inf
+        tearing_alg = LimitedGrowthTearing(state, Float64(max_error_growth), tearing_alg)
+    end
+    if is_stationary
         tearing_alg = LinearBlockTearing(state, max_linear_scc_tearing, tearing_alg)
     end
     # `dummy_derivative_graph!(state, jac)` does not forward a tearing algorithm, so

@@ -67,3 +67,17 @@ end
     @named sys = System(eqs, t)
     @test length(unknowns(mtkcompile(sys))) == length(unknowns(mtkcompile(sys; max_error_growth = Inf)))
 end
+
+positive_sqrt(x) = x > 0 ? sqrt(x) : error("$x is not positive")
+@register_symbolic positive_sqrt(x)
+
+@testset "Default values that a coefficient can't be evaluated with" begin
+    @parameters q = -1.0 m = missing [guess = 0.5]
+    @testset "$a" for a in (sqrt(q), positive_sqrt(q), ifelse(m > 0, 0.5, 0.25))
+        @variables x(t) y(t)[1:4]
+        eqs = [D(x) ~ y[4] - x; y[1] ~ x - 0.1y[4]; [y[i] ~ a * y[i - 1] + x for i in 2:4]]
+        @named sys = System(eqs, t)
+        @test length(unknowns(mtkcompile(sys))) < 5
+        @test length(unknowns(mtkcompile(sys; max_error_growth = Inf))) == 2
+    end
+end
