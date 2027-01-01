@@ -7,6 +7,7 @@ using Symbolics
 using OrdinaryDiffEq
 using SciMLBase
 using SymbolicIndexingInterface: ProblemState, getu
+using ForwardDiff
 import SymbolicUtils as SU
 
 @connector function TwoPhaseFluidPort(; name, P = 0.0, m_flow = 0.0, h_outflow = 0.0)
@@ -726,6 +727,18 @@ end
     @variables x(t) y(t) a(t) b(t)
     term = Symbolics.STerm(ModelingToolkitBase.instream_rt, [Val(1), Val(1), x, y, a, b]; type = Real, shape = UnitRange{Int}[])
     @test isequal(term, SU.scalarize(term))
+end
+
+@testset "`instream_rt` with mixed argument types" begin
+    mix(h) = ModelingToolkitBase.instream_rt(Val(2), Val(2), -1.0, -h, 3.0, h, h, 1.0, 4.0, h)
+    allocations(h) = @allocated mix(h)
+    h = ForwardDiff.Dual(5.0, 1.0)
+    value = @inferred mix(h)
+    @test ForwardDiff.value(value) ≈ 53 / 12
+    @test ForwardDiff.partials(value, 1) ≈ 37 / 72
+    allocations(h)
+    @test allocations(h) == 0
+    @test ForwardDiff.partials(ModelingToolkitBase.instream_rt(Val(2), Val(0), ForwardDiff.Dual(-2.0e-5, 1.0), -3.0e-5, 2.0, 3.0), 1) ≈ 1120
 end
 
 @testset "Issue#5217: `instream_rt` outer weights use Modelica §15.2 sign" begin
