@@ -7,7 +7,7 @@ import SymbolicUtils as SU
 using PreallocationTools: DiffCache
 using ForwardDiff
 using Symbolics: unwrap
-using Setfield: @set!
+using Accessors: @reset
 import DifferentiationInterface as DI
 using ADTypes
 using Test
@@ -202,8 +202,8 @@ end
     @discretes d(t)
     @named sys = System([D(x) ~ t + 2], t)
     sys = complete(sys)
-    @set! sys.discrete_events = [SymbolicDiscreteCallback(x > 1, [d ~ Pre(d) + 1]; discrete_parameters = [d])]
-    @set! sys.ps = [unwrap(d)]
+    @reset sys.discrete_events = [SymbolicDiscreteCallback(x > 1, [d ~ Pre(d) + 1]; discrete_parameters = [d])]
+    @reset sys.ps = [unwrap(d)]
     # This used to throw, since `d` wasn't a parameter before and thus not present in
     # the `IndexCache`. This failed the construction of the subsequent `IndexCache`, since
     # it uses `is_parameter` to check if `discrete_parameters` are in the parameters of

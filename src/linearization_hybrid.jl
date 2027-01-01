@@ -294,9 +294,9 @@ function _bind_inputs_to_parameters(sys::System, inputs::Vector{SymbolicT})
             ics[p] = ics[var]
         end
     end
-    @set! sys.eqs = eqs
-    @set! sys.ps = [MTKBase.get_ps(sys); params]
-    @set! sys.initial_conditions = ics
+    @reset sys.eqs = eqs
+    @reset sys.ps = [MTKBase.get_ps(sys); params]
+    @reset sys.initial_conditions = ics
     return sys, params
 end
 
@@ -470,8 +470,8 @@ function _compile_partition!(
         inputs_to_parameters!(ts, OrderedSet{SymbolicT}(boundary_inputs), OrderedSet{SymbolicT}())
         rules = Dict{SymbolicT, SymbolicT}(zip(boundary_inputs, params))
         sys = ts.sys
-        @set! sys.eqs = Equation[substitute(eq, rules) for eq in MTKBase.get_eqs(sys)]
-        @set! sys.ps = SymbolicT[get(rules, p, p) for p in MTKBase.get_ps(sys)]
+        @reset sys.eqs = Equation[substitute(eq, rules) for eq in MTKBase.get_eqs(sys)]
+        @reset sys.ps = SymbolicT[get(rules, p, p) for p in MTKBase.get_ps(sys)]
         # `inputs_to_parameters!` binds the array of an element term, so the bindings are
         # looked up and removed by the array the term is an element of.
         binds = copy(parent(bindings(sys)))
@@ -483,8 +483,8 @@ function _compile_partition!(
         for term in keys(rules)
             delete!(binds, split_indexed_var(term)[1])
         end
-        @set! sys.bindings = ROSymmapT(binds)
-        @set! sys.initialization_eqs = Equation[
+        @reset sys.bindings = ROSymmapT(binds)
+        @reset sys.initialization_eqs = Equation[
             substitute(eq, rules) for eq in MTKBase.get_initialization_eqs(sys)
         ]
         ts.sys = sys
@@ -500,16 +500,16 @@ function _compile_partition!(
     )
     # `complete` requires the registered inputs to follow the order of the parameters.
     input_set = Set{SymbolicT}([params; input_params])
-    @set! ssys.inputs = OrderedSet{SymbolicT}(p for p in MTKBase.get_ps(ssys) if p in input_set)
+    @reset ssys.inputs = OrderedSet{SymbolicT}(p for p in MTKBase.get_ps(ssys) if p in input_set)
     # The initialization equations of the model that refer to symbols of the partition only
     # are kept aside; those compatible with the operating point take part in the
     # initialization of the partition. Events are not accounted for, and the assertions of
     # the model may refer to variables of other partitions.
     init_eqs = _known_initialization_equations(ssys)
-    @set! ssys.initialization_eqs = Equation[]
-    @set! ssys.continuous_events = MTKBase.SymbolicContinuousCallback[]
-    @set! ssys.discrete_events = MTKBase.SymbolicDiscreteCallback[]
-    @set! ssys.assertions = Dict{SymbolicT, String}()
+    @reset ssys.initialization_eqs = Equation[]
+    @reset ssys.continuous_events = MTKBase.SymbolicContinuousCallback[]
+    @reset ssys.discrete_events = MTKBase.SymbolicDiscreteCallback[]
+    @reset ssys.assertions = Dict{SymbolicT, String}()
     # The parameters are inherited from the whole model. Parameters the partition does not use
     # would require operating-point values, and those bound to `missing` would be treated as
     # unknowns of the initialization problem.
@@ -525,13 +525,13 @@ function _compile_partition!(
     for v in Iterators.flatten((unknowns(ssys), parameters(ssys)))
         push!(known, _array_root(v))
     end
-    @set! ssys.initial_conditions = filter(kv -> _array_root(first(kv)) in known, MTKBase.get_initial_conditions(ssys))
+    @reset ssys.initial_conditions = filter(kv -> _array_root(first(kv)) in known, MTKBase.get_initial_conditions(ssys))
     for v in MTKBase.observables(ssys)
         push!(known, _array_root(v))
     end
-    @set! ssys.guesses = filter(kv -> _array_root(first(kv)) in known, MTKBase.get_guesses(ssys))
+    @reset ssys.guesses = filter(kv -> _array_root(first(kv)) in known, MTKBase.get_guesses(ssys))
     if discrete
-        @set! ssys.is_discrete = true
+        @reset ssys.is_discrete = true
     end
     return complete(ssys; split = true, allow_parameter_eqs = true), params, init_eqs
 end
@@ -724,10 +724,10 @@ function _prune_parameters(sys::System, keep::Vector{SymbolicT})
     end
     kept = SymbolicT[p for p in ps if _array_root(p) in used]
     length(kept) == length(ps) && return sys
-    @set! sys.ps = kept
+    @reset sys.ps = kept
     newbinds = copy(parent(binds))
     filter!(kv -> _array_root(first(kv)) in used, newbinds)
-    @set! sys.bindings = ROSymmapT(newbinds)
+    @reset sys.bindings = ROSymmapT(newbinds)
     return sys
 end
 
@@ -1334,7 +1334,7 @@ function linearize_hybrid(
     npart = length(tss)
     for i in 1:npart
         # `split_system` shares this buffer between partitions; tearing appends to it.
-        @set! tss[i].additional_observed = copy(tss[i].additional_observed)
+        @reset tss[i].additional_observed = copy(tss[i].additional_observed)
         # The incidence structure of a partition is only complete once its array equations
         # have been scalarized.
         MTKTearing.scalarize_tearing_state_eqs!(tss[i])
