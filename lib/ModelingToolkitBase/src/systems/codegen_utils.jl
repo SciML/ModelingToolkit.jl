@@ -960,7 +960,7 @@ end
 function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chunk_ranges)
     vcat_oop = opts.output_type !== nothing || opts.codegen.similarto !== nothing
     helper_iip_config = (vcat_oop, true)
-    other_arridxs = Ref{Any}()
+    other_arridxs = Ref{Dict{SymbolicT, Vector{Tuple{Int, Int}}}}()
     oop_helpers = Expr[]
     iip_helpers = Expr[]
     for range in chunk_ranges
@@ -973,8 +973,8 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
             )
         )
         oop, iip = _build_function_wrapper(sys, expr[range], args, helper_opts, other_arridxs)
-        vcat_oop && push!(oop_helpers, oop)
-        push!(iip_helpers, iip)
+        vcat_oop && push!(oop_helpers, oop::Expr)
+        push!(iip_helpers, iip::Expr)
     end
     iip = _call_chunks(iip_helpers, true)
     iip === nothing && return nothing
@@ -1016,7 +1016,8 @@ end
 # arguments, which `_build_chunked` shares between its helpers since they all get the same `args`.
 Base.@nospecializeinfer function _build_function_wrapper(
         sys::AbstractSystem, @nospecialize(expr), args::Vector{Any},
-        opts::BuildFunctionWrapperOptions, other_arridxs::Union{Nothing, Ref{Any}}
+        opts::BuildFunctionWrapperOptions,
+        other_arridxs::Union{Nothing, Ref{Dict{SymbolicT, Vector{Tuple{Int, Int}}}}}
     )
     (;
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
