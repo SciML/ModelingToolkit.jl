@@ -46,6 +46,50 @@ jobs:
         run: |
           julia --project=.benchmark-tools -e 'using Pkg; pkg"add AirspeedVelocity@0.6"; Pkg.build("AirspeedVelocity")'
           echo "$HOME/.julia/bin" >> "$GITHUB_PATH"
+      - name: Develop source packages together
+        env:
+          JULIA_PKG_PRECOMPILE_AUTO: "0"
+        run: |
+          julia --project=.benchmark-tools -e '
+            using AirspeedVelocity
+            utils = joinpath(dirname(pathof(AirspeedVelocity)), "Utils.jl")
+            text = read(utils, String)
+            start = findfirst("function dev_source_pkgs(project_path)", text)
+            start === nothing && error("AirspeedVelocity Utils.jl is missing dev_source_pkgs")
+            stop = findnext("\nend\n", text, last(start))
+            stop === nothing && error("Could not find the end of dev_source_pkgs")
+            replacement = """
+            function dev_source_pkgs(project_path)
+                project_toml = joinpath(project_path, "Project.toml")
+                sources = get(parsefile(project_toml), "sources", nothing)
+
+                if !isnothing(sources)
+                    path_specs = PackageSpec[]
+                    for (name, metadata) in sources
+                        subdir = get(metadata, "subdir", nothing)
+                        spec = if haskey(metadata, "path")
+                            raw_path = metadata["path"]
+                            path = isabspath(raw_path) ? raw_path : joinpath(project_path, raw_path)
+                            PackageSpec(; name, path, subdir)
+                        else
+                            url = metadata["url"]
+                            rev = get(metadata, "rev", nothing)
+                            PackageSpec(; name, url, rev, subdir)
+                        end
+
+                        if !isnothing(spec.path)
+                            push!(path_specs, spec)
+                        else
+                            Pkg.add(spec; io=devnull)
+                        end
+                    end
+                    isempty(path_specs) || Pkg.develop(path_specs; io=devnull)
+                end
+                return nothing
+            end
+            """
+            write(utils, text[1:first(start)-1] * replacement * text[last(stop)+1:end])
+          '
       - name: Benchmark both revisions with their sublibraries
         run: |
           mkdir results

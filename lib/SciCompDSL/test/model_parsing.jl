@@ -556,6 +556,104 @@ using ModelingToolkitBase: D_nounits
     @test isequal(sol[model.d][end], 1.0)
 end
 
+@testset "Continuous event updates a time-dependent parameter" begin
+    @mtkmodel SaturatedIntegrator begin
+        @parameters begin
+            limit = 1.0
+            saturated(t) = 0.0
+        end
+        @variables begin
+            output(t) = 0.0
+            forcing(t)
+        end
+        @equations begin
+            forcing ~ 2.0
+            D_nounits(output) ~ (1 - saturated) * forcing
+        end
+        @continuous_events begin
+            [output ~ limit] => [saturated ~ 1.0]
+        end
+    end
+
+    @mtkcompile sys = SaturatedIntegrator()
+    prob = ODEProblem(sys, [], (0.0, 2.0))
+    sol = solve(prob, Tsit5())
+
+    @test sol.t[end] == 2.0
+    @test sol[sys.output][end] ≈ 1.0
+end
+
+@testset "Continuous affect keeps a read-only parameter" begin
+    @mtkmodel CoupledReadOnlyAffect begin
+        @parameters begin
+            p(t) = 2.0
+        end
+        @variables begin
+            x(t) = 3.0
+            y(t) = 0.0
+            integral(t) = 0.0
+        end
+        @equations begin
+            D_nounits(x) ~ 0
+            D_nounits(y) ~ 0
+            D_nounits(integral) ~ p
+        end
+        @continuous_events begin
+            [t ~ 1.0] => [p ~ p + x, y ~ p]
+        end
+    end
+
+    @mtkcompile sys = CoupledReadOnlyAffect()
+    prob = ODEProblem(sys, [], (0.0, 2.0))
+    sol = solve(prob, Tsit5())
+
+    @test sol.t[end] == 2.0
+    @test sol.ps[sys.p] == 2
+    @test sol[sys.x][end] ≈ 0
+    @test sol[sys.y][end] ≈ 2
+    @test sol[sys.integral][end] ≈ 4
+end
+
+function CustomEventSystem(args...; continuous_events = [], kwargs...)
+    for event in continuous_events
+        condition_and_affect, event_keywords = event
+    end
+    return System(args...; continuous_events, kwargs...)
+end
+
+@testset "Custom system type receives raw continuous events" begin
+    @mtkmodel ResetModel::CustomEventSystem begin
+        @variables begin
+            x(t) = 0.0, [irreducible = true]
+        end
+        @equations begin
+            D_nounits(x) ~ 0
+        end
+        @continuous_events begin
+            [t ~ 1.0] => [x ~ 5]
+        end
+    end
+
+    @mtkcompile sys = ResetModel()
+    prob = ODEProblem(sys, [], (0.0, 2.0))
+    sol = solve(prob, Tsit5())
+    @test sol[sys.x][end] ≈ 5
+
+    @mtkmodel NoEventModel::CustomEventSystem begin
+        @variables begin
+            x(t) = 0.0, [irreducible = true]
+        end
+        @equations begin
+            D_nounits(x) ~ 0
+        end
+    end
+
+    @mtkcompile nosys = NoEventModel()
+    noprob = ODEProblem(nosys, [], (0.0, 2.0))
+    nosol = solve(noprob, Tsit5())
+    @test nosol[nosys.x][end] ≈ 0
+end
+
 # Ensure that modules consisting MTKModels with component arrays and icons of
 # `Expr` type and `unit` metadata can be precompiled.
 module PrecompilationTest

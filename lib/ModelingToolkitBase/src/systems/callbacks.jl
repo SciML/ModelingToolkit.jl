@@ -21,7 +21,8 @@ end
 
 function SymbolicAffect(
         affect::Vector{Equation}; alg_eqs = Equation[],
-        discrete_parameters = SymbolicT[], kwargs...
+        infer_discrete_parameters_for = nothing,
+        discrete_parameters = affect_discrete_parameters(affect, infer_discrete_parameters_for), kwargs...
     )
     if !isempty(alg_eqs)
         depwarn_alg_eqs()
@@ -38,6 +39,31 @@ function SymbolicAffect(
     end
     return SymbolicAffect(affect, discrete_parameters)
 end
+
+function affect_discrete_parameters(affect, iv)
+    discretes = SymbolicT[]
+    iv === nothing && return discretes
+    iv = unwrap(iv)
+    rhs_vars = Set{SymbolicT}()
+    for eq in affect
+        var, _ = split_indexed_var(eq.lhs)
+        if isparameter(var) && is_variable_like_symbolic(var, iv)
+            empty!(rhs_vars)
+            SU.search_variables!(rhs_vars, eq.rhs; is_atomic = OperatorIsAtomic{Pre}())
+            rhs_reads_var = false
+            for rhs_var in rhs_vars
+                rhs_base, _ = split_indexed_var(rhs_var)
+                if isequal(rhs_base, var)
+                    rhs_reads_var = true
+                    break
+                end
+            end
+            rhs_reads_var || push!(discretes, eq.lhs)
+        end
+    end
+    return discretes
+end
+
 function SymbolicAffect(affect::SymbolicAffect; kwargs...)
     return SymbolicAffect(
         affect.affect; discrete_parameters = affect.discrete_parameters, kwargs...
@@ -70,7 +96,7 @@ function AssignmentAffect(affect::AbstractArray{T}) where {T <: Pair}
     return SymbolicAffect(new_affect; discrete_parameters)
 end
 
-function SymbolicAffect(affect::Vector; discrete_parameters = SymbolicT[], kwargs...)
+function SymbolicAffect(affect::Vector; kwargs...)
     assigns = Pair{SymbolicT, SymbolicT}[]
     eqs = Equation[]
     for aff in affect
@@ -88,8 +114,8 @@ function SymbolicAffect(affect::Vector; discrete_parameters = SymbolicT[], kwarg
             )
         end
     end
-    aff1 = SymbolicAffect(eqs; discrete_parameters, kwargs...)
-    aff2 = AssignmentAffect(assigns; kwargs...)
+    aff1 = SymbolicAffect(eqs; kwargs...)
+    aff2 = AssignmentAffect(assigns)
     return SymbolicAffect([aff1.affect; aff2.affect], [aff1.discrete_parameters; aff2.discrete_parameters])
 end
 
@@ -406,6 +432,12 @@ and combined with the remaining `Equation`s.
     + `modified_parameters` is a vector of the parameters that are *modified* by `f!`. Note that a parameter will not appear in `p` if it only appears in `modified_parameters`; it must appear in both `parameters` and `modified_parameters` if it is used in the affect definition.
     + `ctx` is a user-defined context object passed to `f!` when invoked. This value is aliased for each problem.
 * A [`ImperativeAffect`](@ref); refer to its documentation for details.
+
+Pass the independent variable as `infer_discrete_parameters_for` to infer discrete
+parameters from the left-hand sides of each affect's equations. A parameter that
+also appears as an ordinary input on the right-hand side of its equation is left
+read-only; `Pre` is treated atomically, so `p ~ Pre(p) + 1` is still inferred as a
+write. An explicit `discrete_parameters` option takes precedence.
 
 `reinitializealg` is used to set how the system will be reinitialized after the callback.
 - Symbolic affects have reinitialization built in. In this case the algorithm will default to SciMLBase.NoInit(), and should **not** be provided.
@@ -1598,9 +1630,18 @@ Base.@nospecializeinfer function compile_explicit_affect(
         push!(obseqs, eq.lhs ~ aff_ir_info.obs_subber(eq.rhs))
     end
 
-    update_eqs = substitute(
-        obseqs, Dict([p => unPre(p) for p in parameters(affsys)])
-    )
+    subs = Dict{SymbolicT, SymbolicT}([p => unPre(p) for p in parameters(affsys)])
+    shift_vars = Set{SymbolicT}()
+    for eq in obseqs
+        SU.search_variables!(shift_vars, eq)
+    end
+    for v in shift_vars
+        unshifted = getunshifted(v)
+        unshifted === nothing && continue
+        getshift(v) < 0 || continue
+        subs[v] = unshifted
+    end
+    update_eqs = substitute(obseqs, subs)
     rhss = map(x -> x.rhs, update_eqs)
     lhss = map(x -> x.lhs, update_eqs)
     update_ps_set = Set(ps_to_update)
