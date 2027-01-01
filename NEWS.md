@@ -302,9 +302,9 @@ new_binds = parent(copy(binds))
 
 # mutate `new_binds`...
 
-using Setfield: @set!
+using Accessors: @reset
 
-@set! sys.bindings = new_binds
+@reset sys.bindings = new_binds
 sys = complete(sys) # Important!
 ```
 

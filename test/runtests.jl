@@ -33,6 +33,11 @@ run_tests(;
             parent = EnvParents,
             body = joinpath(@__DIR__, "group_optimization.jl"),
         ),
+        "DynamicOptimization" => (;
+            env = joinpath(MTKBasePath, "test", "optimization"),
+            parent = EnvParents,
+            body = joinpath(@__DIR__, "group_dynamic_optimization.jl"),
+        ),
     ),
     qa = (;
         env = joinpath(@__DIR__, "qa"),
@@ -48,6 +53,7 @@ run_tests(;
         "FMI",
         "Extensions",
         "Optimization",
+        "DynamicOptimization",
         "QA",
     ],
 )

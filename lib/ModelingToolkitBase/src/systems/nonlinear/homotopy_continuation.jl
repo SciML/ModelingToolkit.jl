@@ -409,9 +409,9 @@ function transform_system(
     end
 
     sys2 = @set sys.eqs = eqs2
-    @set! sys2.unknowns = new_dvs
+    @reset sys2.unknowns = new_dvs
     # remove observed equations to avoid adding them in codegen
-    @set! sys2.observed = Equation[]
+    @reset sys2.observed = Equation[]
     return PolynomialTransformationResult(sys2, denoms)
 end
 

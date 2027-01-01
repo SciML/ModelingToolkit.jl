@@ -24,5 +24,6 @@ jobs:
     uses: "SciML/.github/.github/workflows/sublibrary-project-tests.yml@v1"
     with:
       check-bounds: auto
+      cache: true
       test-all: ${{ github.event_name == 'workflow_dispatch' }}
     secrets: "inherit"
