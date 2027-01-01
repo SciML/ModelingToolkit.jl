@@ -110,17 +110,17 @@ function InitializationProblem{iip, specialize}(
     end
 
     if !is_split(sys)
-        @set! isys.ps = mapreduce(collect, vcat, get_ps(isys))
+        @reset isys.ps = mapreduce(collect, vcat, get_ps(isys))
     end
     if is_steadystateprob && time_dependent_init
-        @set! isys.ps = filter(!isequal(get_iv(sys)::SymbolicT), get_ps(isys))
+        @reset isys.ps = filter(!isequal(get_iv(sys)::SymbolicT), get_ps(isys))
         binds = copy(parent(bindings(isys)))
         # Steady state problems can assume `t0 = 0`
         binds[get_iv(sys)::SymbolicT] = Symbolics.COMMON_ZERO
-        @set! isys.bindings = ROSymmapT(binds)
+        @reset isys.bindings = ROSymmapT(binds)
     end
     pareqs, resteqs = find_all_parameter_equations(isys)
-    @set! isys.eqs = resteqs
+    @reset isys.eqs = resteqs
     if simplify_system
         # The compiled system stores `verbose`, so `remake` of the initialization problem
         # also uses it. An explicit `verbose` in `initsys_mtkcompile_kwargs` wins.
@@ -132,7 +132,7 @@ function InitializationProblem{iip, specialize}(
         eq = pareqs[i]
         pareqs[i] = Symbolics.COMMON_ZERO ~ (eq.rhs - eq.lhs)
     end
-    @set! isys.eqs = [equations(isys); pareqs]
+    @reset isys.eqs = [equations(isys); pareqs]
 
     ts = get_tearing_state(isys)
     unassigned_vars = singular_check(ts)
@@ -166,7 +166,7 @@ function InitializationProblem{iip, specialize}(
         # use them to construct the new `u0`.
         new_ps = copy(get_ps(isys))
         append!(new_ps, uninit)
-        @set! isys.ps = new_ps
+        @reset isys.ps = new_ps
         gs = ModelingToolkitBase.initial_conditions(isys)
         sys_gs = ModelingToolkitBase.guesses(sys)
         for k in uninit

@@ -9,7 +9,7 @@ using ModelingToolkitBase: t_nounits as t, D_nounits as D, observed
 using DynamicQuantities
 using DiffEqBase: BrownFullBasicInit
 import DiffEqNoiseProcess
-using Setfield: @set!
+using Accessors: @reset
 import SymbolicUtils as SU
 
 struct FwdDiffTag end
@@ -1056,9 +1056,9 @@ end
         if alg === ImplicitEM()
             tmp = mtkcompile(sys)
             neqs = ModelingToolkitBase.get_noise_eqs(tmp)
-            @set! sys.noise_eqs = neqs
-            @set! sys.brownians = typeof(x)[]
-            @set! sys.eqs = [D(x) ~ p * x + rhss[1] - neqs[1, 1] * a]
+            @reset sys.noise_eqs = neqs
+            @reset sys.brownians = typeof(x)[]
+            @reset sys.eqs = [D(x) ~ p * x + rhss[1] - neqs[1, 1] * a]
         end
         sys = complete(sys)
         prob = Problem(
@@ -1137,9 +1137,9 @@ end
         if alg === ImplicitEM()
             tmp = mtkcompile(sys)
             neqs = ModelingToolkitBase.get_noise_eqs(tmp)
-            @set! sys.noise_eqs = neqs
-            @set! sys.brownians = typeof(x)[]
-            @set! sys.eqs = [D(x) ~ p * x + rhss[1] - neqs[1, 1] * a]
+            @reset sys.noise_eqs = neqs
+            @reset sys.brownians = typeof(x)[]
+            @reset sys.eqs = [D(x) ~ p * x + rhss[1] - neqs[1, 1] * a]
         end
         sys = complete(sys)
         prob = Problem(
@@ -1332,9 +1332,9 @@ end
         if alg === ImplicitEM()
             tmp = mtkcompile(sys)
             neqs = ModelingToolkitBase.get_noise_eqs(tmp)
-            @set! sys.noise_eqs = neqs
-            @set! sys.brownians = typeof(x)[]
-            @set! sys.eqs = [D(x) ~ p * x + rhss[1] - neqs[1, 1] * a]
+            @reset sys.noise_eqs = neqs
+            @reset sys.brownians = typeof(x)[]
+            @reset sys.eqs = [D(x) ~ p * x + rhss[1] - neqs[1, 1] * a]
         end
         sys = complete(sys)
         prob = Problem(sys, [y => 1.0, p => 3.0], (0.0, 1.0))
@@ -1370,9 +1370,9 @@ end
         if alg === ImplicitEM()
             tmp = mtkcompile(sys)
             neqs = ModelingToolkitBase.get_noise_eqs(tmp)
-            @set! sys.noise_eqs = neqs
-            @set! sys.brownians = typeof(x)[]
-            @set! sys.eqs = [D(x) ~ p * x + rhss[1] - neqs[1, 1] * a]
+            @reset sys.noise_eqs = neqs
+            @reset sys.brownians = typeof(x)[]
+            @reset sys.eqs = [D(x) ~ p * x + rhss[1] - neqs[1, 1] * a]
         end
         sys = complete(sys)
         prob = Problem(sys, [x => 1.0, y => 1.0], (0.0, 1.0))
