@@ -3,6 +3,7 @@ using SciMLBase
 using SciMLStructures
 using SparseArrays
 using SymbolicUtils: unwrap, iscall, operation
+using SymbolicUtils.Code: OptimizationRule
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 using Test
 import Symbolics
@@ -456,4 +457,17 @@ end
     sol = solve(prob, Tsit5(); reltol = 1.0e-10, abstol = 1.0e-10)
     @test SciMLBase.successful_retcode(sol)
     @test sol[x[1]][end] ≈ exp(-1) / 2
+end
+
+@testset "`ObservedFunctionCache` does not specialize on `optimize`" begin
+    @variables x(t)
+    @mtkcompile sys = System([D(x) ~ -x], t)
+    calls = Ref(0)
+    rule = OptimizationRule("count", (ir, expr) -> (calls[] += 1; nothing), Returns(nothing), 1)
+    plain = ODEProblem(sys, [x => 1.0], (0.0, 1.0))
+    ruled = ODEProblem(sys, [x => 1.0], (0.0, 1.0); optimize = [rule])
+    @test typeof(ruled) == typeof(plain)
+    calls[] = 0
+    ruled.f.observed(x^2)
+    @test calls[] > 0
 end
