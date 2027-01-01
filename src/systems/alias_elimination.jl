@@ -465,6 +465,7 @@ function find_perfect_aliases!(
     # We need to handle unscalarized array variables
     __add_unscalarized_array_subs!(subs)
 
+    unique!(eqs_to_substitute)
     __substitute_and_update_incidence!(eqs, original_eqs, state, eqs_to_substitute, subs)
 
     # After substitution, alias equations that connected a sticky non-target
