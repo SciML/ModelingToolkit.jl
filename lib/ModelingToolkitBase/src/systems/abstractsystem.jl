@@ -429,13 +429,302 @@ function SymbolicIndexingInterface.observed(
             end
         end
     end
-    return build_explicit_observed_function(
+    f = build_explicit_observed_function(
         sys, sym,
         GeneratedFunctionOptions(;
             expression = Val{false}, eval_expression, eval_module,
             codegen_function_options = Symbolics.CodegenFunctionOptions(; checkbounds, optimize)
         )
     )
+    return wrap_optional_observed(sys, sym, f)
+end
+
+struct OptionalStateOverlay{T, N, U <: AbstractArray{T, N}, S} <: AbstractArray{T, N}
+    u::U
+    missing_idxs::Vector{Int}
+    sentinels::Vector{S}
+end
+
+Base.IndexStyle(::Type{<:OptionalStateOverlay}) = IndexLinear()
+Base.size(o::OptionalStateOverlay) = size(o.u)
+Base.axes(o::OptionalStateOverlay) = axes(o.u)
+
+function Base.getindex(o::OptionalStateOverlay{T}, i::Int) where {T}
+    for k in eachindex(o.missing_idxs)
+        o.missing_idxs[k] == i && return convert(T, o.sentinels[k])
+    end
+    return o.u[i]
+end
+
+_is_unsaved_state_error(err) = err isa ArgumentError && occursin("was not saved", err.msg)
+
+@inline function _call_with_optional_states(oof, u, call_with_u::C) where {C}
+    u isa Union{DenseArray, StaticArray} && return call_with_u(u)
+    try
+        return call_with_u(u)
+    catch err
+        _is_unsaved_state_error(err) || rethrow()
+        missing_idxs = Int[]
+        missing_sentinels = eltype(oof.opt_sentinels)[]
+        for k in eachindex(oof.opt_idxs)
+            idx = oof.opt_idxs[k]
+            try
+                u[idx]
+            catch probe_err
+                if _is_unsaved_state_error(probe_err)
+                    push!(missing_idxs, idx)
+                    push!(missing_sentinels, oof.opt_sentinels[k])
+                else
+                    rethrow()
+                end
+            end
+        end
+        isempty(missing_idxs) && rethrow()
+        return _with_observed_source(_observed_source(u)) do
+            call_with_u(OptionalStateOverlay(u, missing_idxs, missing_sentinels))
+        end
+    end
+end
+
+struct OptionalObservedFunction{F, S, NOOP} <: Function
+    f::F
+    opt_idxs::Vector{Int}
+    opt_sentinels::Vector{S}
+end
+
+Base.deepcopy_internal(oof::OptionalObservedFunction, ::IdDict) = oof
+SciMLBase.numargs(oof::OptionalObservedFunction) = SciMLBase.numargs(oof.f)
+
+@inline function (oof::OptionalObservedFunction{F, S, NOOP})(a1, args...) where {F, S, NOOP}
+    N = length(args) + 1
+    if N == NOOP
+        return _call_with_optional_states(oof, a1, u_ov -> oof.f(u_ov, args...))
+    elseif N == NOOP + 1
+        u = first(args)
+        rest = Base.tail(args)
+        return _call_with_optional_states(oof, u, u_ov -> oof.f(a1, u_ov, rest...))
+    end
+    throw(MethodError(oof, (a1, args...)))
+end
+
+const _OBSERVED_SCOPE_KEY = :__mtk_observed_scope__
+const _OBSERVED_SOURCE_KEY = :__mtk_observed_source__
+
+mutable struct _ObservedScope
+    cache::Union{Nothing, IdDict{Any, Any}}
+end
+_ObservedScope() = _ObservedScope(nothing)
+
+function _close_observed_scope!(scope::IdDict{Any, Any})
+    failures = Any[]
+    for val in values(scope)
+        try
+            close(val)
+        catch err
+            push!(failures, err)
+        end
+    end
+    empty!(scope)
+    if !isempty(failures)
+        throw(length(failures) == 1 ? only(failures) : CompositeException(failures))
+    end
+    return nothing
+end
+
+function _with_observed_cleanup_scope(f::F, args::Vararg{Any, N}) where {F, N}
+    tls = task_local_storage()
+    get(tls, _OBSERVED_SCOPE_KEY, nothing) !== nothing && return f(args...)
+    scope = _ObservedScope()
+    tls[_OBSERVED_SCOPE_KEY] = scope
+    try
+        return f(args...)
+    finally
+        delete!(tls, _OBSERVED_SCOPE_KEY)
+        cache = scope.cache
+        cache === nothing || _close_observed_scope!(cache)
+    end
+end
+
+"""
+    observed_scope_cache(f, key)
+
+When called inside a batched observed evaluation (such as indexing a timeseries
+solution over saved points or broadcasting an observed function), return `(value, true)`
+from the scope-local cache for `key`, creating and storing `value = f()` on first access.
+Every cached value is closed via `Base.close` when the enclosing batched evaluation
+finishes or throws. Outside a batched evaluation, return `(nothing, false)`.
+"""
+function observed_scope_cache(f, key)
+    scope = get(task_local_storage(), _OBSERVED_SCOPE_KEY, nothing)
+    scope === nothing && return nothing, false
+    obs_scope = scope::_ObservedScope
+    cache = obs_scope.cache
+    if cache === nothing
+        cache = IdDict{Any, Any}()
+        obs_scope.cache = cache
+    end
+    return get!(f, cache, key), true
+end
+
+struct _ObservedBroadcastStyle{N} <: Base.Broadcast.BroadcastStyle end
+
+_unwrap_observed_style(::_ObservedBroadcastStyle{N}) where {N} =
+    Base.Broadcast.DefaultArrayStyle{N}()
+_unwrap_observed_style(s) = s
+
+_promote_observed_style(::Base.Broadcast.DefaultArrayStyle{N}) where {N} =
+    _ObservedBroadcastStyle{N}()
+_promote_observed_style(s) = s
+
+Base.Broadcast.result_style(
+    s::_ObservedBroadcastStyle{N}, ::_ObservedBroadcastStyle{N}
+) where {N} = s
+Base.Broadcast.result_style(
+    s1::_ObservedBroadcastStyle, s2::_ObservedBroadcastStyle
+) = _promote_observed_style(
+    Base.Broadcast.result_style(_unwrap_observed_style(s1), _unwrap_observed_style(s2))
+)
+Base.Broadcast.result_style(
+    s1::_ObservedBroadcastStyle, s2::Base.Broadcast.BroadcastStyle
+) = _promote_observed_style(
+    Base.Broadcast.result_style(_unwrap_observed_style(s1), s2)
+)
+Base.Broadcast.result_style(
+    s1::Base.Broadcast.BroadcastStyle, s2::_ObservedBroadcastStyle
+) = _promote_observed_style(
+    Base.Broadcast.result_style(s1, _unwrap_observed_style(s2))
+)
+
+_to_observed_bc(
+    bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{N}}
+) where {N} = Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{N}}(bc.f, bc.args, bc.axes)
+_to_observed_bc(bc) = bc
+
+function Base.Broadcast.broadcasted(f::OptionalObservedFunction, args...)
+    return _to_observed_bc(
+        invoke(Base.Broadcast.broadcasted, Tuple{Any, Vararg{Any}}, f, args...)
+    )
+end
+
+_restyle_default_bc(
+    bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{N}}
+) where {N} = Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{N}}(
+    bc.f, bc.args, bc.axes
+)
+
+_invoke_default_copy(bc) = Base.copy(_restyle_default_bc(bc))
+_invoke_default_copyto!(dest, bc) = Base.copyto!(dest, _restyle_default_bc(bc))
+
+function Base.copy(bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{N}}) where {N}
+    return _with_observed_cleanup_scope(_invoke_default_copy, bc)
+end
+
+function Base.copyto!(
+        dest::AbstractArray,
+        bc::Base.Broadcast.Broadcasted{_ObservedBroadcastStyle{N}}
+    ) where {N}
+    return _with_observed_cleanup_scope(_invoke_default_copyto!, dest, bc)
+end
+
+function _observed_source(u)
+    applicable(SymbolicIndexingInterface.symbolic_container, u) || return nothing
+    return SymbolicIndexingInterface.symbolic_container(u)
+end
+
+function _with_observed_source(f::F, src) where {F}
+    src === nothing && return f()
+    tls = task_local_storage()
+    has_prev = haskey(tls, _OBSERVED_SOURCE_KEY)
+    prev = has_prev ? tls[_OBSERVED_SOURCE_KEY] : nothing
+    tls[_OBSERVED_SOURCE_KEY] = src
+    try
+        return f()
+    finally
+        if has_prev
+            tls[_OBSERVED_SOURCE_KEY] = prev
+        else
+            delete!(tls, _OBSERVED_SOURCE_KEY)
+        end
+    end
+end
+
+"""
+    observed_source()
+
+Return the originating symbolic container (such as an `ODESolution`) when evaluating
+an observed function on a projected state view that exposes
+`SymbolicIndexingInterface.symbolic_container`, or `nothing` otherwise.
+"""
+observed_source() = get(task_local_storage(), _OBSERVED_SOURCE_KEY, nothing)
+
+function SymbolicIndexingInterface.with_concrete_parameters(
+        f::F, p::MTKParameters, args::Vararg{Any, N}
+    ) where {F, N}
+    return _with_observed_cleanup_scope(f, p, args...)
+end
+
+function wrap_optional_observed(sys::AbstractSystem, sym, f)
+    dvs = flat_unknowns(sys)
+    any(v -> observed_sentinel(v) !== nothing, dvs) || return f
+
+    function _flatten_observed_items!(out, x)
+        if x isa Tuple || (symbolic_type(x) == NotSymbolic() && x isa AbstractArray)
+            for item in x
+                _flatten_observed_items!(out, item)
+            end
+        else
+            push!(out, x)
+        end
+        return out
+    end
+    raw_items = _flatten_observed_items!(Any[], sym)
+    allsyms = all_symbols(sys)
+    sym_list = SymbolicT[]
+    for item in raw_items
+        uitem = unwrap(item)
+        s = uitem isa Union{SymbolicT, Symbol} ? symbol_to_symbolic(sys, uitem; allsyms) :
+            symbol_to_symbolic(sys, unwrap_vars(uitem); allsyms)
+        if s isa SymbolicT
+            push!(sym_list, s)
+        elseif s isa AbstractArray
+            append!(sym_list, unwrap_vars(s))
+        end
+    end
+    isempty(sym_list) && return f
+
+    is_atomic = OperatorIsAtomic{Union{Shift, Differential, Initial, Hold}}()
+    raw_explicit = Set{SymbolicT}()
+    SU.search_variables!(raw_explicit, sym_list; is_atomic)
+    ns_map = get_namespace_map(sys)
+    explicit_vars = Set{SymbolicT}()
+    for v in raw_explicit
+        vn = isempty(ns_map) ? v : get(ns_map, v, v)
+        push!(explicit_vars, vn)
+    end
+
+    obs = observed(sys)
+    obsidxs = observed_equations_used_by(sys, sym_list; involved_vars = explicit_vars, obs)
+    isempty(obsidxs) && return f
+
+    indirect_vars = Set{SymbolicT}()
+    for i in obsidxs
+        SU.search_variables!(indirect_vars, unwrap(obs[i].rhs); is_atomic)
+    end
+    opt_idxs = Int[]
+    opt_sentinels = Any[]
+    for (idx, var) in enumerate(dvs)
+        sent = observed_sentinel(var)
+        sent === nothing && continue
+        (var in explicit_vars || split_indexed_var(var)[1] in explicit_vars) && continue
+        (var in indirect_vars || split_indexed_var(var)[1] in indirect_vars) || continue
+        push!(opt_idxs, idx)
+        push!(opt_sentinels, sent)
+    end
+    isempty(opt_idxs) && return f
+    S = mapreduce(typeof, promote_type, opt_sentinels)
+    typed_sentinels = S[convert(S, x) for x in opt_sentinels]
+    n_oop = minimum(SciMLBase.numargs(f))
+    return OptionalObservedFunction{typeof(f), S, n_oop}(f, opt_idxs, typed_sentinels)
 end
 
 function SymbolicIndexingInterface.default_values(sys::AbstractSystem)
