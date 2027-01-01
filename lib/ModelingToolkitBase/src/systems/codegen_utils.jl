@@ -960,6 +960,7 @@ end
 function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chunk_ranges)
     vcat_oop = opts.output_type !== nothing || opts.codegen.similarto !== nothing
     helper_iip_config = (vcat_oop, true)
+    other_arridxs = Ref{Dict{SymbolicT, Vector{Tuple{Int, Int}}}}()
     oop_helpers = Expr[]
     iip_helpers = Expr[]
     for range in chunk_ranges
@@ -971,9 +972,9 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
                 ),
             )
         )
-        oop, iip = build_function_wrapper(sys, expr[range], args, helper_opts)
-        vcat_oop && push!(oop_helpers, oop)
-        push!(iip_helpers, iip)
+        oop, iip = _build_function_wrapper(sys, expr[range], args, helper_opts, other_arridxs)
+        vcat_oop && push!(oop_helpers, oop::Expr)
+        push!(iip_helpers, iip::Expr)
     end
     iip = _call_chunks(iip_helpers, true)
     iip === nothing && return nothing
@@ -986,7 +987,7 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
                 codegen = setproperties(opts.codegen, (; iip_config = (true, false))),
             )
         )
-        oop = build_function_wrapper(sys, expr, args, whole_opts)[1]
+        oop = _build_function_wrapper(sys, expr, args, whole_opts, other_arridxs)[1]
     end
     oop === nothing && return nothing
     return oop, iip
@@ -1007,6 +1008,16 @@ available options. This is the primary method — the keyword-argument form of
 Base.@nospecializeinfer function build_function_wrapper(
         sys::AbstractSystem, @nospecialize(expr), args::Vector{Any},
         opts::BuildFunctionWrapperOptions
+    )
+    return _build_function_wrapper(sys, expr, args, opts, nothing)
+end
+
+# `other_arridxs` is `nothing` or a `Ref` holding the decomposition of the non-parameter
+# arguments, which `_build_chunked` shares between its helpers since they all get the same `args`.
+Base.@nospecializeinfer function _build_function_wrapper(
+        sys::AbstractSystem, @nospecialize(expr), args::Vector{Any},
+        opts::BuildFunctionWrapperOptions,
+        other_arridxs::Union{Nothing, Ref{Dict{SymbolicT, Vector{Tuple{Int, Int}}}}}
     )
     (;
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
@@ -1153,8 +1164,19 @@ Base.@nospecializeinfer function build_function_wrapper(
                 param_var_to_arridxs; buffer_offset = p_start - 1, filter_vars = required_arrvars
             )
         )
-        other_assigns = array_variable_assignments(args...; ignore_vars = keys(param_var_to_arridxs), filter_vars = required_arrvars, argument_name = u_argument_name, ignore_arg_idxs = p_start:p_end)
-        append!(assignments, other_assigns)
+        if other_arridxs === nothing || !isassigned(other_arridxs)
+            var_to_arridxs = compute_array_variable_buffer_idxs(
+                args; ignore_vars = keys(param_var_to_arridxs), ignore_arg_idxs = p_start:p_end
+            )
+            other_arridxs === nothing || (other_arridxs[] = var_to_arridxs)
+        else
+            var_to_arridxs = other_arridxs[]
+        end
+        append!(
+            assignments, array_variable_buffer_idxs_to_assignments(
+                var_to_arridxs; argument_name = u_argument_name, filter_vars = required_arrvars
+            )
+        )
     end
 
     append!(assignments, extra_assignments)
@@ -1272,6 +1294,11 @@ end
 
 function (gfw::GeneratedFunctionWrapper{Tuple{PIdx, NArgs, Split}})(args::Vararg{Any, NArgs}) where {PIdx, NArgs, Split}
     if args[PIdx] isa SciMLBase.DespecializedParameters
+        if PIdx == 1
+            # Parameter-only readers can dispatch without rebuilding the argument tuple.
+            p = SciMLBase.unwrap_parameters(args[1])
+            return gfw.f_oop(p, Base.tail(args)...)
+        end
         return SciMLBase.invoke_with_despecialized_parameters(
             gfw.f_oop, args, args[PIdx], Val(PIdx)
         )
@@ -1285,7 +1312,7 @@ function (gfw::GeneratedFunctionWrapper{Tuple{PIdx, NArgs, Split}})(args::Vararg
     end
     # The user provided a single buffer/tuple for the parameter object, so wrap that
     # one in a tuple
-    @set! args[PIdx] = (args[PIdx], nothing)
+    @reset args[PIdx] = (args[PIdx], nothing)
     return gfw.f_oop(args...)
 end
 
@@ -1303,7 +1330,7 @@ function (gfw::GeneratedFunctionWrapper{Tuple{PIdx, NArgs, Split}})(args::Vararg
     if args[PIdx + 1] isa Union{Tuple, MTKParameters} && !(args[PIdx + 1] isa Tuple{Vararg{Number}})
         return gfw.f_iip(args...)
     end
-    @set! args[PIdx + 1] = (args[PIdx + 1], nothing)
+    @reset args[PIdx + 1] = (args[PIdx + 1], nothing)
     return gfw.f_iip(args...)
 end
 

@@ -3,7 +3,8 @@ module MTKBifurcationKitExt
 ### Preparations ###
 
 # Imports
-using ModelingToolkitBase, Setfield
+using ModelingToolkitBase
+using Accessors: @reset
 using SimpleNonlinearSolve
 import BifurcationKit
 using SymbolicIndexingInterface: is_time_dependent, ProblemState
@@ -121,8 +122,8 @@ function BifurcationKit.BifurcationProblem(
         )
         nsys = complete(nsys)
     end
-    @set! nsys.ps = mapreduce(collect, vcat, ModelingToolkitBase.get_ps(nsys))
-    @set! nsys.index_cache = nothing # force usage of a parameter vector instead of `MTKParameters`
+    @reset nsys.ps = mapreduce(collect, vcat, ModelingToolkitBase.get_ps(nsys))
+    @reset nsys.index_cache = nothing # force usage of a parameter vector instead of `MTKParameters`
     nsys = complete(nsys; split = false)
     # Creates F and J functions.
     ofun = NonlinearFunction(nsys; jac = jac)

@@ -146,8 +146,8 @@ end
         cachelen = jac ? length(dvs) * length(eqs) : length(dvs)
         defs[diffcache_par] = DiffCache(zeros(SciMLBase.value(_u0_eltype), cachelen))
     end
-    @set! sys.guesses = guess
-    @set! sys.initial_conditions = defs
+    @reset sys.guesses = guess
+    @reset sys.initial_conditions = defs
 
     _iip = resolve_iip(iip, op)
     f, u0,
@@ -189,9 +189,9 @@ function add_semiquadratic_parameters(sys::System, A, B, C)
         var_to_name[LINEAR_MATRIX_PARAM_NAME] = par
         sys = with_additional_constant_parameter(sys, par)
     end
-    @set! sys.var_to_name = var_to_name
+    @reset sys.var_to_name = var_to_name
     if get_parent(sys) !== nothing
-        @set! sys.parent = add_semiquadratic_parameters(get_parent(sys), A, B, C)
+        @reset sys.parent = add_semiquadratic_parameters(get_parent(sys), A, B, C)
     end
     return sys
 end

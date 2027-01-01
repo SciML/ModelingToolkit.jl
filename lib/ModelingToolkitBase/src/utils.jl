@@ -1056,8 +1056,14 @@ function collect_vars!(unknowns::OrderedSet{SymbolicT}, parameters::OrderedSet{S
             BSImpl.Const() => nothing
             BSImpl.Term(; f, args) && if f isa op end => begin
                 validate_operator(f, args, iv; context = expr)
-                isempty(args) && continue
-                union!(vars, args)
+                # An argument can be an expression, such as `v + w` in
+                # `Hold(v + w)`. Add the variables in each argument to
+                # `vars`, and this loop then processes them.
+                for arg in args
+                    SU.search_variables!(
+                        vars, arg; is_atomic = OperatorIsAtomic{op}()
+                    )
+                end
             end
             BSImpl.Term(; f, args) && if iv isa SymbolicT && f isa SymbolicT && !isequal(args[1], iv) end => begin
                 # We know this isn't a called function symbolic, since our `is_atomic` filter
@@ -1871,6 +1877,25 @@ function _split_indexed_var(x::SymbolicT)
         end
         _ => return x, false
     end
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Given a symbolic variable `x`, split it into the indexed array and the indices used to
+index it. Operators wrapping the element are looked through, so `Sample(clk)(x[1])`
+returns `(Sample(clk)(x), [1])`, matching [`split_indexed_var`](@ref). Return `nothing`
+if `x` is not an element access of an array.
+"""
+function split_indexed_var_indices(x::SymbolicT)
+    arr, isarr = split_indexed_var(x)
+    isarr || return nothing
+    inner = x
+    while iscall(inner) && operation(inner) isa Operator && length(arguments(inner)) == 1
+        inner = only(arguments(inner))
+    end
+    iscall(inner) && operation(inner) === getindex || return nothing
+    return arr, arguments(inner)[(begin + 1):end]
 end
 
 """

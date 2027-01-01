@@ -20,7 +20,8 @@ equalities before solving. Let's see this in action.
 ## Copy-Paste Example
 
 ```@example acausal
-using ModelingToolkit, Plots, OrdinaryDiffEq, Setfield
+using ModelingToolkit, Plots, OrdinaryDiffEq
+using Accessors: @set
 using ModelingToolkit: t_nounits as t, D_nounits as D
 
 # Define the Pin connector
