@@ -156,3 +156,10 @@ new_sys = change_of_variables(sys, t, forward_subs, backward_subs; simplify = fa
 @test simplify(equations(new_sys)[2]) == simplify((D(w) ~ α^2 + 2 * α * w^0.5 * By))
 @test simplify(equations(new_sys)[3]) ==
     simplify((D(v) ~ μ - 1 / 2 * (α^2 + σ^2) + σ * Bx + α * By))
+
+# change_of_variables must not modify the system it receives as an argument
+@named gbm = System([D(x) ~ μ * x + σ * x * B], t)
+@test equations(gbm)[1] == (D(x) ~ μ * x + σ * x * B)
+
+change_of_variables(gbm, t, [log(x) => z], [x => exp(z)]; simplify = false)
+@test equations(gbm)[1] == (D(x) ~ μ * x + σ * x * B)
