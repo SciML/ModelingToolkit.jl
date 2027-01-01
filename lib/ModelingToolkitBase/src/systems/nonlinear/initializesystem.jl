@@ -148,6 +148,16 @@ function generate_initializesystem_timevarying(
     subber = get_ir_info(_sys).obs_subber
     obsvars = as_atomic_array_set(observables(_sys))
     initsys_sort_system_bindings!(subber, init_vars_set, init_ps, obsvars, eqs_ics, binds, op, guesses)
+    # A stored binding stays a parameter of the initialization system: generated code reads
+    # its value from the parameter object instead of substituting the binding in, so it must
+    # not be dropped from the parameter list above.
+    let allps = stored_binding_scope(sys)
+        for p in bound_parameters(sys)
+            is_stored_binding(p, binds, allps) || continue
+            p in init_vars_set && continue
+            push!(init_ps, p)
+        end
+    end
 
     # Derivative equations are added as-is instead of relying on `subber`. This allows
     # properly handling singular systems. Without this, singular systems will always

@@ -856,7 +856,14 @@ end
 function remove_bound_parameters_from_ps(sys::AbstractSystem)
     bgraph::ParameterBindingsGraph = get_parameter_bindings_graph(sys)
     ps = OrderedSet{SymbolicT}(get_ps(sys))
-    filterer = !in(bgraph.bound_ps) ∘ first ∘ split_indexed_var
+    binds = bindings(sys)
+    allps = stored_binding_scope(sys; bgraph)
+    # A stored binding keeps its buffer slot: it is evaluated once when the problem is
+    # built instead of being substituted into generated code.
+    filterer = function (x)
+        p = first(split_indexed_var(x))
+        return !(p in bgraph.bound_ps) || is_stored_binding(p, binds, allps)
+    end
     filter!(filterer, ps)
     return @reset sys.ps = collect(ps)
 end

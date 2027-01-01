@@ -359,3 +359,61 @@ end
         @test issetequal(collect(mbzs), [n, ns, a, b])
     end
 end
+
+struct StoredBindingTable
+    name::String
+end
+
+const STORED_BINDING_CALLS = Ref(0)
+function stored_binding_load(name::AbstractString)
+    STORED_BINDING_CALLS[] += 1
+    return StoredBindingTable(name)
+end
+@register_symbolic stored_binding_load(name::AbstractString)::StoredBindingTable
+
+stored_binding_lookup(tab::StoredBindingTable, v) = v * length(tab.name)
+@register_symbolic stored_binding_lookup(tab::StoredBindingTable, v)::Float64
+
+@testset "Non-numeric bindings are evaluated once per problem (#5444)" begin
+    @parameters file::String = "a.csv"
+    @parameters tab::StoredBindingTable
+    @variables x(t) = 1.0 y(t)
+
+    @named sys = System(
+        [D(x) ~ -stored_binding_lookup(tab, x), y ~ stored_binding_lookup(tab, x)],
+        t, [x, y], [file, tab];
+        bindings = [tab => stored_binding_load(file)]
+    )
+    ssys = mtkcompile(sys)
+
+    @test is_parameter(ssys, tab)
+
+    STORED_BINDING_CALLS[] = 0
+    prob = ODEProblem(ssys, [], (0.0, 1.0))
+    # Twice, not once: the initialization system evaluates the binding independently of
+    # the main system. Both are problem-build time, not per-step.
+    @test STORED_BINDING_CALLS[] <= 2
+    @test getp(ssys, tab)(prob).name == "a.csv"
+
+    STORED_BINDING_CALLS[] = 0
+    sol = solve(prob, Tsit5(); saveat = 0.1)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[y] isa Vector
+    sol(0.55; idxs = y)
+    getp(ssys, tab)(prob)
+    @test STORED_BINDING_CALLS[] == 0
+
+    STORED_BINDING_CALLS[] = 0
+    prob2 = remake(prob; p = [file => "b.csv"])
+    # Rebuilding the problem accounts for two, the buffer recompute for the third.
+    @test STORED_BINDING_CALLS[] <= 3
+    @test getp(ssys, tab)(prob2).name == "b.csv"
+
+    # A numeric binding is still substituted, not stored.
+    @parameters a = 2.0
+    @parameters b
+    @variables z(t) = 1.0
+    @named nsys = System([D(z) ~ -b * z], t, [z], [a, b]; bindings = [b => 2a])
+    nssys = mtkcompile(nsys)
+    @test !is_parameter(nssys, b)
+end

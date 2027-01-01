@@ -33,6 +33,7 @@ function get_ir_info(sys::System)
     end
     bound_ps = pbg.bound_ps
     binds = bindings(sys)
+    allps = stored_binding_scope(sys; bgraph = pbg)
     bound_ps_idxs = Int[]
     bindings_idxs = Int[]
     sizehint!(bound_ps_idxs, length(bound_ps))
@@ -41,7 +42,9 @@ function get_ir_info(sys::System)
         push!(bound_ps_idxs, populate_ir!(ir, par))
         newsym = subber(binds[par])
         push!(bindings_idxs, ir[newsym])
-        subrules[par] = newsym
+        # A stored binding stays a parameter in generated code and reads its value from
+        # the parameter object, so it must not be substituted away.
+        is_stored_binding(par, binds, allps) || (subrules[par] = newsym)
     end
 
     obs = observed(sys)
