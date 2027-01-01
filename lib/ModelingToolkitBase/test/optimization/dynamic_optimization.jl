@@ -1,3 +1,7 @@
+# Pyomo's ipopt otherwise starts one OpenMP thread per visible CPU, which can take hours on
+# a CI runner that sees more CPUs than it may use. Python copies ENV when it starts.
+get!(ENV, "OMP_NUM_THREADS", "1")
+
 using ModelingToolkitBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 import InfiniteOpt
