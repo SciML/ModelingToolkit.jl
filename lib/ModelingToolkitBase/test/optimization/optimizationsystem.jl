@@ -319,14 +319,14 @@ end
     sys = complete(sys)
     op = [x => 0.0, y => 0.0]
 
-    prob_tuple = OptimizationProblem(sys, op; lb = (0.0, 0.0), ub = (3.0, 3.0))
+    prob_tuple = OptimizationProblem(sys, op; lb = (0.0, 0.0), ub = (3.0, 3.0), grad = true)
     @test prob_tuple.lb == [0.0, 0.0]
     @test prob_tuple.ub == [3.0, 3.0]
     sol_tuple = solve(prob_tuple, Optim.Fminbox(Optim.LBFGS()))
 
     lb_vec = [0.0, 0.0]
     ub_vec = [3.0, 3.0]
-    prob_vec = OptimizationProblem(sys, op; lb = lb_vec, ub = ub_vec)
+    prob_vec = OptimizationProblem(sys, op; lb = lb_vec, ub = ub_vec, grad = true)
     lb_vec[1] = 2.5
     ub_vec[2] = 0.5
     @test prob_vec.lb == [0.0, 0.0]
