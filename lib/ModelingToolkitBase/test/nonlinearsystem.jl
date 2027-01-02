@@ -530,6 +530,85 @@ end
     @test isequal(ieqs, [Initial(x) ~ 1.0, Initial(x) + Initial(y) ~ p, Initial(y) ~ 2.0])
 end
 
+@testset "NonlinearSystem conversion: array initialization equation translation" begin
+    @independent_variables t
+    D = Differential(t)
+    @variables y(t)[1:2] z(t)
+    @parameters p
+    @named sys = System(
+        [D(y[1]) ~ 1 - y[1], D(y[2]) ~ y[1] - y[2]], t, [y], [p];
+        initialization_eqs = [
+            D(y[1]) ~ 0,
+            y[1] + y[2] ~ p,
+            D(D(y[1])) + y[1] ~ 1,
+            Initial(D(D(y[1]))) + y[2] ~ 2,
+        ]
+    )
+    nlsys = NonlinearSystem(sys)
+    ieqs = initialization_equations(nlsys)
+    # Only one element's first derivative is set. Element derivatives of any order are
+    # zero at steady state, while array elements in algebraic constraints initialize as
+    # element values.
+    @test length(ieqs) == 3
+    @test any(eq -> canonequal(eq, Initial(y[1]) + Initial(y[2]) ~ p), ieqs)
+    @test any(eq -> canonequal(eq, Initial(y[1]) ~ 1), ieqs)
+    @test any(eq -> canonequal(eq, Initial(y[2]) ~ 2), ieqs)
+
+    # A declared unknown whose name looks like a generated derivative is still
+    # that unknown, both bare and inside `Initial`.
+    @variables x(t) xˍtt(t) yˍtt(t)[1:2]
+    scalar_collision_sys = System(
+        Equation[], t, [x, xˍtt], []; name = :scalar_collision,
+        initialization_eqs = [xˍtt ~ 3, Initial(xˍtt) ~ 4]
+    )
+    scalar_collision_ieqs = initialization_equations(NonlinearSystem(scalar_collision_sys))
+    @test length(scalar_collision_ieqs) == 2
+    @test any(eq -> canonequal(eq, Initial(xˍtt) ~ 3), scalar_collision_ieqs)
+    @test any(eq -> canonequal(eq, Initial(xˍtt) ~ 4), scalar_collision_ieqs)
+
+    array_collision_sys = System(
+        Equation[], t, [y, yˍtt], []; name = :array_collision,
+        initialization_eqs = [yˍtt ~ [3, 4], Initial(yˍtt) ~ [5, 6]]
+    )
+    array_collision_ieqs = initialization_equations(NonlinearSystem(array_collision_sys))
+    @test length(array_collision_ieqs) == 2
+    @test any(eq -> canonequal(eq, Initial(yˍtt) ~ [3, 4]), array_collision_ieqs)
+    @test any(eq -> canonequal(eq, Initial(yˍtt) ~ [5, 6]), array_collision_ieqs)
+
+    # The same holds for a declared parameter.
+    @discretes xˍttt(t) yˍttt(t)[1:2]
+    parameter_collision_sys = System(
+        [D(x) ~ -x], t, [x, y], [xˍttt, yˍttt]; name = :parameter_collision,
+        initialization_eqs = [x ~ xˍttt, y ~ yˍttt]
+    )
+    parameter_collision_ieqs = initialization_equations(NonlinearSystem(parameter_collision_sys))
+    @test length(parameter_collision_ieqs) == 2
+    @test any(eq -> canonequal(eq, Initial(x) ~ xˍttt), parameter_collision_ieqs)
+    @test any(eq -> canonequal(eq, Initial(y) ~ yˍttt), parameter_collision_ieqs)
+
+    # Whole-array derivatives of any order are zero arrays.
+    whole_array_sys = System(
+        Equation[], t, [y], []; name = :whole_array,
+        initialization_eqs = [Initial(D(D(y))) ~ [0, 0], D(D(y)) + y ~ [1, 2]]
+    )
+    whole_array_ieqs = initialization_equations(NonlinearSystem(whole_array_sys))
+    @test length(whole_array_ieqs) == 1
+    @test all(
+        canonequal.(Symbolics.scalarize(only(whole_array_ieqs)), [Initial(y[1]) ~ 1, Initial(y[2]) ~ 2])
+    )
+
+    invalid_sys = complete(
+        System(
+            [D(y[1]) ~ 1 - y[1], D(y[2]) ~ y[1] - y[2]], t, [y], [];
+            name = :invalid, initialization_eqs = [z ~ 1]
+        )
+    )
+    invalid_nlsys = NonlinearSystem(invalid_sys)
+    @test_throws ["only contain parameters", "z(t)"] ModelingToolkitBase.generate_initializesystem(
+        invalid_nlsys; time_dependent_init = false, op = Dict(y => [0.5, 0.5])
+    )
+end
+
 @testset "NonlinearSystem conversion: hierarchical bindings" begin
     @independent_variables t
     D = Differential(t)
