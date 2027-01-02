@@ -2501,21 +2501,21 @@ end
 ###
 ### System utils
 ###
-struct ObservedFunctionCache{S, O}
+struct ObservedFunctionCache{S}
     sys::S
     dict::Dict{Any, Any}
     steady_state::Bool
     eval_expression::Bool
     eval_module::Module
     checkbounds::Bool
-    optimize::O
+    optimize::Any
     lock::ReentrantLock
 end
 
 function ObservedFunctionCache(
-        sys::S, dict, steady_state, eval_expression, eval_module, checkbounds, optimize::O
-    ) where {S, O}
-    return ObservedFunctionCache{S, O}(
+        sys::S, dict, steady_state, eval_expression, eval_module, checkbounds, optimize
+    ) where {S}
+    return ObservedFunctionCache{S}(
         sys, dict, steady_state, eval_expression, eval_module, checkbounds, optimize,
         ReentrantLock()
     )

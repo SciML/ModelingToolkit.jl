@@ -26,5 +26,5 @@ jobs:
     uses: "SciML/.github/.github/workflows/grouped-tests.yml@v1"
     with:
       coverage-directories: "src,ext,lib/ModelingToolkitBase/src,lib/ModelingToolkitBase/ext"
-      cache: false
+      cache: true
     secrets: "inherit"
