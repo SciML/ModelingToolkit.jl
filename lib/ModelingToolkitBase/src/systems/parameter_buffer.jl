@@ -1269,13 +1269,23 @@ end
 # Required for DiffEqArray constructor to work during interpolation
 Base.size(::NestedGetIndex) = ()
 
+struct FinalizerWrite{Time, V}
+    first_slot::Int
+    time::Time
+    segment::Int
+    preceding_samples::Int
+    value::V
+end
+
 mutable struct TrackedDiscreteStorage{T, S, V, Time}
     buffers::T
     save_times::Union{Nothing, Vector{Time}}
     positions::Vector{Vector{Int}}
     slot_values::Dict{Tuple{Int, Int}, V}
     initial_values::S
-    finalizer_writes::Dict{Int, Vector{Tuple{Int, Time, V}}}
+    pending_positions::Dict{Int, Tuple{Int, Time}}
+    finalizer_writes::Dict{Int, Vector{FinalizerWrite{Time, V}}}
+    continuation_starts::Vector{Int}
     finalizing::Bool
 
     function TrackedDiscreteStorage(
@@ -1284,7 +1294,8 @@ mutable struct TrackedDiscreteStorage{T, S, V, Time}
         return new{T, S, V, Time}(
             buffers, nothing, [Int[] for _ in eachindex(buffers)],
             Dict{Tuple{Int, Int}, V}(), initial_values,
-            Dict{Int, Vector{Tuple{Int, Time, V}}}(), false
+            Dict{Int, Tuple{Int, Time}}(), Dict{Int, Vector{FinalizerWrite{Time, V}}}(),
+            Int[], false
         )
     end
 end
@@ -1357,38 +1368,63 @@ function capture_discrete_values!(integ::SciMLBase.DEIntegrator, partitions)
     return
 end
 
-finalizer_write_position(provider, partitions) = nothing
+discrete_write_position(provider, partitions) = nothing
 
-function finalizer_write_position(integ::SciMLBase.DEIntegrator, partitions)
+function discrete_write_position(integ::SciMLBase.DEIntegrator, partitions)
     isempty(partitions) && return nothing
+    discrete_saving_enabled(integ) || return nothing
     sol = SciMLBase.get_sol(integ)
     storage = discrete_save_storage(sol)
-    (storage === nothing || !storage.finalizing) && return nothing
-    return (storage, sol, lastindex(current_time(sol)) + 1)
+    storage === nothing && return nothing
+    times = current_time(sol)
+    track_discrete_save_times!(storage, times) || return nothing
+    return (storage, sol, lastindex(times) + 1)
 end
 
-record_finalizer_write!(::Nothing, integ, partitions) = nothing
+record_discrete_write!(::Nothing, integ, partitions) = nothing
 
-function record_finalizer_write!(position, integ, partitions)
+function record_discrete_write!(position, integ, partitions)
     storage, sol, slot = position
-    writes = storage.finalizer_writes
     time = current_time(integ)
+    if !storage.finalizing
+        for ts_idx in partitions
+            is_full_discrete_partition(storage[ts_idx]) || continue
+            storage.pending_positions[ts_idx] = (slot, time)
+        end
+        return
+    end
+    writes = storage.finalizer_writes
+    segment = length(storage.continuation_starts)
     ps = parameter_values(integ)
     for ts_idx in partitions
         is_full_discrete_partition(storage[ts_idx]) || continue
         value = SciMLBase.get_saveable_values(sol, ps, ts_idx)
         value === nothing && continue
         snapshots = get!(valtype(typeof(writes)), writes, ts_idx)
-        push!(snapshots, (slot, time, value))
+        push!(snapshots, FinalizerWrite(slot, time, segment, length(storage.positions[ts_idx]), value))
     end
     return
 end
 
-function finalizer_saved_value(storage, ts_idx, time, slot)
+function start_discrete_save_segment!(integ)
+    sol = SciMLBase.get_sol(integ)
+    storage = discrete_save_storage(sol)
+    storage === nothing && return
+    times = current_time(sol)
+    track_discrete_save_times!(storage, times) || return
+    push!(storage.continuation_starts, lastindex(times) + 1)
+    empty!(storage.pending_positions)
+    return
+end
+
+function finalizer_saved_value(storage, ts_idx, time, slot, segment, sample)
     writes = get(storage.finalizer_writes, ts_idx, nothing)
     writes === nothing && return nothing
-    for (first_slot, write_time, value) in Iterators.reverse(writes)
-        first_slot <= slot && write_time == time && return value
+    for write in Iterators.reverse(writes)
+        write.segment < segment && break
+        if write.segment == segment && write.first_slot <= slot && write.time == time
+            return sample <= write.preceding_samples ? write.value : nothing
+        end
     end
     return nothing
 end
@@ -1406,9 +1442,17 @@ function SciMLBase.save_discretes!(
     if storage !== nothing && track_discrete_save_times!(storage, times)
         positions = storage.positions[timeseries_idx]
         if length(positions) < length(state_values(storage[timeseries_idx]))
-            # Each discrete save becomes visible at the state save after its affect.
-            i = lastindex(times)
-            push!(positions, i + (isempty(times) || times[i] != time))
+            slot = lastindex(times)
+            slot += isempty(times) || times[slot] != time
+            # The clock may be sampled after multiple post-affect state saves.
+            write = pop!(storage.pending_positions, timeseries_idx, nothing)
+            if write !== nothing && last(write) == time
+                slot = first(write)
+            end
+            if !isempty(storage.continuation_starts)
+                slot = max(slot, last(storage.continuation_starts))
+            end
+            push!(positions, slot)
         end
     end
     return result

@@ -238,24 +238,25 @@ function solution_index_parameter_values(sol, i, partitions = nothing)
     end
     ps = copy(ps)
     time = save_times[i]
+    segment = searchsortedlast(storage.continuation_starts, i)
     tspan = sol.prob.tspan
     reverse_time = last(tspan) < first(tspan)
     for ts_idx in partition_indices
         partition = discs[ts_idx]
         if !is_full_discrete_partition(partition)
-            throw(ArgumentError("Discrete observation replay requires the complete saved partition $ts_idx"))
+            throw(ArgumentError(lazy"Discrete observation replay requires the complete saved partition $ts_idx"))
         end
         times = current_time(partition)
         positions = storage.positions[ts_idx]
         if length(positions) != length(times)
-            throw(ArgumentError("Discrete observation replay requires save positions for partition $ts_idx"))
+            throw(ArgumentError(lazy"Discrete observation replay requires save positions for partition $ts_idx"))
         end
         j = searchsortedlast(times, time; rev = reverse_time)
         while j >= firstindex(times) && times[j] == time && positions[j] > i
             j -= 1
         end
 
-        finalizer_value = finalizer_saved_value(storage, ts_idx, time, i)
+        finalizer_value = finalizer_saved_value(storage, ts_idx, time, i, segment, j)
         val = if finalizer_value !== nothing
             finalizer_value
         elseif (snapshot = get(storage.slot_values, (i, ts_idx), nothing)) !== nothing
@@ -266,9 +267,9 @@ function solution_index_parameter_values(sol, i, partitions = nothing)
                 first(times) == time == first(tspan)
             storage.initial_values[ts_idx]
         elseif isempty(times)
-            throw(ArgumentError("Cannot access discrete parameters at time $time before any save"))
+            throw(ArgumentError(lazy"Cannot access discrete parameters at time $time before any save"))
         else
-            throw(ArgumentError("Cannot access discrete parameters at time $time before their initial save $(first(times))"))
+            throw(ArgumentError(lazy"Cannot access discrete parameters at time $time before their initial save $(first(times))"))
         end
         ps = SymbolicIndexingInterface.with_updated_parameter_timeseries_values(
             sol, ps, ts_idx => val
@@ -374,9 +375,9 @@ end
     upd_vals = fa.user_affect(upd_component_array, obs_component_array, fa.ctx, integ)
     # Write back any returned values
     if !isnothing(upd_vals)
-        position = finalizer_write_position(integ, fa.mod_partitions)
+        position = discrete_write_position(integ, fa.mod_partitions)
         _generated_writeback(integ, fa.upd_funs, upd_vals)
-        record_finalizer_write!(position, integ, fa.mod_partitions)
+        record_discrete_write!(position, integ, fa.mod_partitions)
     end
     return fa.reset_jumps && reset_aggregated_jumps!(integ)
 end

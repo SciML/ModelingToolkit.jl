@@ -2685,6 +2685,24 @@ end
     # no discrete value was saved by the initial time
     @test_throws ArgumentError reader[](sol, firstindex(sol.t))
 
+    @testset "force-save around the write" begin
+        function save_around_write(aff, ev, sys; role)
+            aff isa compiled_type && !isempty(aff.mod_partitions) || return aff
+            return function (integ)
+                SciMLBase.savevalues!(integ, true)
+                aff(integ)
+                SciMLBase.savevalues!(integ, true)
+                return
+            end
+        end
+        transformed = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_around_write)
+        sol = solve(transformed, Tsit5(); save_everystep = false)
+        event = findall(==(0.25), sol.t)
+        replayed = [reader[](sol, i) for i in event]
+        @test [point.x for point in replayed] == [1.0, 1.0, 2.0, 2.0]
+        @test [point.p for point in replayed] ≈ [1.0, 1.0, 2.0, 2.0]
+    end
+
     unsaved = solve(prob, Tsit5(); save_discretes = false)
     @test_throws ArgumentError reader[](unsaved, findfirst(==(0.25), unsaved.t))
     @test isempty(ModelingToolkitBase.discrete_save_storage(unsaved).slot_values)
@@ -2942,6 +2960,25 @@ end
         @test saved[findall(==(0.25), sol.t)] == [2.0, 3.0]
         endpoint = findall(==(0.5), sol.t)
         @test collect(zip(sol[x][endpoint], saved[endpoint])) == expected
+    end
+
+    @testset "continue at the endpoint (clock first: $clock_first)" for clock_first in (true, false)
+        prob = ODEProblem(sys, [], (0.0, 0.5))
+        integ = init(prob, Tsit5(); save_everystep = false, save_start = true, save_end = true)
+        solve!(integ)
+        reinit!(integ; t0 = 0.5, tf = 1.0, erase_sol = false)
+        setu(prob, x)(integ, 8.0)
+        setp(prob, p)(integ, 8.0)
+        partition = timeseries_parameter_index(sys, p).timeseries_idx
+        clock_first && SciMLBase.save_discretes!(integ, partition)
+        SciMLBase.savevalues!(integ, true)
+        clock_first || SciMLBase.save_discretes!(integ, partition)
+
+        sol = SciMLBase.get_sol(integ)
+        endpoint = findall(==(0.5), sol.t)
+        saved = [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in endpoint]
+        @test sol[x][endpoint] == [4.0, 8.0]
+        @test saved == [4.0, 8.0]
     end
 end
 

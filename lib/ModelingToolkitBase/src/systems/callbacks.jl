@@ -877,9 +877,9 @@ function (ea::ExplicitAffect)(integ)
     capture_discrete_values!(integ, ea.mod_partitions)
     isempty(ea.dvs_to_update) || ea.u_up!(integ)
     if !isempty(ea.ps_to_update)
-        position = finalizer_write_position(integ, ea.mod_partitions)
+        position = discrete_write_position(integ, ea.mod_partitions)
         ea.p_up!(integ)
-        record_finalizer_write!(position, integ, ea.mod_partitions)
+        record_discrete_write!(position, integ, ea.mod_partitions)
     end
     return ea.reset_jumps && reset_aggregated_jumps!(integ)
 end
@@ -982,9 +982,9 @@ function (ia::ImplicitAffect)(integ)
         throw(UnsolvableCallbackError(all_equations(ia.aff)))
     capture_discrete_values!(integ, ia.mod_partitions)
     ia.u_setter!(integ, ia.u_getter(affsol))
-    position = finalizer_write_position(integ, ia.mod_partitions)
+    position = discrete_write_position(integ, ia.mod_partitions)
     ia.p_setter!(integ, ia.p_getter(affsol))
-    record_finalizer_write!(position, integ, ia.mod_partitions)
+    record_discrete_write!(position, integ, ia.mod_partitions)
     return ia.reset_jumps && reset_aggregated_jumps!(integ)
 end
 
