@@ -196,7 +196,7 @@ function SCCDecomposition(
         push!(active_decomposition.var_sccs, vscc)
         push!(active_decomposition.eq_sccs, escc)
         push!(active_decomposition.hints, StructuralHint.NoHint())
-        push!(active_decomposition.islinear, calculate_A_b(subsys; throw = false) !== nothing)
+        push!(active_decomposition.islinear, is_linear_scc(subsys))
         push!(active, i)
         if !combine_sccs
             finalize_scc!(
@@ -594,7 +594,7 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
     end
 
     if length(var_sccs) == 1
-        if calculate_A_b(sys; throw = false) !== nothing
+        if is_linear_scc(sys)
             linprob = LinearProblem{iip}(
                 sys, op; eval_expression, eval_module,
                 u0_constructor, check_compatibility, kwargs...

@@ -2300,6 +2300,21 @@ function Base.showerror(io::IO, err::NotAffineError)
     )
 end
 
+# Parameter calls must execute in generated residuals, rather than be folded into
+# a linear block's A/b at construction (the callable may own mutable native state).
+function has_parameter_call(ex)
+    ex = unwrap(ex)
+    iscall(ex) || return false
+    isparameter(operation(ex)) && return true
+    return any(has_parameter_call, arguments(ex))
+end
+
+function is_linear_scc(sys::System)
+    any(eq -> has_parameter_call(eq.lhs) || has_parameter_call(eq.rhs), full_equations(sys)) &&
+        return false
+    return calculate_A_b(sys; throw = false) !== nothing
+end
+
 """
     $(TYPEDSIGNATURES)
 
