@@ -535,12 +535,6 @@ function calculate_jacobian(
     return jac
 end
 
-# A sparse Jacobian with more reachable statements than this is split into helper functions
-# that each fill a slice of its stored values, unless the helpers would recompute more than
-# `SPARSE_JACOBIAN_MAX_DUPLICATION` times the whole function's reachable statements.
-const SPARSE_JACOBIAN_CHUNK_SIZE = 2000
-const SPARSE_JACOBIAN_MAX_DUPLICATION = 1.8
-
 """
     $(TYPEDSIGNATURES)
 
@@ -584,8 +578,7 @@ function generate_jacobian(
     res = build_function_wrapper(
         sys, jac, collect(Any, args), BuildFunctionWrapperOptions(;
             u_arg = 1,
-            chunk_size = sparse ? SPARSE_JACOBIAN_CHUNK_SIZE : 0,
-            max_chunk_duplication = SPARSE_JACOBIAN_MAX_DUPLICATION,
+            chunk_size = sparse ? -1 : 0,
             codegen_function_options = setproperties(opts.codegen, (; wrap_code))
         )
     )
