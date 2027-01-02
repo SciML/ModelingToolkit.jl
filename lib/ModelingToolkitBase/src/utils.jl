@@ -1303,7 +1303,7 @@ end
     throw(ArgumentError(lazy"$vars are either missing from the variable map or missing from the system's unknowns/parameters list."))
 end
 
-function promote_to_concrete(vs; tofloat = true, use_union = true)
+function promote_to_concrete(vs; tofloat = true, use_union = true, union_fallback = false)
     if isempty(vs)
         return vs
     end
@@ -1322,6 +1322,10 @@ function promote_to_concrete(vs; tofloat = true, use_union = true)
     isempty(sym_vs) || throw_missingvars_in_sys(sym_vs)
 
     C = nothing
+    # Only read on the `union_fallback` path: the union of every element type, which
+    # keeps types the running `promote_type` accumulator has already absorbed.
+    all_types = nothing
+    strict_failed = false
     for v in vs
         E = typeof(v)
         if E <: Number
@@ -1329,16 +1333,29 @@ function promote_to_concrete(vs; tofloat = true, use_union = true)
                 E = float(E)
             end
         end
+        all_types = all_types === nothing ? E : Union{all_types, E}
         if C === nothing
             C = E
         end
         if use_union
             C = Union{C, E}
         else
+            strict_failed && continue
             C2 = promote_type(C, E)
+            if union_fallback && !(C2 == E || C2 == C)
+                # The values share no concrete type, as in a non-split system that mixes
+                # callable parameters with numeric ones. Widen to `all_types` after the
+                # loop rather than erroring, so no value is dropped.
+                strict_failed = true
+                continue
+            end
             @assert C2 == E||C2 == C "`promote_to_concrete` can't make type $E uniform with $C"
             C = C2
         end
+    end
+
+    if strict_failed
+        C = all_types
     end
 
     y = similar(vs, C)
