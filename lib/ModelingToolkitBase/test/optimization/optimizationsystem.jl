@@ -5,11 +5,7 @@ using OptimizationOptimJL: Optim
 using Ipopt: Ipopt_jll
 using Symbolics: Symbolics, value
 
-use_literal_pow_kws = if pkgversion(Symbolics) >= v"7.48"
-    (; use_literal_pow = false)
-else
-    (;)
-end
+use_literal_pow_kws = (; use_literal_pow = false)
 
 @testset "basic" begin
     @variables x y
