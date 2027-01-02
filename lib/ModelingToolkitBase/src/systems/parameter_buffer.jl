@@ -242,7 +242,7 @@ function MTKParameters(
         diffcaches_elT = DiffCacheAllocatorAPIWrapper{cache_elT}
         @reset caches_buffer[diffcaches_buffer_idx] = Vector{diffcaches_elT}(caches_buffer[diffcaches_buffer_idx])
         for (i, len) in enumerate(diffcache_sizes)
-            caches_buffer[diffcaches_buffer_idx][i] = DiffCacheAllocatorAPIWrapper(DiffCache(zeros(cache_elT, len)))
+            caches_buffer[diffcaches_buffer_idx][i] = diffcaches_elT(len)
         end
     end
     # Don't narrow nonnumeric types

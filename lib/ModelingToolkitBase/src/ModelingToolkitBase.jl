@@ -149,6 +149,7 @@ import DifferentiationInterface as DI
 import SciMLPublic: @public
 import PreallocationTools
 import PreallocationTools: DiffCache, get_tmp
+import EnzymeCore
 import FillArrays
 import BipartiteGraphs
 using BipartiteGraphs: BipartiteGraph, DiCMOBiGraph, HyperGraph, Matching, Unassigned,
@@ -548,7 +549,6 @@ end
 
 # AbstractSystem types should be treated as inactive (constant) for Enzyme.
 # Property access on systems retrieves symbolic metadata, not numerical values.
-import EnzymeCore
 function EnzymeCore.EnzymeRules.inactive_noinl(
         ::typeof(Base.getproperty), ::AbstractSystem, ::Symbol,
     )

@@ -1216,13 +1216,27 @@ end
 
 abstract type DiffCacheParams end
 
+struct DiffCacheInitializer{T} <: Function
+    len::Int
+end
+
+(initializer::DiffCacheInitializer{T})() where {T} = DiffCache(zeros(T, initializer.len))
+
 """
     $TYPEDEF
 
-A wrapper around a `DiffCache` enabling it to be used with SymbolicUtils' `with_allocator`.
+A task-local `DiffCache` allocator for SymbolicUtils' `with_allocator`.
 """
 struct DiffCacheAllocatorAPIWrapper{T}
     cache::DiffCache{Vector{T}, Vector{T}}
+    owner::WeakRef
+    task_caches::PerTaskValue{DiffCache{Vector{T}, Vector{T}}, DiffCacheInitializer{T}}
+end
+
+function DiffCacheAllocatorAPIWrapper{T}(len::Int, owner::WeakRef = WeakRef(current_task())) where {T}
+    initializer = DiffCacheInitializer{T}(len)
+    task_caches = PerTaskValue{DiffCache{Vector{T}, Vector{T}}}(initializer)
+    return DiffCacheAllocatorAPIWrapper{T}(initializer(), owner, task_caches)
 end
 
 DiffCacheAllocatorAPIWrapper{T}(dcapiw::DiffCacheAllocatorAPIWrapper{T}) where {T} = dcapiw
@@ -1231,17 +1245,37 @@ function DiffCacheAllocatorAPIWrapper{T}(dcapiw::DiffCacheAllocatorAPIWrapper) w
     return convert(DiffCacheAllocatorAPIWrapper{T}, dcapiw)
 end
 
+@noinline function task_diffcache(dcapiw::DiffCacheAllocatorAPIWrapper)
+    # Avoid locking the task cache for calls from the task that constructed the parameters.
+    if current_task() === dcapiw.owner.value
+        return dcapiw.cache
+    end
+    return dcapiw.task_caches[]
+end
+
+# PreallocationTools' `get_tmp` rule supplies the shadow buffer for this cache lookup.
+EnzymeCore.EnzymeRules.inactive_noinl(::typeof(task_diffcache), ::DiffCacheAllocatorAPIWrapper) = true
+EnzymeCore.EnzymeRules.inactive_type(::Type{<:DiffCacheAllocatorAPIWrapper}) = true
+
 function (dcapiw::DiffCacheAllocatorAPIWrapper)(reference, sz::NTuple{N, Int}) where {N}
-    return reshape(get_tmp(dcapiw.cache, reference), sz)
+    return reshape(get_tmp(task_diffcache(dcapiw), reference), sz)
 end
 
 (dcapiw::DiffCacheAllocatorAPIWrapper)(reference) = Base.Fix1(dcapiw, reference)
 
 function Base.convert(::Type{DiffCacheAllocatorAPIWrapper{T}}, dcapiw::DiffCacheAllocatorAPIWrapper{R}) where {T, R}
-    buffer = get_tmp(dcapiw.cache, one(R))
-    len = length(buffer)
-    new_cache = DiffCache(zeros(T, len))
-    return DiffCacheAllocatorAPIWrapper(new_cache)
+    return DiffCacheAllocatorAPIWrapper{T}(dcapiw.task_caches.initializer.len)
+end
+
+function Base.deepcopy_internal(dcapiw::DiffCacheAllocatorAPIWrapper{T}, dict::IdDict) where {T}
+    return get!(dict, dcapiw) do
+        DiffCacheAllocatorAPIWrapper{T}(dcapiw.task_caches.initializer.len)
+    end
+end
+
+function Serialization.serialize(s::Serialization.AbstractSerializer, dcapiw::DiffCacheAllocatorAPIWrapper{T}) where {T}
+    fresh = DiffCacheAllocatorAPIWrapper{T}(dcapiw.task_caches.initializer.len, WeakRef(nothing))
+    return invoke(Serialization.serialize, Tuple{Serialization.AbstractSerializer, Any}, s, fresh)
 end
 
 """
@@ -1254,9 +1288,8 @@ and the symbolic parameter in it representing the added `DiffCache` wrapped in a
 The buffer is stored in the `caches` portion of `MTKParameters` (see [`MTKParameters`](@ref)),
 ahead of any cache buffers appended by `SCCNonlinearProblem`. It is scratch space that
 generated code writes into, so it is deliberately kept out of the `nonnumeric` portion,
-which is declared inactive for Enzyme and non-differentiable for ChainRules. `copy` and
-`remake_buffer` shallow-copy the buffer vector, so copies of an `MTKParameters` share the
-underlying `DiffCache`; problems built from such copies must not be solved concurrently.
+which is declared inactive for Enzyme and non-differentiable for ChainRules. Each task gets
+its own buffer, so concurrent generated function evaluations can share these cache wrappers.
 
 Only intended for internal use by ModelingToolkitBase, ModelingToolkitTearing and ModelingToolkit.
 """
