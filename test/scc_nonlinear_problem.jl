@@ -1127,8 +1127,7 @@ include("scc_array_cache_regression.jl")
         @mtkcompile sys = System([0 ~ x^2 - 1, 0 ~ y^2 - x])
         op = [x => 1.1, y => 1.1]
         bounded = SCCNonlinearProblem{false}(sys, op; u0_constructor = u -> SVector(u...))
-        xblock = only(filter(block -> any(isequal(x), unknowns(block.f.sys)), bounded.probs))
-        @test xblock.u isa Vector
+        @test all(block -> block.u0 isa Vector, bounded.probs)
         sol = solve(bounded, NewtonRaphson())
         @test SciMLBase.successful_retcode(sol)
         @test 0 ≤ sol[x] ≤ 2
@@ -1139,7 +1138,7 @@ include("scc_array_cache_regression.jl")
         unbounded = SCCNonlinearProblem{false}(
             sys, op; lb = nothing, ub = nothing, u0_constructor = u -> SVector(u...)
         )
-        @test all(block -> block.u isa SVector, unbounded.probs)
+        @test all(block -> block.u0 isa SVector, unbounded.probs)
         unbounded_sol = solve(unbounded, NewtonRaphson())
         @test SciMLBase.successful_retcode(unbounded_sol)
         @test unbounded_sol[x] ≈ 1.0 atol = 1.0e-8

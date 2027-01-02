@@ -790,6 +790,9 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
         if f isa LinearFunction
             _u0 = isempty(symbolic_idxs) ? _u0 : zeros(u0_eltype, length(_u0))
             _u0 = u0_constructor(u0_eltype.(_u0))
+            if bounded_states && _u0 isa StaticArrays.StaticArray
+                _u0 = collect(u0_eltype.(_u0))
+            end
             cachevars = decomposition.scc_cachevars[i]
             cacheexprs = decomposition.scc_cacheexprs[i]
             for T in keys(cachevars)
@@ -841,6 +844,9 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
                 end
             end
             _u0 = u0_constructor(u0_eltype.(_u0))
+            if bounded_states && _u0 isa StaticArrays.StaticArray
+                _u0 = collect(u0_eltype.(_u0))
+            end
             prob = if MTKBase.has_any_homotopy(decomposition.subsystems[i])
                 # `f` is the λ-swept residual for this block (see `SCCNonlinearFunction`);
                 # solving the block sweeps λ from the `simplified` form to `actual`. Blocks
@@ -852,10 +858,6 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
                     MTKBase.generate_nonlinear_bounds(decomposition.subsystems[i], op)
                 else
                     map(bound -> bound === nothing || bound isa Number ? bound : bound[vscc], (lb, ub))
-                end
-                if (block_lb !== nothing || block_ub !== nothing) &&
-                        _u0 isa StaticArrays.StaticArray
-                    _u0 = collect(u0_eltype.(_u0))
                 end
                 NonlinearProblem(f, _u0, p; lb = block_lb, ub = block_ub, subprob_kwargs...)
             end
