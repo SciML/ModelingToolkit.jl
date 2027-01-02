@@ -1000,6 +1000,17 @@ sol = solve(oprob_2nd_order_2, Rosenbrock23()) # retcode: Success
     @test sol(1.0; idxs = sys.y) ≈ fill(-exp(1), 5) atol = 1.0e-6
 end
 
+@testset "Parameters depending on symbolic initial conditions (split = $split)" for split in (true, false)
+    @parameters p d X0
+    @variables X(t) = X0 Y(t)
+    @parameters x = Initial(X) [guess = Initial(X)] y = Initial(Y) [guess = Initial(Y)]
+    @named source = System([D(X) ~ p - d * X, D(Y) ~ p - d * Y], t, [X, Y], [p, d, X0, x, y])
+    sys = mtkcompile(source; split)
+    prob = ODEProblem(sys, [Y => 20.0, p => 1.0, d => 2.0, X0 => 10.0], 1.0)
+    @test prob.ps[x] == 10.0
+    @test prob.ps[y] == 20.0
+end
+
 @testset "Initialization of parameters" begin
     @variables _x(..) y(t)
     @parameters p q
