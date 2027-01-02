@@ -840,7 +840,8 @@ function calculate_massmatrix(sys::System; simplify = false)
     # An array equation stands for one row per element, laid out as `generate_rhs`
     # packs them: the rows of consecutive equations follow each other.
     n = count_equation_rows(eqs)
-    M = zeros(n, n)
+    rows = Int[]
+    cols = Int[]
     i = 0
     for eq in eqs
         if iscall(eq.lhs) && operation(eq.lhs) isa Differential
@@ -848,12 +849,14 @@ function calculate_massmatrix(sys::System; simplify = false)
             if SU.is_array_shape(SU.shape(x))
                 for idx in SU.stable_eachindex(x)
                     i += 1
-                    M[i, variable_index(sys, x[idx])] = 1
+                    push!(rows, i)
+                    push!(cols, variable_index(sys, x[idx]))
                 end
             else
                 st = var_from_nested_derivative(eq.lhs)[1]
                 i += 1
-                M[i, variable_index(sys, st)] = 1
+                push!(rows, i)
+                push!(cols, variable_index(sys, st))
             end
         else
             _iszero(eq.lhs) ||
@@ -861,9 +864,16 @@ function calculate_massmatrix(sys::System; simplify = false)
             i += equation_row_count(eq)
         end
     end
-    M = simplify ? Symbolics.simplify.(M) : M
-    if isdiag(M)
-        M = Diagonal(M)
+    # Avoid the dense `n` by `n` allocation in the common diagonal case.
+    if rows == cols
+        d = zeros(n)
+        d[rows] .= 1
+        M = Diagonal(simplify ? Symbolics.simplify.(d) : d)
+    else
+        M = zeros(n, n)
+        M[CartesianIndex.(rows, cols)] .= 1
+        M = simplify ? Symbolics.simplify.(M) : M
+        isdiag(M) && (M = Diagonal(M))
     end
     # M should only contain concrete numbers
     return M == I ? I : M
