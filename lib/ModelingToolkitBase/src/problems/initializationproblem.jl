@@ -78,7 +78,8 @@ function InitializationProblem{iip, specialize}(
     end
     has_u0_ics = false
     for k in keys(op)
-        has_u0_ics |= is_variable(sys, k) || isdifferential(k)
+        has_u0_ics |= is_variable(sys, k) || isdifferential(k) ||
+            (time_dependent_init && has_observed_with_lhs(sys, k))
     end
     if !has_u0_ics && get_initializesystem(sys) !== nothing
         isys = get_initializesystem(sys; initialization_eqs, check_units)

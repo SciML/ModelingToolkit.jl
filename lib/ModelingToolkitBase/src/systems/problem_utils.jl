@@ -2989,6 +2989,7 @@ required to be scalarized by `mtkcompile` first.
 accepts_array_equations(::Type{<:SciMLBase.ODEFunction}) = true
 accepts_array_equations(::Type{<:SciMLBase.DAEFunction}) = true
 accepts_array_equations(::Type{<:SciMLBase.NonlinearFunction}) = true
+accepts_array_equations(::Type{<:EmptySciMLFunction}) = true
 accepts_array_equations(::Any) = false
 
 # Check that the keys of a u0map or pmap are valid

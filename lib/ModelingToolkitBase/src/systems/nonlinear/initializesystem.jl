@@ -12,9 +12,8 @@ only solve for solvable parameters of the system.
 
 # Keyword arguments
 
-- `time_dependent_init`: Whether to create an initialization system for a time-dependent
-  system. A time-dependent initialization requires a time-dependent `sys`, but a time-
-  independent initialization can be created regardless.
+- `time_dependent_init`: Set to `true` to solve for unknowns and solvable parameters,
+  including in algebraic systems. Set to `false` to solve only for solvable parameters.
 - `op`: The operating point of user-specified initial conditions of variables in `sys`.
 - `initialization_eqs`: Additional initialization equations to use apart from those in
   `initialization_equations(sys)`.
@@ -119,7 +118,8 @@ function generate_initializesystem_timevarying(
             # Intentionally no fallback case. All other inputs are originally variables.
         end
     end
-    push!(init_ps, get_iv(sys)::SymbolicT)
+    iv = get_iv(sys)
+    iv === nothing || push!(init_ps, iv)
     initsys_sort_system_parameters!(init_vars_set, init_ps, ps)
 
     guesses = as_atomic_dict_with_defaults(Dict{SymbolicT, SymbolicT}(guesses), COMMON_NOTHING)
@@ -223,12 +223,11 @@ function generate_initializesystem_timevarying(
             end
         end
     end
-    D = Differential(get_iv(sys))
-    ir = get_irstructure(_sys)
+    D = iv === nothing ? nothing : Differential(iv)
     for eq in observed(_sys)
         # Observed derivatives aren't added the same way as dummy_sub/diffeqs because
         # doing so would require all observed equations to be symbolically differentiable.
-        get!(derivative_rules, D(eq.lhs), D(eq.rhs))
+        D === nothing || get!(derivative_rules, D(eq.lhs), D(eq.rhs))
         # Add as guesses
         if !has_possibly_indexed_value(guesses, eq.lhs)
             write_possibly_indexed_array!(guesses, eq.lhs, eq.rhs, COMMON_NOTHING)

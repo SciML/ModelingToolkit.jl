@@ -251,3 +251,98 @@ end
     @test getfield.(dia_symbol.γ.branch, :param) ≈ getfield.(dia_sym.γ.branch, :param)
     @test dia_symbol.γ.specialpoint[1].param ≈ dia_sym.γ.specialpoint[1].param
 end
+
+@testset "Initialize conservation parameter" begin
+    @variables X1(t) X2(t)
+    @parameters k1 k2 Γ = missing [guess = 1.0]
+    eqs = [
+        0 ~ -k1 * X1 + k2 * (-X1 + Γ)
+        0 ~ X2 + X1 - Γ
+    ]
+    @mtkcompile sys = System(eqs)
+
+    prob = BifurcationProblem(sys, [X1 => 1.0, X2 => 1.0], [k1 => 1.0, k2 => 1.0], k1)
+    @test BifurcationKit.getparam(prob) == 1.0
+    @test prob.params[findfirst(isequal(Γ), parameters(sys))] ≈ 2.0
+end
+
+@testset "Explicit parameter initialization preserves the continuation seed" begin
+    @variables x
+    @parameters a b
+    @named sys = System(
+        [0 ~ b - a * x], [x], [a, b]; bindings = [b => missing],
+        guesses = [b => 1.0], initialization_eqs = [b ~ 3.0]
+    )
+    sys = complete(sys)
+    prob = BifurcationProblem(sys, [x => 0.5], [a => 2.0], a)
+    u0 = BifurcationKit.getu0(prob)
+    p = BifurcationKit.getparams(prob)
+    @test u0 == [0.5]
+    @test p[findfirst(isequal(b), parameters(sys))] ≈ 3.0
+    @test BifurcationKit.residual(prob, u0, p) ≈ [2.0]
+end
+
+@testset "Initialize conservation parameter from a supplied observable" begin
+    @variables X1(t) X2(t)
+    @parameters k1 k2 Γ
+    @named sys = System(
+        [D(X1) ~ -k1 * X1 + k2 * (Γ - X1)], t, [X1], [k1, k2, Γ];
+        observed = [X2 ~ Γ - X1], bindings = [Γ => missing], guesses = [Γ => 1.0]
+    )
+    sys = complete(sys)
+
+    prob = BifurcationProblem(
+        sys, [X1 => 1.0, X2 => 2.0], [k1 => 2.0, k2 => 1.0], k1; plot_var = X2
+    )
+    u0 = BifurcationKit.getu0(prob)
+    @test BifurcationKit.residual(prob, u0, BifurcationKit.getparams(prob)) ≈ [0.0]
+    @test BifurcationKit.record_from_solution(prob)(u0, 2.0) ≈ 2.0
+end
+
+@testset "Completed array equilibrium" begin
+    @variables u(t)[1:2]
+    @parameters a
+    @named sys = System([D(u) ~ -a * u], t, [u], [a])
+    sys = complete(sys)
+    prob = BifurcationProblem(sys, [u => [1.0, 2.0]], [a => 2.0], a)
+    u0 = BifurcationKit.getu0(prob)
+    p = BifurcationKit.getparams(prob)
+    @test BifurcationKit.residual(prob, u0, p) ≈ [-2.0, -4.0]
+    @test BifurcationKit.jacobian(prob, u0, p) ≈ [-2.0 0.0; 0.0 -2.0]
+
+    @named affine = System([D(u) ~ [1.0, 2.0] .- u .+ a], t, [u], [a])
+    affine = complete(affine)
+    prob = BifurcationProblem(affine, [u => [0.0, 0.0]], [a => 0.0], a)
+    u0 = BifurcationKit.getu0(prob)
+    p = BifurcationKit.getparams(prob)
+    @test BifurcationKit.residual(prob, u0, p) ≈ [1.0, 2.0]
+    @test BifurcationKit.jacobian(prob, u0, p) ≈ [-1.0 0.0; 0.0 -1.0]
+end
+
+@testset "Completed higher-order equilibrium" begin
+    @variables x(t)
+    @parameters a
+    @named sys = System([D(D(x)) ~ a - x], t, [x], [a])
+    sys = complete(sys)
+    for inplace in (true, false)
+        prob = BifurcationProblem(sys, [x => 0.5], [a => 2.0], a; inplace)
+        u0 = BifurcationKit.getu0(prob)
+        @test length(u0) == 1
+        @test BifurcationKit.residual(prob, u0, BifurcationKit.getparams(prob)) ≈ [1.5]
+    end
+end
+
+@testset "Initialize parameter from an observed array system" begin
+    @variables x(t)[1:2] y(t)
+    @parameters a p
+    @named sys = System(
+        [D(x) ~ p .- a .* x], t, [x], [a, p]; observed = [y ~ p],
+        bindings = [p => missing], guesses = [p => 1.0]
+    )
+    sys = complete(sys)
+    prob = BifurcationProblem(sys, [x => [1.0, 2.0], y => 3.0], [a => 1.0], a)
+    u0 = BifurcationKit.getu0(prob)
+    params = BifurcationKit.getparams(prob)
+    @test BifurcationKit.residual(prob, u0, params) ≈ [2.0, 1.0]
+    @test BifurcationKit.jacobian(prob, u0, params) ≈ [-1.0 0.0; 0.0 -1.0]
+end
