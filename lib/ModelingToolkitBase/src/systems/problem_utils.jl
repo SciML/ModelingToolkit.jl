@@ -251,12 +251,12 @@ function lookup_observed(varmap::AtomicArrayDict{SymbolicT}, buffers::Dict{Symbo
     return get_possibly_indexed(varmap, x, COMMON_NOTHING)
 end
 
-# `write_possibly_indexed_array!(varmap, k, v, COMMON_NOTHING)`, buffering element writes.
-function write_observed!(varmap::AtomicArrayDict{SymbolicT}, buffers::Dict{SymbolicT, Array{SymbolicT}}, k::SymbolicT, v::SymbolicT)
+# `write_possibly_indexed_array!(varmap, k, v, default)`, buffering element writes.
+function write_observed!(varmap::AtomicArrayDict{SymbolicT}, buffers::Dict{SymbolicT, Array{SymbolicT}}, k::SymbolicT, v::SymbolicT, default::SymbolicT = COMMON_NOTHING)
     arr, isarr = split_indexed_var(k)
     if !isarr || ndims(k) != 0
         store_observed_buffer!(varmap, buffers, k)
-        write_possibly_indexed_array!(varmap, k, v, COMMON_NOTHING)
+        write_possibly_indexed_array!(varmap, k, v, default)
         return
     end
     # As in `write_possibly_indexed_array!`, elements of an empty array are not
@@ -268,7 +268,7 @@ function write_observed!(varmap::AtomicArrayDict{SymbolicT}, buffers::Dict{Symbo
         if haskey(varmap, arr)
             buffer = collect(varmap[arr])
         else
-            buffer = fill(COMMON_NOTHING, size(arr))
+            buffer = fill(default, size(arr))
             # Create the key now, as the unbuffered write would, so the keys of
             # `varmap` are inserted in the same order.
             varmap[arr] = BSImpl.Const{VartypeT}(copy(buffer))

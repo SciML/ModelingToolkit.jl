@@ -260,6 +260,14 @@ end
     @test override.u0[idx(av.v[2])] == 99.0
     @test override.u0[idx(av.w)] == 3.0
 
+    # The elements of a field can depend on each other.
+    coupled = ODEProblem(
+        sys, [av.v => [2 + cos(av.v[2]), 1 + sin(av.v[1]) / 2], av.w => 3.0], (0.0, 1.0)
+    )
+    v1, v2 = init(coupled, Tsit5())[av.v]
+    @test v1 ≈ 2 + cos(v2) rtol = 1.0e-6
+    @test v2 ≈ 1 + sin(v1) / 2 rtol = 1.0e-6
+
     sol = solve(whole, Tsit5())
     @test SciMLBase.successful_retcode(sol)
     @test sol[av.v[1]][end] ≈ exp(-1) rtol = 1.0e-5

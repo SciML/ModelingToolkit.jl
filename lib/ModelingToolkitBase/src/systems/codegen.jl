@@ -2303,6 +2303,31 @@ end
 """
     $(TYPEDSIGNATURES)
 
+For each of `dvs`, the indices of the `exprs` that contain it. An expression that uses a whole
+array, or an element of it that isn't in `dvs`, counts for all elements of the array.
+"""
+function equations_with_unknowns(exprs::Vector{SymbolicT}, dvs::Vector{SymbolicT})
+    positions = Dict{SymbolicT, Vector{Int}}()
+    for (j, var) in enumerate(dvs)
+        positions[var] = [j]
+        arr, isarr = split_indexed_var(var)
+        isarr && push!(get!(Vector{Int}, positions, arr), j)
+    end
+    is_atomic(x) = haskey(positions, x) || iscall(x) && operation(x) isa Operator
+    eqs_with = [Int[] for _ in dvs]
+    found = Set{SymbolicT}()
+    for (i, ex) in enumerate(exprs)
+        SU.search_variables!(empty!(found), ex; is_atomic)
+        for x in found, j in get(positions, x, ())
+            (isempty(eqs_with[j]) || last(eqs_with[j]) != i) && push!(eqs_with[j], i)
+        end
+    end
+    return eqs_with
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
 Return matrix `A` and vector `b` such that the system `sys` can be represented as
 `A * x = b` where `x` is `unknowns(sys)`.
 
@@ -2336,12 +2361,13 @@ function calculate_A_b(sys::System; sparse = false, throw = true)
     b = Vector{SymbolicT}(undef, length(rhss))
     query_predicate = in(Set{SymbolicT}(dvs))
     ir = get_irstructure(sys)
+    eqs_with = equations_with_unknowns(rhss, dvs)
     # `linear_expansion` caches values based on `var`. This loop ordering helps
     # avoid invalidating the cache frequently.
     for (j, var) in enumerate(dvs)
         lex = get_linear_expander_for!(sys, var, true)
-        for (i, resid) in enumerate(rhss)
-            p, q, islinear = lex(resid)
+        for i in eqs_with[j]
+            p, q, islinear = lex(rhss[i])
             # An equation such as `0 ~ 1 + x * y` will return `(x, 1, true)` for `y`.
             # Check that `p` doesn't contain unknowns to avoid this.
             SU.populate_ir!(ir, p)

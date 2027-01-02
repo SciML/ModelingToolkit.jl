@@ -591,3 +591,14 @@ end
     @test prob[y] == 1.0
     @test prob.ps[c] === false
 end
+
+@testset "Array with constant and symbolic initial values" begin
+    @variables x(t)[1:3]
+    @parameters p = 2.0
+    @mtkcompile sys = System([D(x[i]) ~ -x[i] for i in 1:3], t, [x], [p])
+    prob = ODEProblem(sys, [x => [p, 1.0, 3p]], (0.0, 1.0))
+    @test init(prob, Tsit5())[x] == [2.0, 1.0, 6.0]
+    isys = prob.f.initialization_data.initializeprob.f.sys
+    guesses = collect(ModelingToolkitBase.initial_conditions(isys)[x])
+    @test isequal(ModelingToolkitBase.Num.(guesses), [p, false, 3p])
+end
