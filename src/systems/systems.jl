@@ -40,14 +40,29 @@ function MTKBase.__mtkcompile(
         @unpack graph, var_to_diff, var_types = structure
         new_eqs = copy(equations(state))
         dvar2eq = Dict{SymbolicT, Int}()
+        lowered_dvars = Set{SymbolicT}()
         eqs = equations(state)
         for (v, dv) in enumerate(var_to_diff)
             dv === nothing && continue
+            dvar = fullvars[dv]
+            lowered_dvar = __lowered_derivative(fullvars, var_to_diff, v, dv)
             deqs = 𝑑neighbors(graph, dv)
-            if length(deqs) != 1
-                error("$(eqs[deqs]) is not handled.")
+            if var_to_diff[dv] !== nothing
+                push!(lowered_dvars, dvar, lowered_dvar)
+                source = findfirst(i -> isequal(eqs[i].lhs, dvar), deqs)
+                if source === nothing
+                    length(deqs) == 1 || continue
+                    row = only(deqs)
+                    all(j -> j == dv || invview(var_to_diff)[j] === nothing, 𝑠neighbors(graph, row)) || continue
+                else
+                    row = deqs[source]
+                end
+            else
+                length(deqs) == 1 || error("$(eqs[deqs]) is not handled.")
+                row = only(deqs)
             end
-            dvar2eq[fullvars[dv]] = only(deqs)
+            dvar2eq[dvar] = row
+            dvar2eq[lowered_dvar] = row
         end
         for (j, bj) in enumerate(brown_vars), i in 𝑑neighbors(graph, bj)
 
@@ -76,12 +91,17 @@ function MTKBase.__mtkcompile(
         )
         eqs = equations(ode_sys)
         sorted_g_rows = fill(COMMON_ZERO, length(eqs), size(g, 2))
+        terminal_rows = BitSet(get(dvar2eq, eq.lhs, 0) for eq in eqs if eq.lhs ∉ lowered_dvars)
         for (i, eq) in enumerate(eqs)
             dvar = eq.lhs
             # differential equations always precede algebraic equations
             _iszero(dvar) && break
             g_row = get(dvar2eq, dvar, 0)
-            iszero(g_row) && error("$dvar isn't handled.")
+            if dvar in lowered_dvars
+                (iszero(g_row) || g_row in terminal_rows) && continue
+            elseif iszero(g_row)
+                error("$dvar isn't handled.")
+            end
             g_row > size(g, 1) && continue
             @views copyto!(sorted_g_rows[i, :], g[g_row, :])
         end
@@ -129,6 +149,20 @@ function MTKBase.__mtkcompile(
         end
         return ssys
     end
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Return the form `fullvars[dv]` takes after order lowering: the first derivative of
+`default_toterm(fullvars[v])` when `fullvars[v]` is itself a derivative, else
+`fullvars[dv]` unchanged.
+"""
+function __lowered_derivative(fullvars, var_to_diff, v::Int, dv::Int)
+    dvar = fullvars[dv]
+    invview(var_to_diff)[v] === nothing && return dvar
+    D1 = Differential(operation(dvar).x)
+    return unwrap(D1(default_toterm(fullvars[v])))::SymbolicT
 end
 
 function MTKBase.simplify_sde_system(
