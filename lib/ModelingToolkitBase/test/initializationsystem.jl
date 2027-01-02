@@ -1478,6 +1478,117 @@ end
     end
 end
 
+@testset "`remake` reuses the initialization system when only constants change" begin
+    @variables x(t) y(t)
+    @parameters p q r[1:2] m::Int
+    @mtkcompile sys = System(
+        [D(x) ~ -p * x + y + sum(r), y^2 + 4y * p^2 ~ x^3 + q], t;
+        guesses = [x => 1.0, y => 2.0, p => 1.0]
+    )
+    op = Dict([x => 1.0, p => 1.0, q => 2.0, r => [1.0, 2.0]])
+    prob = ODEProblem(sys, op, (0.0, 1.0))
+    initsys(prob) = prob.f.initialization_data.initializeprob.f.sys
+
+    @testset "Reused: $u0 $ps" for (u0, ps) in [
+            (missing, [p => 3.0]), (missing, [p => 3]), (missing, [r => [3.0, 4.0]]),
+            ([x => 2.0], missing), ([x => 2.0], [p => 3.0, q => 1.0]),
+        ]
+        new_op = merge(op, Dict(coalesce(u0, [])), Dict(coalesce(ps, [])))
+        twice = remake(prob; u0 = [x => 5.0], p = [p => 7.0])
+        twice = remake(twice; u0 = [x => new_op[x]], p = [k => new_op[k] for k in (p, q, r)])
+        for prob2 in (remake(prob; u0, p = ps), twice)
+            @test initsys(prob2) === initsys(prob)
+            integ = init(prob2, Rodas5P(); abstol = 1.0e-10, reltol = 1.0e-10)
+            ref = init(ODEProblem(sys, new_op, (0.0, 1.0)), Rodas5P(); abstol = 1.0e-10, reltol = 1.0e-10)
+            @test integ[[x, y]] ≈ ref[[x, y]]
+            @test integ.ps[[p, q]] ≈ ref.ps[[p, q]]
+            @test integ.ps[r] ≈ ref.ps[r]
+        end
+    end
+
+    @testset "Rebuilt: $u0 $ps" for (u0, ps) in [
+            (missing, [p => 2q]), (missing, [p => DualT{Float64}(3.0)]),
+            ([x => nothing, y => 1.0], missing), ([y => 1.0], [p => missing]),
+        ]
+        @test initsys(remake(prob; u0, p = ps)) !== initsys(prob)
+    end
+
+    @testset "Keywords of the problem constructor are kept" begin
+        @mtkcompile sys2 = System(
+            [D(x) ~ -p * x + y, y^3 + y ~ q * x + p], t;
+            guesses = [y => 1.0], initialization_eqs = [y ~ p + 1]
+        )
+        op = Dict([x => 1.0, p => 1.0, q => 2.0])
+        prob = ODEProblem(sys2, op, (0.0, 1.0); algebraic_only = true)
+        integ = init(remake(prob; p = [p => 3.0]), Rodas5P(); abstol = 1.0e-10, reltol = 1.0e-10)
+        @test integ[y]^3 + integ[y] ≈ 5.0
+    end
+
+    @testset "Rebuilt for a non-array container of numbers: $(typeof(new))" for (old, new) in [
+            ((1.0, 2.0), (3.0, 4.0)), ((a = 1.0, b = 2.0), (a = 3.0, b = 4.0)),
+            (Set([1.0]), Set([2.0])), (Ref(1.0), Ref(2.0)),
+        ]
+        @parameters c::Any
+        @mtkcompile sys2 = System([D(x) ~ x], t, [x], [c])
+        prob = ODEProblem(sys2, [x => 1.0, c => old], (0.0, 1.0))
+        prob2 = remake(prob; p = [c => new])
+        @test prob2.ps[c] === new
+        @test initsys(prob2) !== initsys(prob)
+    end
+
+    @testset "Declared type is checked after an inexact type: $n" for (n, old, converts, throws) in [
+            (only(@parameters n::Int), 1, 2.0, 2.5), (only(@parameters n::Bool), true, 1.0, 2.0),
+            (only(@parameters n[1:2]::Int), [1, 2], [2.0, 3.0], [2.5, 3.0]),
+        ]
+        @mtkcompile sys2 = System([D(x) ~ y, y^2 + y ~ sum(n) * x], t; guesses = [y => 1.0])
+        prob = ODEProblem(sys2, [x => 1.0, n => old], (0.0, 1.0))
+        prob2 = remake(prob; p = [n => converts])
+        @test prob2.ps[n] == converts
+        @test_throws ArgumentError remake(prob; p = [n => throws])
+        @test_throws ArgumentError remake(prob2; p = [n => throws])
+    end
+
+    @testset "Rebuilt if it evaluates an expression: $name" for (name, eqs, op, kw) in [
+            ("parameter", [D(x) ~ p * x + m], [x => 1.0, p => 1.0, m => 2p], (;)),
+            ("unknown", [D(x) ~ p * x + m], [x => sqrt(p), p => 1.0, m => 1], (;)),
+            (
+                "guess", [D(x) ~ p * x + m, y^3 + y ~ x], [x => 1.0, p => 1.0, m => 1],
+                (; guesses = [y => sqrt(p)]),
+            ),
+            (
+                "initialization equation", [D(x) ~ p * x + m], [p => 1.0, m => 1],
+                (; initialization_eqs = [x ~ sqrt(p)], guesses = [x => 1.0]),
+            ),
+        ]
+        @named sys2 = System(eqs, t; kw...)
+        sys2 = mtkcompile(sys2)
+        prob = ODEProblem(sys2, Dict{Any, Any}(op), (0.0, 1.0))
+        @test initsys(remake(prob; p = [p => 2.0])) !== initsys(prob)
+        @test_throws Union{InexactError, DomainError} remake(prob; p = [p => name == "parameter" ? 1.25 : -1.0])
+    end
+
+    @testset "Rebuilt for a whole-array `missing`" begin
+        @parameters v[1:2]
+        @mtkcompile sys2 = System(
+            [D(x) ~ -x + v[1] + v[2]], t, [x], [v];
+            initialization_eqs = [v[1]^2 ~ 1.0, v[2]^2 ~ 2.0]
+        )
+        prob = ODEProblem(sys2, [x => 1.0, v => missing], (0.0, 1.0); guesses = [v => [1.0, 1.0]])
+        prob2 = remake(prob; u0 = [x => 2.0])
+        @test initsys(prob2) !== initsys(prob)
+        integ = init(prob2, Rodas5P())
+        @test integ.u ≈ [2.0]
+        @test integ.ps[v] .^ 2 ≈ [1.0, 2.0] rtol = 1.0e-5
+    end
+
+    @testset "Declared type is checked after a complex `u0`" begin
+        @variables z(t)::Float64
+        @mtkcompile sys2 = System([D(z) ~ y, y^2 + y ~ z], t; guesses = [y => 1.0])
+        prob = remake(ODEProblem(sys2, [z => 1.0], (0.0, 1.0)); u0 = [z => 2.0 + 0im])
+        @test_throws InexactError remake(prob; u0 = [z => 2.0 + 1im])
+    end
+end
+
 struct Multiplier{T}
     a::T
     b::T

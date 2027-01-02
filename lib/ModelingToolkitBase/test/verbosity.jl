@@ -452,8 +452,8 @@ end
     @named sys = System([D(x) ~ -x, y ~ x^3 + x], t; guesses = [x => 1.0])
     sys = mtkcompile(sys; verbose = false)
     prob = ODEProblem(sys, [y => 2.0], (0.0, 1.0); verbose = false, use_scc = false)
-    # a symbolic `u0` makes `remake` rebuild the initialization problem
-    iprob = remake(prob; u0 = [y => 10.0]).f.initialization_data.initializeprob
+    # an expression in `u0` makes `remake` rebuild the initialization problem
+    iprob = remake(prob; u0 = [y => 5x]).f.initialization_data.initializeprob
     @test iprob isa NonlinearProblem
     @test iprob.kwargs[:verbose] == None()
     @test ModelingToolkitBase._system_verbosity(iprob.f.sys) == MTKVerbosity(None())
