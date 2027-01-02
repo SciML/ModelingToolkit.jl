@@ -58,7 +58,12 @@ const RecordStateVector = Union{
     ArrayPartition, NamedArrayPartition, ExtendedJumpArray,
 }
 
-function Base.getindex(u::RecordStateVector, ri::RecordIndex)
+Base.getindex(u::RecordStateVector, ri::RecordIndex) = get_record(u, ri)
+# Since Julia 1.14 sparse vectors leave their own indices untyped, so they need an exact method.
+Base.getindex(u::AbstractSparseArray{<:Any, <:Any, 1}, ri::RecordIndex) = get_record(u, ri)
+
+"Assemble the record that `ri` refers to from the entries of `u`."
+function get_record(u::AbstractVector, ri::RecordIndex)
     # A plain vector, since `u[ri.idxs]` depends on how `u` allocates a slice of itself.
     leaves = eltype(u)[u[i] for i in ri.idxs]
     return record_node_value(ri.root, ri.root, leaves)
@@ -1012,7 +1017,7 @@ function subset_unknowns_observed(
         end
     end
     ic = @set ic.unknown_idx = unknown_idx
-    @set! ic.observed_syms_to_timeseries = observed_syms_to_timeseries
+    @reset ic.observed_syms_to_timeseries = observed_syms_to_timeseries
     return ic
 end
 
@@ -1020,7 +1025,7 @@ function with_additional_constant_parameter(sys::AbstractSystem, par)
     par = unwrap(par)
     ps = copy(get_ps(sys))
     push!(ps, par)
-    @set! sys.ps = ps
+    @reset sys.ps = ps
     is_split(sys) || return sys
 
     ic = copy(get_index_cache(sys))
@@ -1037,7 +1042,7 @@ function with_additional_constant_parameter(sys::AbstractSystem, par)
     end
 
     ic.constant_idx[par] = ic.constant_idx[renamespace(sys, par)] = (bufidx, idx_in_buf)
-    @set! sys.index_cache = ic
+    @reset sys.index_cache = ic
 
     return sys
 end
@@ -1046,7 +1051,7 @@ function with_additional_nonnumeric_parameter(sys::AbstractSystem, par)
     par = unwrap(par)
     ps = copy(get_ps(sys))
     push!(ps, par)
-    @set! sys.ps = ps
+    @reset sys.ps = ps
     is_split(sys) || return sys
 
     ic = copy(get_index_cache(sys))
@@ -1063,7 +1068,7 @@ function with_additional_nonnumeric_parameter(sys::AbstractSystem, par)
     end
 
     ic.nonnumeric_idx[par] = ic.nonnumeric_idx[renamespace(sys, par)] = (bufidx, idx_in_buf)
-    @set! sys.index_cache = ic
+    @reset sys.index_cache = ic
 
     return sys
 end

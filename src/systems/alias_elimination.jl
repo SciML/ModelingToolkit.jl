@@ -465,6 +465,7 @@ function find_perfect_aliases!(
     # We need to handle unscalarized array variables
     __add_unscalarized_array_subs!(subs)
 
+    unique!(eqs_to_substitute)
     __substitute_and_update_incidence!(eqs, original_eqs, state, eqs_to_substitute, subs)
 
     # After substitution, alias equations that connected a sticky non-target
@@ -490,7 +491,7 @@ function find_perfect_aliases!(
         removed_additional_eqs && sort!(eqs_to_rm)
     end
 
-    @set! sys.eqs = eqs
+    @reset sys.eqs = eqs
     state.sys = sys
 
     return aliases
@@ -1002,7 +1003,7 @@ function alias_elimination!(
         end
     end
 
-    @set! sys.eqs = eqs
+    @reset sys.eqs = eqs
     state.sys = sys
 
     old_to_new_eq, old_to_new_var = StateSelection.rm_eqs_vars!(state, eqs_to_rm, vars_to_rm)
