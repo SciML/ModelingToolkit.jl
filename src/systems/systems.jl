@@ -62,8 +62,8 @@ function MTKBase.__mtkcompile(
         end
         g = Matrix(sparse(Is, Js, vals))
         sys = state.sys
-        @set! sys.eqs = new_eqs
-        @set! sys.unknowns = [
+        @reset sys.eqs = new_eqs
+        @reset sys.unknowns = [
             v
                 for (i, v) in enumerate(fullvars)
                 if !iszero(new_idxs[i]) &&

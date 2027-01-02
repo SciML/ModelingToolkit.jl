@@ -160,7 +160,7 @@ function _model_macro(mod, fullname::Union{Expr, Symbol}, expr, isconnector)
 
     isconnector && push!(
         exprs.args,
-        :($Setfield.@set!(var"#___sys___".connector_type = $connector_type(var"#___sys___")))
+        :($Accessors.@reset(var"#___sys___".connector_type = $connector_type(var"#___sys___")))
     )
 
     meta_exprs = quote

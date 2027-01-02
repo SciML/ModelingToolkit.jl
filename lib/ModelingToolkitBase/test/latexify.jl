@@ -41,7 +41,9 @@ eqs = [
     D(u[3]) ~ u[1] * u[2]^(2 // 3) - p[3] * u[3],
 ]
 
-@test_reference "latexify/20.tex" latexify(eqs)
+# Latexify 0.17 retains subscripts on indexed function calls.
+array_reference_suffix = pkgversion(Latexify) >= v"0.17" ? "_latexify017" : ""
+@test_reference "latexify/20$(array_reference_suffix).tex" latexify(eqs)
 
 eqs = [
     D(u[1]) ~ p[3] * (u[2] - u[1]),
@@ -49,7 +51,7 @@ eqs = [
     D(u[3]) ~ u[1] * u[2]^(2 // 3) - p[3] * u[3],
 ]
 
-@test_reference "latexify/30.tex" latexify(eqs)
+@test_reference "latexify/30$(array_reference_suffix).tex" latexify(eqs)
 @variables x(t)
 eqs = [D(x) ~ (1 + cos(t)) / (1 + 2 * x)]
 
