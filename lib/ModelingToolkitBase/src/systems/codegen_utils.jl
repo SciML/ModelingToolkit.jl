@@ -1203,10 +1203,25 @@ Base.@nospecializeinfer function _build_function_wrapper(
         end
     end
 
+    used_exprs = Set{SymbolicT}()
+    if !isempty(compress_args)
+        SU.query(ir, expr; recurse = find_arrvars_recurse) do ex
+            push!(used_exprs, ex)
+            return false
+        end
+    end
     sort!(compress_args; by = first)
     reverse!(compress_args)
     for (i, range) in enumerate(compress_args)
-        compressed = DestructuredArgs(args[range], Symbol(:__compressed, i))
+        # Only unpack the arguments that `expr` uses
+        used = if pref === nothing && isempty(extra_assignments)
+            filter(j -> _is_used_argument(args[j], used_exprs), range)
+        else
+            collect(range)
+        end
+        compressed = DestructuredArgs(
+            args[used], Symbol(:__compressed, i); inds = used .- (first(range) - 1)
+        )
         deleteat!(args, range)
         insert!(args, first(range), compressed)
     end
@@ -1242,6 +1257,11 @@ Base.@nospecializeinfer function _build_function_wrapper(
     return Symbolics.codegen_function(ir, expr, args, codegen_options)
 end
 
+_is_used_argument(arg, used_exprs) = true
+function _is_used_argument(arg::DestructuredArgs, used_exprs)
+    return any(x -> x in used_exprs || split_indexed_var(x)[1] in used_exprs, arg.elems)
+end
+
 resolve_optimize_option(x) = x
 resolve_optimize_option(::Nothing) = nothing
 
@@ -1271,6 +1291,10 @@ _gfw_params_type(::Type{P}) where {P <: Tuple} = P
 
 function GeneratedFunctionWrapper{P}(foop::O, fiip::I) where {P, O, I}
     return GeneratedFunctionWrapper{_gfw_params_type(P), O, I}(foop, fiip)
+end
+
+function hide_function_types(f::GeneratedFunctionWrapper{P}) where {P}
+    return GeneratedFunctionWrapper{P, Any, Any}(f.f_oop, f.f_iip)
 end
 
 # The wrapped functions are stateless generated functions, so there is nothing to

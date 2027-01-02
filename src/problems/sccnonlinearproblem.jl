@@ -509,6 +509,11 @@ function SCCNonlinearFunction{iip}(
         );
         cachesyms
     )
+    # Keep the generated functions out of the type of the block, so that the code which builds
+    # and wraps a block is compiled only once.
+    if iip && specialize === SciMLBase.AutoDespecialize
+        f = MTKBase.hide_function_types(f)
+    end
 
     return NonlinearFunction{iip, specialize}(f; sys = subsys)
 end

@@ -481,6 +481,37 @@ end
     end
 end
 
+@testset "Despecialized blocks have one type before they are wrapped" begin
+    @variables x[1:7]
+    eqs = [0 ~ x[i]^3 + i * x[i] - (i == 1 ? 1 : x[i - 1]) for i in 1:7]
+    @mtkcompile sys = System(eqs)
+    op = [x => ones(7)]
+    prob = SCCNonlinearProblem{true, SciMLBase.AutoDespecialize}(sys, op)
+    @test length(prob.probs) == 7
+    @test allequal(typeof.(prob.probs))
+    reference = SCCNonlinearProblem{true, SciMLBase.FullSpecialize}(sys, op)
+    @test !allequal(typeof.(reference.probs))
+    @test solve(prob, NewtonRaphson()).u ≈ solve(reference, NewtonRaphson()).u
+end
+
+@testset "Blocks can read single elements, scalars and whole arrays of earlier blocks" begin
+    @variables x[1:6] y z
+    @parameters (f::Function)(..)
+    eqs = [0 ~ x[i]^3 + x[i] - i for i in 1:6]
+    eqs[5] = 0 ~ x[5]^3 + x[5] - y
+    eqs[6] = 0 ~ x[6]^3 + x[6] - sin(x[2])
+    append!(eqs, [0 ~ y^3 + y - cos(x[1]), 0 ~ z^3 + z - f(x)])
+    @mtkcompile sys = System(eqs)
+    prob = SCCNonlinearProblem(sys, [x => ones(6), y => 1.0, z => 1.0, f => sum])
+    @test length(prob.probs) == 8
+    sol = solve(prob, NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[y]^3 + sol[y] ≈ cos(sol[x[1]])
+    @test sol[x[5]]^3 + sol[x[5]] ≈ sol[y]
+    @test sol[x[6]]^3 + sol[x[6]] ≈ sin(sol[x[2]])
+    @test sol[z]^3 + sol[z] ≈ sum(sol[x])
+end
+
 @testset "HashedRandom missing guesses in init `SCCNonlinearProblem` (#4603)" begin
     # Initialization decomposes into multiple SCCs and no guesses are provided,
     # so the default `HashedRandom` missing-guess strategy is used for the SCC
