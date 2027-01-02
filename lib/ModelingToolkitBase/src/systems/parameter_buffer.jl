@@ -926,7 +926,7 @@ end
         if supplied || entry === first(oldbufs)[j]
             copied = if entry isa SubArray && parent(entry) isa Union{Array, BitArray}
                 view(copy(parent(entry)), parentindices(entry)...)
-            elseif entry isa Union{Array, BitArray}
+            elseif entry isa AbstractArray
                 copy(entry)
             else
                 return nothing
