@@ -906,6 +906,14 @@ end
     @test read_a(source) == [1.0, 2.0, 1.0]
     @test read_a(output) == [9.0, 2.0, 9.0]
     @test typeof(read_a(output)) === typeof(read_a(source))
+
+    # Abstractly typed values take the non-generated path
+    @testset "index = $idx" for idx in (parameter_index(sys, a[1]), a[1])
+        output = remake_buffer(sys, source, [idx], Any[9.0])
+        @test read_a(source) == [1.0, 2.0, 1.0]
+        @test read_a(output) == [9.0, 2.0, 9.0]
+        @test typeof(read_a(output)) === typeof(read_a(source))
+    end
 end
 
 @testset "Discrete parameter timeseries are inferred" begin
@@ -959,5 +967,59 @@ end
         for p in (c, d, v)
             @test integ.sol[p] == fresh[p]
         end
+    end
+end
+
+# https://github.com/SciML/ModelingToolkit.jl/issues/5548
+@testset "`remake_buffer` on an element of a non-tunable array parameter" begin
+    @parameters p c[1:2] [tunable = false]
+    @variables x(t)
+    @named sys = System([D(x) ~ p * (c[1] + c[2])], t, [x], [p, c])
+    sys = mtkcompile(sys)
+    newps() = MTKParameters(sys, Dict(p => 1.0, c => [1.0, 2.0]))
+    elt = parameter_index(sys, sys.c[1])
+    whole = parameter_index(sys, c)
+
+    # Abstractly typed values take the non-generated path that validates the type
+    ps = newps()
+    @test getp(sys, c)(remake_buffer(sys, ps, [elt], Any[9.0])) == [9.0, 2.0]
+    @test getp(sys, c)(ps) == [1.0, 2.0]
+    @test getp(sys, c)(remake_buffer(sys, newps(), [elt], [9.0])) == [9.0, 2.0]
+    @test getp(sys, c)(remake_buffer(sys, newps(), [sys.c[1]], Any[9.0])) == [9.0, 2.0]
+    @test getp(sys, c)(remake_buffer(sys, newps(), [whole], Any[[3.0, 4.0]])) == [3.0, 4.0]
+
+    # Values of the wrong type are still rejected
+    @test_throws TypeError remake_buffer(sys, newps(), [elt], Any["a"])
+    @test_throws TypeError remake_buffer(sys, newps(), [elt], Any[[1.0, 2.0]])
+    @test_throws TypeError remake_buffer(sys, newps(), [whole], Any[3.0])
+
+    @testset "Whole array replacements are not mutated" begin
+        elt2 = parameter_index(sys, sys.c[2])
+        @testset "idxs = $idxs" for idxs in ([whole, elt, elt2], [sys.c, sys.c[1], sys.c[2]])
+            ps = newps()
+            replacement = [3.0, 4.0]
+            remade = remake_buffer(sys, ps, idxs, Any[replacement, 9.0, 8.0])
+            @test getp(sys, c)(remade) == [9.0, 8.0]
+            @test replacement == [3.0, 4.0]
+            @test getp(sys, c)(ps) == [1.0, 2.0]
+        end
+        # a whole array given after an element replaces it, and is copied again
+        replacement = [3.0, 4.0]
+        remade = remake_buffer(sys, newps(), [elt, whole, elt2], Any[9.0, replacement, 8.0])
+        @test getp(sys, c)(remade) == [3.0, 8.0]
+        @test replacement == [3.0, 4.0]
+    end
+
+    @testset "Slice indices keep array validation" begin
+        @parameters c[1:3] [tunable = false]
+        @named sys = System([D(x) ~ sum(c)], t, [x], [c])
+        sys = mtkcompile(sys)
+        ps = MTKParameters(sys, Dict(c => [1.0, 2.0, 3.0]))
+        whole = parameter_index(sys, sys.c)
+        slice = parameter_index(sys, sys.c[1:2])
+        remade = remake_buffer(sys, ps, [whole, slice], Any[[4.0, 5.0, 6.0], [8.0, 9.0]])
+        @test getp(sys, c)(remade) == [8.0, 9.0, 6.0]
+        @test getp(sys, c)(ps) == [1.0, 2.0, 3.0]
+        @test_throws TypeError remake_buffer(sys, ps, [slice], Any[8.0])
     end
 end

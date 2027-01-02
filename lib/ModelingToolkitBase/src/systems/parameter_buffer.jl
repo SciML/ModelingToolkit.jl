@@ -680,8 +680,13 @@ function validate_parameter_type(ic::IndexCache, idx::ParameterIndex, val)
     if (
             idx.portion == SciMLStructures.Tunable() ||
                 idx.portion == SciMLStructures.Initials()
-        ) && !(idx.idx isa Int)
-        stype = AbstractArray{<:stype}
+        )
+        idx.idx isa Int || (stype = AbstractArray{<:stype})
+    elseif idx.idx isa Tuple && length(idx.idx) > 2 && stype <: AbstractArray &&
+            all(k -> idx.idx[k] isa Union{Integer, CartesianIndex}, 3:length(idx.idx))
+        # `(buffer, position, element...)` addresses one element of an array parameter,
+        # so the value must match the element type rather than the whole array.
+        stype = eltype(stype)
     end
     return validate_parameter_type(
         ic, stype, SU.Unknown(-1), nothing, idx, val
@@ -759,6 +764,55 @@ function _remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = true
     return __remake_buffer(indp, oldbuf, idxs, vals; validate)
 end
 
+"""
+    $(TYPEDSIGNATURES)
+
+Copy an array entry of a parameter buffer so that writes to the copy do not reach `entry`.
+A view over a dense array stays a view with the same indices over a copied parent, so
+repeated indices keep referring to the same element. Return `nothing` for other entries.
+"""
+_copy_array_entry(entry::Union{Array, BitArray}) = copy(entry)
+function _copy_array_entry(entry::SubArray)
+    parent(entry) isa Union{Array, BitArray} || return nothing
+    return view(copy(parent(entry)), parentindices(entry)...)
+end
+_copy_array_entry(entry) = nothing
+
+"""
+    $(TYPEDSIGNATURES)
+
+Before one element of an array parameter is written into `newbuf` (whose discrete, constant
+and nonnumeric buffers start out unassigned in `__remake_buffer`), store a copy of the
+whole array in its slot. The copy is taken from `newbuf` if the whole array was already
+replaced, and from `oldbuf` otherwise, so neither the replacement nor `oldbuf` is mutated.
+`owned` holds the copies made so far, which can be written to directly.
+"""
+function seed_array_element_slot!(
+        newbuf::MTKParameters, oldbuf::MTKParameters, idx::ParameterIndex, owned::Base.IdSet{Any}
+    )
+    (; portion) = idx
+    pidx = idx.idx
+    pidx isa Tuple && length(pidx) > 2 || return nothing
+    bufs_new, bufs_old = if portion isa SciMLStructures.Discrete
+        newbuf.discrete, oldbuf.discrete
+    elseif portion isa SciMLStructures.Constants
+        newbuf.constant, oldbuf.constant
+    elseif portion isa Nonnumeric
+        newbuf.nonnumeric, oldbuf.nonnumeric
+    else
+        return nothing
+    end
+    i, j = pidx[1], pidx[2]
+    newb = bufs_new[i]
+    entry = isassigned(newb, j) ? newb[j] : bufs_old[i][j]
+    entry in owned && return nothing
+    copied = _copy_array_entry(entry)
+    copied === nothing && (copied = copy(entry))
+    newb[j] = copied
+    push!(owned, copied)
+    return nothing
+end
+
 function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = true)
     newbuf = @set oldbuf.tunable = similar(oldbuf.tunable, Any)
     @reset newbuf.initials = similar(oldbuf.initials, Any)
@@ -766,6 +820,7 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
     @reset newbuf.constant = Tuple(similar(buf, Any) for buf in newbuf.constant)
     @reset newbuf.nonnumeric = Tuple(similar(buf, Any) for buf in newbuf.nonnumeric)
 
+    owned = Base.IdSet{Any}()
     function handle_parameter(ic, sym, idx, val)
         if validate
             if sym === nothing
@@ -774,6 +829,8 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
                 validate_parameter_type(ic, sym, idx, val)
             end
         end
+        pidx = idx isa ParameterIndex ? idx : parameter_index(ic, idx)
+        pidx isa ParameterIndex && seed_array_element_slot!(newbuf, oldbuf, pidx, owned)
         # `ParameterIndex(idx)` turns off size validation since it relies on there
         # being an existing value
         return set_parameter!(newbuf, val, ParameterIndex(idx))
@@ -924,13 +981,8 @@ end
         buf = first(newbufs)
         entry = buf[j]
         if supplied || entry === first(oldbufs)[j]
-            copied = if entry isa SubArray && parent(entry) isa Union{Array, BitArray}
-                view(copy(parent(entry)), parentindices(entry)...)
-            elseif entry isa Union{Array, BitArray}
-                copy(entry)
-            else
-                return nothing
-            end
+            copied = _copy_array_entry(entry)
+            copied === nothing && return nothing
             copied isa eltype(buf) && (buf[j] = copied)
         end
         return nothing
