@@ -860,6 +860,24 @@ end
     @test solve(prob, SOSRI()).retcode == ReturnCode.Success
 end
 
+@testset "Noise shared by two equations is not diagonal" begin
+    @parameters σ1 σ2 σ3
+    @variables x(tt) y(tt) z(tt)
+    @brownians Bx By
+    # x and y share the noise Bx, and z has its own
+    eqs = [D(x) ~ σ1 * Bx, D(y) ~ σ2 * Bx, D(z) ~ σ3 * By]
+    @named sys = System(eqs, tt)
+    sys = mtkcompile(sys)
+    noise = ModelingToolkitBase.get_noise_eqs(sys)
+
+    # one row per equation, one column per Brownian
+    @test size(noise) == (3, 2)
+    # finds the row of a variable, and says in which column its strength is
+    column(x, σ) = findfirst(isequal(value(σ)), noise[findfirst(isequal(x), unknowns(sys)), :])
+    @test column(x, σ1) == column(y, σ2) # the same noise
+    @test column(x, σ1) != column(z, σ3) # different noises
+end
+
 @testset "Passing `nothing` to `u0`" begin
     @variables x(t) = 1
     @brownians b

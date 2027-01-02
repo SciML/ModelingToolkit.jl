@@ -1035,16 +1035,9 @@ function simplify_optimization_system(
 end
 
 function __num_isdiag_noise(mat)
-    for i in axes(mat, 1)
-        nnz = 0
-        for j in axes(mat, 2)
-            nnz += !_iszero(mat[i, j])
-        end
-        if nnz > 1
-            return (false)
-        end
-    end
-    return true
+    # each equation has at most one noise, and no noise is shared between equations
+    return all(row -> count(!_iszero, row) <= 1, eachrow(mat)) &&
+        all(col -> count(!_iszero, col) <= 1, eachcol(mat))
 end
 
 function __get_num_diag_noise(mat::Matrix{SymbolicT})
