@@ -476,18 +476,32 @@ Calculate the gradient of the equations of `sys` with respect to the independent
 """
 function calculate_tgrad(sys::System; simplify = false)
     check_symbolic_ad_allowed(sys)
-    # We need to remove explicit time dependence on the unknown because when we
-    # have `u(t) * t` we want to have the tgrad to be `u(t)` instead of `u'(t) *
-    # t + u(t)`.
-    rhs = [detime_dvs(eq.rhs) for eq in full_equations(sys)]
     iv = get_iv(sys)
-    xs = flat_unknowns(sys)
-    rule = Dict(map((x, xt) -> xt => x, detime_dvs.(xs), xs))
-    rhs = substitute.(rhs, Ref(rule))
-    tgrad = [expand_derivatives(Differential(iv)(r), simplify) for r in rhs]
-    reverse_rule = Dict(map((x, xt) -> x => xt, detime_dvs.(xs), xs))
-    tgrad = Num.(substitute.(tgrad, Ref(reverse_rule)))
-    return tgrad
+    xs = Set{SymbolicT}()
+    for x in Iterators.flatten((flat_unknowns(sys), parameters(sys)))
+        parent, _ = split_indexed_var(x)
+        iscall(parent) && issym(operation(parent)) && push!(xs, parent)
+    end
+
+    # Hold the state and current parameter values fixed when differentiating with respect to time.
+    rule = Dict{SymbolicT, SymbolicT}()
+    reverse_rule = Dict{SymbolicT, SymbolicT}()
+    for x in xs
+        name = Symbol(nameof(operation(x)), "#ₘₜₖ")
+        frozen = SSym(name; type = symtype(x), shape = SU.shape(x))
+        rule[x] = frozen
+        reverse_rule[frozen] = x
+    end
+
+    ir = get_irstructure(sys)
+    freeze = SU.IRSubstituter{false}(ir, rule)
+    restore = SU.IRSubstituter{false}(
+        ir, reverse_rule; filterer = Symbolics.FPSubFilterer{Nothing}()
+    )
+    return Num[
+        restore(expand_derivatives(Differential(iv)(freeze(eq.rhs)), simplify))
+            for eq in full_equations(sys)
+    ]
 end
 
 """
