@@ -130,7 +130,7 @@ function subset_system(
         parameter_bindings_graph = get_parameter_bindings_graph(sys), complete = true
     )
     if get_index_cache(sys) !== nothing
-        @set! subsys.index_cache = subset_unknowns_observed(
+        @reset subsys.index_cache = subset_unknowns_observed(
             get_index_cache(sys), sys, _dvs, SymbolicT[],
         )
     end

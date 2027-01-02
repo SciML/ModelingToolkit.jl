@@ -1,5 +1,6 @@
 using ModelingToolkit, OrdinaryDiffEq, Test, NonlinearSolve, LinearAlgebra
-using BipartiteGraphs, Setfield, SparseArrays
+using BipartiteGraphs, SparseArrays
+using Accessors: @reset
 using Symbolics
 import ModelingToolkitBase
 using OrdinaryDiffEqRosenbrock
@@ -317,8 +318,8 @@ sys = mtkcompile(model; inputs = collect(input_x))
 @variables x(t) y(t)
 @named model = System([D(x) ~ -x], t)
 function add_alg_eq(sys)
-    @set! sys.eqs = [equations(sys); 0 ~ y - x]
-    @set! sys.unknowns = [unknowns(sys); y]
+    @reset sys.eqs = [equations(sys); 0 ~ y - x]
+    @reset sys.unknowns = [unknowns(sys); y]
     return sys
 end
 sys = mtkcompile(model; additional_passes = [add_alg_eq])
