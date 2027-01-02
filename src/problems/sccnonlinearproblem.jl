@@ -523,8 +523,8 @@ system.
 
 Nonlinear blocks derive bounds unless `lb` or `ub` is supplied in system unknown order.
 `remake` preserves the resolved bounds. Explicit SCC construction rejects cross-block symbolic
-bounds and automatic initialization uses a whole-system problem. Linear and homotopy blocks
-ignore bounds. Bounded systems use dense states promoted with `Float64`.
+bounds and automatic initialization and steady-state solves use a whole-system problem. Linear
+and homotopy blocks ignore bounds. Bounded systems use dense states promoted with `Float64`.
 """
 function SciMLBase.SCCNonlinearProblem(sys::System, op; kwargs...)
     return SCCNonlinearProblem{true}(sys, op; kwargs...)
@@ -542,7 +542,7 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
         sys::System, op; eval_expression = false,
         eval_module = @__MODULE__, u0_constructor = identity,
         missing_guess_value = default_missing_guess_value(), combine_sccs = true,
-        check_compatibility = true, kwargs...
+        check_compatibility = true, _allow_cross_block_bounds = false, kwargs...
     ) where {iip, specialize}
     if !iscomplete(sys) || get_tearing_state(sys) === nothing
         error("A simplified `System` is required. Call `mtkcompile` on the system before creating an `SCCNonlinearProblem`.")
@@ -660,7 +660,7 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
             vars = MTKBase.flat_unknowns(subsys)
             for var in vars, bound in getbounds(var)
                 any(v -> !isparameter(v) && !any(isequal(unwrap(v)), vars), Symbolics.get_variables(substitute_observed(bound))) || continue
-                get(kwargs, :is_initializeprob, false) ||
+                get(kwargs, :is_initializeprob, false) || _allow_cross_block_bounds ||
                     throw(ArgumentError(lazy"SCC bounds cannot depend on unknowns in other blocks; the bound $bound of $var has such a dependency."))
                 return MTKBase.get_nonlinear_problem_type(sys){iip, specialize}(
                     sys, op; eval_expression, eval_module, u0_constructor,
@@ -853,6 +853,10 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
                 else
                     map(bound -> bound === nothing || bound isa Number ? bound : bound[vscc], (lb, ub))
                 end
+                if (block_lb !== nothing || block_ub !== nothing) &&
+                        _u0 isa StaticArrays.StaticArray
+                    _u0 = collect(u0_eltype.(_u0))
+                end
                 NonlinearProblem(f, _u0, p; lb = block_lb, ub = block_ub, subprob_kwargs...)
             end
         end
@@ -979,6 +983,8 @@ function MTKBase.steady_state_sccprob(sys::System, op; kwargs...)
         # only the `Initial` values it has; its initialization system would treat the others
         # as solvable and add identities `Initial(x) ~ Initial(x)`.
         filter!(kv -> !MTKBase.isinitial(first(kv)) || is_parameter(ref[], first(kv)), op)
-        return SCCNonlinearProblem(ref[], op)
+        return SCCNonlinearProblem{SciMLBase.isinplace(prob)}(
+            ref[], op; _allow_cross_block_bounds = true
+        )
     end
 end

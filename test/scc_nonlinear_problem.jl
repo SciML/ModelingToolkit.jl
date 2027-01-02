@@ -1106,4 +1106,52 @@ include("scc_array_cache_regression.jl")
         end
     end
 
+    @testset "Bounded blocks with callback state constructors" begin
+        @variables x [bounds = (0.0, 2.0), irreducible = true] y [irreducible = true]
+        @mtkcompile sys = System([0 ~ x^2 - 1, 0 ~ y^2 - x])
+        op = [x => 1.1, y => 1.1]
+        bounded = SCCNonlinearProblem{false}(sys, op; u0_constructor = u -> SVector(u...))
+        xblock = only(filter(block -> any(isequal(x), unknowns(block.f.sys)), bounded.probs))
+        @test xblock.u isa Vector
+        sol = solve(bounded, NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol)
+        @test 0 ≤ sol[x] ≤ 2
+        @test sol[x] ≈ 1.0 atol = 1.0e-8
+        @test abs(sol[x]^2 - 1) ≤ 1.0e-8
+        @test abs(sol[y]^2 - sol[x]) ≤ 1.0e-8
+
+        unbounded = SCCNonlinearProblem{false}(
+            sys, op; lb = nothing, ub = nothing, u0_constructor = u -> SVector(u...)
+        )
+        @test all(block -> block.u isa SVector, unbounded.probs)
+        unbounded_sol = solve(unbounded, NewtonRaphson())
+        @test SciMLBase.successful_retcode(unbounded_sol)
+        @test unbounded_sol[x] ≈ 1.0 atol = 1.0e-8
+        @test unbounded_sol[y] ≈ 1.0 atol = 1.0e-8
+    end
+
+    @testset "Steady-state solves with cross-block bounds" begin
+        @variables x(t) [irreducible = true]
+        @variables y(t) [bounds = (x / 4, 4.0), irreducible = true]
+        @mtkcompile sys = System(
+            [D(x) ~ 4 - x^2, D(y) ~ x - y^2], t;
+            guesses = [x => 1.8, y => 1.3]
+        )
+        sol = solve(SteadyStateProblem(sys, []), NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x] ≈ 2.0 atol = 1.0e-8
+        @test sol[y] ≈ sqrt(2.0) atol = 1.0e-8
+
+        @variables xl(t) [irreducible = true]
+        @variables yl(t) [bounds = (0.45, 4.0), irreducible = true]
+        @mtkcompile literal_sys = System(
+            [D(xl) ~ 4 - xl^2, D(yl) ~ xl - yl^2], t;
+            guesses = [xl => 1.8, yl => 1.3]
+        )
+        literal_sol = solve(SteadyStateProblem(literal_sys, []), NewtonRaphson())
+        @test SciMLBase.successful_retcode(literal_sol)
+        @test literal_sol[xl] ≈ 2.0 atol = 1.0e-8
+        @test literal_sol[yl] ≈ sqrt(2.0) atol = 1.0e-8
+    end
+
 end
