@@ -189,9 +189,14 @@ end
 
 Add equations `eqs` to `varmap`. Assumes each element in `eqs` maps a single symbolic
 variable to an expression representing its value. In case `varmap` already contains an
-entry for `eq.lhs`, insert the reverse mapping if `eq.rhs` is not a number.
+entry for `eq.lhs`, insert the reverse mapping if `eq.rhs` is not a number. For roots in
+`replace_derivatives`, replace an existing derivative expression with the observed expression.
 """
-function add_observed_equations!(varmap::AtomicArrayDict{SymbolicT}, eqs::Vector{Equation}, bound_ps::Union{Nothing, ROSymmapT} = nothing)
+function add_observed_equations!(
+        varmap::AtomicArrayDict{SymbolicT}, eqs::Vector{Equation},
+        bound_ps::Union{Nothing, ROSymmapT} = nothing;
+        replace_derivatives::Union{Nothing, Set{SymbolicT}} = nothing
+    )
     # `write_possibly_indexed_array!` rebuilds the whole array for every element written,
     # which is quadratic for the element-wise observed equations of a scalarized array.
     # Element writes are collected in a buffer per array and stored once. Later equations
@@ -199,7 +204,15 @@ function add_observed_equations!(varmap::AtomicArrayDict{SymbolicT}, eqs::Vector
     # from the buffer, and any other access to the array stores the buffer first.
     buffers = Dict{SymbolicT, Array{SymbolicT}}()
     for eq in eqs
-        if lookup_observed(varmap, buffers, eq.lhs) !== COMMON_NOTHING
+        val = lookup_observed(varmap, buffers, eq.lhs)
+        if val === COMMON_NOTHING ||
+                (
+                replace_derivatives !== nothing &&
+                    first(split_indexed_var(eq.lhs)) in replace_derivatives &&
+                    recursive_hasoperator(Differential, val)
+            )
+            write_observed!(varmap, buffers, eq.lhs, eq.rhs)
+        else
             SU.isconst(eq.rhs) && continue
             lookup_observed(varmap, buffers, eq.rhs) !== COMMON_NOTHING && continue
             bound_ps isa ROSymmapT && has_possibly_indexed_key(parent(bound_ps), eq.rhs) && continue
@@ -209,8 +222,6 @@ function add_observed_equations!(varmap::AtomicArrayDict{SymbolicT}, eqs::Vector
                 _ => continue
             end
             write_observed!(varmap, buffers, eq.rhs, eq.lhs)
-        else
-            write_observed!(varmap, buffers, eq.lhs, eq.rhs)
         end
     end
     flush_observed_buffers!(varmap, buffers)
@@ -2651,14 +2662,13 @@ function maybe_build_initialization_problem(
         haskey(binds, p) && continue
         haskey(op, p) || push!(missingvars, p)
     end
-    missingvars = collect(missingvars)
-
     buffers = Dict{SymbolicT, Array{SymbolicT}}()
     for (i, v) in enumerate(unknowns(initsys))
         write_observed!(temp_op, buffers, v, SConst(_u0[i]))
     end
     flush_observed_buffers!(temp_op, buffers)
-    add_observed!(initsys, temp_op)
+    # Initialization has already lowered derivatives in initial conditions.
+    add_observed_equations!(temp_op, observed(initsys); replace_derivatives = missingvars)
     left_merge!(temp_op, ModelingToolkitBase.guesses(sys))
     subber = Symbolics.FixpointSubstituter{true}(AADSubWrapper(temp_op))
     for p in missingvars

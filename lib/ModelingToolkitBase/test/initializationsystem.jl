@@ -902,6 +902,20 @@ end
     @test_nowarn ODEProblem(sys, [D(x) => 1.0], (0.0, 1.0))
 end
 
+@testset "Differentiated variable as a default initial condition" begin
+    @variables y(t)
+    @named sys = System([D(y) ~ 1], t; initial_conditions = [y => D(y)])
+    sys = mtkcompile(sys)
+    prob = ODEProblem(sys, [], (0.0, 1.0))
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[y][1] ≈ 1.0
+    @test sol[y][end] ≈ 2.0
+
+    override = ODEProblem(sys, [y => 3.0], (0.0, 1.0))
+    @test override[y] == 3.0
+end
+
 @testset "Composite derivative in pendulum initialization" begin
     @named pend = index_reduced_pend(; initialization_eqs = [D((1 + y)^2) ~ 2])
     pend = complete(pend)
