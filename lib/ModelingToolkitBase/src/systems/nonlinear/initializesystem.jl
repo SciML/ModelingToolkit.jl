@@ -713,6 +713,11 @@ function _remake_initialization_data_impl(
     # We _always_ build initialization now. So if we didn't build  it before, don't do
     # it now
     oldinitdata === nothing && return nothing
+    if oldinitdata.metadata isa TrivialInitializationMetadata
+        check_trivial_initialization_remake(sys, oldinitdata.metadata, u0, newu0)
+        check_trivial_initialization_remake_p(sys, p)
+        return oldinitdata
+    end
     meta = oldinitdata.metadata
     meta isa InitializationMetadata || return oldinitdata
 
@@ -953,7 +958,8 @@ function _late_binding_update_u0_p_impl(
         (newu0 === nothing || isempty(newu0)) && return newu0, newp
         initdata === nothing && return newu0, newp
         meta = initdata.metadata
-        meta isa InitializationMetadata || return newu0, newp
+        meta isa Union{InitializationMetadata, TrivialInitializationMetadata} ||
+            return newu0, newp
         newp = p === missing ? copy(newp) : newp
 
         if length(newu0) != length(prob.u0)
