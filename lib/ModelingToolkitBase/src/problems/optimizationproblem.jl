@@ -314,6 +314,9 @@ function SciMLBase.OptimizationProblem{iip}(
         ubmap = as_atomic_dict_with_defaults(Dict{SymbolicT, SymbolicT}(dvs .=> ub), COMMON_NOTHING)
         left_merge!(ubmap, op)
         ub = varmap_to_vars(ubmap, dvs; tofloat = false)
+    else
+        lb = collect(lb)
+        ub = collect(ub)
     end
 
     if !isnothing(lb) && all(lb .== -Inf) && !isnothing(ub) && all(ub .== Inf)

@@ -312,6 +312,31 @@ end
     @test prob.ub == [Inf, Inf]
 end
 
+@testset "numeric bounds are normalized to owned vectors" begin
+    @variables x y
+    loss = (x - 2)^2 + (y - 1)^2
+    @named sys = OptimizationSystem(loss, [x, y], [])
+    sys = complete(sys)
+    op = [x => 0.0, y => 0.0]
+
+    prob_tuple = OptimizationProblem(sys, op; lb = (0.0, 0.0), ub = (3.0, 3.0))
+    @test prob_tuple.lb == [0.0, 0.0]
+    @test prob_tuple.ub == [3.0, 3.0]
+    sol_tuple = solve(prob_tuple, Optim.Fminbox(Optim.LBFGS()))
+
+    lb_vec = [0.0, 0.0]
+    ub_vec = [3.0, 3.0]
+    prob_vec = OptimizationProblem(sys, op; lb = lb_vec, ub = ub_vec)
+    lb_vec[1] = 2.5
+    ub_vec[2] = 0.5
+    @test prob_vec.lb == [0.0, 0.0]
+    @test prob_vec.ub == [3.0, 3.0]
+    sol_vec = solve(prob_vec, Optim.Fminbox(Optim.LBFGS()))
+
+    @test sol_tuple.u ≈ [2.0, 1.0] atol = 1.0e-4
+    @test sol_tuple.u ≈ sol_vec.u atol = 1.0e-4
+end
+
 @testset "modelingtoolkitize" begin
     @variables x₁ x₂
     @parameters α₁ α₂
