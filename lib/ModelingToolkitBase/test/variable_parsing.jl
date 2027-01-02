@@ -48,6 +48,12 @@ end
 @test all(ModelingToolkitBase.isparameter, collect(s))
 @test all(ModelingToolkitBase.isparameter, Any[σ(t)[1], σ(t)[2]])
 
+@testset "Colon indexing of a 3D parameter with a default" begin
+    @parameters p[1:1, 1:3, 1:10] = zeros(1, 3, 10)
+    @test isequal(collect(p[1, 1, :]), [p[1, 1, k] for k in 1:10])
+    @test isequal(collect(p[1, :, :]), [p[1, j, k] for j in 1:3, k in 1:10])
+end
+
 @variables a[1:11, 1:2]
 @variables a()
 
