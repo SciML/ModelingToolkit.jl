@@ -1,7 +1,86 @@
+# Numbers (which include `Num`), pairs, dictionaries and scalar symbolic values can be
+# iterated, but are single values here.
+function _is_collection(x)
+    return !(x isa Union{Number, Pair, AbstractDict, SymbolicT}) && applicable(iterate, x)
+end
+
+# Whether `x` is an array whose elements can be taken; one of unknown size has none.
+function _is_known_array(x)
+    shape = SU.shape(unwrap(x))
+    return SU.is_array_shape(shape) && !(shape isa SU.Unknown)
+end
+
+# `f(x)`, or `nothing` when it throws. Splitting a symbolic array or an array equation into
+# scalars can fail on nested matrix expressions, and `x` is then kept as given.
+function _or_nothing(f, x)
+    try
+        return f(x)
+    catch err
+        err isa InterruptException && rethrow()
+        return nothing
+    end
+end
+
+# The scalar entries of a known-size symbolic array, or `nothing` if it does not split. The
+# entries of an array literal of equations are constants holding the equations.
+function _scalar_entries(x)
+    scalars = _or_nothing(Symbolics.scalarize, x)
+    return _is_collection(scalars) ? map(unwrap_const, scalars) : nothing
+end
+
+# A single value, or the entries of a collection. A symbolic array counts as its elements.
+function _as_vector(x)
+    if x isa Union{SymbolicT, Symbolics.Arr}
+        _is_known_array(x) || return [x]
+        scalars = _scalar_entries(x)
+        isnothing(scalars) && return [x]
+        x = scalars
+    end
+    return _is_collection(x) ? vec(collect(x)) : [x]
+end
+
+# Elements of a symbolic array lack its unit metadata, so units are read from the array as
+# well as from its entries (those of an array literal carry their own).
+_unit_source(x, entries) = x isa Union{SymbolicT, Symbolics.Arr} ? vcat(entries, unwrap(x)) : entries
+
+# `eqs` as a vector, with array equations and symbolic arrays of equations split into
+# scalar equations. Anything else is kept as given, including the pair of equations from a
+# complex `~` (discretizers read it), an equation whose sides differ in shape and one that
+# cannot be split into scalars.
+function _equation_vector(eqs)
+    out = Any[]
+    for eq in _as_vector(eqs)
+        if eq isa Equation && _is_known_array(eq.lhs) && _is_known_array(eq.rhs) &&
+                size(eq.lhs) == size(eq.rhs)
+            scalars = _or_nothing(flatten_equation, eq)
+            isnothing(scalars) ? push!(out, eq) : append!(out, scalars)
+        elseif eq isa Union{SymbolicT, Symbolics.Arr} && _is_known_array(eq)
+            scalars = _scalar_entries(eq)
+            # An array that scalarization leaves symbolic would be split again for ever
+            if !isnothing(scalars)
+                append!(out, _equation_vector(scalars))
+            else
+                push!(out, eq)
+            end
+        else
+            push!(out, eq)
+        end
+    end
+    return all(eq -> eq isa Equation, out) ? Vector{Equation}(out) : map(identity, out)
+end
+
 """
 $(TYPEDEF)
 
 A system of partial differential equations.
+
+Each of `eqs`, `bcs`, `ivs`, `dvs`, `ps` and `analytic` may be a single value or a
+collection, and is stored as a vector (`ps` left unset or `nothing` means no parameters). A
+symbolic array passed directly is stored as its elements, as if they had been listed, while
+one which is an entry of a list stays a single entry. In `eqs` and `bcs`, array equations
+are also stored as scalar equations; other nesting, such as the pair of equations from a
+complex `~`, is kept. `analytic` has one solution per entry of `dvs`. Symbolic arrays of
+unknown size, and equations involving them, are stored as given.
 
 # Fields
 $(FIELDS)
@@ -111,22 +190,32 @@ struct PDESystem <: AbstractSystem
             description = "",
             name
         )
+        eqs = _equation_vector(eqs)
+        bcs = _equation_vector(bcs)
+        # `NullParameters` hides the parameters of subsystems, an empty list does not
+        ps = something(ps, isempty(systems) ? SciMLBase.NullParameters() : [])
+        given = (dvs, ivs, ps)
+        ivs = _as_vector(ivs)
+        dvs = _as_vector(dvs)
+        if !(ps isa Union{SciMLBase.NullParameters, AbstractDict})
+            ps = _as_vector(ps)
+        end
+
         if checks == true || (checks & CheckUnits) > 0
-            u = __get_unit_type(dvs, ivs, ps)
+            u = __get_unit_type(map(_unit_source, given, (dvs, ivs, ps))...)
             check_units(u, eqs)
         end
 
-        eqs = eqs isa Vector ? eqs : [eqs]
-
         if !isnothing(analytic)
-            analytic = analytic isa Vector ? analytic : [analytic]
+            analytic = _as_vector(analytic)
             if length(analytic) != length(dvs)
                 throw(ArgumentError("The number of analytic solutions must match the number of dependent variables"))
             end
 
             if isnothing(analytic_func)
                 analytic_func = map(analytic) do eq
-                    args = arguments(eq.lhs)
+                    # An element of an array variable has the signature of the array
+                    args = arguments(first(split_indexed_var(unwrap(eq.lhs))))
                     p = ps isa SciMLBase.NullParameters ? [] :
                         map(p -> p isa Pair ? first(p) : p, ps)
                     args = vcat(DestructuredArgs(p), args)
