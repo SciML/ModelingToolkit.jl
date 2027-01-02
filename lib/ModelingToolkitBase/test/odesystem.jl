@@ -1757,6 +1757,97 @@ end
     @test length(equations(ss)) == length(unknowns(ss)) == 0
 end
 
+@register_symbolic tgrad_opaque(x)
+
+@testset "`calculate_tgrad` with callable and discrete parameters" begin
+    @parameters (fn::Function)(..) c
+    @variables u(t)
+
+    # `detime_dvs` keeps calls to callable parameters so that the derivative reaches
+    # their arguments
+    @test isequal(ModelingToolkitBase.detime_dvs(unwrap(fn(c))), unwrap(fn(c)))
+
+    # arguments which do not involve `t`: the gradient is exact
+    @named sys = System([D(u) ~ fn(c) * t + u], t, [u], [fn, c])
+    sys = mtkcompile(sys)
+    @test isequal(calculate_tgrad(sys), [fn(c)])
+    prob = ODEProblem(
+        sys, [u => 1.0, fn => (x -> 3x), c => 2.0], (0.0, 1.0); tgrad = true
+    )
+    @test prob.f.tgrad([1.5], prob.p, 0.4) ≈ [6.0]
+    fd = (prob.f([1.5], prob.p, 0.4 + 1.0e-6)[1] - prob.f([1.5], prob.p, 0.4 - 1.0e-6)[1]) /
+        2.0e-6
+    @test prob.f.tgrad([1.5], prob.p, 0.4)[1] ≈ fd rtol = 1.0e-6
+    tg_iip = zeros(1)
+    prob.f.tgrad(tg_iip, [1.5], prob.p, 0.4)
+    @test tg_iip ≈ [6.0]
+
+    # arguments which involve only unknowns: they are held fixed, so the gradient is zero
+    @named sys2 = System([D(u) ~ fn(u)], t, [u], [fn])
+    sys2 = mtkcompile(sys2)
+    @test iszero(calculate_tgrad(sys2))
+    @test ModelingToolkitBase.isautonomous(sys2)
+
+    # Calls involving `t` retain a symbolic derivative; numerical generation rejects it.
+    @named sys3 = System([D(u) ~ fn(t) * u], t, [u], [fn])
+    sys3 = mtkcompile(sys3)
+    @test_throws ["derivative", "sys3"] calculate_tgrad(sys3; throw_no_derivative = true)
+    @test_throws ArgumentError ODEFunction(sys3; tgrad = true)
+    tg = calculate_tgrad(sys3)
+    @test isequal(tg[1], Differential(t)(fn(t)) * u)
+    @test ModelingToolkitBase.unexpanded_derivative(tg[1]) !== nothing
+    @test !ModelingToolkitBase.isautonomous(sys3)
+
+    @named nested = System([D(u) ~ fn(t * u)], t, [u], [fn])
+    nested = mtkcompile(nested)
+    @test isequal(calculate_tgrad(nested)[1], Differential(t * u)(fn(t * u)) * u)
+    @named multi = System([D(u) ~ fn(t, u)], t, [u], [fn])
+    multi = mtkcompile(multi)
+    @test isequal(calculate_tgrad(multi)[1], Differential(t)(fn(t, u)))
+
+    @named opaque = System([D(u) ~ tgrad_opaque(t) * u], t, [u], [])
+    opaque = mtkcompile(opaque)
+    @test isequal(calculate_tgrad(opaque)[1], Differential(t)(tgrad_opaque(t)) * u)
+    @test !ModelingToolkitBase.isautonomous(opaque)
+    @test_throws Symbolics.DerivativeNotDefinedError calculate_tgrad(opaque; throw_no_derivative = true)
+    @test_throws ["opaque", "tgrad = false"] ODEFunction(opaque; tgrad = true)
+
+    # A built-in derivative rule still expands.
+    @named sys4 = System([D(u) ~ sin(t) * u], t, [u], [])
+    sys4 = mtkcompile(sys4)
+    @test isequal(calculate_tgrad(sys4), [cos(t) * u])
+    @test !ModelingToolkitBase.isautonomous(sys4)
+
+    # Explicit time dependence has the expected partial derivative.
+    @named sys5 = System([D(u) ~ u * t + sin(t)], t)
+    sys5 = mtkcompile(sys5)
+    @test isequal(calculate_tgrad(sys5), [u + cos(t)])
+
+    # Discrete parameter values must survive in a nonconstant time gradient.
+    @discretes k(t)
+    event = SymbolicDiscreteCallback(
+        1.0 => [k ~ Pre(k) + 1]; discrete_parameters = [k], iv = t
+    )
+    @named discrete = System(
+        [D(u) ~ k * t * u], t, [u], [k];
+        discrete_events = [event]
+    )
+    discrete = mtkcompile(discrete)
+    @test isequal(calculate_tgrad(discrete), [k * u])
+    discrete_prob = ODEProblem(discrete, [u => 2.0, k => 3.0], (0.0, 2.0); tgrad = true)
+    @test discrete_prob.f.tgrad([2.0], discrete_prob.p, 0.4) ≈ [6.0]
+    discrete_fd = (
+        discrete_prob.f([2.0], discrete_prob.p, 0.4 + 1.0e-6) -
+            discrete_prob.f([2.0], discrete_prob.p, 0.4 - 1.0e-6)
+    ) / 2.0e-6
+    @test discrete_prob.f.tgrad([2.0], discrete_prob.p, 0.4) ≈ discrete_fd rtol = 1.0e-6
+
+    # Name-based detiming still restores delayed calls at the current time.
+    @variables w(..)
+    @named delayed = System([D(w(t)) ~ -w(t - 1) * t], t, [w(t)], [])
+    @test_broken isequal(calculate_tgrad(delayed), [-w(t - 1)])
+end
+
 @testset "Array unknowns on a `complete`d system" begin
     @variables x(t)[1:3] w(t)
     @parameters a[1:3] b
