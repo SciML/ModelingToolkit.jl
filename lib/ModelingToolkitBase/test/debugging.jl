@@ -107,6 +107,16 @@ end
     @test_nowarn generate_rhs(sys)
 end
 
+@testset "Assertions in an equation-free ODEProblem" begin
+    @variables y(t) u(t)
+    @named flow = System([y ~ 2u], t; assertions = [(u > 0.0) => "Oops!"])
+    @mtkcompile sys = System([flow.u ~ -t], t; systems = [flow])
+
+    @test_throws ["assertions", "no equations", "callback"] ODEProblem(
+        sys, [], (0.0, 10.0)
+    )
+end
+
 @testset "Symbolic instability diagnosis with array unknowns" begin
     diagnose = SciMLBase.diagnose_symbolic_instability
     @testset "rank-2 array unknown, not mtkcompiled" begin
