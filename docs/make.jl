@@ -50,6 +50,8 @@ makedocs(
         "https://www.3ds.com/products/catia/dymola/",
         # The CI link check could not fetch this PDF (curl failed); the host is not reachable from every network.
         "https://ep.liu.se/ecp/043/075/ecp09430097.pdf",
+        "https://fmi-standard.org/",
+        "https://juliadynamics.github.io/DynamicalSystemsDocs.jl/attractors/stable/",
 
     ],
     format = Documenter.HTML(;
