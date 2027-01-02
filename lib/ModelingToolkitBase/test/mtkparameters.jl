@@ -314,7 +314,7 @@ u0 = [X => 1.0]
 tspan = (0.0, 100.0)
 ps = [p => 1.0] # Value for `d` is missing
 
-@test_throws "Could not evaluate" ODEProblem(sys, [u0; ps], tspan)
+@test_throws ModelingToolkitBase.MissingParametersError ODEProblem(sys, [u0; ps], tspan)
 @test_nowarn ODEProblem(sys, [u0; ps; [d => 1.0]], tspan)
 
 # scalar parameters only

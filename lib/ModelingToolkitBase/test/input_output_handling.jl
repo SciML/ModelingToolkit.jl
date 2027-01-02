@@ -838,7 +838,7 @@ end
         @test prob.ps[u] === true
         @test prob.ps[n] === 2
         @test prob[y] == 3.0
-        @test_throws "Missing values for variables" ODEProblem(ssys, [x => 0.0], (0.0, 1.0))
+        @test_throws ModelingToolkitBase.MissingParametersError ODEProblem(ssys, [x => 0.0], (0.0, 1.0))
     end
 end
 

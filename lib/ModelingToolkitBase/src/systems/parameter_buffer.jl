@@ -208,6 +208,7 @@ function MTKParameters(
                 end
                 error(msg)
             end
+            isequal(val, sym) && throw(MissingParametersError([sym]))
             error(lazy"Could not evaluate value of parameter $sym. Missing values for variables in expression $val.")
         end
         if ctype <: FnType
