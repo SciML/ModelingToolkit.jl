@@ -708,6 +708,7 @@ end
 # `BuildFunctionWrapperOptions`. Sizes are counted in reachable `IRStructure` statements.
 const DEFAULT_CHUNK_THRESHOLD = 20000
 const DEFAULT_CHUNK_SIZE = 500
+const SPARSE_JACOBIAN_CHUNK_SIZE = 2000
 # Automatic chunking is skipped if the helpers' sub-IRs together are larger than this multiple
 # of the whole function's IR, i.e. if they would recompute too many shared subexpressions.
 const DEFAULT_MAX_CHUNK_DUPLICATION = 1.25
@@ -787,7 +788,9 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   $DEFAULT_CHUNK_SIZE statements each, unless the helpers would recompute too many shared
   subexpressions; `0` (the default) never splits; a positive value splits any function with more
   reachable statements than `chunk_size` into helpers of about `chunk_size` statements. The
-  statements of each slice are counted by a traversal of the IR from its elements.
+  statements of each slice are counted by a traversal of the IR from its elements. A sparse
+  matrix is split over its stored values. Automatic sparse chunking uses
+  $SPARSE_JACOBIAN_CHUNK_SIZE for both the threshold and the helper size.
   A chunked in-place function writes each helper's slice directly into `out`, so enabling this
   requires that `out` does not alias any input (an unchunked function happens to tolerate this
   only incidentally).
@@ -891,11 +894,11 @@ _is_plain_array_type(T) = T isa Type && T <: Array
 # the elements of `expr` are counted (a graph traversal, `ir` is typically shared with much
 # unrelated work), and each slice is grown element by element until its own reachable
 # statements, which are exactly what its helper has to compile, reach `target`.
-function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
+function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int; sparse_out = false)
     chunk_size == 0 && return nothing
     expr isa AbstractVector{SymbolicT} || return nothing
     auto = chunk_size < 0
-    target = auto ? DEFAULT_CHUNK_SIZE : chunk_size
+    target = auto ? (sparse_out ? SPARSE_JACOBIAN_CHUNK_SIZE : DEFAULT_CHUNK_SIZE) : chunk_size
     idxs = map(Base.Fix1(getindex, ir), expr)
     nverts = length(ir)
     visited = falses(nverts)
@@ -907,7 +910,7 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
         push!(reachable, idx)
     end
     total = length(reachable)
-    total > (auto ? DEFAULT_CHUNK_THRESHOLD : target) || return nothing
+    total > (auto && !sparse_out ? DEFAULT_CHUNK_THRESHOLD : target) || return nothing
 
     ranges = UnitRange{Int}[]
     chunked = 0
@@ -930,14 +933,16 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
     end
     length(ranges) > 1 || return nothing
     # Helpers recompute the statements shared between slices.
-    auto && chunked > DEFAULT_MAX_CHUNK_DUPLICATION * total && return nothing
+    auto && chunked > (sparse_out ? 1.8 : DEFAULT_MAX_CHUNK_DUPLICATION) * total && return nothing
     return ranges
 end
+
+_sparse_nzvals(expr::SparseMatrixCSC) = SymbolicT[unwrap(v) for v in nonzeros(expr)]
 
 # Combine the helper functions `helpers` (generated anonymous `:function` expressions with the
 # same signature) into one function with that signature. The in-place version calls each
 # helper in turn and returns `out`, the out-of-place version `vcat`s the results of the helpers.
-function _call_chunks(helpers::Vector{Expr}, iip::Bool)
+function _call_chunks(helpers::Vector{Expr}, iip::Bool; sparse_out::Bool = false)
     signature = helpers[1].args[1]
     all(arg -> arg isa Symbol, signature.args) || return nothing
     body = Expr(:block)
@@ -945,6 +950,7 @@ function _call_chunks(helpers::Vector{Expr}, iip::Bool)
     for helper in helpers
         call = Expr(:call, helper)
         append!(call.args, signature.args)
+        sparse_out && (call.args[2] = Expr(:call, nonzeros, signature.args[1]))
         push!(iip ? body.args : results.args, call)
     end
     push!(body.args, iip ? signature.args[1] : results)
@@ -957,8 +963,9 @@ end
 # slices only if the container type is given explicitly as a plain `Array`; otherwise it is the
 # ordinary whole-function one, since its container is decided by the runtime arguments and
 # `vcat` of the slices would not preserve it (it is only compiled if called).
-function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chunk_ranges)
-    vcat_oop = opts.output_type !== nothing || opts.codegen.similarto !== nothing
+function _build_chunked(sys, expr, chunk_expr, args, opts::BuildFunctionWrapperOptions, chunk_ranges)
+    sparse_out = expr isa SparseMatrixCSC
+    vcat_oop = !sparse_out && (opts.output_type !== nothing || opts.codegen.similarto !== nothing)
     helper_iip_config = (vcat_oop, true)
     other_arridxs = Ref{Dict{SymbolicT, Vector{Tuple{Int, Int}}}}()
     oop_helpers = Expr[]
@@ -972,11 +979,11 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
                 ),
             )
         )
-        oop, iip = _build_function_wrapper(sys, expr[range], args, helper_opts, other_arridxs)
+        oop, iip = _build_function_wrapper(sys, chunk_expr[range], args, helper_opts, other_arridxs)
         vcat_oop && push!(oop_helpers, oop::Expr)
         push!(iip_helpers, iip::Expr)
     end
-    iip = _call_chunks(iip_helpers, true)
+    iip = _call_chunks(iip_helpers, true; sparse_out)
     iip === nothing && return nothing
     if vcat_oop
         oop = _call_chunks(oop_helpers, false)
@@ -1096,9 +1103,11 @@ Base.@nospecializeinfer function _build_function_wrapper(
             all(==(identity), opts.codegen.wrap_code) && opts.codegen.outputidxs === nothing &&
             mkarray === nothing && _is_plain_array_type(output_type) &&
             _is_plain_array_type(opts.codegen.similarto)
-        chunk_ranges = _chunk_ranges(ir, expr, chunk_size)
+        sparse_out = expr isa SparseMatrixCSC{<:Union{SymbolicT, Num}}
+        chunk_expr = sparse_out ? _sparse_nzvals(expr) : expr
+        chunk_ranges = _chunk_ranges(ir, chunk_expr, chunk_size; sparse_out)
         if chunk_ranges !== nothing
-            chunked = _build_chunked(sys, expr, orig_args, opts, chunk_ranges)
+            chunked = _build_chunked(sys, expr, chunk_expr, orig_args, opts, chunk_ranges)
             chunked === nothing || return chunked
         end
     end

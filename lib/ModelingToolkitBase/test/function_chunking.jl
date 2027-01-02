@@ -1,4 +1,4 @@
-using ModelingToolkitBase, Test
+using ModelingToolkitBase, SparseArrays, Test
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 import ModelingToolkitBase as MTKB
 
@@ -195,4 +195,67 @@ end
     @test du == reference
     # an explicit plain Array type is still `vcat`ed
     @test count_helpers(build_rhs(sys, rhss; chunk_size = 1, output_type = Array)[1]) > 1
+end
+
+@testset "sparse Jacobians are chunked over their stored values" begin
+    jac = MTKB.calculate_jacobian(sys; sparse = true)
+    jac_unwrapped = SparseMatrixCSC(size(jac)..., copy(jac.colptr), copy(jac.rowval), MTKB._sparse_nzvals(jac))
+    oop, iip = build_rhs(sys, jac; chunk_size = 300)
+    oop_u, iip_u = build_rhs(sys, jac_unwrapped; chunk_size = 300)
+    @test expect_chunked(iip)
+    @test count_helpers(oop) == 0
+    @test count_helpers(iip_u) == count_helpers(iip)
+    @test count_helpers(oop_u) == 0
+    J = SparseMatrixCSC(size(jac)..., copy(jac.colptr), copy(jac.rowval), zeros(nnz(jac)))
+    @test run_expr(iip, J, u, p, 0.0) === J
+    J_u = similar(J)
+    fill!(J_u.nzval, 0.0)
+    @test run_expr(iip_u, J_u, u, p, 0.0) === J_u
+    # reference: the dense Jacobian, built by a separate code path
+    dense = zeros(n, n)
+    run_expr(build_rhs(sys, MTKB.calculate_jacobian(sys; sparse = false))[2], dense, u, p, 0.0)
+    @test Matrix(J) == dense
+    @test J_u.nzval == J.nzval
+    @test Matrix(run_expr(oop, u, p, 0.0)) == dense
+    @test Matrix(run_expr(oop_u, u, p, 0.0)) == dense
+    # the generated Jacobian of an ODEProblem, with chunking decided by `generate_jacobian`
+    gen_oop, gen_iip = MTKB.generate_jacobian(sys; sparse = true, checkbounds = false)
+    @test expect_chunked(gen_iip)
+    @test count_helpers(gen_oop) == 0
+    J2 = copy(J)
+    fill!(J2.nzval, 0.0)
+    prob = ODEProblem(sys, [sys.x => u, only(parameters(sys)) => 0.7], (0.0, 1.0); jac = true, sparse = true)
+    prob.f.jac(J2, u, prob.p, 0.0)
+    @test Matrix(J2) == dense
+    # refilling the same prototype at a second state preserves coordinates and overwrites all stored entries
+    u2 = reverse(u) .+ 0.25
+    dense2 = zeros(n, n)
+    run_expr(build_rhs(sys, MTKB.calculate_jacobian(sys; sparse = false))[2], dense2, u2, p, 0.5)
+    fill!(J2.nzval, NaN)
+    prob.f.jac(J2, u2, prob.p, 0.5)
+    @test findnz(J2)[1:2] == findnz(jac)[1:2]
+    @test !any(isnan, J2.nzval)
+    @test Matrix(J2) == dense2
+end
+
+@testset "automatic sparse Jacobian chunking declines excessive shared work" begin
+    nshared = 30
+    @variables y(t)[1:nshared]
+    q = sum(sin(t + j) for j in 1:1050)
+    shared_sys = mtkcompile(System([D(y[i]) ~ q * y[i] for i in 1:nshared], t; name = :shared_sparse))
+    shared_jac = MTKB.calculate_jacobian(shared_sys; sparse = true)
+    # forcing a positive chunk_size directly still chunks without a duplication budget
+    @test expect_chunked(build_rhs(shared_sys, shared_jac; chunk_size = MTKB.SPARSE_JACOBIAN_CHUNK_SIZE)[2])
+    gen_oop, gen_iip = MTKB.generate_jacobian(shared_sys; sparse = true, checkbounds = false)
+    @test count_helpers(gen_iip) == 0
+    @test count_helpers(gen_oop) == 0
+    u_shared = collect(1.0:nshared)
+    prob_shared = ODEProblem(shared_sys, [shared_sys.y => u_shared], (0.0, 1.0); jac = true, sparse = true)
+    J_shared = copy(prob_shared.f.jac_prototype)
+    fill!(J_shared.nzval, NaN)
+    tval = 0.25
+    prob_shared.f.jac(J_shared, u_shared, prob_shared.p, tval)
+    expected_q = sum(sin(tval + j) for j in 1:1050)
+    @test findnz(J_shared)[1:2] == (1:nshared, 1:nshared)
+    @test J_shared ≈ spdiagm(fill(expected_q, nshared))
 end

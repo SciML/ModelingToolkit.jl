@@ -578,6 +578,7 @@ function generate_jacobian(
     res = build_function_wrapper(
         sys, jac, collect(Any, args), BuildFunctionWrapperOptions(;
             u_arg = 1,
+            chunk_size = sparse ? -1 : 0,
             codegen_function_options = setproperties(opts.codegen, (; wrap_code))
         )
     )
