@@ -325,6 +325,26 @@ function finalize_scc!(
     return nothing
 end
 
+# Codegen can only build `x` for `x[k]` in an SCC if every element of `x` is an argument.
+# The elements solved in earlier SCCs are passed through the cache under their own names.
+function add_symbolically_indexed_elements!(
+        state::Dict{SymbolicT, SymbolicT}, exprs::Vector{SymbolicT}, banned_vars::Set{SymbolicT}
+    )
+    indexed = Set{SymbolicT}()
+    SU.search_variables!(
+        indexed, exprs;
+        is_atomic = v -> MTKBase.is_symbolically_indexed(v) && arguments(v)[1] in banned_vars
+    )
+    for v in indexed
+        arr = arguments(v)[1]
+        for idx in SU.stable_eachindex(arr)
+            elem = arr[idx]
+            elem in banned_vars || (state[elem] = elem)
+        end
+    end
+    return state
+end
+
 function build_caches!(sys::System, decomposition::SCCDecomposition)
     banned_vars = Set{SymbolicT}()
     state = Dict{SymbolicT, SymbolicT}()
@@ -377,6 +397,8 @@ function build_caches!(sys::System, decomposition::SCCDecomposition)
             push!(exprs_to_search, _eqs[i].rhs)
         end
         subexpressions_not_involving_vars!(ir, exprs_to_search, banned_vars, state)
+        # Keep the original name even when a direct read already has a cache symbol.
+        add_symbolically_indexed_elements!(state, exprs_to_search, banned_vars)
         subber = SU.IRSubstituter{false}(ir, state; filterer = !SU.default_is_atomic)
         for i in eachindex(_eqs)
             _eqs[i] = _eqs[i].lhs ~ subber(_eqs[i].rhs)
