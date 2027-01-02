@@ -74,7 +74,7 @@ function SciMLBase.SDEFunction{iip, spec}(
         mass_matrix = _M,
         jac_prototype = W_prototype,
         observed = observedfun,
-        sparsity = sparsity ? _W_sparsity : nothing,
+        sparsity = sparsity || (sparse && !jac) ? _W_sparsity : nothing,
         analytic = analytic,
         initialization_data,
     )
