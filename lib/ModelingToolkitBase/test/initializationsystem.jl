@@ -2443,6 +2443,14 @@ end
     @test SciMLBase.initialization_status(prob) == SciMLBase.FULLY_DETERMINED
 end
 
+@testset "Array `=> nothing` combined with element values in the operating point" begin
+    @variables x(t)[1:2]
+    @mtkcompile sys = System([D(x[1]) ~ -x[1], D(x[2]) ~ -x[2]], t)
+    prob = ODEProblem(sys, Dict(x => nothing, x[1] => 1.0, x[2] => 2.0), (0.0, 1.0))
+    @test prob[x[1]] == 1.0
+    @test prob[x[2]] == 2.0
+end
+
 @testset "Nonnumerics aren't narrowed" begin
     @component function Foo(; name, x = 1.0, p = nothing, r = 1.0)
         vars = @variables begin
