@@ -108,6 +108,39 @@ function tearing(
 end
 
 """
+    $(TYPEDSIGNATURES)
+
+Replace the equations of `state` that the tearing algorithm rewrote by the rewritten
+equations. The exact matching of integer-linear strongly connected components in
+`StateSelection.CarpanzanoTearing` replaces rows of `state.mm`, the structural graph and the
+solvable graph by their triangular forms and reports each rewritten row in
+`extras.linear_rewrite` as a tuple `(equation, columns, coefficients)`, meaning
+`0 ~ sum(coefficients .* fullvars[columns])`. The symbolic equation must agree with the
+row, since the solved equations are generated from the symbolic equations according to the
+incidence of the rows.
+"""
+function apply_linear_rewrites!(state::TearingState, extras)
+    rewrites = get(extras, :linear_rewrite, nothing)
+    (rewrites === nothing || isempty(rewrites)) && return state
+    eqs = equations(state)
+    mm = state.mm
+    add_buffer = SymbolicT[]
+    for (ieq, cols, coeffs) in rewrites
+        rhs = ModelingToolkit.build_expr_from_coeffs_vars!(add_buffer, coeffs, cols, state.fullvars)
+        eqs[ieq] = Symbolics.COMMON_ZERO ~ rhs
+        # A tearing algorithm may rewrite a copy of `mm` (see `LinearBlockTearing`); the
+        # row of `state.mm` must agree with the equation.
+        mm === nothing && continue
+        i = searchsortedfirst(mm.nzrows, ieq)
+        if i <= length(mm.nzrows) && mm.nzrows[i] == ieq
+            mm.row_cols[i] = collect(cols)
+            mm.row_vals[i] = collect(coeffs)
+        end
+    end
+    return state
+end
+
+"""
     tearing(sys)
 
 Tear the nonlinear equations in system. When `simplify=true`, we simplify the
@@ -123,6 +156,7 @@ function tearing(
         kwargs...
     )
     tearing_result, extras = tearing(state; kwargs...)
+    apply_linear_rewrites!(state, extras)
     return invalidate_cache!(reassemble_alg(state, tearing_result, state.mm; fully_determined, kwargs...))
 end
 
@@ -205,5 +239,6 @@ function dummy_derivative(
     else
         StateSelection.dummy_derivative_graph!(state, jac; state_priority, kwargs...)
     end
+    apply_linear_rewrites!(state, extras)
     return reassemble_alg(state, tearing_result, state.mm; fully_determined, kwargs...)
 end

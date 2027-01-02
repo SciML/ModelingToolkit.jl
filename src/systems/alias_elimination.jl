@@ -46,7 +46,7 @@ sum(cf * fullvars[v] for (cf, v) in zip(coeffs, vars))
 `add_buffer` is a temporary buffer to avoid allocations.
 """
 function build_expr_from_coeffs_vars!(
-        add_buffer::Vector{SymbolicT}, coeffs::Vector, vars::Vector{Int},
+        add_buffer::Vector{SymbolicT}, coeffs::AbstractVector, vars::AbstractVector{Int},
         fullvars::Vector{SymbolicT}
     )
     resize!(add_buffer, length(coeffs))
@@ -59,19 +59,32 @@ end
 """
     $TYPEDSIGNATURES
 
-Convenience wrapper for `find_perfect_aliases!`.
+Convenience wrapper for `find_perfect_aliases!`. Return the maps of the old to the new
+indices of the equations and variables, and the aliases as signed linear combinations, for
+remapping the integer-linear subsystem with `StateSelection.get_new_mm`; the aliases are
+`nothing` with `return_aliases = false`.
 """
 function eliminate_perfect_aliases!(
-        state::TearingState; verbose::MTKVerbosity = MTKVerbosity()
+        state::TearingState; verbose::MTKVerbosity = MTKVerbosity(),
+        return_aliases::Bool = true
     )
     StateSelection.complete!(state.structure)
     eqs_to_rm = Int[]
     vars_to_rm = Int[]
-    aliases = find_perfect_aliases!(state, eqs_to_rm, vars_to_rm, verbose)
+    alias_signs = Dict{Int, Int8}()
+    aliases = find_perfect_aliases!(state, eqs_to_rm, vars_to_rm, verbose; alias_signs)
+    nvars = length(state.fullvars)
     old_to_new_eq, old_to_new_var = StateSelection.rm_eqs_vars!(
         state, eqs_to_rm, vars_to_rm; eqs_sorted_and_uniqued = true
     )
-    return old_to_new_eq, old_to_new_var, aliases
+    return_aliases || return old_to_new_eq, old_to_new_var, nothing
+    # A variable can be aliased to the negative of another, `x ~ -y`. The rows of `mm` must
+    # be remapped with the sign, as the equations are.
+    signed_aliases = Dict{Int, SparseArrays.SparseVector{Int, Int}}(
+        v => SparseArrays.sparsevec([target], [Int(alias_signs[v])], nvars)
+            for (v, target) in aliases
+    )
+    return old_to_new_eq, old_to_new_var, signed_aliases
 end
 
 """
@@ -254,11 +267,13 @@ Identify variable aliases in `state`. Intended to act before `solvable_graph` is
 `eqs_to_rm` and `vars_to_rm` are buffers which will be appended with equations and
 variables to remove from `state` and `mm`. Return `aliases::Dict{Int, Int}` indicating
 which variables are aliased to some other variables. Keys of `aliases` are present in
-`vars_to_rm`.
+`vars_to_rm`. The sign of each alias, `1` for `x ~ y` and `-1` for `x ~ -y`, is stored in
+`alias_signs`.
 """
 function find_perfect_aliases!(
         state::TearingState, eqs_to_rm::Vector{Int}, vars_to_rm::Vector{Int},
-        verbose::MTKVerbosity = MTKVerbosity()
+        verbose::MTKVerbosity = MTKVerbosity();
+        alias_signs::Dict{Int, Int8} = Dict{Int, Int8}()
     )
     (; sys, fullvars, structure) = state
     (; graph, solvable_graph, var_to_diff, state_priorities) = structure
@@ -387,6 +402,7 @@ function find_perfect_aliases!(
             subs[fullvars[v]] = rhs_sym
             push!(state.additional_observed, fullvars[v] ~ rhs_sym)
             aliases[v] = target
+            alias_signs[v] = s
 
             for e in copy(𝑑neighbors(graph, v))
                 push!(eqs_to_substitute, e)
@@ -410,6 +426,7 @@ function find_perfect_aliases!(
 
                 subs[fullvars[dv]] = signed_sym(s, fullvars[dtarget])
                 aliases[dv] = dtarget
+                alias_signs[dv] = s
 
                 for e in copy(𝑑neighbors(graph, dv))
                     push!(eqs_to_substitute, e)
