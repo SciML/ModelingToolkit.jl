@@ -753,7 +753,7 @@ function Base.get(def::Base.Callable, dd::AADSubWrapper, k::SymbolicT)
         if dd.default === COMMON_NOTHING && raw isa Array &&
                 eltype(raw) isa Union && Nothing <: eltype(raw)
             any(isnothing, raw) && return def()
-            return SConst(map(SConst, raw))
+            return SConst(SymbolicT[SConst(value) for value in raw])
         end
         any(Base.Fix2(===, dd.default) ∘ Base.Fix1(getindex, res), SU.stable_eachindex(res)) &&
             return def()
