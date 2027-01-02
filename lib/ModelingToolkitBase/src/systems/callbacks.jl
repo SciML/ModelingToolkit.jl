@@ -489,6 +489,9 @@ end
 
 make_affect(affect::SymbolicAffect; kwargs...) = AffectSystem(affect; kwargs...)
 make_affect(affect::Nothing; kwargs...) = nothing
+function make_affect(::Tuple{Equation, Vararg{Any}}; kwargs...)
+    throw(ArgumentError("Pass affect equations in a vector, such as `[x ~ 0]`."))
+end
 make_affect(affect::Tuple; kwargs...) = ImperativeAffect(affect...)
 make_affect(affect::NamedTuple; kwargs...) = ImperativeAffect(; affect...)
 make_affect(affect::Affect; kwargs...) = affect
