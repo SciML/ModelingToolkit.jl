@@ -597,6 +597,12 @@ indexed term `k`. Recurses through wrapping [`Operator`](@ref)s.
 function index_substituted_array(res::SymbolicT, k::SymbolicT)
     return Moshi.Match.@match k begin
         BSImpl.Term(; f, args) && if f === getindex end => begin
+            raw = unwrap_const(res)
+            if raw isa Array && eltype(raw) isa Union
+                indexed_args = SArgsT((res,))
+                append!(indexed_args, Iterators.drop(args, 1))
+                return STerm(getindex, indexed_args; type = symtype(k), shape = SU.shape(k))
+            end
             return res[args[2:end]...]::SymbolicT
         end
         BSImpl.Term(; f, args) && if f isa Operator && length(args) == 1 end => begin
@@ -707,12 +713,8 @@ it will return the indexed array. For example, if the wrapped `dict` has
 is used to represent missing values. Substituting something like `sin(k[1])` will
 then not attempt to perform `sin(default)` but instead return `sin(k[1])`.
 
-Limitation: when the stored array value uses `COMMON_NOTHING` holes (e.g.
-`Union{Nothing,Float64}[1.0, nothing, 3.0]`), looking up a *symbolic* index such
-as `a[i]` is not supported — constructing the intermediate symbolic `getindex`
-of that heterogeneous array currently errors. Concrete integer indices still
-honour the hole contract above. Prefer leaving those slots unset in the map
-until indices are concrete, or fill holes before substitution.
+For packed arrays, a scalar symbolic index can be deferred until the index is
+resolved. A whole-array lookup requires every entry to be present.
 """
 struct AtomicArrayDictSubstitutionWrapper{D} <: AbstractDict{SymbolicT, SymbolicT}
     dict::AtomicArrayDict{SymbolicT, D}
@@ -746,11 +748,15 @@ function Base.get(def::Base.Callable, dd::AADSubWrapper, k::SymbolicT)
         nearest_present_ancestor(dd.dict, k) === nothing || return k
         return def()
     end
-    if SU.is_array_shape(SU.shape(k)) && !is_numeric_const_array(res) && !is_opaque_array_call(res) && any(
-            Base.Fix2(===, dd.default) ∘ Base.Fix1(getindex, res),
-            SU.stable_eachindex(res)
-        )
-        return def()
+    if SU.is_array_shape(SU.shape(k)) && !is_numeric_const_array(res) && !is_opaque_array_call(res)
+        raw = unwrap_const(res)
+        if dd.default === COMMON_NOTHING && raw isa Array &&
+                eltype(raw) isa Union && Nothing <: eltype(raw)
+            any(isnothing, raw) && return def()
+            return SConst(map(SConst, raw))
+        end
+        any(Base.Fix2(===, dd.default) ∘ Base.Fix1(getindex, res), SU.stable_eachindex(res)) &&
+            return def()
     end
     return res
 end

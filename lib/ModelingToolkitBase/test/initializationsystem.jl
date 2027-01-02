@@ -2938,3 +2938,23 @@ end
     @test rhs_sum_full(4.0) == 6.0
     @test ForwardDiff.derivative(rhs_sum_full, 4.0) == 1.0
 end
+
+sumreal(v::AbstractVector{<:Real}) = sum(v)
+@register_symbolic sumreal(v::AbstractVector)
+
+@testset "Array parameter substitutions in initial values" begin
+    @variables x(t)
+    @parameters a[1:2] = [4.0, 7.0] i::Int = 2
+    @mtkcompile sys = System([D(x) ~ a[1] + i - x], t, [x], [a, i])
+
+    for (source, overrides) in (
+            "one element" => [a[2] => 8.0],
+            "both elements" => [a[1] => 4.0, a[2] => 8.0],
+            "whole array" => [a => [4.0, 8.0]],
+        )
+        @testset "$source" begin
+            @test ODEProblem(sys, [x => a[i] + 1; overrides], (0.0, 1.0)).u0 == [9.0]
+            @test ODEProblem(sys, [x => sumreal(a); overrides], (0.0, 1.0)).u0 == [12.0]
+        end
+    end
+end
