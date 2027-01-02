@@ -708,8 +708,8 @@ end
 # `BuildFunctionWrapperOptions`. Sizes are counted in reachable `IRStructure` statements.
 const DEFAULT_CHUNK_THRESHOLD = 20000
 const DEFAULT_CHUNK_SIZE = 500
-# Automatic chunking is skipped if the helpers' sub-IRs together are larger than this multiple
-# of the whole function's IR, i.e. if they would recompute too many shared subexpressions.
+# Automatic chunking is skipped if the helpers' sub-IRs together have more operations than this
+# multiple of the whole function's IR, i.e. if they would recompute too many shared subexpressions.
 const DEFAULT_MAX_CHUNK_DUPLICATION = 1.25
 
 # An atomic term can hold a non-constant index (`x[k]`, `Pre(x[k])`, `y(t - τ[k])`),
@@ -780,7 +780,7 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
 - `extra_assignments`: Extra `Assignment` statements to prefix to `expr`, after all other
   assignments.
 - `chunk_size`: Off (`0`) by default. Very large generated functions take superlinear time to
-  compile, so when the right-hand side is a vector whose reachable `IRStructure` statements
+  compile, so when the right-hand side is an array whose reachable `IRStructure` statements
   number more than $DEFAULT_CHUNK_THRESHOLD, it is split into helper functions that each build a slice
   of the output, and the generated in-place function calls them in turn while the out-of-place
   function `vcat`s their results. `-1` does this automatically, into helpers reaching about
@@ -886,17 +886,23 @@ end
 _is_plain_array_type(::Nothing) = true
 _is_plain_array_type(T) = T isa Type && T <: Array
 
-# Contiguous slices of the output vector `expr`, each reaching about `target` statements of
+# Constants and reads of variables don't count as recomputed.
+function _is_operation(ir::IRStructure{VartypeT}, idx)
+    ex = ir[idx]
+    return iscall(ex) && !SU.default_is_atomic(ex)
+end
+
+# Contiguous slices of the output array `expr`, each reaching about `target` statements of
 # `ir`, or `nothing` if the function should not be chunked. Only the statements reachable from
 # the elements of `expr` are counted (a graph traversal, `ir` is typically shared with much
 # unrelated work), and each slice is grown element by element until its own reachable
 # statements, which are exactly what its helper has to compile, reach `target`.
 function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
     chunk_size == 0 && return nothing
-    expr isa AbstractVector{SymbolicT} || return nothing
+    expr isa Union{AbstractVector{SymbolicT}, Array{SymbolicT}} || return nothing
     auto = chunk_size < 0
     target = auto ? DEFAULT_CHUNK_SIZE : chunk_size
-    idxs = map(Base.Fix1(getindex, ir), expr)
+    idxs = map(Base.Fix1(getindex, ir), vec(expr))
     nverts = length(ir)
     visited = falses(nverts)
     reachable = Int32[]
@@ -908,6 +914,7 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
     end
     total = length(reachable)
     total > (auto ? DEFAULT_CHUNK_THRESHOLD : target) || return nothing
+    operations = count(Base.Fix1(_is_operation, ir), reachable)
 
     ranges = UnitRange{Int}[]
     chunked = 0
@@ -922,7 +929,7 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
         end
         if length(reachable) >= target || i == length(idxs)
             push!(ranges, start:i)
-            chunked += length(reachable)
+            chunked += count(Base.Fix1(_is_operation, ir), reachable)
             start = i + 1
             empty!(reachable)
             fill!(visited, false)
@@ -930,7 +937,7 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
     end
     length(ranges) > 1 || return nothing
     # Helpers recompute the statements shared between slices.
-    auto && chunked > DEFAULT_MAX_CHUNK_DUPLICATION * total && return nothing
+    auto && chunked > DEFAULT_MAX_CHUNK_DUPLICATION * operations && return nothing
     return ranges
 end
 
@@ -980,6 +987,9 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
     iip === nothing && return nothing
     if vcat_oop
         oop = _call_chunks(oop_helpers, false)
+        if oop !== nothing && !(expr isa AbstractVector)
+            oop.args[2] = Expr(:call, reshape, oop.args[2], size(expr))
+        end
     else
         whole_opts = setproperties(
             opts, (;
