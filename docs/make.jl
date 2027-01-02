@@ -63,7 +63,6 @@ makedocs(
     pages = pages
 )
 
-deploydocs(
-    repo = "github.com/SciML/ModelingToolkit.jl.git";
-    push_preview = true
-)
+if get(ENV, "MTK_SKIP_DEPLOY", "false") != "true"
+    include("deploy.jl")
+end
