@@ -270,16 +270,66 @@ function default_toterm(x::SymbolicT)
             if f isa Shift && f.steps < 0
                 return shift2term(x)
             elseif f isa Differential
-                return Symbolics.diff2term(x)
+                return diff2term_preserve_unit(x)
             else
                 newf = normalize_to_differential(f)
                 f === newf && return x
                 x = BSImpl.Term{VartypeT}(newf, args; type, shape, metadata)
-                return Symbolics.diff2term(x)
+                return diff2term_preserve_unit(x)
             end
         end
         _ => return x
     end
+end
+
+function _toterm_base(x::SymbolicT)
+    while iscall(x) && operation(x) === getindex
+        x = arguments(x)[1]
+    end
+    return x
+end
+
+function _set_toterm_unit(term::SymbolicT, unit)
+    return Moshi.Match.@match term begin
+        BSImpl.Term(; f, args, type, shape, metadata) && if f === getindex end => begin
+            newargs = copy(parent(args))
+            newargs[1] = _set_toterm_unit(newargs[1], unit)
+            return BSImpl.Term{VartypeT}(getindex, newargs; type, shape, metadata)
+        end
+        _ => setmetadata(term, VariableUnit, unit)
+    end
+end
+
+function _derivative_unit(x::SymbolicT)
+    src = x
+    denom = nothing
+    while iscall(src) && operation(src) isa Differential
+        dop = operation(src)::Differential
+        iv = dop.x
+        iv = iv isa SymbolicT ? iv : unwrap(iv)
+        if iv isa SymbolicT
+            ivu = getunit(_toterm_base(iv))
+            if ivu !== nothing
+                factor = ivu^dop.order
+                denom = denom === nothing ? factor : denom * factor
+            end
+        end
+        src = arguments(src)[1]
+    end
+    vu = getunit(_toterm_base(src))
+    if vu === nothing
+        denom === nothing && return nothing
+        return inv(denom)
+    end
+    denom === nothing && return vu
+    return vu / denom
+end
+
+function diff2term_preserve_unit(x::SymbolicT)
+    term = Symbolics.diff2term(x)
+    unit = _derivative_unit(x)
+    unit === nothing && return term
+    return _set_toterm_unit(term, unit)
 end
 
 """

@@ -4,6 +4,7 @@ using SymbolicUtils: <ₑ
 import SymbolicUtils as SU
 using Symbolics: VartypeT
 using Symbolics
+using DynamicQuantities
 
 @variables x
 @test ModelingToolkitBase.float_type_from_varmap(
@@ -402,4 +403,34 @@ end
 
     @named sys = System([y ~ Sample(clk)(v + w)], t)
     @test issetequal(unknowns(sys), [y, v, w])
+end
+
+@testset "converted differential terms keep derivative units" begin
+    using ModelingToolkitBase: default_toterm, get_unit, hasunit, value
+    tunits = ModelingToolkitBase.t
+    Dt = ModelingToolkitBase.D
+
+    @variables k(tunits) [unit = u"kg"]
+    k2 = value(Dt(Dt(k)))
+    converted = default_toterm(Symbolics.unwrap(k2))
+    @test get_unit(converted) == get_unit(k2)
+    @test get_unit(converted) == u"kg/s^2"
+    @test get_unit(default_toterm(Symbolics.unwrap(Dt(k)))) == u"kg/s"
+
+    @variables x(tunits)
+    xt = default_toterm(Symbolics.unwrap(Dt(x)))
+    @test get_unit(xt) == u"s^-1"
+
+    @independent_variables τ
+    @variables z(τ)
+    zt = default_toterm(Symbolics.unwrap(Differential(τ)(z)))
+    @test !hasunit(zt)
+
+    @variables a(tunits)[1:2] [unit = u"kg"]
+    @test get_unit(default_toterm(Symbolics.unwrap(Dt(a[1])))) == u"kg/s"
+
+    @variables y(tunits) [unit = u"kg"]
+    shifted = default_toterm(Symbolics.unwrap(Shift(tunits, 1)(y)))
+    @test get_unit(shifted) == u"kg/s"
+    @test get_unit(shifted) == get_unit(default_toterm(Symbolics.unwrap(Dt(y))))
 end
