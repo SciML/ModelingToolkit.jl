@@ -203,14 +203,13 @@ point. The initialization problem will also run parameter initialization. See th
 """
 
 const TIME_INDEPENDENT_INIT = """
-ModelingToolkitBase will build an initialization problem that will run parameter
-initialization. Since it does not solve for initial values of unknowns, observed
-equations will not be initialization constraints. If an initialization equation
-of the system must involve the initial value of an unknown `x`, it must be used as
-`Initial(x)` in the equation. For example, an equation to be used to solve for parameter
-`p` in terms of unknowns `x` and `y` must be provided as `Initial(x) + Initial(y) ~ p`
-instead of `x + y ~ p`. See the [Initialization](@ref initialization) documentation
-for more information.
+Time-independent initialization uses initial values of unknowns as numerical seeds and
+accepts `Initial(x)` in an explicit [initialization equation](@ref initialization).
+A scalar observed row supplies a constraint only if all its seeds are concrete numbers and
+it reaches at least one missing parameter, following bindings and symbolic operating-point
+assignments. Every missing parameter it reaches must be free of active explicit equations
+and their dependencies, and exclusive to this row among otherwise eligible rows, treating
+distinct array elements independently and a whole-array reference as using every element.
 """
 
 const BV_EXTRA_BODY = """
