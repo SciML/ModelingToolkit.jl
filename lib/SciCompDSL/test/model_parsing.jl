@@ -1285,3 +1285,24 @@ end
     @test getmetadata(getdefault(model.y), SymScope) == ParentScope(LocalScope())
     @test getmetadata(getdefault(model.z), SymScope) == ParentScope(LocalScope())
 end
+
+@testset "Array parameters and subcomponent defaults" begin
+    @mtkmodel Foo begin
+        @parameters begin
+            p[1:3]
+        end
+    end
+    @mtkmodel Bar begin
+        @parameters begin
+            q[1:3]
+        end
+        @components begin
+            foo = Foo(p = q)
+        end
+    end
+    @named model = Bar()
+    model = complete(model)
+    @test is_parameter(model, model.q)
+    # the binding is not namespaced, and is the array parameter
+    @test isequal(ModelingToolkitBase.bindings(model)[model.foo.p], model.q)
+end
