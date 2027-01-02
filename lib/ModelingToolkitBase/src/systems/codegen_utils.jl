@@ -792,6 +792,10 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   A chunked in-place function writes each helper's slice directly into `out`, so enabling this
   requires that `out` does not alias any input (an unchunked function happens to tolerate this
   only incidentally).
+- `max_chunk_duplication`: Maximum allowed ratio of summed helper reachable statements to
+  whole-function reachable statements when chunking. Defaults to
+  `$DEFAULT_MAX_CHUNK_DUPLICATION` for automatic mode (`chunk_size < 0`) and `Inf`
+  (unbounded) for positive `chunk_size`.
 - `codegen_function_options`: A [`Symbolics.CodegenFunctionOptions`](@ref) holding the
   code-generation options forwarded to `codegen_function`. `build_function_wrapper` reads
   `wrap_code` and `optimize` from it and writes the transformed values back (the composed
@@ -818,6 +822,7 @@ struct BuildFunctionWrapperOptions
     extra_assignments::Vector{Assignment}
     n_param_buffers::Union{Nothing, Int}
     chunk_size::Int
+    max_chunk_duplication::Float64
     codegen::Symbolics.CodegenFunctionOptions
 end
 
@@ -828,6 +833,7 @@ function BuildFunctionWrapperOptions(;
         create_bindings = false, output_type = nothing, mkarray = nothing,
         wrap_mtkparameters = true, extra_assignments = Assignment[],
         n_param_buffers = nothing, chunk_size::Integer = 0,
+        max_chunk_duplication::Real = chunk_size < 0 ? DEFAULT_MAX_CHUNK_DUPLICATION : Inf,
         codegen_function_options::Symbolics.CodegenFunctionOptions = Symbolics.CodegenFunctionOptions()
     )
     # The constructor only accepts valid `build_function_wrapper` options; there is no
@@ -840,7 +846,7 @@ function BuildFunctionWrapperOptions(;
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn, histfn_symbolic, create_bindings, output_type, mkarray,
         wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_size,
-        codegen_function_options
+        max_chunk_duplication, codegen_function_options
     )
 end
 
@@ -892,7 +898,10 @@ _is_plain_array_type(T) = T isa Type && T <: Array
 # the elements of `expr` are counted (a graph traversal, `ir` is typically shared with much
 # unrelated work), and each slice is grown element by element until its own reachable
 # statements, which are exactly what its helper has to compile, reach `target`.
-function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
+function _chunk_ranges(
+        ir::IRStructure{VartypeT}, expr, chunk_size::Int,
+        max_duplication::Real = chunk_size < 0 ? DEFAULT_MAX_CHUNK_DUPLICATION : Inf
+    )
     chunk_size == 0 && return nothing
     auto = chunk_size < 0
     target = auto ? DEFAULT_CHUNK_SIZE : chunk_size
@@ -930,7 +939,7 @@ function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
     end
     length(ranges) > 1 || return nothing
     # Helpers recompute the statements shared between slices.
-    auto && chunked > DEFAULT_MAX_CHUNK_DUPLICATION * total && return nothing
+    chunked > max_duplication * total && return nothing
     return ranges
 end
 
@@ -964,13 +973,13 @@ end
 # ordinary whole-function one, since its container is decided by the runtime arguments and
 # `vcat` of the slices would not preserve it (it is only compiled if called).
 function _build_chunked(
-        sys, expr, args, opts::BuildFunctionWrapperOptions, chunk_ranges;
+        sys, expr, chunk_expr::AbstractVector{SymbolicT}, args,
+        opts::BuildFunctionWrapperOptions, chunk_ranges;
         sparse_out::Bool = false
     )
     # A sparse matrix is chunked over its stored values, which the in-place function writes to
     # `out.nzval`; its out-of-place function is always the whole-function one.
     vcat_oop = !sparse_out && (opts.output_type !== nothing || opts.codegen.similarto !== nothing)
-    chunk_expr = sparse_out ? _sparse_nzvals(expr) : expr
     helper_iip_config = (vcat_oop, true)
     other_arridxs = Ref{Dict{SymbolicT, Vector{Tuple{Int, Int}}}}()
     oop_helpers = Expr[]
@@ -1034,7 +1043,7 @@ Base.@nospecializeinfer function _build_function_wrapper(
     (;
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn_symbolic, create_bindings, output_type, mkarray, wrap_mtkparameters,
-        extra_assignments, n_param_buffers, chunk_size,
+        extra_assignments, n_param_buffers, chunk_size, max_chunk_duplication,
     ) = opts
     orig_args = args
     # Resolve the `sys`/`args`-dependent defaults (left as `nothing` when constructing the
@@ -1111,9 +1120,11 @@ Base.@nospecializeinfer function _build_function_wrapper(
         sparse_out = expr isa SparseMatrixCSC{<:Union{SymbolicT, Num}}
         chunk_expr = sparse_out ? _sparse_nzvals(expr) : expr
         chunk_ranges = chunk_expr isa AbstractVector{SymbolicT} ?
-            _chunk_ranges(ir, chunk_expr, chunk_size) : nothing
+            _chunk_ranges(ir, chunk_expr, chunk_size, max_chunk_duplication) : nothing
         if chunk_ranges !== nothing
-            chunked = _build_chunked(sys, expr, orig_args, opts, chunk_ranges; sparse_out)
+            chunked = _build_chunked(
+                sys, expr, chunk_expr, orig_args, opts, chunk_ranges; sparse_out
+            )
             chunked === nothing || return chunked
         end
     end

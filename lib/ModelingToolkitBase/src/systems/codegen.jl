@@ -536,10 +536,10 @@ function calculate_jacobian(
 end
 
 # A sparse Jacobian with more reachable statements than this is split into helper functions
-# that each fill a slice of its stored values. The automatic `chunk_size = -1` does not apply:
-# neighbouring Jacobian entries share most of their subexpressions, so the helpers always
-# recompute more than it allows, but compiling one huge function costs far more.
+# that each fill a slice of its stored values, unless the helpers would recompute more than
+# `SPARSE_JACOBIAN_MAX_DUPLICATION` times the whole function's reachable statements.
 const SPARSE_JACOBIAN_CHUNK_SIZE = 2000
+const SPARSE_JACOBIAN_MAX_DUPLICATION = 1.8
 
 """
     $(TYPEDSIGNATURES)
@@ -583,7 +583,9 @@ function generate_jacobian(
     end
     res = build_function_wrapper(
         sys, jac, collect(Any, args), BuildFunctionWrapperOptions(;
-            u_arg = 1, chunk_size = SPARSE_JACOBIAN_CHUNK_SIZE,
+            u_arg = 1,
+            chunk_size = sparse ? SPARSE_JACOBIAN_CHUNK_SIZE : 0,
+            max_chunk_duplication = SPARSE_JACOBIAN_MAX_DUPLICATION,
             codegen_function_options = setproperties(opts.codegen, (; wrap_code))
         )
     )
