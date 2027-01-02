@@ -20,6 +20,21 @@ end
     @test isequal(initial_conditions(sys), Dict(x => SConst([1.0, 2.0]), p => SConst([2.0, 3.0])))
 end
 
+sum_parameter_slice(v) = sum(v)
+@register_symbolic sum_parameter_slice(v::AbstractVector)
+
+@testset "Array slices in parameter bindings" begin
+    @parameters a[1:4] = [2.0, 3.0, 4.0, 5.0] c = sum_parameter_slice(a[2:3])
+    @variables x(t) = 1.0
+
+    @mtkcompile sys = System([D(x) ~ -c * x], t)
+    prob = ODEProblem(sys, [], (0.0, 1.0))
+    @test prob.ps[c] == 7.0
+    du = similar(prob.u0)
+    prob.f(du, prob.u0, prob.p, 0.0)
+    @test du == [-7.0]
+end
+
 @testset "Prefer keyword over metadata" begin
     @variables x(t) = 1 y(t) = x
     @parameters p = 1 q = p
