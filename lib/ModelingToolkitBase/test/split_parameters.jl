@@ -115,30 +115,72 @@ sol = solve(prob, ImplicitEuler());
 
 # ------------------------ Heterogeneous parameters in a non-split problem
 
-@testset "non-split problems keep callable and numeric parameters" begin
+@testset "non-split keeps callable and numeric parameters" begin
     using ForwardDiff
     interp = Interpolator(x, dt)
-    @variables w(t)
-    hetpars = @parameters begin
-        ip::Interpolator = interp
-        g = 3.0
+
+    # The promotion accumulator is order-dependent, so declare the callable on both
+    # sides of the numeric parameters.
+    @testset "callable_first = $callable_first, tofloat = $tofloat" for
+        callable_first in (true, false), tofloat in (true, false)
+
+        @variables w(t)
+        numeric = @parameters begin
+            g = 3.0
+            h::Float32 = 2.0f0
+        end
+        callable = @parameters ip::Interpolator = interp
+        hetpars = callable_first ? [callable; numeric] : [numeric; callable]
+        @named hetsys = System([D(w) ~ g * w + h + get_value(ip, t)], t, [w], hetpars)
+        hetsys = mtkcompile(hetsys; split = false)
+
+        op = [w => 2.0, D(w) => 7.0, ip => interp, g => 3.0, h => 2.0f0]
+        prob = DAEProblem{false}(
+            hetsys, op, (0.0, 1.0); build_initializeprob = false, tofloat
+        )
+
+        # no declared type is dropped by the accumulator
+        @test Float64 <: eltype(prob.p)
+        @test Interpolator <: eltype(prob.p)
+        @test any(v -> v isa Float32, prob.p)
+
+        # residual of `0 = g*w + h + interp(t) - D(w)`, computed independently
+        @test only(prob.f(prob.du0, prob.u0, prob.p, 0.0)) ≈
+            3.0 * 2.0 + 2.0f0 + interp(0.0) - 7.0
+        # d/dw of that residual is `g`
+        @test ForwardDiff.derivative(
+            u -> only(prob.f(prob.du0, [u], prob.p, 0.0)), 2.0
+        ) ≈ 3.0
+        # the same path serves every non-split constructor, not just DAEs
+        @test eltype(
+            ODEProblem(
+                hetsys, op, (0.0, 1.0); build_initializeprob = false, tofloat
+            ).p
+        ) == eltype(prob.p)
     end
-    @named hetsys = System([D(w) ~ g * w + get_value(ip, t)], t, [w], hetpars)
-    hetsys = mtkcompile(hetsys; split = false)
+end
 
-    op = [w => 2.0, D(w) => 7.0, ip => interp, g => 3.0]
-    prob = DAEProblem{false}(hetsys, op, (0.0, 1.0); build_initializeprob = false)
+@testset "`use_union = false` stays strict for public callers" begin
+    # numeric-only control: promotion still gives a concrete eltype, not a union
+    @test eltype(
+        ModelingToolkitBase.promote_to_concrete(Any[1, 2.0f0]; use_union = false)
+    ) == Float64
+    @test eltype(
+        ModelingToolkitBase.promote_to_concrete(
+            Any[1, 2.0f0]; use_union = false, tofloat = false
+        )
+    ) == Float32
 
-    @test eltype(prob.p) == Union{Float64, Interpolator}
-    # residual of `0 = g*w + interp(t) - D(w)`, computed independently of the codegen
-    @test only(prob.f(prob.du0, prob.u0, prob.p, 0.0)) ≈ 3.0 * 2.0 + interp(0.0) - 7.0
-    # the residual differentiates in the state: d/dw of the above is `g`
-    @test ForwardDiff.derivative(
-        u -> only(prob.f(prob.du0, [u], prob.p, 0.0)), 2.0
-    ) ≈ 3.0
-    # the same path is used by every non-split constructor, not just DAEs
-    @test eltype(ODEProblem(hetsys, op, (0.0, 1.0); build_initializeprob = false).p) ==
-        Union{Float64, Interpolator}
+    # heterogeneous values still throw unless the caller opts into the fallback
+    vals = Any[1.0, Interpolator(x, dt)]
+    @test_throws AssertionError ModelingToolkitBase.promote_to_concrete(
+        vals; use_union = false
+    )
+    @test eltype(
+        ModelingToolkitBase.promote_to_concrete(
+            vals; use_union = false, union_fallback = true
+        )
+    ) == Union{Float64, Interpolator}
 end
 
 # ------------------------- Bug

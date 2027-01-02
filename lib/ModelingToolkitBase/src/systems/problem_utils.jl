@@ -433,6 +433,9 @@ Keyword arguments:
   `Nothing`, automatically promotes the values in the container to a common `eltype`.
 - `tofloat`: Whether to promote values to floating point numbers if
   `buffer_eltype == Nothing`.
+- `union_fallback`: Whether to fall back to a `Union` of every value's type when
+  `use_union == false` and the values have no common concrete type. Leaves the strict
+  behavior of `use_union == false` untouched for every input it already accepted.
 - `use_union`: Whether to allow using a `Union` as the `eltype` if
   `buffer_eltype == Nothing`.
 - `toterm`: The `toterm` function for canonicalizing keys of `varmap`. A value of `nothing`
@@ -445,7 +448,8 @@ Keyword arguments:
 """
 function varmap_to_vars(
         varmap::AbstractDict, vars::Vector; ir = nothing,
-        tofloat = true, use_union = false, container_type = Array, buffer_eltype = Nothing,
+        tofloat = true, use_union = false, union_fallback = false,
+        container_type = Array, buffer_eltype = Nothing,
         toterm = default_toterm, check = true, allow_symbolic = false,
         is_initializeprob = false, substitution_limit = 100, missing_values = MissingGuessValue.Error()
     )
@@ -549,7 +553,7 @@ function varmap_to_vars(
                 throw(UnexpectedSymbolicValueInVarmap(missingsyms[1], missingvals[1]))
         end
         if buffer_eltype == Nothing
-            vals = promote_to_concrete(vals; tofloat, use_union)
+            vals = promote_to_concrete(vals; tofloat, use_union, union_fallback)
         else
             vals = Vector{buffer_eltype}(vals)
         end
@@ -2933,7 +2937,9 @@ function __process_SciMLProblem(
     if is_split(sys)
         p = MTKParameters(sys, op; floatT = floatT, p_constructor, fast_path = true)
     else
-        p = p_constructor(varmap_to_vars(op, ps; tofloat, container_type = u0Type))
+        p = p_constructor(
+            varmap_to_vars(op, ps; tofloat, union_fallback = true, container_type = u0Type)
+        )
     end
 
     if implicit_dae
