@@ -120,6 +120,15 @@ syss = mtkcompile(sys2, outputs = [sys.y])
 #@test isequal(unbound_outputs(syss), [y])
 @test isequal(bound_outputs(syss), [sys.y])
 
+@testset "Unbound input in a densely connected observed equation" begin
+    @variables u(t) [input = true]
+    @variables a(t) b(t) c(t) d(t) e(t) f(t) g(t) h(t) i(t) j(t) k(t) l(t) m(t)
+    obs = [a ~ sin(u + b + c + d + e + f + g + h + i + j + k + l + m)]
+    @named sys = System(Equation[], t; observed = obs)
+
+    @test !is_bound(sys, u)
+end
+
 if @isdefined(ModelingToolkit)
     using ModelingToolkitStandardLibrary
     using ModelingToolkitStandardLibrary.Mechanical.Rotational
