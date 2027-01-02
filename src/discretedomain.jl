@@ -1,2 +1,2 @@
 MTKBase.ShiftIndex() = MTKBase.ShiftIndex(MTKTearing.Inferred())
-MTKBase.Sample() = MTKBase.Sample(MTKTearing.InferredDiscrete())
+MTKBase.Sample() = MTKBase.Sample(MTKTearing.Inferred())

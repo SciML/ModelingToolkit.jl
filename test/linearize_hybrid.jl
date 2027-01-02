@@ -247,6 +247,30 @@ end
     @test isempty(clock_boundary(hl, 1, islow).outputs)
 end
 
+@testset "Multirate sampling of a shared reference" begin
+    @variables x(t) y(t) u(t) yd1(t) ud1(t) yd2(t) ud2(t) r(t) d(t)
+    Ts1, Ts2 = 0.3, 1.1
+    r1, r2 = Sample(r), Sample(r)
+    @named sys = System(
+        [
+            u ~ Hold(ud1) + Hold(ud2)
+            D(x) ~ -x + u + d
+            y ~ x
+            r ~ 1
+            yd1 ~ Sample(Ts1)(y)
+            ud1 ~ r1 - yd1
+            yd2 ~ Sample(Ts2)(y)
+            ud2 ~ 2 * (r2 - yd2)
+        ], t
+    )
+    hl = linearize_hybrid(sys, [d], [y]; op = Dict(x => 0.0, d => 0.0))
+    @test sort([p.Ts for p in hl.partitions if p.Ts !== nothing]) == [Ts1, Ts2]
+    for (dt, sampled_ref) in ((Ts1, r1), (Ts2, r2))
+        part = only(p for p in hl.partitions if p.Ts == dt)
+        @test any(isequal(unwrap(sampled_ref)), part.inputs)
+    end
+end
+
 @testset "Operating point" begin
     @variables x(t) y(t) u(t) yd(t) ud(t)
     @parameters kp = 2.0
