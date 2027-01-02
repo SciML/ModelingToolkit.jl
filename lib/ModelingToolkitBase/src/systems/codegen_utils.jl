@@ -421,8 +421,9 @@ function compute_array_variable_buffer_idxs(@nospecialize(args); ignore_vars = S
 end
 
 function _compute_array_variable_buffer_idxs(args::Vector, ignore_vars, ignore_arg_idxs = nothing)
-    # map array symbolic to an identically sized array where each element is (buffer_idx, idx_in_buffer)
-    var_to_arridxs = Dict{SymbolicT, Vector{Tuple{Int, Int}}}()
+    # First collect `(i, j, linear_idx)` sparsely per array variable so partially-present
+    # symbolic arrays never allocate a `prod(size(arrvar))` buffer only to discard it.
+    entries_by_arr = Dict{SymbolicT, Vector{Tuple{Int, Int, Int}}}()
     for (i, arg) in enumerate(args)
         # filter out non-arrays
         # any element of args which is not an array is assumed to not contain a
@@ -441,14 +442,24 @@ function _compute_array_variable_buffer_idxs(args::Vector, ignore_vars, ignore_a
             arrvar, isarr = split_indexed_var(var)
             isarr || continue
             arrvar in ignore_vars && continue
-            # get and/or construct the buffer storing indexes
-            idxbuffer = get(var_to_arridxs, arrvar, nothing)
-            if idxbuffer === nothing
-                idxbuffer = map(Returns((0, 0)), SU.stable_eachindex(arrvar))
-            end
-            idxbuffer[SU.as_linear_idx(SU.shape(arrvar), get_stable_index(var))] = (i, j)
-            var_to_arridxs[arrvar] = idxbuffer
+            sh = SU.shape(arrvar)
+            sh isa SU.ShapeVecT || continue
+            lin = SU.as_linear_idx(sh, get_stable_index(var))
+            push!(get!(Vector{Tuple{Int, Int, Int}}, entries_by_arr, arrvar), (i, j, lin))
         end
+    end
+
+    var_to_arridxs = Dict{SymbolicT, Vector{Tuple{Int, Int}}}()
+    for (arrvar, entries) in entries_by_arr
+        sh = SU.shape(arrvar)::SU.ShapeVecT
+        len = prod(length, sh; init = 1)
+        length(entries) < len && continue
+        idxbuffer = fill((0, 0), len)
+        for (i, j, lin) in entries
+            idxbuffer[lin] = (i, j)
+        end
+        any(iszero ∘ first, idxbuffer) && continue
+        var_to_arridxs[arrvar] = idxbuffer
     end
 
     return var_to_arridxs

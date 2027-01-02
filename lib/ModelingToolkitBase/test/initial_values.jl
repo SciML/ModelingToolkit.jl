@@ -591,3 +591,53 @@ end
     @test prob[y] == 1.0
     @test prob.ps[c] === false
 end
+
+@testset "sparse indexed entries of large arrays avoid symbolic elementwise scans" begin
+    @variables p[1:200, 1:200]
+    pu = ModelingToolkitBase.unwrap(p)
+    p11 = ModelingToolkitBase.unwrap(p[1, 1])
+    d1 = Dict{ModelingToolkitBase.SymbolicT, ModelingToolkitBase.SymbolicT}(
+        p11 => SU.Const{ModelingToolkitBase.VartypeT}(2.0)
+    )
+    dd1 = ModelingToolkitBase.as_atomic_dict_with_defaults(d1, ModelingToolkitBase.COMMON_NOTHING)
+    @test SU.isconst(dd1[pu])
+    raw1 = SU.unwrap_const(dd1[pu])
+    @test eltype(raw1) === Union{Nothing, Float64}
+    @test raw1[1, 1] === 2.0
+    @test raw1[2, 2] === nothing
+
+    p22 = ModelingToolkitBase.unwrap(p[2, 2])
+    d2 = Dict{ModelingToolkitBase.SymbolicT, ModelingToolkitBase.SymbolicT}(
+        p22 => SU.Const{ModelingToolkitBase.VartypeT}(3.0),
+        p11 => SU.Const{ModelingToolkitBase.VartypeT}(9.0),
+    )
+    dd2 = ModelingToolkitBase.as_atomic_dict_with_defaults(d2, ModelingToolkitBase.COMMON_NOTHING)
+    ModelingToolkitBase.left_merge!(dd1, dd2)
+    @test SU.isconst(dd1[pu])
+    merged = SU.unwrap_const(dd1[pu])
+    @test merged[1, 1] === 2.0
+    @test merged[2, 2] === 3.0
+    @test merged[3, 3] === nothing
+
+    # `build_operating_point` keeps `Union{Nothing, Float64}` Const arrays untouched
+    # and still converts `CommonSentinel` entries inside raw Const arrays.
+    @variables x(t)
+    @parameters a
+    @named sys = System([D(x) ~ -a * x], t)
+    sys = complete(sys)
+    raw_sent = fill!(Array{Union{ModelingToolkitBase.CommonSentinel, Float64}}(undef, 4, 4), 1.0)
+    raw_sent[2, 3] = ModelingToolkitBase.CommonSentinel()
+    inputs = ModelingToolkitBase.anydict(Dict(x => 1.0))
+    inputs[pu] = SU.Const{ModelingToolkitBase.VartypeT}(raw_sent)
+    op = ModelingToolkitBase.build_operating_point(sys, inputs; fast_path = true)
+    @test SU.isconst(op[pu])
+    @test SU.unwrap_const(op[pu])[2, 3] === nothing
+    @test SU.unwrap_const(op[pu])[1, 1] === 1.0
+
+    # `compute_array_variable_buffer_idxs` does not allocate a dense buffer for a partial array.
+    partial_args = Any[ModelingToolkitBase.SymbolicT[p11, p22]]
+    ModelingToolkitBase.compute_array_variable_buffer_idxs(partial_args) # warm up
+    res = @timed ModelingToolkitBase.compute_array_variable_buffer_idxs(partial_args)
+    @test isempty(res.value)
+    @test res.bytes < 10^5
+end
