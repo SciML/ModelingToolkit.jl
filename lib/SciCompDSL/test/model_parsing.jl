@@ -416,6 +416,222 @@ end
     @test getdefault(a.b.k) == 40
 end
 
+@testset "Component keyword default evaluation order" begin
+    function C(; name, a, b)
+        @parameters received_a = a received_b = b
+        return System(Equation[], t, [], [received_a, received_b]; name)
+    end
+
+    @mtkmodel OrderParent begin
+        @structural_parameters begin
+            queue
+            semicolon_queue
+            comma_queue
+        end
+        @components begin
+            mixed = C(a = popfirst!(queue); b = popfirst!(queue))
+            semicolon = C(; a = popfirst!(semicolon_queue), b = popfirst!(semicolon_queue))
+            comma = C(a = popfirst!(comma_queue), b = popfirst!(comma_queue))
+        end
+    end
+    @named parent = OrderParent(queue = [1, 2], semicolon_queue = [1, 2], comma_queue = [1, 2])
+    received(child) = (getdefault(child.received_a), getdefault(child.received_b))
+    @test received(parent.mixed) == (2, 1)
+    @test received(parent.semicolon) == (1, 2)
+    @test received(parent.comma) == (1, 2)
+end
+
+@testset "Positional and keyword subcomponent arguments" begin
+    function Collision(positional; name, x)
+        @parameters positional_value = positional keyword_value = x
+        return System(Equation[], t, [], [positional_value, keyword_value]; name)
+    end
+
+    @testset "Independent overrides for arguments with the same name" begin
+        @mtkmodel CollisionParent begin
+            @structural_parameters begin
+                x = 2
+            end
+            @components begin
+                child = Collision(x; x = 3)
+                comma = Collision(x, x = 3)
+            end
+        end
+
+        constructor_values(sys) = (getdefault(sys.positional_value), getdefault(sys.keyword_value))
+        direct = Collision(2; name = :child, x = 3)
+        @named parent = CollisionParent()
+        @test constructor_values(direct) == (2, 3)
+        @test constructor_values.(get_systems(parent)) == [(2, 3), (2, 3)]
+
+        @named parent = CollisionParent(child.x__positional = 11, comma.x__positional = 11)
+        @test constructor_values.(get_systems(parent)) == [(11, 3), (11, 3)]
+
+        @named parent = CollisionParent(child.x = 17, comma.x = 17)
+        @test constructor_values.(get_systems(parent)) == [(2, 17), (2, 17)]
+    end
+
+    @testset "Occupied positional override name" begin
+        function Occupied(positional; name, x, x__positional)
+            @parameters p = positional k = x other = x__positional
+            return System(Equation[], t, [], [p, k, other]; name)
+        end
+        @mtkmodel OccupiedParent begin
+            @structural_parameters begin
+                x = 2
+            end
+            @components begin
+                child = Occupied(x; x = 3, x__positional = 4)
+            end
+        end
+
+        received(child) = (getdefault(child.p), getdefault(child.k), getdefault(child.other))
+        @named parent = OccupiedParent(child.x__positional_ = 11)
+        @test received(parent.child) == (11, 3, 4)
+        @named parent = OccupiedParent(child.x = 17)
+        @test received(parent.child) == (2, 17, 4)
+        @named parent = OccupiedParent(child.x__positional = 19)
+        @test received(parent.child) == (2, 3, 19)
+    end
+
+    @testset "Comma and semicolon keyword scope" begin
+        Child(; name, x, gain) = Collision(x; name, x = gain)
+
+        @mtkmodel ScopeParent begin
+            @structural_parameters begin
+                x = 2
+            end
+            @parameters begin
+                g
+            end
+            @components begin
+                comma = Child(x, gain = g)
+                semicolon = Child(x; gain = g)
+                mixed_comma = Collision(x, x = g)
+                mixed_semicolon = Collision(x; x = g)
+            end
+        end
+
+        @named parent = ScopeParent()
+        for child in get_systems(parent)
+            @test getdefault(child.positional_value) == 2
+            gain = getdefault(child.keyword_value)
+            @test isequal(gain, only(get_ps(parent)))
+            @test getmetadata(gain, SymScope) == ParentScope(LocalScope())
+        end
+
+        @named parent = ScopeParent(
+            comma.x = 11, semicolon.x = 11, comma.gain = 17, semicolon.gain = 17,
+            mixed_comma.x__positional = 11, mixed_semicolon.x__positional = 11,
+            mixed_comma.x = 17, mixed_semicolon.x = 17
+        )
+        for child in get_systems(parent)
+            @test getdefault(child.positional_value) == 11
+            @test getdefault(child.keyword_value) == 17
+        end
+    end
+
+    @testset "Overloaded keyword shorthand" begin
+        Tagged(; name, x) = Collision(0; name, x)
+        Tagged(x; name, mode) = Collision(mode; name, x)
+
+        @mtkmodel TaggedParent begin
+            @structural_parameters begin
+                x = 2
+            end
+            @components begin
+                child = Tagged(x)
+            end
+        end
+        @named parent = TaggedParent()
+        @test getdefault(parent.child.keyword_value) == 2
+    end
+
+    @testset "Overloaded shorthand preserves parent scope" begin
+        Scoped(; name, x) = Collision(0; name, x)
+        Scoped(x; name) = Collision(1; name, x)
+        @mtkmodel ScopedParent begin
+            @parameters begin
+                x
+            end
+            @components begin
+                child = Scoped(x)
+            end
+        end
+        @named parent = ScopedParent()
+        @test getdefault(parent.child.positional_value) == 0
+        binding = getdefault(parent.child.keyword_value)
+        @test isequal(binding, only(get_ps(parent)))
+        @test getmetadata(binding, SymScope) == ParentScope(LocalScope())
+    end
+
+    @testset "Component array keyword overrides" begin
+        function VectorChild(; name, x::Vector)
+            @parameters received[1:length(x)] = x
+            return System(Equation[], t, [], [received]; name)
+        end
+        function ScalarChild(; name, x::Int)
+            @parameters received = x
+            return System(Equation[], t, [], [received]; name)
+        end
+
+        @mtkmodel ArrayParent begin
+            @components begin
+                child = [VectorChild(; x = [i, i + 1]) for i in 1:2]
+                loop = for i in 1:2
+                    VectorChild(; x = [i, i + 1])
+                end
+                shared = [ScalarChild(; x = i) for i in 1:2]
+                indexed = for i in 1:2
+                    ScalarChild(x = i)
+                end
+                vectors = [VectorChild(x = [i, i + 1]) for i in 1:2]
+            end
+        end
+
+        values(parent) = [getdefault(sys.received) for sys in get_systems(parent)]
+        @named parent = ArrayParent()
+        @test values(parent) == [[1, 2], [2, 3], [1, 2], [2, 3], 1, 2, 1, 2, [1, 2], [2, 3]]
+
+        @named parent = ArrayParent(
+            child.x = [11, 12], loop.x = [21, 22], shared.x = 7,
+            indexed.x = [8, 9], vectors.x = [[31, 32], [41, 42]]
+        )
+        @test values(parent) == [[11, 12], [11, 12], [21, 22], [21, 22], 7, 7, 8, 9, [31, 32], [41, 42]]
+    end
+
+    @testset "Legacy keyword shorthand" begin
+        function Shorthand(; name, x)
+            @parameters forwarded = x
+            return System(Equation[], t, [], [forwarded]; name)
+        end
+
+        @mtkmodel ShorthandModel begin
+            @parameters begin
+                x
+            end
+        end
+
+        @mtkmodel ShorthandParent begin
+            @structural_parameters begin
+                x = 2
+            end
+            @components begin
+                child = Shorthand(x)
+                model = ShorthandModel(x)
+            end
+        end
+
+        @named parent = ShorthandParent()
+        @test getdefault(parent.child.forwarded) == 2
+        @test getdefault(parent.model.x) == 2
+
+        @named parent = ShorthandParent(child.x = 11, model.x = 11)
+        @test getdefault(parent.child.forwarded) == 11
+        @test getdefault(parent.model.x) == 11
+    end
+end
+
 @testset "Metadata in variables" begin
     metadata = Dict(
         :description => "Variable to test metadata in the Model.structure",
