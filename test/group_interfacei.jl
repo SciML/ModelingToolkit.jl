@@ -2,6 +2,7 @@ include("shared/mtktestset.jl")
 
 @testset "InterfaceI" begin
     @mtktestset("Input Output Test", "input_output_handling.jl")
+    @safetestset "Input Affine Form Test" include("input_affine_form.jl")
     @safetestset "Clock Test" include("clock.jl")
     @mtktestset("Variable binding semantics", "binding_semantics.jl")
     @mtktestset("ODESystem Test", "odesystem.jl")

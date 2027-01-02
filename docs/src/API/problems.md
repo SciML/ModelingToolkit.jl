@@ -154,6 +154,12 @@ ClockPartitionLinearization
 clock_boundary
 ```
 
+The input-affine form of the dynamics, `ẋ = f(x) + g(x) u`, is obtained symbolically by
+
+```@docs
+input_affine_form
+```
+
 There are also utilities for manipulating the results of these analyses in a symbolic context.
 
 ```@docs
