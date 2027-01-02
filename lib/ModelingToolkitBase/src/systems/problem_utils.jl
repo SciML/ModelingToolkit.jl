@@ -2086,7 +2086,15 @@ function float_type_from_varmap(varmap, floatT = Bool)
         is_array_of_symbolics(v) && continue
         v = unwrap_const(v)
         if v isa AbstractArray
-            floatT = promote_type(floatT, typeintersect(eltype(v), Number))
+            elT = typeintersect(eltype(v), Number)
+            if elT isa Union
+                for x in v
+                    x isa Number || continue
+                    floatT = promote_type(floatT, typeof(x))
+                end
+            else
+                floatT = promote_type(floatT, elT)
+            end
         elseif v isa Number
             floatT = promote_type(floatT, typeof(unwrap_const(v)))
         end
