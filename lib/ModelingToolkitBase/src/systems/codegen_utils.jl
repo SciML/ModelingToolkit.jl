@@ -994,6 +994,33 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
 end
 
 """
+    $(TYPEDSIGNATURES)
+
+If `var` is a callable unknown such as `x(t)`, assign to `x` the function that evaluates the
+history with `delayfn_expr` and takes the value of `var` from it with `select`.
+"""
+function push_history_assignment!(assignments, var::SymbolicT, select, delayfn_expr)
+    Moshi.Match.@match var begin
+        BSImpl.Term(; f) && if f isa SymbolicT end => begin
+            rhs = STerm(
+                ComposedFunction, SArgsT((select, delayfn_expr));
+                type = SU.FnType{Tuple, symtype(var), Any}, shape = SU.shape(var)
+            )
+            push!(assignments, Assignment(f, rhs))
+        end
+        _ => nothing
+    end
+    return
+end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Array of the entries `idxs` of the history value `u`, which may be any indexable collection.
+"""
+gather_history(idxs, u) = map(Base.Fix1(getindex, u), idxs)
+
+"""
     build_function_wrapper(sys::AbstractSystem, expr, args, opts::BuildFunctionWrapperOptions)
 
 A wrapper around `build_function` which performs the necessary transformations for
@@ -1057,17 +1084,20 @@ Base.@nospecializeinfer function _build_function_wrapper(
             Base.Fix1, SArgsT((histfn_symbolic, param_arg));
             type = SU.FnType{Tuple, Vector{Real}, Any}, shape = SU.Unknown(1)
         )
-        for (i, var) in enumerate(unknowns(sys))
-            Moshi.Match.@match var begin
-                BSImpl.Term(; f) && if f isa SymbolicT end => begin
-                    rhs = STerm(
-                        ComposedFunction, SArgsT((Base.Fix2(getindex, i), delayfn_expr));
-                        type = SU.FnType{Tuple, Real, Any}, shape = UnitRange{Int}[]
-                    )
-                    push!(assignments, Assignment(f, rhs))
-                end
-                _ => nothing
+        dvs = flat_unknowns(sys)
+        for (i, var) in enumerate(dvs)
+            push_history_assignment!(assignments, var, Base.Fix2(getindex, i), delayfn_expr)
+        end
+        for (var, slots) in compute_array_variable_buffer_idxs([dvs])
+            any(iszero ∘ first, slots) && continue
+            idxs = map(last, slots)
+            contiguous = first(idxs):last(idxs)
+            idxs = reshape(idxs == contiguous ? contiguous : idxs, size(var))
+            if any(!isone ∘ first, SU.shape(var)::SU.ShapeVecT)
+                idxs = Origin(first.(axes(var))...)(idxs)
             end
+            select = Base.Fix1(gather_history, idxs)
+            push_history_assignment!(assignments, var, select, delayfn_expr)
         end
 
         # add extra argument

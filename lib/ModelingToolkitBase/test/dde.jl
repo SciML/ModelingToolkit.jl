@@ -288,3 +288,58 @@ end
     sol = solve(prob, MethodOfSteps(Tsit5()); reltol = 1.0e-10, abstol = 1.0e-10)
     @test sol[y(t)][end] ≈ 0.125 rtol = 1.0e-6
 end
+
+@testset "History of delayed states next to array unknowns" begin
+    @variables w(t) x(..) y(..)[1:2] z(t)[1:2] q(..)[0:1]
+    dz = [D(z[1]) ~ 2 * z[1], D(z[2]) ~ 2 * z[2]]
+    dx = D(x(t)) ~ x(t - 1)
+    dy = [D(y(t)[1]) ~ y(t - 1)[2], D(y(t)[2]) ~ 3 * y(t - 1)[1]]
+    # The state is `u` and the history is `past`, both in the order of `dvs`.
+    @testset "$name" for (name, eqs, dvs, u, past, expected) in (
+            ("scalars", [D(w) ~ 2 * w, dx], [w, x(t)], [3.0, 1.0], [2.0, 11.0], [6.0, 11.0]),
+            ("array before", [dz; dx], [z, x(t)], [3.0, 7.0, 1.0], [2.0, 5.0, 11.0], [6.0, 14.0, 11.0]),
+            ("array after", [dx; dz], [x(t), z], [1.0, 3.0, 7.0], [11.0, 2.0, 5.0], [11.0, 6.0, 14.0]),
+            ("array element", [D(w) ~ 2 * w; dy], [w, y(t)], [3.0, 0.0, 0.0], [2.0, 5.0, 11.0], [6.0, 11.0, 15.0]),
+            (
+                "reordered elements", [D(w) ~ 2 * w; dy], [w, y(t)[2], y(t)[1]],
+                [3.0, 0.0, 0.0], [2.0, 5.0, 11.0], [6.0, 5.0, 33.0],
+            ),
+            (
+                "offset array", [D(w) ~ q(t - 1)[1], 0 ~ q(t)[0] - 4, 0 ~ q(t)[1] - 6], [q(t), w],
+                [7.0, 9.0, 3.0], [2.0, 5.0, 11.0], [5.0, 3.0, 3.0],
+            ),
+        )
+        @named sys = System(eqs, t, dvs, [])
+        f = DDEFunction(complete(sys))
+        @testset "$(nameof(typeof(value))) history" for value in (
+                past, Tuple(past), SVector{length(past)}(past), view(past, :),
+            )
+            h(p, t) = value
+            @test f(u, h, nothing, 0.0) == expected
+            du = similar(u)
+            f(du, u, h, nothing, 0.0)
+            @test du == expected
+        end
+    end
+end
+
+@testset "Delayed arrays with offset axes" begin
+    @variables w(..) q(..)[0:1]
+    algebraic = [0 ~ q(t)[0] - 4, 0 ~ q(t)[1] - 6]
+    rhs(eq) = DDEFunction(complete(System([eq; algebraic], t, [q(t), w(t)], []; name = :sys)))
+    u = [7.0, 9.0, 3.0]
+    h(p, t) = [2.0, 5.0, 11.0]
+    @testset "$name" for (name, delayed, expected) in (
+            ("first element", q(t - 1)[0], [2.0, 3.0, 3.0]),
+            ("second element", q(t - 1)[1], [5.0, 3.0, 3.0]),
+            ("whole array", sum(q(t - 1)), [7.0, 3.0, 3.0]),
+        )
+        f = rhs(D(w(t)) ~ delayed)
+        @test f(u, h, nothing, 0.0) == expected
+        du = similar(u)
+        f(du, u, h, nothing, 0.0)
+        @test du == expected
+    end
+    # Without a delayed read of `q` the rows are 9 + 11, 7 - 4 and 9 - 6.
+    @test rhs(D(w(t)) ~ q(t)[1] + w(t - 1))(u, h, nothing, 0.0) == [20.0, 3.0, 3.0]
+end
