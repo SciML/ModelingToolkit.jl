@@ -69,7 +69,10 @@ and `sparse=true` to make it sparse:
 sparseprob = ODEProblem(sys, Pair[], (0.0, 11.5), jac = true, sparse = true)
 ```
 
-Hard? No! How much did that help?
+We benchmark both problems with `FBDF()`, which uses the Jacobian matrix in
+its default direct linear solve for these problems. For a system of this size,
+automatic algorithm selection can choose a matrix-free iterative solver, where
+providing a sparse Jacobian may offer little speedup.
 
 ```@example sparsejac
 using BenchmarkTools
