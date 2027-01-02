@@ -52,6 +52,7 @@ function __get_literal_unit(x)
     if x isa Pair
         x = x[1]
     end
+    x = x isa Symbolics.Arr ? unwrap(x) : x
     if !(x isa Union{Num, SymbolicT})
         return nothing
     end
