@@ -2168,6 +2168,10 @@ Base.@nospecializeinfer function build_explicit_observed_function(
         ts = map(x -> symbol_to_symbolic(sys, x; allsyms), ts)
     else
         ts = symbol_to_symbolic(sys, ts; allsyms)
+        if ts isa Symbol
+            throw || return nothing
+            Base.throw(ArgumentError(lazy"Symbol $ts is not present in the system."))
+        end
     end
 
     namespace_subs = Dict{SymbolicT, SymbolicT}()
