@@ -729,6 +729,118 @@ function _generate_connectionsets!(
     return add_domain_connection_edge!(connection_state, domain_hyperedge)
 end
 
+"""System metadata key storing paths of connectors exposed at the boundary."""
+struct BoundaryConnectors end
+
+_is_boundary_connector_path(path, ::Nothing) = false
+_is_boundary_connector_path(path, paths) = any(paths) do prefix
+    length(path) == length(prefix) + 1 && all(i -> path[i] == prefix[i], eachindex(prefix))
+end
+
+function _boundary_connector_has_streams(s)
+    return any(v -> get_connection_type(v) === Stream, get_unknowns(s)) ||
+        any(_boundary_connector_has_streams, get_systems(s))
+end
+
+function _find_boundary_connectors!(
+        paths, output_paths, output_flows, s, namespace, hierarchy, inputs, outputs
+    )
+    is_domain_connector(s) && return
+    isconnector(s) || return
+    for v in get_unknowns(s)
+        get_connection_type(v) === Flow || continue
+        vertex = ConnectionVertex(namespace, v, false)
+        flow = variable_from_vertex(hierarchy, vertex)
+        flowbase, _ = split_indexed_var(flow)
+        matches = let flowbase = flowbase
+            var -> isequal(first(split_indexed_var(var)), flowbase)
+        end
+        input_flow = any(matches, inputs)
+        output_flow = any(matches, outputs)
+        input_flow || output_flow || continue
+        if _boundary_connector_has_streams(s)
+            role = output_flow ? "output" : "input"
+            throw(ArgumentError("flow $role on a stream connector is not supported"))
+        end
+        namespace in paths || push!(paths, namespace)
+        if output_flow
+            namespace in output_paths || push!(output_paths, namespace)
+            if !input_flow
+                for output in outputs
+                    matches(output) || continue
+                    any(isequal(output), output_flows) || push!(output_flows, output)
+                end
+            end
+        end
+    end
+    for child in get_systems(s)
+        _find_boundary_connectors!(
+            paths, output_paths, output_flows, child, vcat(namespace, nameof(child)),
+            hierarchy, inputs, outputs
+        )
+    end
+    return nothing
+end
+
+function _open_boundary_connectors(sys, inputs, outputs)
+    output_paths = Vector{Symbol}[]
+    output_flows = SymbolicT[]
+    isempty(inputs) && isempty(outputs) && return sys, output_paths, output_flows
+    parent = get_parent(sys)
+    hierarchy = if isempty(get_systems(sys)) && parent !== nothing &&
+            iscomplete(sys) && iscomplete(parent)
+        parent
+    else
+        sys
+    end
+    paths = Vector{Symbol}[]
+    for s in get_systems(hierarchy)
+        _find_boundary_connectors!(
+            paths, output_paths, output_flows, s, Symbol[nameof(s)], hierarchy, inputs, outputs
+        )
+    end
+    isempty(paths) && return sys, output_paths, output_flows
+    if hierarchy !== sys
+        # Only singleton inner flow sets generate default zero-flow equations.
+        # Use the hierarchy to identify them, preserving every other caller edit.
+        _, (csets, _) = generate_connection_set(hierarchy)
+        filter!(csets) do cset
+            length(cset) == 1 && !only(cset).isouter && only(cset).type === Flow &&
+                _is_boundary_connector_path(only(cset).name, paths)
+        end
+        zero_eqs, _ = generate_connection_equations_and_stream_connections(hierarchy, csets)
+        eqs = copy(get_eqs(sys))
+        # A user-written `0 ~ port.i` in an edited completed system counts as the generated equation.
+        for eq in zero_eqs
+            idx = findlast(isequal(eq), eqs)
+            idx === nothing || deleteat!(eqs, idx)
+        end
+        @reset sys.eqs = eqs
+        return sys, output_paths, output_flows
+    end
+    return setmetadata(sys, BoundaryConnectors, paths), output_paths, output_flows
+end
+
+function _check_boundary_flow_outputs(sys, flows)
+    isempty(flows) && return nothing
+    # Compilers can discard unused unknowns. An exposed boundary flow must instead
+    # have an interior or connection equation that determines it.
+    used = Set{SymbolicT}()
+    for eq in Iterators.flatten((equations(sys), observed(sys)))
+        SU.search_variables!(used, eq; is_atomic = OperatorIsAtomic{Union{Initial, Pre}}())
+    end
+    for flow in flows
+        base, indexed = split_indexed_var(flow)
+        (flow in used || (indexed && base in used)) && continue
+        throw(
+            ExtraVariablesSystemException(
+                "The system is unbalanced: flow output $flow of a top-level connector appears in no equation."
+            )
+        )
+    end
+    return nothing
+end
+
 """
     $(TYPEDSIGNATURES)
 
@@ -742,8 +854,12 @@ function generate_connection_set(sys::AbstractSystem)
     negative_connection_state = NegativeConnectionState()
     # the root system isn't added to the namespace, which we handle by not namespacing it
     sys = toggle_namespacing(sys, false)
+    open_paths = getmetadata(sys, BoundaryConnectors, nothing)::Union{Nothing, Vector{Vector{Symbol}}}
+    if open_paths !== nothing
+        sys = setmetadata(sys, BoundaryConnectors, nothing)
+    end
     sys = generate_connection_set!(
-        connection_state, negative_connection_state, sys, Symbol[]
+        connection_state, negative_connection_state, sys, Symbol[], open_paths
     )
     remove_negative_connections!(connection_state, negative_connection_state)
 
@@ -822,21 +938,38 @@ should be empty. It is essential that the traversal is preorder.
 function generate_connection_set!(
         connection_state::ConnectionState,
         negative_connection_state::NegativeConnectionState,
-        sys::AbstractSystem, namespace::Vector{Symbol}
+        sys::AbstractSystem, namespace::Vector{Symbol}, open_paths::Union{Nothing, Vector{Vector{Symbol}}} = nothing
     )
     initial_len = length(namespace)
     res = _generate_connection_set!(
-        connection_state, negative_connection_state, sys, namespace
+        connection_state, negative_connection_state, sys, namespace, open_paths
     )
     # Enforce postcondition as a sanity check that the recursion is implemented correctly
     length(namespace) == initial_len || throw(NotPossibleError())
     return res
 end
 
+function _add_connector_singletons!(connection_state, s, namespace, open_paths)
+    # Match unknowns(s) order without splitting descendant system names.
+    for v in get_unknowns(s)
+        connection_type = get_connection_type(v)
+        (connection_type === Flow || connection_type === Stream) || continue
+        vertex = ConnectionVertex(namespace, v, false)
+        _is_boundary_connector_path(vertex.name, open_paths) && continue
+        add_connection_edge!(connection_state, (vertex,))
+    end
+    for child in get_systems(s)
+        push!(namespace, nameof(child))
+        _add_connector_singletons!(connection_state, child, namespace, open_paths)
+        pop!(namespace)
+    end
+    return nothing
+end
+
 function _generate_connection_set!(
         connection_state::ConnectionState,
         negative_connection_state::NegativeConnectionState,
-        sys::AbstractSystem, namespace::Vector{Symbol}
+        sys::AbstractSystem, namespace::Vector{Symbol}, open_paths::Union{Nothing, Vector{Vector{Symbol}}} = nothing
     )
     # This function recurses down the system tree. Each system adds its name and pops
     # it before returning. We don't add the root system, which is handled by assuming
@@ -869,16 +1002,12 @@ function _generate_connection_set!(
         isconnector(s) || continue
         is_domain_connector(s) && continue
         push!(namespace, nameof(s))
-        for v in unknowns(s)
-            connection_type = get_connection_type(v)
-            (connection_type === Flow || connection_type === Stream) || continue
-            add_connection_edge!(connection_state, (ConnectionVertex(namespace, v, false),))
-        end
+        _add_connector_singletons!(connection_state, s, namespace, open_paths)
         pop!(namespace)
     end
     new_systems = System[]
     for s in subsys
-        news = generate_connection_set!(connection_state, negative_connection_state, s, namespace)
+        news = generate_connection_set!(connection_state, negative_connection_state, s, namespace, open_paths)
         push!(new_systems, news)
     end
     # recurse down the hierarchy

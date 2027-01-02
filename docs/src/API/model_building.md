@@ -94,6 +94,9 @@ Connection
 ```
 
 Connections can be expanded using `expand_connections`.
+`mtkcompile` omits the default zero-flow equations for top-level connectors whose flow
+variables appear in `inputs`, `disturbance_inputs`, or `outputs`; see
+[Specifying inputs and outputs to `mtkcompile`](@ref connector_flow_io).
 
 ```@docs
 expand_connections

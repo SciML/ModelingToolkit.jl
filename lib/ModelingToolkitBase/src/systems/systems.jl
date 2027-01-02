@@ -89,13 +89,31 @@ once — calling `mtkcompile` on an already-compiled system throws
 - `inputs`: Variables to treat as inputs. They are converted to parameters and are allowed
   to be unconnected, permitting models where `n_unknowns = n_equations - n_inputs`. Array
   variables must have known shape and be passed either whole or fully scalarized in sorted
-  order.
-- `outputs`: Variables to treat as outputs of the compiled system.
+  order. If a `Flow` variable of one of the system's own top-level connectors (including
+  connector-array elements or a connector nested in one) is listed here, that connector
+  has the default `0 ~ flow` equations for all its flow variables (including whole arrays)
+  omitted, even when it is connected inside the model.
+  Flows of subcomponents' connectors are unaffected.
+- `outputs`: Variables to treat as outputs of the compiled system. A `Flow` variable of
+  one of the system's own top-level connectors (including connector-array elements or a
+  connector nested in one) causes MTK to omit the default `0 ~ flow` equations for all
+  flow variables (including whole arrays) of its owning connector, even when connected
+  inside the model. Explicit connection equations and child connectors' zero-flow
+  equations are still generated. Flows of subcomponents' connectors
+  are unaffected. Potential outputs leave the default zero-flow equations unchanged. Flow
+  inputs or outputs on connectors containing stream variables, including in nested
+  connectors, throw an error.
 - `disturbance_inputs`: Inputs that represent disturbances. Like `inputs`, they are
-  converted to parameters and excluded from the equation/unknown balance check.
+  converted to parameters and excluded from the equation/unknown balance check. A `Flow`
+  variable of one of the system's own top-level connectors (including connector-array
+  elements or a connector nested in one) causes MTK to omit the default `0 ~ flow`
+  equations for all flow variables (including whole arrays) of its owning connector, even
+  when connected inside the model. Flows of subcomponents' connectors are unaffected.
 - `fully_determined = true`: Whether to throw an error when the system is unbalanced, i.e.
   when the number of equations differs from the number of unknowns after `inputs` and
-  `disturbance_inputs` have been removed. Passing `false` (or `nothing`) skips the check.
+  `disturbance_inputs` have been removed. Passing `false` (or `nothing`) skips the balance
+  check, but a top-level connector flow listed in `outputs` and not also in `inputs`
+  or `disturbance_inputs` must still appear in an equation.
 - `additional_passes = ()`: A collection of functions applied to the system, in order,
   after the built-in compilation passes have run. Each takes and returns a system.
 - `split = true`: Whether the compiled system uses the split parameter representation,
@@ -155,6 +173,13 @@ function mtkcompile(
         :mtkcompile, :underconstrained_variables => InfoLevel
     )
     isscheduled(sys) && throw(RepeatedStructuralSimplificationError())
+    # Canonicalize types of arguments to prevent repeated compilation of inner methods.
+    inputs = canonicalize_io(unwrap_vars(inputs), "input")
+    outputs = canonicalize_io(unwrap_vars(outputs), "output")
+    disturbance_inputs = canonicalize_io(unwrap_vars(disturbance_inputs), "disturbance input")
+    all_inputs = isempty(disturbance_inputs) ? inputs :
+        isempty(inputs) ? disturbance_inputs : union(inputs, disturbance_inputs)
+    sys, boundary_outputs, boundary_flows = _open_boundary_connectors(sys, all_inputs, outputs)
     warn_unbalanced_connectors(sys, verbose)
     if !homotopy
         sys = strip_homotopy(sys)
@@ -164,15 +189,24 @@ function mtkcompile(
     # integrate with the reversible transformation API.
     sys = with_reversible_transformation(sys, UnhackSystemTransformation)
 
-    # Canonicalize types of arguments to prevent repeated compilation of inner methods
-    inputs = canonicalize_io(unwrap_vars(inputs), "input")
-    outputs = canonicalize_io(unwrap_vars(outputs), "output")
-    disturbance_inputs = canonicalize_io(unwrap_vars(disturbance_inputs), "disturbance input")
-    newsys = _mtkcompile(
-        sys;
-        inputs, outputs, disturbance_inputs, additional_passes, verbose,
-        kwargs...
-    )
+    newsys = try
+        _mtkcompile(
+            sys;
+            inputs, outputs, disturbance_inputs, additional_passes, verbose, boundary_flows,
+            kwargs...
+        )
+    catch err
+        if !isempty(boundary_outputs) && nameof(typeof(err)) in UNBALANCED_SYSTEM_EXCEPTIONS &&
+                _toggle_enabled(verbose, :unbalanced_connector)
+            context = join(
+                map(boundary_outputs) do path
+                    "The default zero-flow equations of connector `$(join(path, NAMESPACE_SEPARATOR))` were omitted because its flow is listed as an output."
+                end, "\n"
+            )
+            @info context
+        end
+        rethrow()
+    end
     # Diagnostics that have no `verbose` keyword (passes, `remake`, ...) read this value
     # with `_system_verbosity`.
     newsys = _set_system_verbosity(newsys, verbose)
@@ -181,6 +215,9 @@ function mtkcompile(
     end
     # a pass can return a system without this metadata
     newsys = _set_system_verbosity(newsys, verbose)
+    if getmetadata(sys, BoundaryConnectors, nothing) !== nothing
+        sys = setmetadata(sys, BoundaryConnectors, nothing)
+    end
     @reset newsys.parent = toggle_namespacing(sys, false)
     # Record the choice so systems derived from `newsys` (initialization system, event
     # affect systems) are compiled with the same `homotopy` setting.
@@ -229,8 +266,12 @@ function scalarized_vars(vars)
 end
 
 function _mtkcompile(
-        sys::AbstractSystem; verbose::MTKVerbosity = DEFAULT_MTK_VERBOSE, kwargs...
+        sys::AbstractSystem; verbose::MTKVerbosity = DEFAULT_MTK_VERBOSE,
+        boundary_flows = SymbolicT[], kwargs...
     )
+    check_boundary_flows = let flows = boundary_flows
+        expanded -> _check_boundary_flow_outputs(expanded, flows)
+    end
     # Extract poissonians to jumps first (before checking for existing jumps)
     if !isempty(poissonians(sys))
         sys = extract_poissonians_to_jumps(sys; kwargs...)
@@ -239,6 +280,7 @@ function _mtkcompile(
     # For systems with jumps, skip full structural simplification to preserve
     # variables that only appear in jumps.
     if !isempty(jumps(sys))
+        isempty(boundary_flows) || _check_boundary_flow_outputs(expand_connections(sys), boundary_flows)
         # If brownians are present, extract them to noise_eqs for SDEProblem construction.
         # If noise_eqs is already set, return as-is (no need to convert).
         if !isempty(brownians(sys))
@@ -252,12 +294,13 @@ function _mtkcompile(
         sys = noise_to_brownians(sys; names = :αₘₜₖ)
     end
     if !has_some_equations(sys) && !is_time_dependent(sys) && !_iszero(cost(sys))
+        isempty(boundary_flows) || _check_boundary_flow_outputs(expand_connections(sys), boundary_flows)
         return simplify_optimization_system(sys; verbose, kwargs...)::System
     end
     if !isempty(brownians(sys))
-        return simplify_sde_system(sys; verbose, kwargs...)
+        return simplify_sde_system(sys; verbose, check_boundary_flows, kwargs...)
     end
-    return __mtkcompile(sys; verbose, kwargs...)
+    return __mtkcompile(sys; verbose, check_boundary_flows, kwargs...)
 end
 
 function __mtkcompile(
@@ -266,9 +309,10 @@ function __mtkcompile(
         outputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
         disturbance_inputs::OrderedSet{SymbolicT} = OrderedSet{SymbolicT}(),
         fully_determined = true, verbose::MTKVerbosity = DEFAULT_MTK_VERBOSE,
-        kwargs...
+        check_boundary_flows = identity, kwargs...
     )
     sys = expand_connections(sys)
+    check_boundary_flows(sys)
     sys = discrete_unknowns_to_parameters(sys)
     sys = discover_globalscoped(sys)
     sys = apply_limited_lowering(sys)

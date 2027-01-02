@@ -1,4 +1,5 @@
 using Test
+using Accessors: @set
 import SciMLLogging
 using ModelingToolkitBase, OrdinaryDiffEq
 using OrdinaryDiffEqRosenbrock, OrdinaryDiffEqBDF
@@ -150,6 +151,337 @@ end
         @test sol[sys.resistor.v] == sol[sys.source.p.v] - sol[sys.capacitor.p.v]
     end
 end
+@testset "Nested connector equation order" begin
+    @connector function OrderedOuterPort(; name)
+        @named a = Pin()
+        @named b = Pin()
+        vars = @variables w(t) j(t) [connect = Flow]
+        System(Equation[], t, vars, []; name, systems = [a, b])
+    end
+    @component function OrderedPortBox(; name)
+        @named o = OrderedOuterPort()
+        @named q = Pin()
+        @named r1 = Resistor()
+        @named r2 = Resistor()
+        System(
+            [connect(o.a, r1.p), connect(o.b, r2.p), connect(r1.n, r2.n, q), o.w ~ o.j],
+            t; name, systems = [o, q, r1, r2]
+        )
+    end
+    @named o2 = OrderedOuterPort()
+    @named pin = Pin()
+    @named box = OrderedPortBox()
+    @named model = System(
+        [
+            connect(o2.a, box.o.a), connect(o2.b, box.o.b), connect(pin, box.q),
+            o2.a.v ~ 1, o2.b.v ~ 2, o2.w ~ box.o.w,
+        ],
+        t; systems = [o2, pin, box]
+    )
+    eqs = equations(expand_connections(model))
+    boundary_zeros = [0 ~ o2.j, 0 ~ o2.a.i, 0 ~ o2.b.i, 0 ~ pin.i]
+    @test isequal(filter(eq -> any(isequal(eq), boundary_zeros), eqs), boundary_zeros)
+
+    # Non-connector descendants also contribute their declared flow variables.
+    @variables f(t) [connect = Flow]
+    @named child = System(Equation[], t, [f], [])
+    @connector function OrdinaryChildPort(; name, child)
+        System(Equation[], t; name, systems = [child])
+    end
+    @named outer = OrdinaryChildPort(; child)
+    @named with_child = System(Equation[], t; systems = [outer])
+    @test any(isequal(0 ~ outer.child.f), equations(expand_connections(with_child)))
+end
+
+@testset "Flow variables at connector boundaries" begin
+    @named port_1 = Pin()
+    @named port_10 = Pin()
+    @named boundary = System(
+        [port_1.v ~ 2 * port_1.i, port_10.v ~ 0], t; systems = [port_1, port_10]
+    )
+    boundary = complete(boundary; flatten = false)
+    prepared, _, _ = ModelingToolkitBase._open_boundary_connectors(
+        boundary, ModelingToolkitBase.unwrap_vars([boundary.port_1.i]), []
+    )
+    eqs = equations(expand_connections(prepared))
+    @test !any(eq -> isequal(eq, 0 ~ boundary.port_1.i), eqs)
+    @test any(eq -> isequal(eq, 0 ~ boundary.port_10.i), eqs)
+    automatic = mtkcompile(
+        boundary; inputs = [boundary.port_1.i], outputs = [boundary.port_1.v]
+    )
+    expected = mtkcompile(
+        prepared; inputs = [boundary.port_1.i], outputs = [boundary.port_1.v]
+    )
+    @test isequal(equations(automatic), equations(expected))
+    @test isequal(observed(automatic), observed(expected))
+    @test isequal(parameters(automatic), parameters(expected))
+
+    # A potential input and a flow output reverse the boundary causality.
+    flow_output = mtkcompile(
+        boundary; inputs = [boundary.port_1.v], outputs = [boundary.port_1.i]
+    )
+    port_values = Dict(
+        value(boundary.port_1.v) => 6.0, value(boundary.port_1.i) => 3.0,
+        value(boundary.port_10.v) => 0.0, value(boundary.port_10.i) => 0.0
+    )
+    @test all([equations(flow_output); observed(flow_output)]) do eq
+        residual = SU.substitute(eq.rhs - eq.lhs, port_values; fold = Val(true))
+        iszero(SU.unwrap_const(residual)) === true
+    end
+    # A potential output alone must preserve the connector's zero-flow equation.
+    potential_boundary, _, _ = ModelingToolkitBase._open_boundary_connectors(
+        boundary, [], ModelingToolkitBase.unwrap_vars([boundary.port_1.v])
+    )
+    @test potential_boundary === boundary
+    @test mtkcompile(boundary; outputs = [boundary.port_1.v]) isa System
+
+    # Omitting a connector's zero-flow equation must preserve its child's zero-flow equation.
+    @connector function OuterBoundaryPort(; name)
+        @named pin = Pin()
+        vars = @variables p(t) f(t) [connect = Flow]
+        System(Equation[], t, vars, []; name, systems = [pin])
+    end
+    @named o = OuterBoundaryPort()
+    @named outer_boundary = System(
+        [o.p ~ o.f, o.pin.v ~ 0], t; systems = [o]
+    )
+    outer_prepared, _, _ = ModelingToolkitBase._open_boundary_connectors(
+        outer_boundary, ModelingToolkitBase.unwrap_vars([o.f]), []
+    )
+    @test any(
+        eq -> isequal(eq, 0 ~ o.pin.i),
+        equations(expand_connections(outer_prepared))
+    )
+
+    @connector function NestedBoundaryPort(; name)
+        @named pin = Pin()
+        @named pin2 = Pin()
+        System(Equation[], t; name, systems = [pin, pin2])
+    end
+    @named nested = NestedBoundaryPort()
+    @named nested_boundary = System(
+        [nested.pin.v ~ 2 * nested.pin.i, nested.pin2.v ~ 0], t; systems = [nested]
+    )
+    nested_prepared, _, _ = ModelingToolkitBase._open_boundary_connectors(
+        nested_boundary, ModelingToolkitBase.unwrap_vars([nested.pin.i]), []
+    )
+    nested_eqs = equations(expand_connections(nested_prepared))
+    @test any(eq -> isequal(eq, 0 ~ nested.pin2.i), nested_eqs)
+    @test !any(eq -> isequal(eq, 0 ~ nested.pin.i), nested_eqs)
+    nested_automatic = mtkcompile(
+        nested_boundary; inputs = [nested.pin.i], outputs = [nested.pin.v]
+    )
+    nested_expected = mtkcompile(
+        nested_prepared; inputs = [nested.pin.i], outputs = [nested.pin.v]
+    )
+    @test isequal(equations(nested_automatic), equations(nested_expected))
+    @test isequal(observed(nested_automatic), observed(nested_expected))
+    disturbance = mtkcompile(
+        nested_boundary; disturbance_inputs = [nested.pin.i], outputs = [nested.pin.v]
+    )
+    disturbance_expected = mtkcompile(
+        nested_prepared; disturbance_inputs = [nested.pin.i], outputs = [nested.pin.v]
+    )
+    @test isequal(equations(disturbance), equations(disturbance_expected))
+    @test isequal(observed(disturbance), observed(disturbance_expected))
+    @test isequal(parameters(disturbance), parameters(disturbance_expected))
+
+    struct BoundaryMetadata end
+    @named homotopy_boundary = System(
+        [port_1.v ~ ModelingToolkitBase.homotopy(2 * port_1.i, 3 * port_1.i)],
+        t; systems = [port_1], metadata = [BoundaryMetadata => :before]
+    )
+    completed_boundary = SU.setmetadata(complete(homotopy_boundary), BoundaryMetadata, :after)
+    flattened = mtkcompile(
+        completed_boundary; inputs = [port_1.i], outputs = [port_1.v], homotopy = false
+    )
+    unflattened = mtkcompile(
+        homotopy_boundary; inputs = [port_1.i], outputs = [port_1.v], homotopy = false
+    )
+    @test getmetadata(flattened, BoundaryMetadata, nothing) === :after
+    @test getmetadata(homotopy_boundary, BoundaryMetadata, nothing) === :before
+    @test !ModelingToolkitBase.has_homotopy_in_equations(equations(flattened))
+    @test !ModelingToolkitBase.has_homotopy_in_equations(observed(flattened))
+    @test isequal(equations(flattened), equations(unflattened))
+    @test isequal(observed(flattened), observed(unflattened))
+
+    @connector function ArrayBoundaryPort(; name)
+        vars = @variables v(t)[1:2] i(t)[1:2] [connect = Flow]
+        System(Equation[], t, vars, []; name)
+    end
+    @named array_port = ArrayBoundaryPort()
+    @named array_boundary = System(
+        [array_port.v ~ 2 .* array_port.i], t; systems = [array_port]
+    )
+    @test mtkcompile(
+        array_boundary; inputs = [array_port.i], outputs = [array_port.v]
+    ) isa System
+    @test mtkcompile(
+        array_boundary; inputs = collect(array_port.i), outputs = [array_port.v]
+    ) isa System
+    @test mtkcompile(
+        array_boundary; inputs = [array_port.v], outputs = [array_port.i[1]]
+    ) isa System
+    @named ports[1:2] = Pin()
+    @named ports_boundary = System(
+        [ports[1].v ~ 2 * ports[1].i, ports[2].v ~ 0], t; systems = ports
+    )
+    ports_compiled = mtkcompile(
+        ports_boundary; inputs = [ports[1].i], outputs = [ports[1].v]
+    )
+    ports_eqs = [equations(ports_compiled); observed(ports_compiled)]
+    for (i, is_zero) in ((1, false), (2, true))
+        found = any(ports_eqs) do eq
+            isequal(eq, ports[i].i ~ 0) || isequal(eq, 0 ~ ports[i].i)
+        end
+        @test found == is_zero
+    end
+
+    @connector function StreamBoundaryPort(; name)
+        vars = @variables p(t) f(t) [connect = Flow] h(t) [connect = Stream]
+        System(Equation[], t, vars, []; name)
+    end
+    @named stream_port = StreamBoundaryPort()
+    @named stream_boundary = System(Equation[], t; systems = [stream_port])
+    @test_throws "flow input on a stream connector" mtkcompile(
+        stream_boundary; inputs = [stream_port.f]
+    )
+    @test_throws "flow input on a stream connector" mtkcompile(
+        stream_boundary; disturbance_inputs = [stream_port.f]
+    )
+    @test_throws "flow output on a stream connector" mtkcompile(
+        stream_boundary; outputs = [stream_port.f]
+    )
+    # Keep the original structural error and report boundary context separately.
+    balance_error = if @isdefined(ModelingToolkit)
+        ModelingToolkit.StateSelection.ExtraVariablesSystemException
+    else
+        ModelingToolkitBase.ExtraVariablesSystemException
+    end
+    @test_logs (:info, r"The default zero-flow equations of connector `port_1` were omitted because its flow is listed as an output") begin
+        @test_throws balance_error mtkcompile(boundary; outputs = [port_1.i])
+    end
+    @test_logs begin
+        @test_throws balance_error mtkcompile(boundary; outputs = [port_1.i], verbose = false)
+    end
+    @named unbalanced_boundary = System(Equation[], t; systems = [port_1])
+    for fully_determined in (true, false, nothing)
+        @test_logs (:info, r"The default zero-flow equations of connector `port_1` were omitted because its flow is listed as an output") begin
+            @test_throws ModelingToolkitBase.ExtraVariablesSystemException mtkcompile(
+                unbalanced_boundary; inputs = [port_1.v], outputs = [port_1.i], fully_determined
+            )
+        end
+    end
+    @named c0 = System(
+        [port_1.v ~ 2 * port_1.i], t; systems = [port_1]
+    )
+    if @isdefined(ModelingToolkit)
+        @test_logs begin
+            @test_throws ModelingToolkit.IONotFoundError mtkcompile(
+                c0; outputs = [c0.port_1.i]
+            )
+        end
+    else
+        @test_logs begin
+            @test isequal(equations(mtkcompile(c0; outputs = [c0.port_1.i])), equations(mtkcompile(c0)))
+        end
+    end
+
+end
+
+@testset "Boundary connector system preservation" begin
+    @named port = Pin()
+    @named resistor = Resistor(R = 2.0)
+    @named ground = Ground()
+    @named circuit = System(
+        [port.v ~ 2 * port.i, connect(port, resistor.p), connect(resistor.n, ground.g)],
+        t; systems = [port, resistor, ground]
+    )
+    expanded = expand_connections(circuit)
+    hierarchical_completion = complete(expanded; flatten = false)
+    prepared, _, _ = ModelingToolkitBase._open_boundary_connectors(
+        hierarchical_completion, ModelingToolkitBase.unwrap_vars([port.i]), []
+    )
+    @test isequal(equations(prepared), equations(hierarchical_completion))
+    for sys in (expanded, complete(expanded))
+        @testset "Expanded connections" begin
+            prepared, _, _ = ModelingToolkitBase._open_boundary_connectors(
+                sys, ModelingToolkitBase.unwrap_vars([port.i]), []
+            )
+            @test isequal(equations(prepared), equations(sys))
+            compiled = mtkcompile(
+                sys; inputs = [port.i], outputs = [port.v], fully_determined = false
+            )
+            values = Dict(
+                value(k) => v for (k, v) in [
+                        port.i => 2.0, port.v => 4.0, resistor.R => 2.0,
+                        resistor.i => 2.0, resistor.v => 4.0,
+                        resistor.p.i => 2.0, resistor.p.v => 4.0,
+                        resistor.n.i => -2.0, resistor.n.v => 0.0,
+                        ground.g.i => 2.0, ground.g.v => 0.0,
+                    ]
+            )
+            @test all(observed(compiled)) do eq
+                residual = SU.substitute(eq.rhs - eq.lhs, values; fold = Val(true))
+                iszero(SU.unwrap_const(residual)) === true
+            end
+        end
+    end
+
+    @named boundary = System([port.v ~ 2 * port.i], t; systems = [port])
+    completed = complete(boundary)
+    @variables x(t)
+    @parameters k
+    modified = @set completed.eqs = [port.v ~ 3 * port.i, 0 ~ port.i, D(x) ~ -k * x]
+    modified = @set modified.unknowns = [ModelingToolkitBase.get_unknowns(modified); value(x)]
+    modified = @set modified.ps = [ModelingToolkitBase.get_ps(modified); value(k)]
+    prepared, _, _ = ModelingToolkitBase._open_boundary_connectors(
+        modified, ModelingToolkitBase.unwrap_vars([port.i]), []
+    )
+    @test any(eq -> isequal(eq, port.v ~ 3 * port.i), equations(prepared))
+    @test any(isequal(value(x)), unknowns(prepared))
+    @test any(isequal(value(k)), parameters(prepared))
+    compiled = mtkcompile(modified; inputs = [port.i], outputs = [port.v])
+    @test any(eq -> isequal(eq, port.v ~ 3 * port.i), observed(compiled))
+    @test any(eq -> isequal(eq, D(x) ~ -k * x), equations(compiled))
+    @test any(isequal(value(k)), parameters(compiled))
+    parent = ModelingToolkitBase.get_parent(mtkcompile(boundary; inputs = [port.i]))
+    @test getmetadata(parent, ModelingToolkitBase.BoundaryConnectors, nothing) === nothing
+end
+
+@testset "Boundary connector names" begin
+    @named other = Pin()
+    for name in (Symbol("sub_a₊b"), Symbol("a.b"))
+        @testset "$name" begin
+            port = Pin(; name)
+            @named boundary = System(
+                [port.v ~ 2 * port.i, other.v ~ 0], t; systems = [port, other]
+            )
+            prepared, _, _ = ModelingToolkitBase._open_boundary_connectors(
+                boundary, ModelingToolkitBase.unwrap_vars([port.i]), []
+            )
+            eqs = equations(expand_connections(prepared))
+            @test !any(eq -> isequal(eq, 0 ~ port.i), eqs)
+            @test any(eq -> isequal(eq, 0 ~ other.i), eqs)
+            @test mtkcompile(boundary; inputs = [port.i], outputs = [port.v]) isa System
+        end
+    end
+    @connector function NamedBoundaryPort(; name)
+        pin = Pin(; name = Symbol("p₊1"))
+        System(Equation[], t; name, systems = [pin])
+    end
+    @named outer = NamedBoundaryPort()
+    pin = getproperty(outer, Symbol("p₊1"))
+    @named boundary = System([pin.v ~ 2 * pin.i, other.v ~ 0], t; systems = [outer, other])
+    prepared, _, _ = ModelingToolkitBase._open_boundary_connectors(
+        boundary, ModelingToolkitBase.unwrap_vars([pin.i]), []
+    )
+    eqs = equations(expand_connections(prepared))
+    @test !any(eq -> isequal(eq, 0 ~ pin.i), eqs)
+    @test any(eq -> isequal(eq, 0 ~ other.i), eqs)
+    @test mtkcompile(boundary; inputs = [pin.i], outputs = [pin.v]) isa System
+end
+
 #using Plots
 #plot(sol)
 
