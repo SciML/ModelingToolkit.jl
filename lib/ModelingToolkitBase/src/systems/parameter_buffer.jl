@@ -630,6 +630,28 @@ function SymbolicIndexingInterface.set_parameter!(
     return nothing
 end
 
+restore_static_buffer(old, new) = new
+
+function restore_static_buffer(old::StaticArray, new)
+    return similar_type(old, eltype(new))(new)
+end
+
+function restore_static_buffer(old::BlockedArray, new::BlockedArray)
+    data = restore_static_buffer(parent(old), parent(new))
+    return data === parent(new) ? new : BlockedArray(data, axes(old))
+end
+
+function restore_static_buffers(old::MTKParameters, new::MTKParameters)
+    return MTKParameters(
+        restore_static_buffer(old.tunable, new.tunable),
+        restore_static_buffer(old.initials, new.initials),
+        map(restore_static_buffer, old.discrete, new.discrete),
+        map(restore_static_buffer, old.constant, new.constant),
+        map(restore_static_buffer, old.nonnumeric, new.nonnumeric),
+        new.caches,
+    )
+end
+
 function restore_static_buffers(oldbufs::Tuple, newbufs::Tuple)
     return ntuple(Val(length(newbufs))) do i
         similar_type.(oldbufs[i], eltype(newbufs[i]))(newbufs[i])
@@ -1273,6 +1295,10 @@ function SymbolicIndexingInterface.with_updated_parameter_timeseries_values(
         ::AbstractSystem, ps::MTKParameters,
         args::Pair{<:Any, <:NestedGetIndex}...
     )
+    discrete = map(ps.discrete) do buf
+        ArrayInterface.ismutable(parent(buf)) ? buf : BlockedArray(collect(buf), axes(buf))
+    end
+    ps = @set ps.discrete = discrete
     for (i, ngi) in args
         for (j, val) in enumerate(ngi.x)
             copyto!(view(ps.discrete[j], Block(i)), val)

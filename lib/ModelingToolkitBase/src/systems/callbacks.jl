@@ -850,11 +850,11 @@ end
 ####################################
 
 """
-    ExplicitAffect{DVS, PS, UF, PF}
+    ExplicitAffect
 
 Callable struct representing a compiled explicit affect (one with no algebraic equations).
 Invokes `u_up!` to update state variables and `p_up!` to update discrete parameters, then
-optionally resets aggregated jumps. Created by [`compile_explicit_affect`](@ref).
+optionally resets aggregated jumps. Immutable state buffers use out-of-place writeback. Created by [`compile_explicit_affect`](@ref).
 
 # Fields
 - `dvs_to_update`: symbolic unknowns modified by this affect (emptiness is checked at call time)
@@ -863,22 +863,127 @@ optionally resets aggregated jumps. Created by [`compile_explicit_affect`](@ref)
 - `u_up!`: compiled in-place function that writes updated state into the integrator
 - `p_up!`: compiled in-place function that writes updated parameters into the integrator
 """
-struct ExplicitAffect{DVS, PS, UF, PF}
+struct ExplicitAffect{DVS, PS, UF, UOOP, PF, POOP, US, PSOP}
     dvs_to_update::DVS
     ps_to_update::PS
     reset_jumps::Bool
     u_up!::UF
+    u_up::UOOP
     p_up!::PF
+    p_up::POOP
+    u_setter_oop::US
+    p_setter_oop::PSOP
+end
+
+# Immutable wrappers and direct-field providers require the in-place updater.
+function _affect_inplace(integ)
+    !ismutable(integ) && return true
+    !applicable(state_values, integ) && return true
+    u = state_values(integ)
+    u === nothing && return false
+    ArrayInterface.ismutable(u) || return false
+    try
+        return SciMLBase.isinplace(SciMLBase.get_sol(integ).prob)
+    catch
+        return true
+    end
+end
+
+function _write_affect_state!(integ, setter, values)
+    u = state_values(integ)
+    if u !== nothing
+        T = eltype(u)
+        values = map(v -> v isa AbstractArray ? convert.(T, v) : convert(T, v), values)
+    end
+    new_u, _ = setter(integ, values)
+    integ.u = if u === nothing
+        new_u !== nothing && eltype(new_u) === Any ? map(Float64, new_u) : new_u
+    elseif new_u === nothing
+        similar(u, 0)
+    else
+        convert(typeof(u), new_u)
+    end
+    return nothing
+end
+
+function _write_affect_parameters!(integ, setter, values)
+    integ.p = setter(integ, values)
+    finalize_parameters_hook!(integ, nothing)
+    return nothing
+end
+
+function _compile_affect_parameter_setter(sys, syms)
+    isempty(syms) && return nothing
+    remake_parameters = setp_oop(sys, syms)
+    write_parameters! = setp(sys, syms; run_hook = false)
+    indices = map(sym -> parameter_index(sys, sym), syms)
+    return function (integ, values)
+        p = parameter_values(integ)
+        params = SciMLBase.unwrap_parameters(p)
+        new_p = if params isa MTKParameters
+            writable = all(indices) do index
+                index isa ParameterIndex || return false
+                (; portion, idx) = index
+                if portion isa SciMLStructures.Tunable
+                    return ArrayInterface.ismutable(params.tunable)
+                elseif portion isa SciMLStructures.Initials
+                    return ArrayInterface.ismutable(params.initials)
+                end
+                buffers = if portion isa SciMLStructures.Discrete
+                    params.discrete
+                elseif portion isa SciMLStructures.Constants
+                    params.constant
+                elseif portion === NONNUMERIC_PORTION
+                    params.nonnumeric
+                elseif portion isa SciMLStructures.Caches
+                    params.caches
+                else
+                    return false
+                end
+                buffer = buffers[idx[1]]
+                if length(idx) > 2
+                    buffer = buffer[idx[2]]
+                end
+                return ArrayInterface.ismutable(buffer isa BlockedArray ? parent(buffer) : buffer)
+            end
+            if writable
+                write_parameters!(params, values)
+                return p
+            end
+            restore_static_buffers(params, SciMLBase.unwrap_parameters(remake_parameters(integ, values)))
+        elseif params isa AbstractArray
+            if ArrayInterface.ismutable(params)
+                write_parameters!(params, values)
+                return p
+            end
+            buffer = Array(params)
+            write_parameters!(buffer, values)
+            ArrayInterface.restructure(params, buffer)
+        else
+            return remake_parameters(integ, values)
+        end
+        return p isa SciMLBase.DespecializedParameters ?
+            SciMLBase.DespecializedParameters(new_p) : new_p
+    end
 end
 
 function (ea::ExplicitAffect)(integ)
-    isempty(ea.dvs_to_update) || ea.u_up!(integ)
-    isempty(ea.ps_to_update) || ea.p_up!(integ)
+    if _affect_inplace(integ)
+        isempty(ea.dvs_to_update) || ea.u_up!(integ)
+        isempty(ea.ps_to_update) || ea.p_up!(integ)
+    else
+        # `Pre` values come from `integ`, so evaluate before assigning `integ.u`.
+        p_values = ea.p_setter_oop === nothing ? nothing : ea.p_up(integ)
+        ea.u_setter_oop === nothing ||
+            _write_affect_state!(integ, ea.u_setter_oop, ea.u_up(integ))
+        ea.p_setter_oop === nothing ||
+            _write_affect_parameters!(integ, ea.p_setter_oop, p_values)
+    end
     return ea.reset_jumps && reset_aggregated_jumps!(integ)
 end
 
 """
-    ImplicitAffect{DVS, PS, AFFSYS, AFF, UG, AG, AUS, APS, US, PST, UGT, PG, PROB}
+    ImplicitAffect
 
 Callable struct representing a compiled implicit affect (one whose equations require solving
 an `ImplicitDiscreteProblem` at each callback invocation). Created by
@@ -905,7 +1010,9 @@ arrays directly; `remake` is then called to produce a transient local copy with 
 - `p_getter`: reads solved parameters from the affect solution
 - `affprob`: the pre-built `ImplicitDiscreteProblem` (mutated in-place each call)
 """
-struct ImplicitAffect{DVS, PS, AFFSYS, AFF, UG, AG, AUS, APS, US, PST, UGT, PG, PROB}
+struct ImplicitAffect{
+        DVS, PS, AFFSYS, AFF, UG, AG, AUS, APS, US, PST, USOOP, PSOOP, UGT, PG, PROB,
+    }
     dvs_to_update::DVS
     ps_to_update::PS
     affsys::AFFSYS
@@ -917,6 +1024,8 @@ struct ImplicitAffect{DVS, PS, AFFSYS, AFF, UG, AG, AUS, APS, US, PST, UGT, PG, 
     affp_setter!::APS
     u_setter!::US
     p_setter!::PST
+    u_setter_oop::USOOP
+    p_setter_oop::PSOOP
     u_getter::UGT
     p_getter::PG
     affprob::PROB
@@ -971,8 +1080,15 @@ function (ia::ImplicitAffect)(integ)
     )
     (check_error(affsol) === ReturnCode.InitialFailure) &&
         throw(UnsolvableCallbackError(all_equations(ia.aff)))
-    ia.u_setter!(integ, ia.u_getter(affsol))
-    ia.p_setter!(integ, ia.p_getter(affsol))
+    if _affect_inplace(integ)
+        isempty(ia.dvs_to_update) || ia.u_setter!(integ, ia.u_getter(affsol))
+        isempty(ia.ps_to_update) || ia.p_setter!(integ, ia.p_getter(affsol))
+    else
+        isempty(ia.dvs_to_update) ||
+            _write_affect_state!(integ, ia.u_setter_oop, ia.u_getter(affsol))
+        isempty(ia.ps_to_update) ||
+            _write_affect_parameters!(integ, ia.p_setter_oop, ia.p_getter(affsol))
+    end
     return ia.reset_jumps && reset_aggregated_jumps!(integ)
 end
 
@@ -1625,7 +1741,7 @@ Base.@nospecializeinfer function compile_explicit_affect(
     _ps = reorder_parameters(sys, ps)
     integ = MTKINTEGRATOR_ARG
 
-    u_up,
+    _,
         u_up! = build_function_wrapper(
         sys, (@view rhss[is_u]), [Any[dvs]; _ps; Any[t]],
         BuildFunctionWrapperOptions(;
@@ -1638,7 +1754,7 @@ Base.@nospecializeinfer function compile_explicit_affect(
             )
         )
     )
-    p_up,
+    _,
         p_up! = build_function_wrapper(
         sys, (@view rhss[is_p]), [Any[dvs]; _ps; Any[t]],
         BuildFunctionWrapperOptions(;
@@ -1652,10 +1768,36 @@ Base.@nospecializeinfer function compile_explicit_affect(
         )
     )
 
+    u_up = compile_oop_affect(sys, (@view rhss[is_u]), [Any[dvs]; _ps; Any[t]], opts, wrap_mtkparameters)
+    p_up = compile_oop_affect(sys, (@view rhss[is_p]), [Any[dvs]; _ps; Any[t]], opts, wrap_mtkparameters)
     u_up! = eval_or_rgf(u_up!; eval_expression, eval_module)
     p_up! = eval_or_rgf(p_up!; eval_expression, eval_module)
 
-    return ExplicitAffect(dvs_to_update, ps_to_update, reset_jumps, u_up!, p_up!)
+    # OOP setters must use the same symbol order as the generated `*_up` RHS values.
+    u_syms = collect(@view lhss[is_u])
+    p_syms = collect(@view lhss[is_p])
+    u_setter_oop = isempty(u_syms) ? nothing : setsym_oop(sys, u_syms)
+    p_setter_oop = _compile_affect_parameter_setter(sys, p_syms)
+
+    return ExplicitAffect(
+        dvs_to_update, ps_to_update, reset_jumps, u_up!, u_up, p_up!, p_up,
+        u_setter_oop, p_setter_oop
+    )
+end
+
+function compile_oop_affect(sys, rhss, args, opts, wrap_mtkparameters)
+    oop, _ = build_function_wrapper(
+        sys, rhss, args,
+        BuildFunctionWrapperOptions(;
+            u_arg = 1, wrap_mtkparameters, output_type = Tuple,
+            codegen_function_options = setproperties(
+                opts.codegen, (;
+                    wrap_code = add_integrator_header(sys), iip_config = (true, false),
+                )
+            )
+        )
+    )
+    return eval_or_rgf(oop; opts.eval_expression, opts.eval_module)
 end
 
 """
@@ -1687,6 +1829,8 @@ Base.@nospecializeinfer function compile_implicit_affect(
     affp_setter! = setsym(affsys, parameters(affsys))
     u_setter! = setsym(sys, dvs_to_update)
     p_setter! = setsym(sys, ps_to_update)
+    u_setter_oop = isempty(dvs_to_update) ? nothing : setsym_oop(sys, dvs_to_update)
+    p_setter_oop = _compile_affect_parameter_setter(sys, ps_to_update)
     u_getter = getsym(affsys, dvs_to_update)
     p_getter = getsym(affsys, ps_to_update)
 
@@ -1700,7 +1844,7 @@ Base.@nospecializeinfer function compile_implicit_affect(
         dvs_to_update, ps_to_update, affsys, aff,
         reset_jumps,
         affu_getter, affp_getter, affu_setter!, affp_setter!,
-        u_setter!, p_setter!, u_getter, p_getter,
+        u_setter!, p_setter!, u_setter_oop, p_setter_oop, u_getter, p_getter,
         affprob
     )
 end
