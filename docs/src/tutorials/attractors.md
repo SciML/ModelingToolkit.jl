@@ -152,7 +152,7 @@ ics = [Dict(:x => x, :y => 0, :z => z) for x in grid[1] for z in grid[3]]
 now we can estimate the basins of attraction on a slice on the x-z grid
 
 ```@example Attractors
-fs, labels = basins_fractions(mapper, ics)
+fs, labels = basins_fractions_labels(mapper, PrescribedICs(ics))
 labels = reshape(labels, (length(grid[1]), length(grid[3])))
 ```
 
