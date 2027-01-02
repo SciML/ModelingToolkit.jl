@@ -1269,13 +1269,217 @@ end
 # Required for DiffEqArray constructor to work during interpolation
 Base.size(::NestedGetIndex) = ()
 
+struct FinalizerWrite{Time, V}
+    first_slot::Int
+    time::Time
+    segment::Int
+    preceding_samples::Int
+    value::V
+end
+
+mutable struct TrackedDiscreteStorage{T, S, V, Time}
+    buffers::T
+    save_times::Union{Nothing, Vector{Time}}
+    positions::Vector{Vector{Int}}
+    slot_values::Dict{Tuple{Int, Int}, V}
+    initial_values::S
+    pending_positions::Dict{Int, Tuple{Int, Time}}
+    finalizer_writes::Dict{Int, Vector{FinalizerWrite{Time, V}}}
+    continuation_starts::Vector{Int}
+    finalizing::Bool
+
+    function TrackedDiscreteStorage(
+            buffers::T, initial_values::S, ::Type{V}, ::Type{Time}
+        ) where {T, S, V, Time}
+        return new{T, S, V, Time}(
+            buffers, nothing, [Int[] for _ in eachindex(buffers)],
+            Dict{Tuple{Int, Int}, V}(), initial_values,
+            Dict{Int, Tuple{Int, Time}}(), Dict{Int, Vector{FinalizerWrite{Time, V}}}(),
+            Int[], false
+        )
+    end
+end
+
+Base.eachindex(c::TrackedDiscreteStorage) = eachindex(c.buffers)
+Base.iterate(c::TrackedDiscreteStorage, args...) = iterate(c.buffers, args...)
+Base.length(c::TrackedDiscreteStorage) = length(c.buffers)
+Base.isempty(c::TrackedDiscreteStorage) = isempty(c.buffers)
+Base.getindex(c::TrackedDiscreteStorage, i) = c.buffers[i]
+Base.firstindex(c::TrackedDiscreteStorage) = firstindex(c.buffers)
+Base.lastindex(c::TrackedDiscreteStorage) = lastindex(c.buffers)
+Base.eltype(::Type{<:TrackedDiscreteStorage{T}}) where {T} = eltype(T)
+Base.keys(c::TrackedDiscreteStorage) = keys(c.buffers)
+
+function discrete_save_storage(discs::ParameterTimeseriesCollection)
+    storage = parent(discs)
+    return storage isa TrackedDiscreteStorage ? storage : nothing
+end
+
+is_full_discrete_partition(buffer) = eltype(state_values(buffer)) <: NestedGetIndex
+
+function discrete_save_storage(sol)
+    SymbolicIndexingInterface.is_parameter_timeseries(sol) == SymbolicIndexingInterface.Timeseries() || return nothing
+    return discrete_save_storage(SymbolicIndexingInterface.get_parameter_timeseries_collection(sol))
+end
+
+function track_discrete_save_times!(storage::TrackedDiscreteStorage{T, S, V, Time}, times) where {T, S, V, Time}
+    times isa Vector{Time} || return false
+    storage.save_times === nothing && (storage.save_times = times)
+    return storage.save_times === times
+end
+
+function discrete_saving_enabled(integ)
+    if hasproperty(integ, :opts)
+        opts = integ.opts
+        hasproperty(opts, :save_discretes) && return opts.save_discretes
+    end
+    return true
+end
+
+# Value providers other than integrators have no discrete saves to precede
+capture_discrete_values!(provider, partitions) = nothing
+
+function capture_discrete_values!(integ::SciMLBase.DEIntegrator, partitions)
+    isempty(partitions) && return
+    discrete_saving_enabled(integ) || return
+    sol = SciMLBase.get_sol(integ)
+    storage = discrete_save_storage(sol)
+    storage === nothing && return
+    times = current_time(sol)
+    time = current_time(integ)
+    (!isempty(times) && last(times) == time) || return
+    track_discrete_save_times!(storage, times) || return
+    ps = parameter_values(integ)
+    for ts_idx in partitions
+        is_full_discrete_partition(storage[ts_idx]) || continue
+        isempty(current_time(storage[ts_idx])) || continue
+        val = nothing
+        j = lastindex(times)
+        while j >= firstindex(times) && times[j] == time
+            key = (j, ts_idx)
+            if !haskey(storage.slot_values, key)
+                val === nothing && (val = SciMLBase.get_saveable_values(sol, ps, ts_idx))
+                val === nothing && break
+                storage.slot_values[key] = val
+            end
+            j -= 1
+        end
+    end
+    return
+end
+
+discrete_write_position(provider, partitions) = nothing
+
+function discrete_write_position(integ::SciMLBase.DEIntegrator, partitions)
+    isempty(partitions) && return nothing
+    discrete_saving_enabled(integ) || return nothing
+    sol = SciMLBase.get_sol(integ)
+    storage = discrete_save_storage(sol)
+    storage === nothing && return nothing
+    times = current_time(sol)
+    track_discrete_save_times!(storage, times) || return nothing
+    return (storage, sol, lastindex(times) + 1)
+end
+
+record_discrete_write!(::Nothing, integ, partitions) = nothing
+
+function record_discrete_write!(position, integ, partitions)
+    storage, sol, slot = position
+    time = current_time(integ)
+    if !storage.finalizing
+        for ts_idx in partitions
+            is_full_discrete_partition(storage[ts_idx]) || continue
+            storage.pending_positions[ts_idx] = (slot, time)
+        end
+        return
+    end
+    writes = storage.finalizer_writes
+    segment = length(storage.continuation_starts)
+    ps = parameter_values(integ)
+    for ts_idx in partitions
+        is_full_discrete_partition(storage[ts_idx]) || continue
+        value = SciMLBase.get_saveable_values(sol, ps, ts_idx)
+        value === nothing && continue
+        snapshots = get!(valtype(typeof(writes)), writes, ts_idx)
+        push!(snapshots, FinalizerWrite(slot, time, segment, length(storage.positions[ts_idx]), value))
+    end
+    return
+end
+
+function start_discrete_save_segment!(integ)
+    sol = SciMLBase.get_sol(integ)
+    storage = discrete_save_storage(sol)
+    storage === nothing && return
+    times = current_time(sol)
+    track_discrete_save_times!(storage, times) || return
+    push!(storage.continuation_starts, lastindex(times) + 1)
+    empty!(storage.pending_positions)
+    return
+end
+
+function finalizer_saved_value(storage, ts_idx, time, slot, segment, sample)
+    writes = get(storage.finalizer_writes, ts_idx, nothing)
+    writes === nothing && return nothing
+    for write in Iterators.reverse(writes)
+        write.segment < segment && break
+        if write.segment == segment && write.first_slot <= slot && write.time == time
+            return sample <= write.preceding_samples ? write.value : nothing
+        end
+    end
+    return nothing
+end
+
+function SciMLBase.save_discretes!(
+        sol::SciMLBase.AbstractODESolution, time, vals::NestedGetIndex, timeseries_idx;
+        skip_duplicates = false
+    )
+    storage = discrete_save_storage(sol)
+    result = invoke(
+        SciMLBase.save_discretes!, Tuple{SciMLBase.AbstractODESolution, Any, Any, Any},
+        sol, time, vals, timeseries_idx; skip_duplicates
+    )
+    times = current_time(sol)
+    if storage !== nothing && track_discrete_save_times!(storage, times)
+        positions = storage.positions[timeseries_idx]
+        if length(positions) < length(state_values(storage[timeseries_idx]))
+            slot = lastindex(times)
+            slot += isempty(times) || times[slot] != time
+            # The clock may be sampled after multiple post-affect state saves.
+            write = pop!(storage.pending_positions, timeseries_idx, nothing)
+            if write !== nothing && last(write) == time
+                slot = first(write)
+            end
+            if !isempty(storage.continuation_starts)
+                slot = max(slot, last(storage.continuation_starts))
+            end
+            push!(positions, slot)
+        end
+    end
+    return result
+end
+
+function SciMLBase.save_discretes!(
+        sol::SciMLBase.AbstractRODESolution, time, vals::NestedGetIndex, timeseries_idx;
+        skip_duplicates = false
+    )
+    return invoke(
+        SciMLBase.save_discretes!, Tuple{SciMLBase.AbstractODESolution, Any, NestedGetIndex, Any},
+        sol, time, vals, timeseries_idx; skip_duplicates
+    )
+end
+
 function SymbolicIndexingInterface.with_updated_parameter_timeseries_values(
         ::AbstractSystem, ps::MTKParameters,
         args::Pair{<:Any, <:NestedGetIndex}...
     )
     for (i, ngi) in args
         for (j, val) in enumerate(ngi.x)
-            copyto!(view(ps.discrete[j], Block(i)), val)
+            block = view(ps.discrete[j], Block(i))
+            if eltype(val) <: AbstractArray
+                block .= copy.(val)
+            else
+                copyto!(block, val)
+            end
         end
     end
     return ps
@@ -1297,7 +1501,9 @@ function SciMLBase.create_parameter_timeseries_collection(
     # a vector of them (unlike a tuple) lets `init` and `reinit!` infer the collection.
     buffers = _empty_partitions(partition_type, eltype(tspan), num_discretes)
 
-    return ParameterTimeseriesCollection(buffers, copy(ps))
+    initial_values = partition_type[SciMLBase.get_saveable_values(sys, ps, i) for i in eachindex(buffers)]
+    storage = TrackedDiscreteStorage(buffers, initial_values, partition_type, eltype(tspan))
+    return ParameterTimeseriesCollection(storage, copy(ps))
 end
 
 function SciMLBase.create_parameter_timeseries_collection(
@@ -1308,6 +1514,25 @@ function SciMLBase.create_parameter_timeseries_collection(
     )
     collection === nothing && return nothing
     return ParameterTimeseriesCollection(parent(collection), copy(ps))
+end
+
+function SciMLBase.create_parameter_timeseries_collection(
+        sys::SciMLBase.SavedSubsystemWithFallback{<:SciMLBase.SavedSubsystem, <:AbstractSystem},
+        ps::Union{MTKParameters, SciMLBase.DespecializedParameters}, tspan
+    )
+    collection = invoke(
+        SciMLBase.create_parameter_timeseries_collection,
+        Tuple{SciMLBase.SavedSubsystemWithFallback, Any, Any}, sys, ps, tspan
+    )
+    collection === nothing && return nothing
+    buffers = parent(collection)
+    # SciMLBase owns the representation of partially saved clock partitions.
+    isempty(buffers) && return collection
+    any(is_full_discrete_partition, buffers) || return collection
+    fallback = SymbolicIndexingInterface.symbolic_container(sys)
+    initial_values = Tuple(SciMLBase.get_saveable_values(fallback, ps, i) for i in eachindex(buffers))
+    storage = TrackedDiscreteStorage(buffers, initial_values, typeof(first(initial_values)), eltype(tspan))
+    return ParameterTimeseriesCollection(storage, parameter_values(collection))
 end
 
 @inline __get_blocks(tsidx::Int) = ()
