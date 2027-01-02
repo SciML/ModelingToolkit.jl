@@ -38,8 +38,6 @@ function connect(sys1::AbstractSystem, sys2::AbstractSystem, syss::AbstractSyste
     return Equation(Connection(), Connection(syss)) # the RHS are connected systems
 end
 
-const _debug_mode = Base.JLOptions().check_bounds == 1
-
 function Base.show(io::IO, c::Connection)
     Symbolics.warn_load_latexify()
     print(io, "connect(")
