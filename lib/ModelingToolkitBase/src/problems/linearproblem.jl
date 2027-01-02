@@ -164,7 +164,7 @@ Base.@nospecializeinfer function wrap_symbolic_linear_interface(
         update_b! = __make_fww(symbolic_interface.update_b!, typeof(b), typeof((p,)))
     end
     return SciMLBase.SymbolicLinearInterface(
-        update_A!, update_b!, symbolic_interface.sys, symbolic_interface.observed, nothing
+        update_A!, update_b!, symbolic_interface.sys, symbolic_interface.observed, symbolic_interface.metadata
     )
 end
 
@@ -287,17 +287,25 @@ end
 
 # For remake
 function SciMLBase.get_new_A_b(
-        sys::AbstractSystem, f::SciMLBase.SymbolicLinearInterface, p, A, b; kw...
+        sys::AbstractSystem, f::SciMLBase.SymbolicLinearInterface, p, A, b; scc_remake = false, kw...
     )
+    defer = scc_remake && f.metadata isa NamedTuple &&
+        get(f.metadata, :scc_dependency_caches, false)
     if ArrayInterface.ismutable(A)
         T = eltype(SciMLStructures.canonicalize(SciMLStructures.Tunable(), p)[1])
         if eltype(A) !== T
-            A = similar(A, T)
-            b = similar(b, T)
+            A = defer ? copyto!(similar(A, T), A) : similar(A, T)
+            b = defer ? copyto!(similar(b, T), b) : similar(b, T)
         end
+        defer && return A, b
         f.update_A!(A, p)
         f.update_b!(b, p)
     else
+        if defer
+            T = eltype(SciMLStructures.canonicalize(SciMLStructures.Tunable(), p)[1])
+            return StaticArraysCore.similar_type(typeof(A), T)(A),
+                StaticArraysCore.similar_type(typeof(b), T)(b)
+        end
         # The generated function has both IIP and OOP variants
         A = StaticArraysCore.similar_type(A)(f.update_A!(p))
         b = StaticArraysCore.similar_type(b)(f.update_b!(p))

@@ -764,6 +764,11 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
                 end
             end
             symbolic_interface = f.interface
+            symbolic_interface = SciMLBase.SymbolicLinearInterface(
+                symbolic_interface.update_A!, symbolic_interface.update_b!,
+                symbolic_interface.sys, symbolic_interface.observed,
+                (; scc_dependency_caches = !(explicitfuns[i] isa Returns{Nothing}))
+            )
             A, b = get_A_b_from_LinearFunction(
                 sys, f, subber; eval_expression, eval_module, u0_constructor, u0_eltype
             )
