@@ -822,6 +822,22 @@ end
             oprob_direct, Direct(), j1, j2; save_positions = (false, false)
         )
 
+        @testset "Explicit SIR RNG is independent of task RNG" begin
+            for (prob, recovered) in ((jprob_sym, R), (jprob_direct, 3))
+                paths = map((1, 2)) do task_seed
+                    # Seed a child task so this check leaves the test runner's RNG alone.
+                    fetch(
+                        @async begin
+                            Random.seed!(task_seed)
+                            sol = solve(prob, Tsit5(); rng = StableRNG(3333))
+                            return [sol(t_; idxs = recovered) for t_ in save_times]
+                        end
+                    )
+                end
+                @test paths[1] == paths[2]
+            end
+        end
+
         seed = 3333
         R_direct = zeros(Nsims, Ntimes)
         for i in 1:Nsims
