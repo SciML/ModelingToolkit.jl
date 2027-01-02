@@ -381,6 +381,9 @@ function __mtkcompile(
     if has_derivatives
         D = Differential(iv)
 
+        if any(eq -> !isdiffeq(eq) && hasderiv(eq.lhs), eqs)
+            isolate_linear_derivatives!(sys, eqs)
+        end
         diffeq_idxs = isdiffeq.(eqs)
         diffeqs = eqs[diffeq_idxs]
         alg_eqs = eqs[.!diffeq_idxs]
@@ -540,6 +543,75 @@ function __mtkcompile(
     @reset sys.bindings = new_binds
     @reset sys.initial_conditions = new_ics
     return sys
+end
+
+function order_reduction_derivatives!(
+        derivatives::Vector{SymbolicT}, D::Differential, deriv::SymbolicT
+    )
+    empty!(derivatives)
+    cur = only(arguments(deriv))
+    order = (operation(deriv)::Differential).order
+    for _ in 1:(order - 1)
+        lhs = D(cur)
+        push!(derivatives, lhs)
+        cur = default_toterm(lhs)
+    end
+    push!(derivatives, D(cur))
+    return derivatives
+end
+
+function isolate_linear_derivatives!(sys::System, eqs::Vector{Equation})
+    vars = SU.IRStructureSearchBuffer(get_irstructure(sys), Set{SymbolicT}())
+    candidates = Dict{SymbolicT, Tuple{Int, SymbolicT}}()
+    for (i, eq) in enumerate(eqs)
+        deriv = eq.lhs
+        explicit = isdifferential(deriv)
+        if !explicit
+            hasderiv(eq.lhs) || continue
+            empty!(vars)
+            SU.search_variables!(vars, eq.lhs; is_atomic = OperatorIsAtomic{SU.Operator}())
+            length(vars) == 1 || continue
+            deriv = only(vars)
+            isdifferential(deriv) || continue
+            SU.is_array_shape(SU.shape(deriv)) && continue
+        end
+        var = only(arguments(deriv))
+        # Keep residual equations when a derivative is already defined or has multiple candidates.
+        if explicit || haskey(candidates, var)
+            candidates[var] = (0, deriv)
+        else
+            candidates[var] = (i, deriv)
+        end
+    end
+
+    D = Differential(get_iv(sys))
+    defined = Set{SymbolicT}()
+    derivatives = SymbolicT[]
+    for eq in eqs
+        isdifferential(eq.lhs) || continue
+        union!(defined, order_reduction_derivatives!(derivatives, D, eq.lhs))
+    end
+
+    candidate_list = collect(values(candidates))
+    sort!(
+        candidate_list; by = candidate ->
+        (-(operation(candidate[2])::Differential).order, candidate[1])
+    )
+    for (i, deriv) in candidate_list
+        iszero(i) && continue
+        eq = eqs[i]
+        order = (operation(deriv)::Differential).order
+        order_reduction_derivatives!(derivatives, D, deriv)
+        any(slot -> slot in defined, derivatives) && continue
+        empty!(vars)
+        SU.search_variables!(vars, eq.rhs; is_atomic = OnlyOperatorIsAtomic{Differential}())
+        any(v -> (operation(v)::Differential).order >= order, vars) && continue
+        coeff, offset, islinear = get_linear_expander_for!(sys, deriv, true)(eq.lhs)
+        islinear && !_iszero(coeff) || continue
+        eqs[i] = deriv ~ (eq.rhs - offset) / coeff
+        union!(defined, derivatives)
+    end
+    return eqs
 end
 
 """
