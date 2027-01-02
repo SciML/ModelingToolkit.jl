@@ -117,7 +117,7 @@ function SciMLBase.ODEFunction{iip, spec}(
     _M = concrete_massmatrix(M; sparse, u0)
 
     if nlstep
-        ode_nlstep = generate_ODENLStepData(
+        ode_nlstep = @invokelatest generate_ODENLStepData(
             sys, u0, p, M, nlstep_compile, nlstep_scc; jac,
             limit_bounds = nlstep_limit_bounds
         )

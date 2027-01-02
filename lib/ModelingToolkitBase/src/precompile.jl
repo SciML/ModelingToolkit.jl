@@ -120,6 +120,24 @@ PrecompileTools.@compile_workload begin
         ),
         [x => 1], (0.0, 1.0)
     )
+    ODEProblem(
+        mtkcompile(
+            System(
+                [ModelingToolkitBase.D_nounits(x) ~ 2x + 1],
+                ModelingToolkitBase.t_nounits; name = :a
+            )
+        ),
+        [x => 1], (0.0, 1.0); jac = true
+    )
+    ODEProblem(
+        mtkcompile(
+            System(
+                [ModelingToolkitBase.D_nounits(x) ~ 2x + 1],
+                ModelingToolkitBase.t_nounits; name = :a
+            )
+        ),
+        [x => 1], (0.0, 1.0); jac = true, sparse = true
+    )
 end
 
 precompile(Tuple{typeof(SymbolicUtils.isequal_somescalar), Float64, Float64})

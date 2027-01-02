@@ -90,3 +90,11 @@ end
         SciMLBase.HomotopyProblem
     @test get_nonlinear_problem_type(isys) === SciMLBase.HomotopyProblem
 end
+
+@testset "`strip_homotopy` infers" begin
+    @variables x(t) y(t)
+    @named hsys = System(
+        [D(x) ~ -x, 0 ~ homotopy(atan(y - 3), y)], t; guesses = [y => 12.0]
+    )
+    @test_nowarn @inferred ModelingToolkitBase.strip_homotopy(hsys)
+end

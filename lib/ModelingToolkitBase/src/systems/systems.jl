@@ -169,10 +169,10 @@ function mtkcompile(
     outputs = canonicalize_io(unwrap_vars(outputs), "output")
     disturbance_inputs = canonicalize_io(unwrap_vars(disturbance_inputs), "disturbance input")
     newsys = _mtkcompile(
-        sys;
-        inputs, outputs, disturbance_inputs, additional_passes, verbose,
+        sys, verbose;
+        inputs, outputs, disturbance_inputs, additional_passes,
         kwargs...
-    )
+    )::System
     # Diagnostics that have no `verbose` keyword (passes, `remake`, ...) read this value
     # with `_system_verbosity`.
     newsys = _set_system_verbosity(newsys, verbose)
@@ -229,7 +229,7 @@ function scalarized_vars(vars)
 end
 
 function _mtkcompile(
-        sys::AbstractSystem; verbose::MTKVerbosity = DEFAULT_MTK_VERBOSE, kwargs...
+        sys::AbstractSystem, verbose::MTKVerbosity = DEFAULT_MTK_VERBOSE; kwargs...
     )
     # Extract poissonians to jumps first (before checking for existing jumps)
     if !isempty(poissonians(sys))
@@ -255,9 +255,9 @@ function _mtkcompile(
         return simplify_optimization_system(sys; verbose, kwargs...)::System
     end
     if !isempty(brownians(sys))
-        return simplify_sde_system(sys; verbose, kwargs...)
+        return (@invokelatest simplify_sde_system(sys; verbose, kwargs...))::System
     end
-    return __mtkcompile(sys; verbose, kwargs...)
+    return (@invokelatest __mtkcompile(sys; verbose, kwargs...))::System
 end
 
 function __mtkcompile(

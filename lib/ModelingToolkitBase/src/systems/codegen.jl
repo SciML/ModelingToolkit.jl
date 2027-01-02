@@ -900,7 +900,7 @@ torn_system_jacobian_sparsity(sys::AbstractSystem) = nothing
 Return the sparsity pattern of the jacobian of `sys` as a matrix.
 """
 function jacobian_sparsity(sys::System)
-    sparsity = torn_system_jacobian_sparsity(sys)
+    sparsity = (@invokelatest torn_system_jacobian_sparsity(sys))::Union{Nothing, SparseMatrixCSC{Bool, Int}}
     sparsity === nothing || return sparsity
 
     return Symbolics.jacobian_sparsity(
