@@ -1,5 +1,6 @@
 using ModelingToolkitBase, OrdinaryDiffEq, StochasticDiffEq, JumpProcesses, Test
 import SciMLLogging
+import OrdinaryDiffEqNonlinearSolve
 using OrdinaryDiffEqRosenbrock
 using SciMLStructures: canonicalize, Discrete
 using ModelingToolkitBase: SymbolicContinuousCallback,
@@ -2721,4 +2722,82 @@ end
     @test solve_sol(1.0; idxs = sys.q) ≈ expected_q atol = 1.0e-8
     @test solve_sol(1.0; idxs = sys.x) ≈ expected_x atol = 1.0e-8
     @test solve_sol(1.0; idxs = sys.y) ≈ sqrt(expected_x + 1) atol = 1.0e-8
+end
+
+@testset "Contact force with an empty affect (#2994)" begin
+    @variables q(t) = 1.0 v(t) = 0.0 f(t) h(t) hd(t) (λ(t) = 0.0) [irreducible = true]
+    @parameters contact::Int = 0 a0 = 100 a1 = 20 a2 = 1.0e6
+    acceleration = -9.81 + f
+    eqs = [
+        0 ~ ifelse(contact == 1, acceleration + a1 * hd + a0 * h + a2 * h^3, λ),
+        f ~ contact * λ,
+        D(q) ~ v,
+        D(v) ~ acceleration,
+        h ~ q,
+        hd ~ v,
+    ]
+
+    triggered = Ref(0)
+    count_crossing = ModelingToolkitBase.ImperativeAffect(; ctx = triggered) do _, _, count, _
+        count[] += 1
+        return (;)
+    end
+    event = SymbolicContinuousCallback([h ~ 0], count_crossing)
+    @mtkcompile model = System(eqs, t; continuous_events = [event])
+    prob = ODEProblem(model, [], (0.0, 5.0))
+    sol = solve(prob, Rodas4())
+
+    @test SciMLBase.successful_retcode(sol)
+    @test last(sol.t) == last(prob.tspan)
+    @test triggered[] == 1
+    @test last(sol[h]) ≈ 1.0 - 9.81 * last(prob.tspan)^2 / 2
+end
+
+@testset "Inductor converter (#2994)" begin
+    @parameters Rsw C1 L1 V1 Rl
+    @discretes Rd(t)
+    @variables I_L1(t) I_V1(t) v1(t) v2(t) [irreducible = true] v3(t) [irreducible = true]
+
+    eqs = [
+        I_V1 ~ -I_L1,
+        0 ~ -I_L1 + v2 / Rsw + (v2 - v3) / Rd,
+        D(v3) ~ ((v2 - v3) / Rd - v3 / Rl) / C1,
+        v1 ~ V1 * sin(2 * pi * 50 * t),
+        D(I_L1) ~ (v1 - v2) / L1,
+    ]
+
+    on_resistance = 1.0e-3
+    off_resistance = 1.0e3
+    switches = Tuple{Float64, Float64, Float64}[]
+    function switch_resistance(modified, _, ctx, integrator)
+        events, resistance = ctx
+        if modified.Rd != resistance
+            push!(events, (integrator.t, modified.Rd, resistance))
+        end
+        return (; Rd = resistance)
+    end
+    on = ModelingToolkitBase.ImperativeAffect(switch_resistance; modified = (; Rd), ctx = (switches, on_resistance))
+    off = ModelingToolkitBase.ImperativeAffect(switch_resistance; modified = (; Rd), ctx = (switches, off_resistance))
+    event = SymbolicContinuousCallback([v2 - v3 ~ 0], on; affect_neg = off)
+    @mtkcompile model = System(eqs, t; continuous_events = [event])
+    op = [
+        I_L1 => 0.0, v3 => 0.0, Rd => on_resistance, Rsw => 1.0e6,
+        C1 => 0.01, L1 => 0.001, V1 => 10.0, Rl => 20.0,
+    ]
+    guesses = [v1 => 0.0, v2 => 0.0, I_V1 => 0.0]
+    prob = ODEProblem(model, op, (0.0, 1.5); guesses)
+    sol = solve(prob, Rodas5P(); dtmax = 1.0e-4)
+
+    @test SciMLBase.successful_retcode(sol)
+    @test last(sol.t) == last(prob.tspan)
+    @test any(event -> event[2:3] == (off_resistance, on_resistance), switches)
+    @test any(event -> event[2:3] == (on_resistance, off_resistance), switches)
+    states = [I_L1, v3]
+    for (time, _, resistance) in switches
+        @test length(searchsorted(sol.t, time)) >= 2
+        @test sol(time; idxs = Rd, continuity = :right) == resistance
+        @test sol(time; idxs = states, continuity = :left) ≈
+            sol(time; idxs = states, continuity = :right)
+    end
+    @test all(x -> x[1] < 0.5 || x[2] < 10, sol[[t, v3]])
 end
