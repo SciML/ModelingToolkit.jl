@@ -1148,32 +1148,20 @@ function topsort_equations(
 
     q = Queue{Int}(neqs)
     for (i, d) in enumerate(degrees)
-        @static if pkgversion(DataStructures) >= v"0.19"
-            d == 0 && push!(q, i)
-        else
-            d == 0 && enqueue!(q, i)
-        end
+        d == 0 && push!(q, i)
     end
 
     idx = 0
     ordered_eqs = similar(eqs, 0)
     sizehint!(ordered_eqs, neqs)
     while !isempty(q)
-        @static if pkgversion(DataStructures) >= v"0.19"
-            𝑠eq = popfirst!(q)
-        else
-            𝑠eq = dequeue!(q)
-        end
+        𝑠eq = popfirst!(q)
         idx += 1
         push!(ordered_eqs, eqs[𝑠eq])
         var = assigns[𝑠eq]
         for 𝑑eq in 𝑑neighbors(graph, var)
             degree = degrees[𝑑eq] = degrees[𝑑eq] - 1
-            @static if pkgversion(DataStructures) >= v"0.19"
-                degree == 0 && push!(q, 𝑑eq)
-            else
-                degree == 0 && enqueue!(q, 𝑑eq)
-            end
+            degree == 0 && push!(q, 𝑑eq)
         end
     end
 

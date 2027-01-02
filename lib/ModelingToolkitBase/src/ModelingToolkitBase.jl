@@ -84,8 +84,7 @@ using LinearAlgebra: Diagonal, I, UniformScaling, diag, diagm, dot, isdiag, tr
 import SparseArrays
 using SparseArrays: AbstractSparseArray, SparseMatrixCSC, findnz, nonzeros, sparse
 import InteractiveUtils
-import DataStructures
-using DataStructures: Queue, dequeue!, enqueue!
+using DataStructures: Queue
 using Base.Threads
 import ArrayInterface
 import Accessors
