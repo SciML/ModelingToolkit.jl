@@ -274,6 +274,7 @@ const REEXPORTED_API = (
 # larger than the finding counts a single `check_*` call on `ModelingToolkit` reports.
 const NONPUBLIC_EXPLICIT_IMPORTS = (
     # ModelingToolkitBase
+    :AtomicArrayDict, :AtomicArrayDictSubstitutionWrapper,
     :build_function_wrapper, :BuildFunctionWrapperOptions, :COMMON_FALSE, :COMMON_INF,
     :COMMON_MISSING, :COMMON_NOTHING, :COMMON_SENTINEL, :COMMON_TRUE,
     :GeneratedFunctionOptions, :DerivativeDict, :diff2term_with_unit, :distribute_shift,
@@ -334,7 +335,7 @@ const NONPUBLIC_QUALIFIED_ACCESSES = (
     :getunshifted, :process_SciMLProblem, :scalarized_vars, :split_indexed_var, :unwrap_vars,
     :wrap_symbolic_linear_interface,
     # ModelingToolkitTearing
-    :backshift_expr, :ClockInference, :DefaultReassembleAlgorithm, :get_time_domain,
+    :backshift_expr, :ClockInference, :DefaultReassembleAlgorithm, :get_sorted_scc, :get_time_domain,
     :has_time_domain, :infer_clocks!, :Inferred, :InferredDiscrete, :input_timedomain,
     :InputTimeDomainElT, :IOTimeDomainArgsT, :output_timedomain,
     :scalarize_tearing_state_eqs!, :shift_discrete_system, :split_system,

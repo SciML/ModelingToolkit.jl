@@ -21,15 +21,15 @@ import ModelingToolkit
 using ModelingToolkitBase: System, AbstractSystem, Differential,
     Equation, equations, full_equations, diff2term_with_unit,
     operation, arguments,
-    isdiffeq, isdifferential,
+    isdiffeq, isdifferential, isparameter,
     get_tearing_state, get_iv,
-    invalidate_cache!,
+    invalidate_cache!, bindings, initial_conditions,
     iscomplete, get_schedule,
-    MTKVerbosity
+    MTKVerbosity, AtomicArrayDict, AtomicArrayDictSubstitutionWrapper
 
 using SymbolicUtils: substitute
 
-using BipartiteGraphs: maximal_matching, ndsts, unassigned, 𝑠neighbors
+using BipartiteGraphs: maximal_matching, ndsts, invview, unassigned, DiCMOBiGraph, 𝑠neighbors
 import BipartiteGraphs: complete
 import Graphs
 using Graphs: edges, inneighbors, nv, outneighbors
