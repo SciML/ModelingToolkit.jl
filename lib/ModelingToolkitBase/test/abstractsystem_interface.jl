@@ -37,6 +37,19 @@ struct RenamedIVSystem <: MT.AbstractSystem
 end
 MT.independent_variable(sys::RenamedIVSystem) = getfield(sys, :time)
 
+struct InitializerSystem <: MT.AbstractSystem
+    name::Symbol
+    systems::Vector{MT.AbstractSystem}
+    initial_conditions::Dict{Num, Float64}
+end
+
+struct CustomInitializerSystem <: MT.AbstractSystem
+    name::Symbol
+    systems::Vector{MT.AbstractSystem}
+    defaults::Dict{Num, Float64}
+end
+MT.initial_conditions(sys::CustomInitializerSystem) = getfield(sys, :defaults)
+
 leaf = ComponentSystem([D(x) ~ p * x], [x], [p], t, :leaf, MT.AbstractSystem[])
 branch = ComponentSystem([D(y) ~ q * y], [y], [q], t, :branch, MT.AbstractSystem[leaf])
 root = ComponentSystem(Equation[], [], [], t, :root, MT.AbstractSystem[branch])
@@ -126,6 +139,15 @@ end
     @test isequal(unknowns(branch), [y, leaf_x])
     @test isequal(parameters(branch), [q, leaf_p])
     @test equations(branch) == [D(y) ~ q * y, D(leaf_x) ~ leaf_p * leaf_x]
+end
+
+@testset "Hierarchical initializers respect custom accessors" begin
+    child = CustomInitializerSystem(:child, MT.AbstractSystem[], Dict(q => 2.0))
+    parent = InitializerSystem(:parent, MT.AbstractSystem[child], Dict(p => 1.0))
+    ics = initial_conditions(parent)
+    @test ics[p] == 1.0
+    @test ics[MT.renamespace(child, q)] == 2.0
+    @test Set(MT.getname(k) for k in keys(ics)) == Set([:p, Symbol("child₊q")])
 end
 
 @testset "Toplevel accessors ignore subsystems" begin
