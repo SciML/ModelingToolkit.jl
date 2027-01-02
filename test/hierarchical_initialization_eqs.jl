@@ -1,4 +1,5 @@
 using ModelingToolkit, OrdinaryDiffEq
+using ModelingToolkitStandardLibrary.Blocks: Constant, SISO
 using SciMLBase
 using Test
 
@@ -160,3 +161,27 @@ sol = solve(prob, Rodas5P())
 @test length(sol.u[end]) == 2
 @test length(equations(prob.f.initializeprob.f.sys)) == 0
 @test length(unknowns(prob.f.initializeprob.f.sys)) == 0
+
+@testset "Initialize a connected discrete delay" begin
+    t = ModelingToolkit.t_nounits
+    k = ShiftIndex(t)
+    @named delay_base = SISO()
+    @named plant_base = SISO()
+    delay_u, delay_y = @nonamespace (delay_base.u, delay_base.y)
+    plant_u, plant_y = @nonamespace (plant_base.u, plant_base.y)
+    @variables x(t) = 0.0
+    @named delay_eqs = System([delay_y ~ delay_u(k - 3)], t)
+    @named plant_eqs = System([x ~ x(k - 1) + plant_u(k - 1), plant_y ~ x], t)
+    @named delay = extend(delay_eqs, delay_base)
+    @named plant = extend(plant_eqs, plant_base)
+    @named source = Constant(k = 1)
+    @mtkcompile model = System(
+        [connect(source.output, delay.input), connect(delay.output, plant.input)],
+        t; systems = [delay, plant, source]
+    )
+
+    u = model.delay.u
+    prob = DiscreteProblem(model, [u(k - 3) => 2.0, u(k - 2) => 2.0, u(k - 1) => 2.0], (0, 10))
+    @test prob[model.delay.y] == 2.0
+    @test prob[model.plant.x] == 2.0
+end
