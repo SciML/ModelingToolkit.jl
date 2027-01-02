@@ -159,3 +159,13 @@ end
     sol = solve(prob, Tsit5())
     @test sol[z][end] ≈ exp(2) rtol = 1.0e-5
 end
+
+@testset "discover_maybe_zeros checks bound parameters of completed systems" begin
+    @parameters n[1:2] = [1.0, 0.0]
+    @parameters ns[1:2]
+    @variables x(t) = 1.0 y(t) z(t)
+    eqs = [D(x) ~ -x + z, ns[1] * y + ns[2] * z ~ x, y + z ~ sin(t)]
+    @named sys = System(eqs, t, [x, y, z], [n, ns]; bindings = [ns => n])
+    csys = ModelingToolkitBase.discover_maybe_zeros(complete(sys))
+    @test ns in ModelingToolkitBase.get_maybe_zeros(csys)
+end
