@@ -591,3 +591,30 @@ end
     @test prob[y] == 1.0
     @test prob.ps[c] === false
 end
+
+@testset "Partial Initial array overrides (#5299)" begin
+    @independent_variables t
+    @variables x(t)[1:2]
+    D = Differential(t)
+    raw = System([D(x) ~ -x], t, [x], []; name = :partial_initial)
+    op = [x => [1.0, 2.0], D(x) => [-1.0, -2.0]]
+    partial = [op; Initial(x[1]) => 7.0]
+
+    split_sys = complete(raw; split = true)
+    for entries in (
+            partial, [partial; Initial(x[2]) => nothing],
+            [op; Initial(x) => [7.0, nothing]],
+        )
+        @test_throws "Partial `Initial` array override" DAEProblem(
+            split_sys, entries, (0.0, 1.0); build_initializeprob = false
+        )
+    end
+    indexed = [partial; Initial(x[2]) => 8.0]
+    for (sys, entries) in ((split_sys, indexed), (complete(raw; split = false), partial))
+        prob = DAEProblem(sys, entries, (0.0, 1.0); build_initializeprob = false)
+        @test getp(sys, Initial(x[1]))(prob) == 7.0
+        if sys === split_sys
+            @test getp(sys, Initial(x[2]))(prob) == 8.0
+        end
+    end
+end
