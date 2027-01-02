@@ -114,6 +114,12 @@ sys = System(
 sys_simple = mtkcompile(sys)
 ```
 
+## Buckingham π groups
+
+```@docs
+ModelingToolkit.buckingham_pi
+```
+
 ## `DynamicQuantities` Literals
 
 In order for a function to work correctly during both validation & execution, the function must be unit-agnostic. That is, no unitful literals may be used. Any unitful quantity must either be a `parameter` or `variable`. For example, these equations will not validate successfully.
