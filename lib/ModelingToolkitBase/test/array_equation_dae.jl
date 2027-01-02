@@ -6,6 +6,7 @@ using SciMLBase
 using SymbolicIndexingInterface: getp
 using OrdinaryDiffEqBDF: DFBDF
 using DiffEqBase: BrownFullBasicInit
+using LinearAlgebra: Diagonal
 
 # A system whose interior is written as one array equation over slices, as produced by a
 # finite-difference PDE discretization that does not scalarize.
@@ -455,4 +456,42 @@ end
         ]
         @test getp(sys, sym)(initial_prob) == value
     end
+end
+
+@testset "reordered offset array derivatives" begin
+    @independent_variables t
+    @variables x(t)[0:3]
+    D = Differential(t)
+    vars = [x[i] for i in (3, 0, 2, 1)]
+    sys = complete(System([D(x) ~ 3 .* x], t, vars, []; name = :reordered_offset))
+    f = DAEFunction(sys)
+    du = [2.0, 5.0, 11.0, 19.0]
+    u = [1.0, 3.0, 7.0, 13.0]
+    expected = [4.0, 20.0, 10.0, 1.0]
+    @test f(du, u, nothing, 0.0) == expected
+    out = zeros(4)
+    f(out, du, u, nothing, 0.0)
+    @test out == expected
+end
+
+@testset "one-based derivative products and observations" begin
+    @independent_variables t
+    @variables x(t)[0:3] v(t)[1:4] z(t)
+    D = Differential(t)
+    vars = [[x[i] for i in 0:3]; z]
+    du = [2.0, 5.0, 11.0, 19.0, 29.0]
+    sys = complete(System([zeros(4) ~ D(x), D(z) ~ v[1]], t, vars, []; observed = [v ~ D(x)], name = :observed_origin))
+    f = DAEFunction(sys)
+    out = zeros(5)
+    f(out, du, zeros(5), nothing, 0.0)
+    @test out[end] == du[1] - du[end]
+    @test f(du, zeros(5), nothing, 0.0)[end] == du[1] - du[end]
+
+    weights = [3.0, 5.0, 7.0, 9.0]
+    sys = complete(System([zeros(4) ~ Diagonal(weights) * D(x)], t, vars[1:4], []; name = :derivative_product))
+    f = DAEFunction(sys)
+    out = zeros(4)
+    f(out, du[1:4], zeros(4), nothing, 0.0)
+    @test out == weights .* du[1:4]
+    @test f(du[1:4], zeros(4), nothing, 0.0) == weights .* du[1:4]
 end
