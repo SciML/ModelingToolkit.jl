@@ -823,6 +823,29 @@ sol = solve(prob, Tsit5())
     simpsys, [], tspan, guesses = [x => 2.0, y => 1.0]
 )
 
+@testset "System initial conditions in standalone initialization" begin
+    @parameters x_inf y_inf z_sum
+    @variables x(t) = 10.0
+    @variables y(t) z(t)
+    z_expr = z_sum - (x + y)
+    @mtkcompile sys = System([D(x) ~ x_inf - x, D(y) ~ y_inf - y, z ~ z_expr], t)
+
+    op = Dict(y => 11.0, x_inf => 5.0, y_inf => 6.0, z_sum => 21.0)
+    isys = generate_initializesystem(sys; op)
+    @test (x ~ Initial(x)) in equations(isys)
+    @test (y ~ Initial(y)) in equations(isys)
+    @test mtkcompile(isys; fully_determined = true) isa System
+
+    for (values, expected) in ((op, [10.0, 11.0, 0.0]), (merge(op, Dict(x => 8.0)), [8.0, 11.0, 2.0]))
+        iprob = ModelingToolkitBase.InitializationProblem(sys, 0.0, values; fully_determined = true)
+        isol = solve(iprob)
+        @test SciMLBase.successful_retcode(isol)
+        @test [isol[v] for v in (x, y, z_expr)] ≈ expected
+        prob = ODEProblem(sys, values, (0.0, 1.0))
+        @test [prob[v] for v in (x, y, z)] ≈ expected
+    end
+end
+
 @testset "Late Binding initialization_eqs" begin
     # https://github.com/SciML/ModelingToolkit.jl/issues/2787
 

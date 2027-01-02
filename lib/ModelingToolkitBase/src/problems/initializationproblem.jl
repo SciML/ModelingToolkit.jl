@@ -12,6 +12,11 @@ initialization system is linear (affine). A `SciMLBase.HomotopyProblem` is used 
 the initialization is solved by continuation from the `simplified` form (see
 [`homotopy`](@ref)).
 
+As with `ODEProblem`, entries in `op` override the corresponding initial conditions
+stored on `sys`. The returned problem can be solved independently of time integration.
+Its solution exposes symbols from the initialization system. Recover observables
+eliminated from that system using their defining expressions in `sys`.
+
 # Keyword arguments
 
 $INITIALIZEPROB_KWARGS
