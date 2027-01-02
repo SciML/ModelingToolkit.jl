@@ -148,6 +148,22 @@ end
 
 const BlockIdxsT = typeof(BlockVector{Int}(undef_blocks, Int[]))
 
+"""
+    SCCDecomposition
+
+Block (strongly connected component) decomposition of the algebraic part of a compiled
+system, as returned by [`scc_decomposition`](@ref). Blocks are stored in the order in which
+they must be solved. For block `i`:
+
+- `var_sccs[i]`: indices of the block's unknowns into `unknowns(sys)`.
+- `eq_sccs[i]`: indices of the block's equations into `equations(sys)`. `eq_sccs[i][k]`
+  is not necessarily matched to `var_sccs[i][k]`.
+- `islinear[i]`: whether the block's equations are linear in the block's unknowns.
+  Unknowns of earlier blocks are treated as known.
+- `subsystems[i]`: a `System` containing only the block's unknowns and equations.
+
+The remaining fields are internal to [`SciMLBase.SCCNonlinearProblem`](@ref).
+"""
 struct SCCDecomposition
     subsystems::Vector{System}
     var_sccs::Vector{Vector{Int}}
@@ -171,6 +187,27 @@ function SCCDecomposition()
     )
 end
 
+# InducedCondensationGraph requires a partition of *all* destination vertices and a
+# completed graph. Keep the solve blocks first so their indices are unchanged.
+function scc_condensation_graph(graph, var_sccs::Vector{Vector{Int}})
+    covered = falses(ndsts(graph))
+    for vscc in var_sccs
+        isempty(vscc) && throw(ArgumentError("SCC blocks must be nonempty."))
+        for v in vscc
+            if !(v in eachindex(covered))
+                throw(ArgumentError("SCC variable index $v is outside the graph destinations."))
+            end
+            covered[v] && throw(ArgumentError("SCC variable index $v occurs in multiple blocks."))
+            covered[v] = true
+        end
+    end
+    partition = copy(var_sccs)
+    for v in eachindex(covered)
+        covered[v] || push!(partition, [v])
+    end
+    return BipartiteGraphs.InducedCondensationGraph(BipartiteGraphs.complete(graph), partition)
+end
+
 function SCCDecomposition(
         sys::System, var_sccs::Vector{Vector{Int}}, eq_sccs::Vector{Vector{Int}};
         combine_sccs = true
@@ -179,7 +216,21 @@ function SCCDecomposition(
     final_decomposition = SCCDecomposition()
     available_vars = Set{SymbolicT}()
     ts = get_tearing_state(sys)::TearingState
-    icg = BipartiteGraphs.InducedCondensationGraph(ts.structure.graph, var_sccs)
+    graph = ts.structure.graph
+    if length(var_sccs) != length(eq_sccs)
+        throw(ArgumentError("SCC variable and equation block counts must match."))
+    end
+    nunk = length(unknowns(sys))
+    neqs = length(equations(sys))
+    for (i, (vscc, escc)) in enumerate(zip(var_sccs, eq_sccs))
+        if !all(v -> v in 1:nunk, vscc)
+            throw(ArgumentError("SCC block $i has unknown indices $vscc outside 1:$nunk."))
+        end
+        if !all(e -> e in 1:neqs, escc)
+            throw(ArgumentError("SCC block $i has equation indices $escc outside 1:$neqs."))
+        end
+    end
+    icg = scc_condensation_graph(graph, var_sccs)
     active = Set{Int}()
     for (i, (escc, vscc)) in enumerate(zip(eq_sccs, var_sccs))
         nbors = Set{Int}(collect(Graphs.inneighbors(icg, i)))
@@ -210,6 +261,70 @@ function SCCDecomposition(
     end
 
     return final_decomposition
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Return the blocks `(var_sccs, eq_sccs)` stored in the schedule `sched` of a compiled
+system. Equations of a compiled system are sorted by block.
+"""
+function schedule_sccs(sched::Schedule)
+    var_sccs = map(copy, sched.var_sccs)
+    eq_sccs = Vector{Vector{Int}}(undef, length(var_sccs))
+    offset = 0
+    for (i, vscc) in enumerate(var_sccs)
+        eq_sccs[i] = collect((offset + 1):(offset + length(vscc)))
+        offset += length(vscc)
+    end
+    return var_sccs, eq_sccs
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Return the [`ModelingToolkit.SCCDecomposition`](@ref) of the algebraic equations of the
+compiled system `sys`: the blocks of algebraic unknowns and equations in solve order, and
+whether each block is linear. Blocks containing differential equations are skipped, so this
+works for both nonlinear and time-dependent systems. Unknown and equation indices refer to
+`unknowns(sys)` and `equations(sys)`.
+
+`sys` must be a complete result of `mtkcompile` with a block schedule whose total
+block size equals the number of equations. This supports nonlinear systems and the
+algebraic part of time-dependent systems with square solve blocks. Overdetermined and
+underdetermined schedules are not supported, even when compiled with
+`fully_determined = false`. A system containing only differential equations returns an
+empty decomposition. An `ArgumentError` is thrown if the completeness, schedule, or
+schedule-coverage requirements are not met.
+
+# Keyword arguments
+
+- `merge_linear`: merge small independent linear blocks into larger ones, as
+  [`SciMLBase.SCCNonlinearProblem`](@ref) does with `combine_sccs = true`.
+"""
+function scc_decomposition(sys::System; merge_linear::Bool = true)
+    if !iscomplete(sys) || get_tearing_state(sys) === nothing ||
+            !has_schedule(sys) || get_schedule(sys) === nothing
+        throw(
+            ArgumentError(
+                "`scc_decomposition` requires a system with a block schedule. Call \
+                `mtkcompile` on the system first."
+            )
+        )
+    end
+    var_sccs, eq_sccs = schedule_sccs(get_schedule(sys)::Schedule)
+    eqs = equations(sys)
+    if sum(length, eq_sccs; init = 0) != length(eqs)
+        throw(
+            ArgumentError(
+                "The block schedule of the system does not cover its equations."
+            )
+        )
+    end
+    isalgebraic = map(escc -> !any(i -> isdiffeq(eqs[i]), escc), eq_sccs)
+    return SCCDecomposition(
+        sys, var_sccs[isalgebraic], eq_sccs[isalgebraic]; combine_sccs = merge_linear
+    )
 end
 
 function copy_scc!(dst::SCCDecomposition, src::SCCDecomposition, tgt::Int)
@@ -460,10 +575,15 @@ function _collapse_into!(decomposition::SCCDecomposition, i::Int, js)
         append!(decomposition.var_sccs[i], decomposition.var_sccs[j])
         append!(decomposition.eq_sccs[i], decomposition.eq_sccs[j])
     end
+    # The parent's unknown indices describe only its original block. Rebuild them for
+    # the merged ordering, while retaining the shared parameter layout.
+    ic = get_index_cache(parent)
+    new_ic = ic === nothing ? nothing :
+        subset_unknowns_observed(ic, parent, new_dvs, SymbolicT[])
     new_parent = decomposition.subsystems[i] = ConstructionBase.setproperties(
-        parent; eqs = new_eqs, unknowns = new_dvs,
+        parent; eqs = new_eqs, unknowns = new_dvs, index_cache = new_ic,
     )
-    if cached_ab isa CachedLinearAb
+    if cached_ab isa CachedLinearAb && decomposition.islinear[i]
         store_to_mutable_cache!(new_parent, CachedLinearAb, cached_ab)
     end
 
@@ -570,13 +690,7 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
         var_sccs = var_sccs[toporder]
         eq_sccs = map(Base.Fix1(getindex, var_eq_matching), var_sccs)
     else
-        var_sccs = map(copy, sched.var_sccs)
-        # Equations are already in the order of SCCs
-        eq_sccs = length.(var_sccs)
-        cumsum!(eq_sccs, eq_sccs)
-        eq_sccs = map(enumerate(eq_sccs)) do (i, lasti)
-            i == 1 ? collect(1:lasti) : collect((eq_sccs[i - 1] + 1):lasti)
-        end
+        var_sccs, eq_sccs = schedule_sccs(sched)
     end
 
     if isempty(var_sccs)
