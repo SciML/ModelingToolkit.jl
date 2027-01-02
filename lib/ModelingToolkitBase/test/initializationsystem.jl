@@ -2910,3 +2910,62 @@ end
     @test prob.ps[b] === true
     @test prob.ps[n] === 2
 end
+
+@testset "`remake(deepcopy(prob))` preserves `COMMON_*` sentinels" begin
+    @parameters β γ N0
+    @variables S(t) I(t)
+    @named sys = System(
+        [D(S) ~ -β * S * I / N0, D(I) ~ β * S * I / N0 - γ * I],
+        t;
+        bindings = [N0 => missing],
+        initialization_eqs = [N0 ~ 1000.0],
+    )
+    sys = complete(sys)
+    prob = ODEProblem(sys, [S => 990.0, I => 10.0, β => 0.5, γ => 0.25], (0.0, 1.0))
+    cprob = deepcopy(prob)
+    @test bindings(cprob.f.sys)[N0] === ModelingToolkitBase.COMMON_MISSING
+    remade = remake(cprob; p = [β => 0.6])
+    @test remade.ps[β] == 0.6
+    @test remade.ps[γ] == 0.25
+
+    # Check the other `COMMON_*` sentinels stored on a `System` keep identity too.
+    @named sentinel_sys = System(
+        [D(S) ~ -β * S],
+        t;
+        bindings = [N0 => ModelingToolkitBase.COMMON_MISSING],
+        initial_conditions = [S => ModelingToolkitBase.COMMON_INF],
+        metadata = [
+            MiscSystemData => (
+                ModelingToolkitBase.COMMON_NOTHING,
+                ModelingToolkitBase.COMMON_TRUE,
+                ModelingToolkitBase.COMMON_FALSE,
+                ModelingToolkitBase.COMMON_SENTINEL,
+            ),
+        ],
+    )
+    csentinel_sys = deepcopy(sentinel_sys)
+    @test bindings(csentinel_sys)[N0] === ModelingToolkitBase.COMMON_MISSING
+    @test initial_conditions(csentinel_sys)[S] === ModelingToolkitBase.COMMON_INF
+    csentinel_meta = getmetadata(csentinel_sys, MiscSystemData, nothing)
+    @test csentinel_meta[1] === ModelingToolkitBase.COMMON_NOTHING
+    @test csentinel_meta[2] === ModelingToolkitBase.COMMON_TRUE
+    @test csentinel_meta[3] === ModelingToolkitBase.COMMON_FALSE
+    @test csentinel_meta[4] === ModelingToolkitBase.COMMON_SENTINEL
+
+    if @isdefined(ModelingToolkit)
+        @variables N(t)
+        @named alias_sys = System(
+            [D(S) ~ -β * S * I / N, D(I) ~ β * S * I / N - γ * I, D(N) ~ 0], t
+        )
+        alias_sys = mtkcompile(alias_sys)
+        alias_prob = ODEProblem(
+            alias_sys, [S => 990.0, I => 10.0, N => 1000.0, β => 0.5, γ => 0.25], (0.0, 1.0)
+        )
+        calias_prob = deepcopy(alias_prob)
+        n0 = only(p for p in parameters(calias_prob.f.sys) if !isequal(p, β) && !isequal(p, γ))
+        @test bindings(calias_prob.f.sys)[n0] === ModelingToolkitBase.COMMON_MISSING
+        alias_remade = remake(calias_prob; p = [β => 0.6])
+        @test alias_remade.ps[β] == 0.6
+        @test alias_remade.ps[γ] == 0.25
+    end
+end
