@@ -520,6 +520,11 @@ Systems with multiple SCCs must be time-independent. Convert an algebraic time-d
 system with `mtkcompile(NonlinearSystem(sys))` before constructing the problem. On the
 multi-block path, `check_compatibility = true` raises an `ArgumentError` for a time-dependent
 system.
+
+Nonlinear blocks derive bounds unless `lb` or `ub` is supplied in system unknown order.
+`remake` preserves the resolved bounds. Explicit SCC construction rejects cross-block symbolic
+bounds and automatic initialization and steady-state solves use a whole-system problem. Linear
+and homotopy blocks ignore bounds. Bounded systems use dense states promoted with `Float64`.
 """
 function SciMLBase.SCCNonlinearProblem(sys::System, op; kwargs...)
     return SCCNonlinearProblem{true}(sys, op; kwargs...)
@@ -537,7 +542,7 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
         sys::System, op; eval_expression = false,
         eval_module = @__MODULE__, u0_constructor = identity,
         missing_guess_value = default_missing_guess_value(), combine_sccs = true,
-        check_compatibility = true, kwargs...
+        check_compatibility = true, _allow_cross_block_bounds = false, kwargs...
     ) where {iip, specialize}
     if !iscomplete(sys) || get_tearing_state(sys) === nothing
         error("A simplified `System` is required. Call `mtkcompile` on the system before creating an `SCCNonlinearProblem`.")
@@ -636,6 +641,34 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
     dvs = unknowns(sys)
     ps = parameters(sys)
     eqs = equations(sys)
+    decomposition = SCCDecomposition(sys, var_sccs, eq_sccs; combine_sccs)
+
+    lb = get(kwargs, :lb, MTKBase.DeriveBounds())
+    ub = get(kwargs, :ub, MTKBase.DeriveBounds())
+    derive_bounds = lb isa MTKBase.DeriveBounds && ub isa MTKBase.DeriveBounds
+    if !derive_bounds
+        lb, ub = MTKBase.resolve_nonlinear_bounds(sys, op, lb, ub)
+    end
+    bounded_states = derive_bounds ?
+        any(v -> !isequal(getbounds(v), (-Inf, Inf)), MTKBase.flat_unknowns(sys)) :
+        !(lb === nothing && ub === nothing)
+
+    if derive_bounds && bounded_states
+        substitute_observed = Symbolics.FixpointSubstituter{true}(Dict(eq.lhs => eq.rhs for eq in observed(sys)))
+        for (subsys, islinear) in zip(decomposition.subsystems, decomposition.islinear)
+            (islinear || MTKBase.has_any_homotopy(subsys)) && continue
+            vars = MTKBase.flat_unknowns(subsys)
+            for var in vars, bound in getbounds(var)
+                any(v -> !isparameter(v) && !any(isequal(unwrap(v)), vars), Symbolics.get_variables(substitute_observed(bound))) || continue
+                get(kwargs, :is_initializeprob, false) || _allow_cross_block_bounds ||
+                    throw(ArgumentError(lazy"SCC bounds cannot depend on unknowns in other blocks; the bound $bound of $var has such a dependency."))
+                return MTKBase.get_nonlinear_problem_type(sys){iip, specialize}(
+                    sys, op; eval_expression, eval_module, u0_constructor,
+                    missing_guess_value, check_compatibility, kwargs...
+                )
+            end
+        end
+    end
 
     _, u0, p = process_SciMLProblem(
         EmptySciMLFunction{iip}, sys, op; eval_expression, eval_module, symbolic_u0 = true,
@@ -645,7 +678,6 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
 
     explicitfuns = Union{Returns{Nothing}, CacheWriter{Any}, typeof(__explicitfun_copy_states)}[]
     nlfuns = []
-    decomposition = SCCDecomposition(sys, var_sccs, eq_sccs; combine_sccs)
 
 
     # Invalidate the SCC information - `decomposition` is the source of truth now
@@ -719,6 +751,10 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
         u0_eltype = Float64
     end
     u0_eltype = float(u0_eltype)
+    bounded_states && (u0_eltype = promote_type(u0_eltype, Float64))
+    if bounded_states && u0 isa StaticArrays.StaticArray
+        u0, u0_constructor = collect(u0), identity
+    end
 
     if !isempty(decomposition.cachetypes)
         templates = map(decomposition.cachetypes, decomposition.cachesizes) do T, n
@@ -754,6 +790,9 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
         if f isa LinearFunction
             _u0 = isempty(symbolic_idxs) ? _u0 : zeros(u0_eltype, length(_u0))
             _u0 = u0_constructor(u0_eltype.(_u0))
+            if bounded_states && _u0 isa StaticArrays.StaticArray
+                _u0 = collect(u0_eltype.(_u0))
+            end
             cachevars = decomposition.scc_cachevars[i]
             cacheexprs = decomposition.scc_cacheexprs[i]
             for T in keys(cachevars)
@@ -805,6 +844,9 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
                 end
             end
             _u0 = u0_constructor(u0_eltype.(_u0))
+            if bounded_states && _u0 isa StaticArrays.StaticArray
+                _u0 = collect(u0_eltype.(_u0))
+            end
             prob = if MTKBase.has_any_homotopy(decomposition.subsystems[i])
                 # `f` is the λ-swept residual for this block (see `SCCNonlinearFunction`);
                 # solving the block sweeps λ from the `simplified` form to `actual`. Blocks
@@ -812,7 +854,12 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
                 # next begins.
                 SciMLBase.HomotopyProblem(f, _u0, p; λspan = (0.0, 1.0), subprob_kwargs...)
             else
-                NonlinearProblem(f, _u0, p; subprob_kwargs...)
+                block_lb, block_ub = if derive_bounds
+                    MTKBase.generate_nonlinear_bounds(decomposition.subsystems[i], op)
+                else
+                    map(bound -> bound === nothing || bound isa Number ? bound : bound[vscc], (lb, ub))
+                end
+                NonlinearProblem(f, _u0, p; lb = block_lb, ub = block_ub, subprob_kwargs...)
             end
         end
         push!(subprobs, prob)
@@ -938,6 +985,8 @@ function MTKBase.steady_state_sccprob(sys::System, op; kwargs...)
         # only the `Initial` values it has; its initialization system would treat the others
         # as solvable and add identities `Initial(x) ~ Initial(x)`.
         filter!(kv -> !MTKBase.isinitial(first(kv)) || is_parameter(ref[], first(kv)), op)
-        return SCCNonlinearProblem(ref[], op)
+        return SCCNonlinearProblem{SciMLBase.isinplace(prob)}(
+            ref[], op; _allow_cross_block_bounds = true
+        )
     end
 end
