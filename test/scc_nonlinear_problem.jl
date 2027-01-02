@@ -481,6 +481,36 @@ end
     end
 end
 
+@testset "`compiler_options` reach every generated function" begin
+    # Julia versions without options for single functions use a module with the options
+    function has_optlevel(f)
+        rgf = f.f_oop
+        ModelingToolkitBase._COMPILER_OPTIONS_SUPPORTED ||
+            return parentmodule(typeof(rgf).parameters[2]) === ModelingToolkitBase._EvalModuleOpt0
+        expr = ModelingToolkitBase.RuntimeGeneratedFunctions.get_expression(rgf)
+        return occursin("optlevel", string(expr))
+    end
+    writers(prob) = filter(f -> f isa ModelingToolkit.CacheWriter, collect(prob.explicitfuns!))
+    compiler_options = ModelingToolkitBase.CompilerOptions(; optlevel = 0)
+
+    @variables x y z
+    @mtkcompile sys = System([0 ~ x^3 + x - 1, 0 ~ y^3 + y - x, 0 ~ z^3 + z - x * y])
+    prob = SCCNonlinearProblem(sys, [x => 1.0, y => 1.0, z => 1.0]; compiler_options)
+    @test length(prob.probs) == 3
+    @test all(block -> has_optlevel(block.f.f), prob.probs)
+    @test length(writers(prob)) == 2
+    @test all(writer -> has_optlevel(writer.fn), writers(prob))
+    @test SciMLBase.successful_retcode(solve(prob, NewtonRaphson()))
+
+    @variables a(t) b(t) c(t)
+    @mtkcompile sys = System([D(a) ~ b, 0 ~ b^3 + b + a - 2, 0 ~ c^3 + c - b], t)
+    prob = ODEProblem(sys, [a => 0.5], (0.0, 1.0); init_compiler_options = compiler_options)
+    initprob = prob.f.initialization_data.initializeprob
+    @test initprob isa SCCNonlinearProblem
+    @test !isempty(writers(initprob))
+    @test all(writer -> has_optlevel(writer.fn), writers(initprob))
+end
+
 @testset "HashedRandom missing guesses in init `SCCNonlinearProblem` (#4603)" begin
     # Initialization decomposes into multiple SCCs and no guesses are provided,
     # so the default `HashedRandom` missing-guess strategy is used for the SCC

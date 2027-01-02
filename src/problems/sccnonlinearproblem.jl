@@ -18,7 +18,7 @@ function CacheWriter(
         exprs::SCCCacheVarsExprsElT, solsyms, opts::GeneratedFunctionOptions;
         sparse = false
     )
-    (; eval_expression, eval_module) = opts
+    (; eval_expression, eval_module, compiler_options) = opts
     rps = reorder_parameters(sys)  # 1 arg to use the cached version
     # The SCC cache buffers sit after the persistent `DiffCache` buffers in `p.caches`.
     cache_offset = if has_index_cache(sys) && get_index_cache(sys) !== nothing
@@ -61,7 +61,7 @@ function CacheWriter(
             )
         )
     )
-    fn = eval_or_rgf(fn; eval_expression, eval_module)
+    fn = eval_or_rgf(fn; eval_expression, eval_module, compiler_options)
     fn = GeneratedFunctionWrapper{(3, 3, is_split(sys))}(fn, nothing)
     return CacheWriter{Any}(fn)
 end
@@ -475,14 +475,14 @@ struct SCCNonlinearFunction{iip} end
 function SCCNonlinearFunction{iip}(
         decomposition::SCCDecomposition, i::Int, cachesyms, op;
         specialize = SciMLBase.AutoSpecialize, eval_expression = false,
-        eval_module = @__MODULE__, kwargs...
+        eval_module = @__MODULE__, compiler_options = MTKBase.CompilerOptions(), kwargs...
     ) where {iip}
     subsys = decomposition.subsystems[i]
     islin = decomposition.islinear[i]
     # generate linear problem instead
     if islin
         return LinearFunction{iip}(
-            subsys; eval_expression, eval_module, cachesyms,
+            subsys; eval_expression, eval_module, compiler_options, cachesyms,
             structural_hint = decomposition.hints[i], kwargs...
         )
     end
@@ -497,7 +497,7 @@ function SCCNonlinearFunction{iip}(
         shadow, λ = MTKBase.lower_homotopy(subsys)
         hf = MTKBase.generate_homotopy_residual(
             shadow, λ; expression = Val{false}, wrap_gfw = Val{true},
-            eval_expression, eval_module, cachesyms
+            eval_expression, eval_module, compiler_options, cachesyms
         )
         return NonlinearFunction{iip, specialize}(hf; sys = subsys)
     end
@@ -505,7 +505,8 @@ function SCCNonlinearFunction{iip}(
     f = generate_rhs(
         subsys,
         GeneratedFunctionOptions(;
-            expression = Val{false}, wrap_gfw = Val{true}, eval_expression, eval_module
+            expression = Val{false}, wrap_gfw = Val{true}, eval_expression, eval_module,
+            compiler_options
         );
         cachesyms
     )
@@ -535,7 +536,7 @@ end
 
 function SciMLBase.SCCNonlinearProblem{iip, specialize}(
         sys::System, op; eval_expression = false,
-        eval_module = @__MODULE__, u0_constructor = identity,
+        eval_module = MTKBase, u0_constructor = identity,
         missing_guess_value = default_missing_guess_value(), combine_sccs = true,
         check_compatibility = true, kwargs...
     ) where {iip, specialize}
@@ -694,7 +695,10 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
                 explicitfuns,
                 CacheWriter(
                     sys, decomposition.cachetypes, cacheexprs, solsyms,
-                    GeneratedFunctionOptions(; eval_expression, eval_module)
+                    GeneratedFunctionOptions(;
+                        eval_expression, eval_module,
+                        compiler_options = get(kwargs, :compiler_options, MTKBase.CompilerOptions())
+                    )
                 )
             )
         end
