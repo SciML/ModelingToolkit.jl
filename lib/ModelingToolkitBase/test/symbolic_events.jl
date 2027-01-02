@@ -23,6 +23,25 @@ function get_callback(prob)
     return prob.kwargs[:callback]
 end
 
+@testset "Continuous event with a parameterized time root" begin
+    @variables x(t)
+    @parameters p
+    sys = mtkcompile(
+        System(
+            [D(x) ~ -x], t, [x], [p]; name = :event,
+            continuous_events = [t ~ p] => [x ~ 5.0]
+        )
+    )
+
+    for root in (0.37, 0.63)
+        prob = ODEProblem(sys, [x => 2.0, p => root], (0.0, 1.0))
+        sol = solve(prob, Tsit5())
+        @test any(zip(sol.t, sol[x])) do (time, state)
+            isapprox(time, root; atol = 1.0e-10, rtol = 0) && state == 5.0
+        end
+    end
+end
+
 @variables x(t) = 0
 
 eqs = [D(x) ~ 1]
