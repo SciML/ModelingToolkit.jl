@@ -602,6 +602,10 @@ function timevaring_initsys_process_op!(
             continue
         end
         if Symbolics.isarraysymbolic(k)
+            # Element writes are buffered for the same reason as above, except into a record.
+            op_buffers = Dict{SymbolicT, Array{SymbolicT}}()
+            guess_buffers = Dict{SymbolicT, Array{SymbolicT}}()
+            _, isrec = record_key_root(k)
             for idx in SU.stable_eachindex(k)
                 vv = v[idx]
                 # `as_atomic_dict_with_defaults` is used to build `op`, which in
@@ -613,13 +617,19 @@ function timevaring_initsys_process_op!(
                 ikk = Initial(kk)
                 if SU.isconst(vv)
                     push!(eqs_ics, subkk ~ ikk)
-                    write_possibly_indexed_array!(op, ikk, vv, COMMON_FALSE)
+                    write_observed!(op, op_buffers, ikk, vv, COMMON_FALSE)
                 else
-                    write_possibly_indexed_array!(guesses, kk, vv, COMMON_FALSE)
+                    if isrec
+                        write_possibly_indexed_array!(guesses, kk, vv, COMMON_FALSE)
+                    else
+                        write_observed!(guesses, guess_buffers, kk, vv, COMMON_FALSE)
+                    end
                     vv = subber(der_subber(vv))
                     push!(eqs_ics, subkk ~ vv)
                 end
             end
+            flush_observed_buffers!(op, op_buffers)
+            flush_observed_buffers!(guesses, guess_buffers)
         else
             v = subber(der_subber(v))
             isequal(subk, v) || push!(eqs_ics, subk ~ v)

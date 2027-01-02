@@ -206,3 +206,14 @@ end
     # `f(x)`. This is verified by ensuring `calculate_A_b` works as intended.
     @test ModelingToolkitBase.calculate_A_b(sys; throw = false) !== nothing
 end
+
+@testset "Equations that use a whole array of unknowns" begin
+    @variables x[1:3] y
+    @parameters p[1:3]
+    eqs = [0 ~ sum(x) - 1, 0 ~ sum(p .* x) - y, 0 ~ x[1] - 2y, 0 ~ x[3] + 4]
+    @named sys = System(eqs, [collect(x); y], [p])
+    A, b = ModelingToolkitBase.calculate_A_b(complete(sys))
+    expected = [-1 -1 -1 0; -p[1] -p[2] -p[3] 1; -1 0 0 2; 0 0 -1 0]
+    @test isequal(ModelingToolkitBase.Num.(A), expected)
+    @test isequal(ModelingToolkitBase.Num.(b), [-1, 0, 0, 4])
+end
