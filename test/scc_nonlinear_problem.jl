@@ -415,6 +415,62 @@ end
     @test SciMLBase.successful_retcode(sol)
 end
 
+@testset "Runtime-equal SCC cache types use the Real state-copy buffer" begin
+    @variables a b c
+    @parameters k
+    coefficient = Symbolics.term(cos, a; type = Float64)
+    @named raw = System(
+        [
+            0 ~ a^3 + a - 2,
+            0 ~ b^3 + coefficient * b - 8 - 2cos(1),
+            0 ~ (1 + b) * c - a - k,
+        ], [a, b, c], [k]
+    )
+    sys = mtkcompile(raw)
+    prob = SCCNonlinearProblem(sys, [a => 1.0, b => 1.0, c => 1.0, k => 5.0])
+    npersistent = length(ModelingToolkit.get_index_cache(sys).caches_buffer_sizes)
+    scc_caches = prob.p.caches[(npersistent + 1):end]
+
+    @test count(buf -> eltype(buf) === Float64 && length(buf) == 1, scc_caches) == 1
+    @test count(buf -> eltype(buf) === Float64 && length(buf) == 2, scc_caches) == 1
+    sol = solve(prob, NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[a] ≈ 1 atol = 1.0e-10
+    @test sol[b] ≈ 2 atol = 1.0e-10
+    @test sol[c] ≈ 2 atol = 1.0e-10
+    state_cache = only(filter(buf -> eltype(buf) === Float64 && length(buf) == 2, scc_caches))
+    @test state_cache ≈ [sol[a], sol[b]]
+end
+
+@testset "Runtime-equal SCC cache types initialize through OverrideInit" begin
+    @variables x(t) y(t) z(t)
+    @parameters k
+    coefficient = Symbolics.term(cos, x; type = Float64)
+    @named model = System(
+        [D(x) ~ -x, D(y) ~ -y, D(z) ~ -z], t, [x, y, z], [k];
+        initialization_eqs = [
+            x^3 + x ~ 2,
+            y^3 + coefficient * y ~ 8 + 2cos(1),
+            (1 + y) * z ~ x + k,
+        ],
+        guesses = [x => 1.0, y => 1.0, z => 1.0]
+    )
+    sys = mtkcompile(model)
+    prob = ODEProblem(sys, [k => 5.0], (0.0, 0.1))
+    iprob = prob.f.initialization_data.initializeprob
+
+    @test iprob isa SCCNonlinearProblem
+    @test count(buf -> eltype(buf) === Float64 && length(buf) == 1, iprob.p.caches) == 1
+    @test count(buf -> eltype(buf) === Float64 && length(buf) == 2, iprob.p.caches) == 1
+    integ = init(
+        prob, Tsit5();
+        initializealg = SciMLBase.OverrideInit(; nlsolve = NewtonRaphson())
+    )
+    @test integ[x] ≈ 1 atol = 1.0e-8
+    @test integ[y] ≈ 2 atol = 1.0e-8
+    @test integ[z] ≈ 2 atol = 1.0e-8
+end
+
 @testset "`subexpressions_not_involving_vars!`" begin
     @variables x[1:3]
     @parameters (f::Function)(..)
