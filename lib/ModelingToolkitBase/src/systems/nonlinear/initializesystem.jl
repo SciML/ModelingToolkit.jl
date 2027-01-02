@@ -741,11 +741,34 @@ function _remake_initialization_data_impl(
             )
         end
         initprob = remake(oldinitprob; f = newf, u0 = new_initu0, p = new_initp)
-        return @set oldinitdata.initializeprob = initprob
+        newinitdata = @set oldinitdata.initializeprob = initprob
+        if u0 !== missing && newu0 !== nothing
+            explicit_op = copy(meta.explicit_op)
+            for (var, val) in zip(flat_unknowns(sys), newu0)
+                write_possibly_indexed_array!(explicit_op, var, SConst(val), COMMON_NOTHING)
+            end
+            newinitdata = @set newinitdata.metadata.explicit_op = explicit_op
+        end
+        return newinitdata
     end
 
     dvs = flat_unknowns(sys)
     ps = parameters(sys)
+    old_init_unknowns = oldinitdata.initializeprob === nothing ? nothing :
+        state_values(oldinitdata.initializeprob)
+    initialization_eqs = meta.additional_initialization_eqs
+    preserve_u0 = u0 === missing && newu0 !== nothing && !has_alg_equations(sys) &&
+        (old_init_unknowns === nothing || isempty(old_init_unknowns)) &&
+        isempty(get_initialization_eqs(sys)) && isempty(initialization_eqs)
+    if preserve_u0
+        original_sys = reverse_all_default_reversible_transformations(sys)
+        initvars = as_atomic_array_set(unknowns(original_sys))
+        obsvars = as_atomic_array_set(observables(original_sys))
+        preserve_u0 = !any(keys(bindings(sys))) do var
+            var in initvars || var in obsvars
+        end
+    end
+    explicit_op = copy(meta.explicit_op)
     if eltype(u0) <: Pair
         if u0 isa Union{AbstractArray, Tuple}
             u0 = Dict(u0)
@@ -757,6 +780,9 @@ function _remake_initialization_data_impl(
     else
         u0 = to_varmap(u0, dvs)
         symbols_to_symbolics!(sys, u0)
+    end
+    for (var, val) in Dict{SymbolicT, SymbolicT}(u0)
+        write_possibly_indexed_array!(explicit_op, var, val, COMMON_NOTHING)
     end
     u0map = as_atomic_dict_with_defaults(Dict{SymbolicT, SymbolicT}(u0), COMMON_NOTHING)
     if eltype(p) <: Pair
@@ -775,20 +801,33 @@ function _remake_initialization_data_impl(
     op = merge!(u0map, pmap)
     guesses = SymmapT()
     use_scc = true
-    initialization_eqs = Equation[]
 
     left_merge!(op, meta.op)
     filter!(Base.Fix2(!==, COMMON_NOTHING) ∘ last, op)
+    initialization_op = op
+    # Derivative and observed-variable conditions can constrain retained states.
+    if preserve_u0 && !any(isdifferential ∘ first ∘ split_indexed_var, keys(op)) &&
+            !any(eq -> has_possibly_indexed_value(op, eq.lhs), observed(sys))
+        retained = Dict{SymbolicT, SymbolicT}()
+        for (var, val) in zip(dvs, newu0)
+            SU.isconst(get_possibly_indexed(op, var, COMMON_NOTHING)) && continue
+            SU.isconst(get_possibly_indexed(explicit_op, var, COMMON_NOTHING)) || continue
+            retained[var] = SConst(val)
+        end
+        if !isempty(retained)
+            initialization_op = as_atomic_dict_with_defaults(retained, COMMON_NOTHING)
+            left_merge!(initialization_op, op)
+        end
+    end
     merge!(guesses, meta.guesses)
     use_scc = meta.use_scc
-    initialization_eqs = meta.additional_initialization_eqs
     time_dependent_init = meta.time_dependent_init
 
     if t0 === nothing && is_time_dependent(sys)
         t0 = 0.0
     end
 
-    floatT = float_type_from_varmap(op)
+    floatT = float_type_from_varmap(initialization_op)
     u0_constructor = get_u0_constructor(identity, typeof(newu0), floatT, false)
     p_constructor = get_p_constructor(identity, typeof(newu0), floatT)
     # `remake` has no `verbose` keyword, so use the verbosity stored on the system.
@@ -801,12 +840,19 @@ function _remake_initialization_data_impl(
         circular_dependency_max_cycle_length = length(all_symbols(sys)),
     )
     kws = maybe_build_initialization_problem(
-        sys, SciMLBase.isinplace(odefn), op, t0, guesses, opts;
-        specialize = initialization_specialization(SciMLBase.specialization(typeof(odefn)))
+        sys, SciMLBase.isinplace(odefn), initialization_op, t0, guesses, opts;
+        specialize = initialization_specialization(SciMLBase.specialization(typeof(odefn))),
+        explicit_op
     )
+    if initialization_op !== op
+        # Keep the symbolic conditions available to later remakes with explicit u0.
+        kws = @set kws.initialization_data.metadata.op = op
+    end
 
     odefn = remake(odefn; kws...)
-    return SciMLBase.remake_initialization_data(sys, odefn, newu0, t0, newp, newu0, newp)
+    initdata = SciMLBase.remake_initialization_data(sys, odefn, newu0, t0, newp, newu0, newp)
+    initdata === nothing && return nothing
+    return @set initdata.metadata.explicit_op = explicit_op
 end
 
 promote_type_with_nothing(::Type{T}, ::Nothing) where {T} = T

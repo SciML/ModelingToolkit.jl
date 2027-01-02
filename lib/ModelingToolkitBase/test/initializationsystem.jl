@@ -2910,3 +2910,126 @@ end
     @test prob.ps[b] === true
     @test prob.ps[n] === 2
 end
+
+@testset "Parameter-only remake keeps initialization constraints that still need solving" begin
+    @testset "initial condition depending on an initialization unknown" begin
+        @parameters a b
+        @variables x(t)
+        @named mdl = System(
+            [D(x) ~ -a * x + b], t; initial_conditions = [x => b],
+            bindings = [b => missing], initialization_eqs = [b^2 ~ a], guesses = [b => 1.0]
+        )
+        prob = ODEProblem(complete(mdl), [a => 4.0], (0.0, 0.1))
+        for newprob in (prob, remake(prob; p = Dict(a => 4.0)))
+            sol = solve(newprob, Tsit5())
+            @test SciMLBase.successful_retcode(sol)
+            @test sol.ps[b]^2 ≈ 4.0 atol = 1.0e-6
+            @test first(sol[x]) ≈ sol.ps[b] atol = 1.0e-6
+        end
+    end
+
+    @testset "algebraic initial condition follows the updated parameter" begin
+        @parameters a
+        @variables x(t) y(t)
+        @named mdl = System(
+            [D(x) ~ y, 0 ~ y - a], t; initial_conditions = [x => 1.0, y => a],
+            guesses = [y => 1.0]
+        )
+        prob = ODEProblem(complete(mdl), [a => 1.0], (0.0, 0.1))
+        sol = solve(remake(prob; p = [a => 2.0]), Rodas5P())
+        @test SciMLBase.successful_retcode(sol)
+        @test first(sol[y]) ≈ 2.0
+        @test sol(0.1; idxs = x) ≈ 1.2 atol = 1.0e-6
+    end
+end
+
+@testset "Parameter-only remake keeps eliminated initialization constraints" begin
+    @testset "affine initialization equation" begin
+        @parameters a
+        @variables x(t)
+        @named mdl = System(
+            [D(x) ~ -a * x], t; initial_conditions = [x => a],
+            initialization_eqs = [x ~ a]
+        )
+        prob = ODEProblem(complete(mdl), [a => 1.0], (0.0, 0.1))
+        sol = solve(remake(prob; p = [a => 2.0]), Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+        @test first(sol[x]) ≈ 2.0
+    end
+
+    @testset "derivative condition from the problem constructor" begin
+        @parameters a
+        @variables x(t)
+        @mtkcomplete sys = System([D(x) ~ a - x], t; initial_conditions = [x => a])
+        for (op, initialization_eqs) in (([a => 1.0], [D(x) ~ 0]), ([a => 1.0, D(x) => 0.0], Equation[]))
+            prob = ODEProblem(sys, op, (0.0, 0.1); initialization_eqs)
+            sol = solve(remake(prob; p = [a => 2.0]), Tsit5())
+            @test SciMLBase.successful_retcode(sol)
+            @test first(sol[x]) ≈ 2.0
+        end
+    end
+
+    if @isdefined(ModelingToolkit)
+        @testset "initial condition on an eliminated algebraic variable" begin
+            @parameters a
+            @variables x(t) [state_priority = 10] y(t)
+            @mtkcompile sys = System([D(x) ~ a - x, 0 ~ x - y], t; initial_conditions = [x => a])
+            prob = ODEProblem(sys, [a => 1.0, y => a], (0.0, 0.1))
+            sol = solve(remake(prob; p = [a => 2.0]), Tsit5())
+            @test SciMLBase.successful_retcode(sol)
+            @test first(sol[x]) ≈ first(sol[y]) ≈ 2.0
+        end
+    end
+end
+
+@testset "Parameter-only remake preserves explicit symbolic conditions and bindings" begin
+    @parameters a
+    @variables x(t) y(t)
+    @named bound = System(
+        [D(x) ~ x, D(y) ~ y], t;
+        bindings = [x => a - y], initial_conditions = [y => x]
+    )
+    prob = ODEProblem(complete(bound), [a => 1.0], (0.0, 0.1))
+    sol = solve(remake(prob; p = [a => 2.0]), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test first(sol[x]) ≈ first(sol[y]) ≈ 1.0
+
+    if @isdefined(ModelingToolkit)
+        @mtkcompile compiled = System(
+            [D(x) ~ a - x, 0 ~ y - x], t;
+            bindings = [y => a], initial_conditions = [x => a]
+        )
+        prob = ODEProblem(compiled, [a => 1.0], (0.0, 0.1))
+        sol = solve(remake(prob; p = [a => 2.0]), Tsit5())
+        @test SciMLBase.successful_retcode(sol)
+        @test first(sol[x]) ≈ first(sol[y]) ≈ 2.0
+    end
+
+    @mtkcomplete sys = System([D(x) ~ a], t)
+    prob = ODEProblem(sys, [a => 1.0, x => t], (1.0, 1.1))
+    sol = solve(remake(prob; p = [a => 2.0], tspan = (2.0, 2.1)), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test first(sol[x]) == 2.0
+
+    symbolic = remake(prob; u0 = [x => a])
+    sol = solve(remake(symbolic; p = [a => 3.0]), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test first(sol[x]) == 3.0
+    numeric = remake(symbolic; u0 = [x => 4.0])
+    sol = solve(remake(numeric; p = [a => 5.0]), Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test first(sol[x]) == 4.0
+end
+
+@testset "Parameter-only remake retains the derivative of the incoming state" begin
+    @parameters a
+    @variables x(t)
+    @mtkcomplete sys = System([D(x) ~ -a * x], t; initial_conditions = [x => a])
+    prob = ODEProblem(sys, [a => 1.0], (0.0, 0.1))
+    function remade_state(z)
+        staged = remake(prob; u0 = [z], lazy_initialization = true)
+        return remake(staged; p = [a => 2.0])[x]
+    end
+    @test remade_state(3.0) == 3.0
+    @test ForwardDiff.derivative(remade_state, 3.0) == 1.0
+end
