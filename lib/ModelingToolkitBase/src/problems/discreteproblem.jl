@@ -55,6 +55,56 @@ function SciMLBase.DiscreteFunction{iip, spec}(
     return maybe_codegen_scimlfn(Val{E}, DiscreteFunction{iip, spec}, args; kwargs...)
 end
 
+function try_exact_discrete_time_conversion(::Type{T}, time) where {T}
+    try
+        converted = T(time)
+        return converted == time && convert(typeof(time), converted) == time ? converted : nothing
+    catch err
+        err isa Union{InexactError, OverflowError, MethodError} || rethrow()
+        return nothing
+    end
+end
+
+# Keep the constructor's span eligibility after SciMLBase normalizes it to a tuple.
+struct ObservedWithDiscreteTimeCheck{F}
+    observed::F
+end
+(f::ObservedWithDiscreteTimeCheck)(args...) = f.observed(args...)
+with_discrete_time_check(f) = remake(f; observed = ObservedWithDiscreteTimeCheck(f.observed))
+
+function SciMLBase.get_updated_symbolic_problem(
+        sys::System, prob::DiscreteProblem;
+        u0 = state_values(prob), p = parameter_values(prob), kwargs...
+    )
+    updated = invoke(SciMLBase.get_updated_symbolic_problem, Tuple{AbstractSystem, Any}, sys, prob; u0, p, kwargs...)
+    updated.f isa DiscreteFunction && updated.f.observed isa ObservedWithDiscreteTimeCheck || return updated
+    (haskey(kwargs, :dt) || haskey(kwargs, :tspan)) && return updated
+    original_span = updated.tspan
+    original_span isa Tuple{Integer, Integer} && first(original_span) != last(original_span) || return updated
+    dt = get(updated.kwargs, :dt, nothing)
+    dt isa Real && symbolic_type(dt) isa NotSymbolic && isfinite(dt) && !isinteger(dt) || return updated
+    if updated !== prob
+        u0, p = state_values(updated), parameter_values(updated)
+    end
+
+    span = SciMLBase.promote_tspan(u0, p, original_span, updated, kwargs)
+    eltype(span) <: Integer || return updated
+    widened_type = promote_type(eltype(span), typeof(dt))
+    isconcretetype(widened_type) || return updated
+    start = try_exact_discrete_time_conversion(widened_type, first(span))
+    stop = try_exact_discrete_time_conversion(widened_type, last(span))
+    step = try_exact_discrete_time_conversion(widened_type, dt)
+    (start === nothing || stop === nothing || step === nothing) && return updated
+    if widened_type <: AbstractFloat
+        # Fixed-step solvers jump to the endpoint when the remaining distance is within
+        # 100 ulps of the step, which would skip every tick of a step this small.
+        resolution = 100 * eps(max(abs(start), abs(stop)))
+        min(abs(step), abs(stop - start)) > resolution ||
+            throw(ArgumentError("dt = $dt cannot advance across tspan = $original_span in $widened_type"))
+    end
+    return remake(updated; tspan = (start, stop), u0, p)
+end
+
 """$(problem_docstring(SciMLBase.DiscreteProblem, DiscreteFunction, true))"""
 @fallback_iip_specialize function SciMLBase.DiscreteProblem{iip, spec}(
         sys::System, op, tspan = default_tspan(sys);
@@ -73,6 +123,13 @@ end
         t = tspan !== nothing ? tspan[1] : tspan, check_compatibility, expression,
         kwargs...
     )
+
+    dt = get(kwargs, :dt, nothing)
+    if dt isa Real && symbolic_type(dt) isa NotSymbolic &&
+            tspan isa Union{Tuple, AbstractVector} && length(tspan) == 2 &&
+            all(t -> t isa Integer, tspan)
+        f = expression == Val{true} ? Expr(:call, with_discrete_time_check, f) : with_discrete_time_check(f)
+    end
 
     if expression == Val{true}
         u0 = :(f($u0, p, tspan[1]))
