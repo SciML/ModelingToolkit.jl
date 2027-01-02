@@ -124,8 +124,7 @@ function InitializationProblem{iip, specialize}(
         )
     end
     for i in eachindex(pareqs)
-        eq = pareqs[i]
-        pareqs[i] = Symbolics.COMMON_ZERO ~ (eq.rhs - eq.lhs)
+        pareqs[i] = parameter_equation_to_residual(pareqs[i])
     end
     @reset isys.eqs = [equations(isys); pareqs]
 
@@ -609,6 +608,42 @@ function Base.showerror(io::IO, e::IncompleteInitializationError)
 end
 
 struct LinearInitializationProblem{iip} end
+
+"""
+    $(TYPEDSIGNATURES)
+
+Convert a parameter-only initialization equation to residual form `0 ~ rhs - lhs`,
+throwing a descriptive `ArgumentError` if either side is non-numeric.
+"""
+function parameter_equation_to_residual(eq::Equation)
+    lhs, rhs = eq.lhs, eq.rhs
+    is_variable_numeric(lhs) && is_variable_numeric(rhs) && return 0 ~ (rhs - lhs)
+    is_op = (iscall(rhs) && operation(rhs) isa Initial && isequal(only(arguments(rhs)), lhs)) ||
+        (iscall(lhs) && operation(lhs) isa Initial && isequal(only(arguments(lhs)), rhs))
+    sides = (lhs, rhs)
+    idx = findfirst(s -> !is_variable_numeric(s) && !SU.isconst(s) && hasname(s), sides)
+    pname = idx === nothing ? nothing : getname(sides[idx])
+    detail = if !is_op
+        "both sides of initialization equations must be numeric-valued." *
+            (pname === nothing ? "" : " Non-numeric parameter `$pname` cannot appear as an equation side.")
+    elseif is_array_equation(eq)
+        """
+        symbolic subtraction is not defined for this type. To supply the \
+        parameter in the operating point, look up the current whole-array symbol \
+        by name in `parameters(sys)` and use it as the key. Pass a complete array \
+        of the expected shape, including values for any indices you want to keep."""
+    else
+        subject = pname === nothing ? "Non-numeric parameters" : "Parameter `$pname`"
+        note = pname === nothing ? "" : " (property access such as `sys.$pname` may still return a pre-respecialize symbol)"
+        """
+        symbolic subtraction is not defined for this type. $subject cannot be \
+        supplied this way in the operating point. Remove the entry from the \
+        operating point to use the default, or look the parameter up by name in \
+        `parameters(sys)` and use that symbol as the key$note."""
+    end
+    label = pname === nothing ? "parameter equation" : "parameter `$pname` equation"
+    throw(ArgumentError(lazy"Cannot enforce non-numeric $label during initialization because $detail"))
+end
 
 function LinearInitializationProblem{iip}(
         sys::AbstractSystem, op; u0_constructor = identity, kwargs...
