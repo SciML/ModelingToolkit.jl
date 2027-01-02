@@ -6,7 +6,7 @@ using ModelingToolkitBase: t_nounits as t, D_nounits as D
 using Symbolics
 using OrdinaryDiffEq
 using SciMLBase
-using SymbolicIndexingInterface: ProblemState, getu
+using SymbolicIndexingInterface: ProblemState, getu, remake_buffer, variable_index
 using ForwardDiff
 import SymbolicUtils as SU
 
@@ -854,6 +854,190 @@ end
             check_stream_derivative(model, sys -> sys.junction.group.r.z, expected)
         end
     end
+end
+
+@testset "Issue#5218: outer stream mixing is weighted by flow" begin
+    @connector function SPort5218(; name)
+        @variables p(t) m(t) [connect = Flow] h(t) [connect = Stream]
+        System(Equation[], t, [p, m, h], []; name)
+    end
+
+    function Src5218(; name, rate, h0)
+        @named port = SPort5218()
+        @variables x(t) = h0
+        System([port.m ~ -rate, port.h ~ x, D(x) ~ 0], t; name, systems = [port])
+    end
+
+    function Recv5218(; name)
+        @named port = SPort5218()
+        @variables z(t) = 0.0
+        System(
+            [port.p ~ 1.0, port.h ~ z, D(z) ~ instream(port.h) - z], t;
+            name, systems = [port]
+        )
+    end
+
+    @named gp = SPort5218()
+    @named s1 = Src5218(rate = 1.0, h0 = 2.0)
+    @named s2 = Src5218(rate = 2.0, h0 = 8.0)
+    @named g = System([connect(gp, s1.port, s2.port)], t; systems = [gp, s1, s2])
+    @named c = Recv5218()
+    @named model = System([connect(g.gp, c.port)], t; systems = [g, c])
+    sys = mtkcompile(model)
+    prob = ODEProblem(sys, [], (0.0, 1.0))
+    @test getu(prob, sys.g.gp.h)(prob) ≈ (1 * 2 + 2 * 8) / 3
+end
+
+@testset "`tol` sets the smoothing range of stream mixing" begin
+    @connector function TolPort(; name)
+        @variables p(t) m(t) [connect = Flow] h(t) [connect = Stream]
+        System(Equation[], t, [p, m, h], []; name)
+    end
+
+    function TolSource(; name, rate, h0)
+        @named port = TolPort()
+        @variables x(t) = h0 r(t) = rate
+        System(
+            [port.m ~ -r, port.h ~ x, D(x) ~ -x, D(r) ~ -1], t; name, systems = [port]
+        )
+    end
+
+    function TolReceiver(; name)
+        @named port = TolPort()
+        @variables y(t) z(t) = 0.0
+        System(
+            [port.p ~ 1.0, port.h ~ z, y ~ instream(port.h), D(z) ~ y - z], t;
+            name, systems = [port]
+        )
+    end
+
+    function tol_models(rate1, rate2, ps = [])
+        @named gp = TolPort()
+        @named s1 = TolSource(rate = rate1, h0 = 2.0)
+        @named s2 = TolSource(rate = rate2, h0 = 8.0)
+        @named c = TolReceiver()
+        @named g = System([connect(gp, s1.port, s2.port)], t; systems = [gp, s1, s2])
+        @named outer = System([connect(g.gp, c.port)], t, [], ps; systems = [g, c])
+        @named inner = System(
+            [connect(s1.port, s2.port, c.port)], t, [], ps; systems = [s1, s2, c]
+        )
+        return outer, inner
+    end
+
+    for model in tol_models(0.01, 0.02)
+        y = complete(model; flatten = false).c.y
+        # The total flow is 0.03, so `tol = 0.06` gives the weights 0.035 and 0.04.
+        for (kwargs, expected) in (
+                ((;), 6.0), ((; tol = nothing), 6.0), ((; tol = 0.02), 6.0), ((; tol = 0.06), 5.2),
+            )
+            sys = mtkcompile(expand_connections(model; kwargs...))
+            prob = ODEProblem(sys, [], (0.0, 1.0))
+            @test getu(prob, y)(prob) ≈ expected
+        end
+    end
+
+    # The mixture stays finite when the flows stop, also without a positive `tol`.
+    for rate in (0.0, 1.0), model in tol_models(rate, rate), tol in (0, 0.0, -1.0, 0.02)
+        y = complete(model; flatten = false).c.y
+        sys = mtkcompile(expand_connections(model; tol))
+        prob = ODEProblem(sys, [], (0.0, 1.0); jac = true)
+        @test getu(prob, y)(prob) ≈ 5.0
+        @test all(isfinite, prob.f.jac(prob.u0, prob.p, 0.0))
+    end
+
+    # `tol` can also be a parameter of the model.
+    for (tol, rates, expected) in (
+            (0.0, (0.0, 0.0), 5.0), (-1.0, (0.0, 0.0), 5.0), (0.06, (0.0, 0.0), 5.0),
+            (0.0, (0.01, 0.02), 6.0), (0.06, (0.01, 0.02), 5.2),
+        )
+        @parameters τ = tol
+        for model in tol_models(rates..., [τ])
+            y = complete(model; flatten = false).c.y
+            sys = mtkcompile(expand_connections(model; tol = τ))
+            prob = ODEProblem(sys, [], (0.0, 1.0); jac = true)
+            @test getu(prob, y)(prob) ≈ expected
+            @test all(isfinite, prob.f.jac(prob.u0, prob.p, 0.0))
+        end
+    end
+
+    # The derivative with respect to a zero `tol` is finite for both signs of the seed.
+    @parameters τ = 0.0
+    for model in tol_models(0.0, 0.0, [τ])
+        z = complete(model; flatten = false).c.z
+        sys = mtkcompile(expand_connections(model; tol = τ))
+        prob = ODEProblem(sys, [], (0.0, 1.0))
+        for seed in (-1.0, 0.0, 1.0)
+            tol = ForwardDiff.Dual(0.0, seed)
+            du = similar(prob.u0, typeof(tol))
+            prob.f(du, prob.u0, remake_buffer(sys, prob.p, (τ,), (tol,)), 0.0)
+            dz = du[variable_index(sys, z)]
+            @test ForwardDiff.value(dz) ≈ 5.0
+            @test iszero(ForwardDiff.partials(dz))
+        end
+    end
+
+    # `tol` is not used without stream connectors.
+    @variables w(t) = 1.0
+    @named nostream = System([D(w) ~ -w], t)
+    @test equations(expand_connections(nostream; tol = nothing)) ==
+        equations(expand_connections(nostream))
+end
+
+@testset "Stream mixing Jacobian at a flow reversal" begin
+    @connector function RevPort(; name)
+        @variables p(t) m(t) [connect = Flow] h(t) [connect = Stream]
+        System(Equation[], t, [p, m, h], []; name)
+    end
+
+    function RevSource(; name, h0)
+        @named port = RevPort()
+        @variables r(t)
+        System([port.m ~ -r, port.h ~ h0], t; name, systems = [port])
+    end
+
+    function RevReceiver(; name)
+        @named port = RevPort()
+        @variables z(t) = 0.0
+        System(
+            [port.p ~ 1.0, port.h ~ z, D(z) ~ instream(port.h) - z], t;
+            name, systems = [port]
+        )
+    end
+
+    @named gp = RevPort()
+    @named s1 = RevSource(h0 = 2.0)
+    @named s2 = RevSource(h0 = 4.7)
+    @named s3 = RevSource(h0 = 3.0)
+    @named c = RevReceiver()
+    @variables q(t) = 0.0
+    srcs = [s1, s2, s3]
+    rates = [s1.r ~ 1.0e-4 * q, s2.r ~ -2.0e-4 * q, s3.r ~ 5.0e-5, D(q) ~ -1]
+    @named g = System(
+        [connect(gp, s1.port, s2.port, s3.port); rates], t; systems = [gp; srcs]
+    )
+    @named outer = System([connect(g.gp, c.port)], t; systems = [g, c])
+    @named inner = System(
+        [connect(s1.port, s2.port, s3.port, c.port); rates], t; systems = [srcs; c]
+    )
+    for (model, qvar) in ((outer, g.q), (inner, q))
+        sys = mtkcompile(model)
+        prob = ODEProblem(sys, [], (0.0, 1.0); jac = true)
+        J = prob.f.jac(prob.u0, prob.p, 0.0)
+        # Both one-sided slopes of the mixture at `q = 0` are -18/35.
+        @test J[variable_index(sys, c.z), variable_index(sys, qvar)] ≈ -18 / 35
+    end
+
+    # The same three streams enter through outer connectors.
+    ports = [RevPort(; name) for name in (:o1, :o2, :o3, :o4)]
+    o1, o2, o3, o4 = ports
+    @named box = System([connect(ports...)], t; systems = ports)
+    eq = only(filter(eq -> isequal(eq.lhs, o4.h), equations(expand_connections(box))))
+    vals = Dict(
+        o1.m => 1.0e-4 * q, o2.m => -2.0e-4 * q, o3.m => 5.0e-5,
+        o1.h => 2.0, o2.h => 4.7, o3.h => 3.0
+    )
+    slope = Symbolics.derivative(substitute(eq.rhs, vals), q)
+    @test Symbolics.build_function(slope, q; expression = Val(false))(0.0) ≈ -18 / 35
 end
 
 include("instream_jacobian.jl")

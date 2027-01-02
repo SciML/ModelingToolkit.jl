@@ -346,35 +346,59 @@ end
 #positivemax(m, ::Any; tol=nothing)= max(m, something(tol, 1e-8))
 #_positivemax(m, tol) = ifelse((-tol <= m) & (m <= tol), ((3 * tol - m) * (tol + m)^3)/(16 * tol^3) + tol, max(m, tol))
 const STREAM_EPS = 1.0e-4
-function _stream_alpha_cubic(si)
-    r = si / STREAM_EPS
+function _stream_alpha_cubic(si, tol)
+    r = si / tol
     return r^2 * (3 - 2 * r)
 end
 # Branch so the cubic is only evaluated inside the smoothing band; `ifelse` is eager.
-function _stream_alpha(si)
-    si > STREAM_EPS && return one(si)
-    si > 0 && return _stream_alpha_cubic(si)
+function _stream_alpha(si, tol = STREAM_EPS)
+    si > tol && return one(si)
+    si > 0 && return _stream_alpha_cubic(si, tol)
     return zero(si)
 end
-function _stream_alpha(si::SU.BasicSymbolic)
-    return ifelse(si > STREAM_EPS, 1, ifelse(si > 0, _stream_alpha_cubic(si), 0))
+function _stream_alpha(si::SU.BasicSymbolic, tol = STREAM_EPS)
+    return ifelse(si > tol, 1, ifelse(si > 0, _stream_alpha_cubic(si, tol), 0))
 end
-function _positivemax(m, si)
-    alpha = _stream_alpha(si)
-    return alpha * max(m, 0) + (1 - alpha) * STREAM_EPS
+function _positivemax(m, si, tol = STREAM_EPS)
+    alpha = _stream_alpha(si, tol)
+    return alpha * max(m, 0) + (1 - alpha) * tol
 end
-@register_symbolic _positivemax(m, tol)
+@register_symbolic _positivemax(m, si, tol)
 # The centered slope preserves the derivative of a differentiable mixture at coupled flow reversals.
 _positive_part_slope(m) = ifelse(m > 0, 1, ifelse(m >= 0, 1 // 2, 0))
+_positive_part(m) = max(m, 0)
+@register_symbolic _positive_part(m)
+Symbolics.@register_derivative _positive_part(m) 1 SU.Const{VartypeT}(_positive_part_slope(m))
+# Without a positive `tol` all mixing weights are zero when the flows stop.
+_stream_tol(tol) = _is_positive(tol) ? tol : STREAM_EPS
+_stream_tol(::Nothing) = STREAM_EPS
+_stream_tol(tol::SU.BasicSymbolic) = ifelse(_is_positive(tol), tol, STREAM_EPS)
+# `>` on dual numbers compares the partials when the values are equal.
+_is_positive(x) = x > 0
+_is_positive(x::ForwardDiff.Dual) = _is_positive(ForwardDiff.value(x))
+@register_symbolic _is_positive(x)::Bool
+function _positivemax_dsi(m, si, tol)
+    r = si / tol
+    return ifelse((si > 0) & (si < tol), 6 * r * (1 - r) / tol, 0) * (max(m, 0) - tol)
+end
 
+Symbolics.@register_derivative _positivemax(m, si, tol) 1 SU.Const{VartypeT}(
+    _stream_alpha(si, tol) * _positive_part_slope(m)
+)
+Symbolics.@register_derivative _positivemax(m, si, tol) 2 SU.Const{VartypeT}(
+    _positivemax_dsi(m, si, tol)
+)
+Symbolics.@register_derivative _positivemax(m, si, tol) 3 SU.Const{VartypeT}(
+    1 - _stream_alpha(si, tol) - si / tol * _positivemax_dsi(m, si, tol)
+)
+# Systems expanded and saved before `tol` was an argument contain the two-argument form.
+SymbolicUtils.promote_symtype(::typeof(_positivemax), ::SU.TypeT, ::SU.TypeT) = Real
 Symbolics.@register_derivative _positivemax(m, si) 1 SU.Const{VartypeT}(
     _stream_alpha(si) * _positive_part_slope(m)
 )
 Symbolics.@register_derivative _positivemax(m, si) 2 SU.Const{VartypeT}(
-    ifelse((si > 0) & (si < STREAM_EPS), 6 * si / STREAM_EPS^2 * (1 - si / STREAM_EPS), 0) *
-        (max(m, 0) - STREAM_EPS)
+    _positivemax_dsi(m, si, STREAM_EPS)
 )
-positivemax(m, ::Any; tol = nothing) = _positivemax(m, tol)
 mydiv(num, den) =
 if den == 0
     error()
@@ -1203,9 +1227,11 @@ end
 
 Given a hierarchical system with [`connect`](@ref) equations, expand the connection
 equations and return the new system. `tol` is the tolerance for handling the singularities
-in stream connection equations that happen when a flow variable approaches zero.
+in stream connection equations that happen when a flow variable approaches zero. The mixing
+is smoothed when the total flow into the connection is below `tol`. `tol` can be a number or
+a parameter of `sys`. The default of `1.0e-4` is used if its value is zero or negative.
 """
-function expand_connections(sys::AbstractSystem, ::Val{with_source_info} = Val(false); tol = 1.0e-10) where {with_source_info}
+function expand_connections(sys::AbstractSystem, ::Val{with_source_info} = Val(false); tol = STREAM_EPS) where {with_source_info}
     # turn analysis points into standard connection equations
     sys = remove_analysis_points(sys)
     # generate the connection sets
@@ -1304,12 +1330,15 @@ end
 Given connection sets of stream variables in `sys`, return the additional equations to add
 to the system and the substitutions to make to handle `instream(..)` expressions. `tol` is
 the tolerance for handling singularities in stream connection equations when the flow
-variable approaches zero.
+variable approaches zero. The mixing is smoothed when the total flow into the connection is
+below `tol`. `tol` can be a number or a parameter of `sys`. The default of `1.0e-4` is used if
+its value is zero or negative.
 """
 function expand_instream(
         csets::Vector{Vector{ConnectionVertex}}, sys::AbstractSystem;
-        tol = 1.0e-8, eqs = equations(sys)
+        tol = STREAM_EPS, eqs = equations(sys)
     )
+    isempty(csets) || (tol = _stream_tol(value(tol)))
     # collect all `instream` terms in the equations
     instream_exprs = Set{SymbolicT}()
     for eq in eqs
@@ -1419,6 +1448,7 @@ function expand_instream(
                     for outer_svar in outer_streamvars
                         push!(args, instream(outer_svar)[svar_idx])
                     end
+                    push!(args, SU.Const{VartypeT}(unwrap(tol)))
                     expr = BSImpl.Term{VartypeT}(
                         instream_rt, args;
                         type = Real, shape = SU.ShapeVecT()
@@ -1434,31 +1464,31 @@ function expand_instream(
             for q in 1:n_outer
                 empty!(add_buffer)
                 for fvar in inner_flowvars
-                    push!(add_buffer, max(-fvar, 0))
+                    push!(add_buffer, _positive_part(-fvar))
                 end
                 for (i, fvar) in enumerate(outer_flowvars)
                     i == q && continue
-                    push!(add_buffer, max(fvar, 0))
+                    push!(add_buffer, _positive_part(fvar))
                 end
                 sq = SU.add_worker(VartypeT, add_buffer)
 
                 empty!(add_buffer)
                 for (fvar, svar) in zip(inner_flowvars, inner_streamvars)
-                    push!(add_buffer, positivemax(-fvar, sq; tol) * svar)
+                    push!(add_buffer, _positivemax(-fvar, sq, tol) * svar)
                 end
                 for (i, (fvar, svar)) in enumerate(zip(outer_flowvars, outer_streamvars))
                     i == q && continue
-                    push!(add_buffer, positivemax(fvar, sq; tol) * instream(svar))
+                    push!(add_buffer, _positivemax(fvar, sq, tol) * instream(svar))
                 end
                 num = SU.add_worker(VartypeT, add_buffer)
 
                 empty!(add_buffer)
                 for fvar in inner_flowvars
-                    push!(add_buffer, positivemax(-fvar, sq; tol))
+                    push!(add_buffer, _positivemax(-fvar, sq, tol))
                 end
                 for (i, fvar) in enumerate(outer_flowvars)
                     i == q && continue
-                    push!(add_buffer, positivemax(fvar, sq; tol))
+                    push!(add_buffer, _positivemax(fvar, sq, tol))
                 end
                 den = SU.add_worker(VartypeT, add_buffer)
 
@@ -1472,9 +1502,9 @@ end
 # instream runtime
 @generated function _instream_mix(
         ::Val{inner_n}, ::Val{outer_n},
-        vars::NTuple{N, Any}
+        vars::NTuple{N, Any}, tol
     ) where {inner_n, outer_n, N}
-    #instream_rt(innerfvs..., innersvs..., outerfvs..., outersvs...)
+    #instream_rt(innerfvs..., innersvs..., outerfvs..., outersvs..., [tol])
     body = Expr(:block, :(si = num = den = zero(float(vars[1]))))
     mix = Expr(:block)
     for i in 1:(inner_n + outer_n)
@@ -1486,7 +1516,7 @@ end
             f, s = :(vars[$(inner_n + i)]), :(vars[$(inner_n + outer_n + i)])
         end
         push!(body.args, :(si += max($f, 0)))
-        push!(mix.args, :(weight = _positivemax($f, si)))
+        push!(mix.args, :(weight = _positivemax($f, si, tol)))
         push!(mix.args, :(num += weight * $s))
         push!(mix.args, :(den += weight))
     end
@@ -1499,7 +1529,8 @@ function instream_rt(
         ins::Val{inner_n}, outs::Val{outer_n},
         vars::Vararg{Any, N}
     ) where {inner_n, outer_n, N}
-    @assert N == 2 * (inner_n + outer_n)
+    n_vars = 2 * (inner_n + outer_n)
+    @assert N == n_vars || N == n_vars + 1
     if any(Base.Fix2(isa, SymbolicT), vars)
         # In case `instream_rt` goes through `scalarize`.
         return BSImpl.Term{VartypeT}(
@@ -1510,7 +1541,8 @@ function instream_rt(
 
     # inner: mj.c.m_flow
     # outer: ck.m_flow
-    return _instream_mix(ins, outs, vars)
+    tol = N == n_vars ? STREAM_EPS : vars[N]
+    return _instream_mix(ins, outs, vars, tol)
     #=
     si = sum(max(-mj.c.m_flow,0) for j in cat(1,1:i-1, i+1:N)) +
             sum(max(ck.m_flow ,0) for k  in 1:M)
@@ -1536,7 +1568,9 @@ Symbolics.@register_derivative instream_rt(args...) I _instream_derivative(
 function _instream_derivative(::Val{ni}, ::Val{no}, args, idx) where {ni, no}
     idx <= 2 && return SU.Const{VartypeT}(0)
     flow_indices = [3:(2 + ni); (3 + 2 * ni):(2 + 2 * ni + no)]
-    stream_indices = [(3 + ni):(2 + 2 * ni); (3 + 2 * ni + no):length(args)]
+    stream_indices = [(3 + ni):(2 + 2 * ni); (3 + 2 * ni + no):(2 + 2 * (ni + no))]
+    tol_idx = 3 + 2 * (ni + no)
+    tol = length(args) < tol_idx ? SU.Const{VartypeT}(STREAM_EPS) : args[tol_idx]
     si = SU.Const{VartypeT}(0)
     dsi = SU.Const{VartypeT}(0)
     for (j, fi) in enumerate(flow_indices)
@@ -1551,10 +1585,12 @@ function _instream_derivative(::Val{ni}, ::Val{no}, args, idx) where {ni, no}
     for (j, (fi, hi)) in enumerate(zip(flow_indices, stream_indices))
         orientation = j <= ni ? -1 : 1
         flow, stream = orientation * args[fi], args[hi]
-        weight = _positivemax(flow, si)
-        dweight = (Symbolics.@derivative_rule _positivemax(flow, si) 2) * dsi
+        weight = _positivemax(flow, si, tol)
+        dweight = (Symbolics.@derivative_rule _positivemax(flow, si, tol) 2) * dsi
         if fi == idx
-            dweight += orientation * (Symbolics.@derivative_rule _positivemax(flow, si) 1)
+            dweight += orientation * (Symbolics.@derivative_rule _positivemax(flow, si, tol) 1)
+        elseif idx == tol_idx
+            dweight += Symbolics.@derivative_rule _positivemax(flow, si, tol) 3
         end
         num += weight * stream
         den += weight
