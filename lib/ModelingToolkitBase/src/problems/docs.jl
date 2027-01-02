@@ -23,6 +23,9 @@ const INITIALIZEPROB_KWARGS = """
   [`MTKVerbosity`](@ref) instead; when explicitly passed, this boolean overrides those
   toggles.
 - `initialization_eqs`: Extra equations to use in the initialization problem.
+- `constant_initialization_history = false`: For a delay system, use the value at the
+  initial time for delayed state references in explicit initialization equations. This
+  applies only while building the initialization problem.
 - `fully_determined`: Override whether the initialization system is fully determined.
 - `use_scc`: Whether to use `SCCNonlinearProblem` for initialization if the system is fully
   determined.

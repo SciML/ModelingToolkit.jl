@@ -993,7 +993,11 @@ function (A::EvalAt)(x::SymbolicT)
         length(arguments(x)) !== 1 &&
             error("Variable $x has too many arguments. EvalAt can only be applied to one-argument variables.")
         SU.isconst(only(arguments(x))) && return x
-        return operation(x)(A.t)
+        evaluated = operation(x)(A.t)
+        if hasmetadata(x, VariableSource)
+            evaluated = SU.setmetadata(evaluated, VariableSource, getmetadata(x, VariableSource))
+        end
+        return evaluated
     end
 end
 

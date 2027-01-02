@@ -58,7 +58,7 @@ function InitializationProblem{iip, specialize}(
         fast_path = false, guesses = [], check_length = nothing, kwargs...
     ) where {iip, specialize}
     (;
-        verbosity, initialization_eqs, fully_determined,
+        verbosity, initialization_eqs, constant_initialization_history, fully_determined,
         check_initialization_units, allow_incomplete, algebraic_only,
         time_dependent_init, initsys_mtkcompile_kwargs, is_steadystateprob,
         u0_constructor, p_constructor, use_scc, missing_guess_value,
@@ -86,13 +86,13 @@ function InitializationProblem{iip, specialize}(
     elseif !has_u0_ics && get_initializesystem(sys) === nothing
         isys = generate_initializesystem(
             sys; initialization_eqs, check_units, op, guesses, algebraic_only,
-            fast_path
+            constant_initialization_history, fast_path
         )
         simplify_system = true
     else
         isys = generate_initializesystem(
             sys; op, initialization_eqs, check_units, time_dependent_init,
-            guesses, algebraic_only, fast_path
+            guesses, algebraic_only, constant_initialization_history, fast_path
         )
         simplify_system = true
     end
@@ -460,6 +460,7 @@ end
         verbose = nothing,
         warn_initialize_determined = nothing,
         initialization_eqs = [],
+        constant_initialization_history = false,
         fully_determined = nothing,
         check_units = true,
         allow_incomplete = false,
@@ -482,7 +483,8 @@ end
     verbose = _with_initialization_solver_verbosity(_route_problem_verbose(verbose), verbose)
     opts = SciMLProblemOptions(
         sys;
-        fn_opts, verbose, warn_initialize_determined, initialization_eqs, fully_determined,
+        fn_opts, verbose, warn_initialize_determined, initialization_eqs,
+        constant_initialization_history, fully_determined,
         check_initialization_units = check_units, allow_incomplete, algebraic_only,
         time_dependent_init, initsys_mtkcompile_kwargs, is_steadystateprob,
         u0_constructor, p_constructor, use_scc, missing_guess_value,

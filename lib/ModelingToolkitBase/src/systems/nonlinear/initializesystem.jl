@@ -18,6 +18,8 @@ only solve for solvable parameters of the system.
 - `op`: The operating point of user-specified initial conditions of variables in `sys`.
 - `initialization_eqs`: Additional initialization equations to use apart from those in
   `initialization_equations(sys)`.
+- `constant_initialization_history`: For a delay system, use each state's initial value
+  for delayed references to that state in explicit initialization equations. Defaults to `false`.
 - `guesses`: Additional guesses to use apart from those in `guesses(sys)`.
 - `default_dd_guess`: Default guess for dummy derivative variables in time-dependent
   initialization.
@@ -29,10 +31,11 @@ only solve for solvable parameters of the system.
 All other keyword arguments are forwarded to the [`System`](@ref) constructor.
 """
 function generate_initializesystem(
-        sys::AbstractSystem; time_dependent_init = is_time_dependent(sys), kwargs...
+        sys::AbstractSystem; time_dependent_init = is_time_dependent(sys),
+        constant_initialization_history = false, kwargs...
     )
     return if time_dependent_init
-        generate_initializesystem_timevarying(sys; kwargs...)
+        generate_initializesystem_timevarying(sys; constant_initialization_history, kwargs...)
     else
         generate_initializesystem_timeindependent(sys; kwargs...)
     end
@@ -59,6 +62,35 @@ function register_dd_var!(
     return ttk
 end
 
+function lower_constant_initialization_history!(eqs, sys, ir)
+    iv = get_iv(sys)::SymbolicT
+    state_calls = Dict{SymbolicT, SymbolicT}()
+    for state in unknowns(sys)
+        parent, _ = split_indexed_var(state)
+        Moshi.Match.@match parent begin
+            BSImpl.Term(; f) && if f isa SymbolicT end => (state_calls[f] = parent)
+            _ => nothing
+        end
+    end
+    delayed = Set{SymbolicT}()
+    buffer = SU.IRStructureSearchBuffer(ir, delayed)
+    is_delayed_state = let iv = iv, state_calls = state_calls
+        term -> Moshi.Match.@match term begin
+            BSImpl.Term(; f) && if f isa SymbolicT end => haskey(state_calls, f) && isdelay(term, iv)
+            _ => false
+        end
+    end
+    for eq in eqs
+        SU.search_variables!(buffer, eq; is_atomic = is_delayed_state)
+    end
+    isempty(delayed) && return
+
+    rules = Dict{SymbolicT, SymbolicT}(term => state_calls[operation(term)] for term in delayed)
+    substitute_history = SU.IRSubstituter{false}(ir, rules)
+    map!(substitute_history, eqs, eqs)
+    return
+end
+
 """
 $(TYPEDSIGNATURES)
 
@@ -72,6 +104,7 @@ function generate_initializesystem_timevarying(
         default_dd_guess = Bool(0),
         fast_path = false,
         algebraic_only = false,
+        constant_initialization_history = false,
         check_units = true,
         name = nameof(sys), kwargs...
     )
@@ -252,6 +285,7 @@ function generate_initializesystem_timevarying(
     if !algebraic_only
         initialization_eqs = [get_initialization_eqs(sys); initialization_eqs]
     end
+    first_init_eq = length(eqs_ics) + 1
     for eq in initialization_eqs
         # Lower registered derivatives, including whole arrays, before expanding what's left.
         eq = subber(der_subber(eq))
@@ -260,6 +294,9 @@ function generate_initializesystem_timevarying(
             eq = subber(der_subber(expand_derivatives(eq)))
         end
         push!(eqs_ics, eq)
+    end
+    if constant_initialization_history && is_dde(sys) && !isempty(initialization_eqs)
+        lower_constant_initialization_history!(view(eqs_ics, first_init_eq:length(eqs_ics)), _sys, ir)
     end
     # TODO
     # 8) use observed equations for guesses of observed variables if not provided
@@ -796,7 +833,8 @@ function _remake_initialization_data_impl(
         sys;
         fn_opts = SciMLFunctionOptions(), floatT, u0_constructor, p_constructor,
         verbose = _system_verbosity(sys),
-        use_scc, initialization_eqs, time_dependent_init, allow_incomplete = true,
+        use_scc, initialization_eqs, time_dependent_init,
+        constant_initialization_history = meta.constant_initialization_history, allow_incomplete = true,
         check_initialization_units = false, missing_guess_value = meta.missing_guess_value,
         circular_dependency_max_cycle_length = length(all_symbols(sys)),
     )
