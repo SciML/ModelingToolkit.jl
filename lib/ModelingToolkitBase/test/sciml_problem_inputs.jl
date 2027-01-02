@@ -11,6 +11,37 @@ using StableRNGs
 rng = StableRNG(12345)
 seed = rand(rng, 1:100)
 
+@testset "Tuple operating point with array-valued unknowns" begin
+    @variables (x(t))[1:2]
+    @parameters p[1:2]
+    @named sys = System([D(x[1]) ~ p[1] - x[1], D(x[2]) ~ p[2] - x[2]], t)
+    sys = complete(sys)
+    prob = ODEProblem(
+        sys, (x => [1.0, 2.0], p => [4.0, 5.0]), (0.0, 10.0);
+        build_initializeprob = false,
+    )
+
+    @test prob.u0 isa Vector{Float64}
+    @test prob.u0 == [1.0, 2.0]
+    du = zeros(2)
+    prob.f(du, prob.u0, prob.p, 0.0)
+    @test du == [3.0, 3.0]
+end
+
+@testset "Tuple operating point with explicit u0 constructor" begin
+    @variables z(t)
+    @parameters k
+    @named sys = System([D(z) ~ k - z], t)
+    prob = ODEProblem{false}(
+        complete(sys), (z => 2.0, k => 5.0), (0.0, 1.0);
+        build_initializeprob = false, u0_constructor = SVector,
+    )
+
+    @test prob.u0 isa SVector{1, Float64}
+    @test prob.u0 == SVector(2.0)
+    @test prob.f(prob.u0, prob.p, 0.0) == SVector(3.0)
+end
+
 ### Basic Tests ###
 
 # Prepares a models and initial conditions/parameters (of different forms) to be used as problem inputs.
