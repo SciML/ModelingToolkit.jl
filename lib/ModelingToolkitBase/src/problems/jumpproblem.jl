@@ -1,3 +1,11 @@
+const JUMPPROBLEM_OPERATING_POINT_DOCS = """
+For pure-jump systems backed by a `DiscreteProblem`, the operating point can be
+a tuple of pairs such as `(X => 15, rate => 0.5)` or a tuple of vectors of pairs
+such as `([X => 15], [rate => 0.5])`. Both forms keep differently typed values
+separate in the input. The constructor creates a mutable state
+vector. Pass `u0_eltype = Int` to use integer states.
+"""
+
 const JUMPPROBLEM_SPECIALIZATION_DOCS = """
 Unlike the other problem constructors, `JumpProblem` defaults to
 `specialize = SciMLBase.FullSpecialize`. JumpProcesses' aggregators need concrete
@@ -9,7 +17,7 @@ coupled to an ODE, and the others run much slower. Passing a specialization othe
 # `tspan` has no default here, unlike every other time-dependent problem constructor:
 # `JumpProcesses` already defines `JumpProblem(prob, jumps...)`, so a two-argument method
 # with an untyped `op` is ambiguous with it (Aqua reports 14 ambiguities).
-"""$(problem_docstring(JumpProcesses.JumpProblem, "inner SciMLFunction", true; init = false, tspan_default = false, extra_body = JUMPPROBLEM_SPECIALIZATION_DOCS))"""
+"""$(problem_docstring(JumpProcesses.JumpProblem, "inner SciMLFunction", true; init = false, tspan_default = false, extra_body = JUMPPROBLEM_OPERATING_POINT_DOCS * "\n" * JUMPPROBLEM_SPECIALIZATION_DOCS))"""
 @fallback_iip_specialize SciMLBase.FullSpecialize function JumpProcesses.JumpProblem{iip, spec}(
         sys::System, op, tspan::Union{Tuple, Nothing};
         check_compatibility = true, eval_expression = false, eval_module = @__MODULE__,
@@ -81,6 +89,12 @@ coupled to an ODE, and the others run much slower. Passing a specialization othe
             )
         end
     else
+        # A symbolic map keeps the input values without making the state a tuple.
+        if op isa Tuple{Vararg{Pair}}
+            op = anydict(op)
+        elseif op isa Tuple{Vararg{AbstractVector{<:Pair}}}
+            op = anydict(Iterators.flatten(op))
+        end
         _f, u0,
             p = process_SciMLProblem(
             EmptySciMLFunction{iip}, sys, op;

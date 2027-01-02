@@ -654,6 +654,31 @@ end
     @test eltype(sol[X]) === Int64
 end
 
+@testset "Tuple operating points for pure jumps" begin
+    @parameters rate
+    @variables X(t)
+    jump = ConstantRateJump(rate, [X ~ Pre(X) + 1])
+    @mtkcompile sys = JumpSystem([jump], t, [X], [rate])
+    tspan = (0.0, 10.0)
+    # An odd integer above Float64's exact integer range detects premature promotion.
+    x0 = Int64(2)^53 + 1
+    @testset "$label" for (label, op) in (
+            ("flat", (X => x0, rate => 2.5)),
+            ("grouped", ([X => x0], [rate => 2.5])),
+        )
+        prob = JumpProblem(sys, op, tspan; aggregator = Direct(), u0_eltype = Int64)
+        sol = solve(prob, SSAStepper(); rng = Random.Xoshiro(123))
+        @test eltype(sol[X]) === Int64
+        @test first(sol[X]) === x0
+        @test last(sol[X]) > x0
+        @test prob.ps[rate] === 2.5
+    end
+    prob = JumpProblem(sys, (X => 1.25f0, rate => 2.5f0), tspan; aggregator = Direct())
+    sol = solve(prob, SSAStepper(); rng = Random.Xoshiro(123))
+    @test first(sol[X]) === 1.25f0
+    @test_throws ArgumentError JumpProblem(sys, ([X => 1], [rate => 2.5, X => 2]), tspan)
+end
+
 @testset "`remake` keeps an integer `u0`" begin
     @parameters p d Y0
     @variables X(t) Y(t) = Y0
