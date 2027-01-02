@@ -28,6 +28,50 @@ struct ParameterBindingsGraph
     dependency_graph::SimpleDiGraph{Int}
 end
 
+"""
+    $TYPEDSIGNATURES
+
+The parameters a binding may refer to and still be stored in the parameter object: all
+parameters of `sys`, plus the bound parameters that `complete` removes from `ps`.
+"""
+function stored_binding_scope(
+        sys::AbstractSystem;
+        bgraph::ParameterBindingsGraph = get_parameter_bindings_graph(sys)
+    )
+    allps = Set{SymbolicT}(get_ps(sys))
+    for p in bgraph.bound_ps
+        push!(allps, p)
+    end
+    return allps
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Whether the binding of parameter `p` is evaluated once when a problem is built and stored
+in the parameter object, rather than substituted into generated code.
+
+This holds for non-numeric parameters - the ones that live in the `nonnumeric` portion of
+`MTKParameters` - whose binding refers only to parameters, so its value cannot change over
+the course of a solve.
+"""
+function is_stored_binding(p::SymbolicT, binds, allps::Set{SymbolicT})
+    T = symtype(p)
+    if T <: FnType
+        # Callable parameters keep the existing substitution: generated code calls the
+        # bound function object directly rather than reading it from the parameter object.
+        return false
+    end
+    (T <: Number || T <: AbstractArray{<:Number}) && return false
+    haskey(binds, p) || return false
+    val = binds[p]
+    val === COMMON_MISSING && return false
+    for v in Symbolics.get_variables(val)
+        first(split_indexed_var(v)) in allps || return false
+    end
+    return true
+end
+
 function ParameterBindingsGraph(sys::AbstractSystem)
     if !isempty(get_systems(sys))
         throw(ArgumentError("`ParameterBindingsGraph` can only be created from a flattened system."))

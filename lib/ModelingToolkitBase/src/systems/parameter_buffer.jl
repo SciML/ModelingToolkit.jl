@@ -751,6 +751,64 @@ function indp_to_system(indp)
     return indp
 end
 
+# Memo for the getters that evaluate stored bindings, so `remake` does not recompile them.
+abstract type StoredBindingGetters end
+const StoredBindingGettersT = Vector{Tuple{SymbolicT, Any}}
+
+function should_invalidate_mutable_cache_entry(
+        ::Type{StoredBindingGetters}, @nospecialize(patch::NamedTuple)
+    )
+    return haskey(patch, :bindings) || haskey(patch, :ps) ||
+        haskey(patch, :parameter_bindings_graph)
+end
+
+"""
+    $TYPEDSIGNATURES
+
+The stored bindings of `sys`, each paired with a getter that evaluates it, ordered so that
+a binding comes after the bindings it depends on.
+"""
+function stored_binding_getters(sys)
+    sys isa System || return StoredBindingGettersT()
+    cached = check_mutable_cache(sys, StoredBindingGetters, StoredBindingGettersT, nothing)
+    cached === nothing || return cached
+
+    bgraph = get_parameter_bindings_graph(sys)
+    getters = StoredBindingGettersT()
+    if bgraph isa ParameterBindingsGraph
+        binds = bindings(sys)
+        allps = stored_binding_scope(sys; bgraph)
+        # `bound_ps_order` is sorted so dependencies precede their dependents.
+        for p in bgraph.bound_ps_order
+            is_stored_binding(p, binds, allps) || continue
+            push!(getters, (p, SymbolicIndexingInterface.getp(sys, binds[p])))
+        end
+    end
+    store_to_mutable_cache!(sys, StoredBindingGetters, getters)
+    return getters
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Re-evaluate the stored bindings of `sys` in `newbuf`. Bindings the caller set explicitly,
+whose index is in `handled_idxs`, are left as given.
+"""
+function reevaluate_stored_bindings(sys, newbuf::MTKParameters, handled_idxs)
+    getters = stored_binding_getters(sys)
+    isempty(getters) && return newbuf
+    has_index_cache(sys) || return newbuf
+    ic = get_index_cache(sys)
+    ic isa IndexCache || return newbuf
+    for (p, getter) in getters
+        idx = parameter_index(ic, p)
+        idx === nothing && continue
+        idx in handled_idxs && continue
+        set_parameter!(newbuf, getter(newbuf), ParameterIndex(idx))
+    end
+    return newbuf
+end
+
 function SymbolicIndexingInterface.remake_buffer(indp, oldbuf::MTKParameters, idxs, vals)
     return _remake_buffer(indp, oldbuf, idxs, vals)
 end
@@ -874,6 +932,7 @@ function __remake_buffer(indp, oldbuf::MTKParameters, idxs, vals; validate = tru
         @reset newbuf.constant = restore_static_buffers(oldbuf.constant, newbuf.constant)
         @reset newbuf.nonnumeric = restore_static_buffers(oldbuf.nonnumeric, newbuf.nonnumeric)
     end
+    newbuf = reevaluate_stored_bindings(sys, newbuf, handled_idxs)
     return newbuf
 end
 
