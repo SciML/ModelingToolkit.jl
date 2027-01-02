@@ -530,3 +530,10 @@ end
     @test ress[1].C ≈ [8sol(0.5; idxs = x[1]);;] rtol = 1.0e-4
     @test ress[2].C ≈ [8x1;;] rtol = 1.0e-4
 end
+
+@testset "initial index type is independent of the ParameterIndex arity" begin
+    SciMLStructures = ModelingToolkit.SciMLStructures
+    ParameterIndex = ModelingToolkit.ParameterIndex
+    @test isconcretetype(ModelingToolkit.InitialIndexT)
+    @test ModelingToolkit.InitialIndexT === typeof(ParameterIndex(SciMLStructures.Initials(), 1))
+end
