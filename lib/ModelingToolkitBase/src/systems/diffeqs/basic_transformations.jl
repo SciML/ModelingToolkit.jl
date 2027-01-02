@@ -99,16 +99,15 @@ function change_of_variables(
     )
     t = iv
 
-    old_vars = first.(backward_subs)
-    new_vars = last.(forward_subs)
-
     # use: f = Y(t, X)
-    # use: dY = (∂f/∂t + μ∂f/∂x + (1/2)*σ^2*∂2f/∂x2)dt + σ∂f/∂xdW
+    # use: dY = (∂f/∂t + ∑_i μ_i ∂f/∂x_i + (1/2) ∑_{i,j} (∑_k σ_{ik} σ_{jk}) ∂²f/∂x_i∂x_j)dt
+    #           + ∑_k (∑_i σ_{ik} ∂f/∂x_i) dW_k
     old_eqs = equations(sys)
     neqs = get_noise_eqs(sys)
     brownvars = brownians(sys)
 
     if neqs === nothing && length(brownvars) === 0
+        isSDE = false
         neqs = ones(1, length(old_eqs))
     elseif neqs !== nothing
         isSDE = true
@@ -119,7 +118,8 @@ function change_of_variables(
         end
     else
         isSDE = true
-        neqs = Vector{Any}[]
+        drift_eqs = Vector{Equation}(undef, length(old_eqs))
+        neqs = Vector{Vector{Any}}(undef, length(old_eqs))
         for (i, eq) in enumerate(old_eqs)
             neq = Any[]
             right = eq.rhs
@@ -128,30 +128,66 @@ function change_of_variables(
                 right = lin_exp[2]
                 push!(neq, lin_exp[1])
             end
-            push!(neqs, neq)
-            old_eqs[i] = eq.lhs ~ right
+            neqs[i] = neq
+            drift_eqs[i] = eq.lhs ~ right
         end
+        old_eqs = drift_eqs
     end
 
     # df/dt = ∂f/∂x dx/dt + ∂f/∂t
     dfdt = Symbolics.derivative(first.(forward_subs), t)
-    ∂f∂x = [
-        Symbolics.derivative(first(f_sub), old_var)
-            for (f_sub, old_var) in zip(forward_subs, old_vars)
-    ]
-    ∂2f∂x2 = Symbolics.derivative.(∂f∂x, old_vars)
     new_eqs = Equation[]
 
-    for (new_var, ex, first, second) in zip(new_vars, dfdt, ∂f∂x, ∂2f∂x2)
-        for (eqs, neq) in zip(old_eqs, neqs)
-            if SU.query(isequal(value(eqs.lhs)), value(ex))
-                ex = substitute(ex, eqs.lhs => eqs.rhs)
-                if isSDE
-                    for (noise, B) in zip(neq, brownvars)
-                        ex = ex + 1 / 2 * noise^2 * second + noise * first * B
+    for (f_sub, ex) in zip(forward_subs, dfdt)
+        f, new_var = f_sub
+        active = Tuple{Int, SymbolicT}[]
+        for (i, eq) in enumerate(old_eqs)
+            eq_lhs = value(eq.lhs)
+            if SU.query(isequal(eq_lhs), value(ex))
+                ex = substitute(ex, eq.lhs => eq.rhs)
+                if isSDE && iscall(eq_lhs)
+                    op = operation(eq_lhs)
+                    if op isa Differential && op.order == 1 && isequal(op.x, value(t))
+                        push!(active, (i, only(arguments(eq_lhs))))
                     end
                 end
             end
+        end
+        if isSDE && !isempty(active)
+            f_u = value(f)
+            ex_u = value(ex)
+            terms = SymbolicT[ex_u isa SymbolicT ? ex_u : SConst(ex_u)]
+            first_derivs = [Symbolics.derivative(f_u, v) for (_, v) in active]
+            for (a, (i, v_i)) in enumerate(active)
+                d1 = first_derivs[a]
+                _iszero(d1) && continue
+                neq_i = neqs[i]
+                for (noise, B) in zip(neq_i, brownvars)
+                    _iszero(noise) && continue
+                    term = noise * d1 * B
+                    push!(terms, term isa SymbolicT ? term : SConst(term))
+                end
+                d2 = Symbolics.derivative(d1, v_i)
+                if !_iszero(d2)
+                    for noise in neq_i
+                        _iszero(noise) && continue
+                        term = (1 / 2) * noise^2 * d2
+                        push!(terms, term isa SymbolicT ? term : SConst(term))
+                    end
+                end
+                # Off-diagonal Itô terms: (1/2) * 2 * (∂²f/∂x_i∂x_j) * ∑_k σ_{ik} σ_{jk}.
+                for b in (a + 1):length(active)
+                    j, v_j = active[b]
+                    d2_ij = Symbolics.derivative(d1, v_j)
+                    _iszero(d2_ij) && continue
+                    for (noise_i, noise_j) in zip(neq_i, neqs[j])
+                        (_iszero(noise_i) || _iszero(noise_j)) && continue
+                        term = noise_i * noise_j * d2_ij
+                        push!(terms, term isa SymbolicT ? term : SConst(term))
+                    end
+                end
+            end
+            ex = SU.add_worker(VartypeT, terms)
         end
         ex = substitute(ex, Dict(forward_subs))
         ex = substitute(ex, Dict(backward_subs))
@@ -522,8 +558,8 @@ function change_independent_variable(
     if add_old_diff
         eqs = [eqs; Differential(iv2)(iv1_of_iv2) ~ 1 / div2_of_iv2] # e.g. dt(u)/du ~ 1 / uˍt(u) (https://en.wikipedia.org/wiki/Inverse_function_rule)
     end
-    @set! sys.eqs = [get_eqs(sys); eqs] # add extra equations we derived
-    @set! sys.unknowns = [get_unknowns(sys); [iv1, div2_of_iv1]] # add new variables, will be transformed to e.g. t(u) and uˍt(u)
+    @reset sys.eqs = [get_eqs(sys); eqs] # add extra equations we derived
+    @reset sys.unknowns = [get_unknowns(sys); [iv1, div2_of_iv1]] # add new variables, will be transformed to e.g. t(u) and uˍt(u)
 
     # A utility function that returns whether var (e.g. f(t)) is a function of iv (e.g. t)
     function is_function_of(var, iv)
@@ -793,14 +829,14 @@ function Girsanov_transform(sys::System, u; θ0 = 1.0)
     unknown_vars = [dvs; θ]
 
     # return modified SDE System
-    @set! sys.eqs = deqs
-    @set! sys.noise_eqs = unwrap.(noiseeqs)
-    @set! sys.unknowns = unknown_vars
+    @reset sys.eqs = deqs
+    @reset sys.noise_eqs = unwrap.(noiseeqs)
+    @reset sys.unknowns = unknown_vars
     get_initial_conditions(sys)[θ] = θ0
     obs = observed(sys)
-    @set! sys.observed = [weight ~ θ / θ0; obs]
+    @reset sys.observed = [weight ~ θ / θ0; obs]
     if get_parent(sys) !== nothing
-        @set! sys.parent.unknowns = [get_unknowns(get_parent(sys)); [θ, weight]]
+        @reset sys.parent.unknowns = [get_unknowns(get_parent(sys)); [θ, weight]]
     end
     return sys
 end
@@ -838,9 +874,9 @@ function add_accumulations(sys::System, vars::Vector{<:Pair})
         error("$ints already exist in the system!")
     end
     D = Differential(get_iv(sys))
-    @set! sys.eqs = [eqs; Equation[D(a) ~ v[2] for (a, v) in zip(avars, vars)]]
-    @set! sys.unknowns = [get_unknowns(sys); avars]
-    @set! sys.initial_conditions = merge(get_initial_conditions(sys), Dict(a => 0.0 for a in avars))
+    @reset sys.eqs = [eqs; Equation[D(a) ~ v[2] for (a, v) in zip(avars, vars)]]
+    @reset sys.unknowns = [get_unknowns(sys); avars]
+    @reset sys.initial_conditions = merge(get_initial_conditions(sys), Dict(a => 0.0 for a in avars))
     return sys
 end
 
@@ -905,9 +941,9 @@ function noise_to_brownians(sys::System; names::Union{Symbol, Vector{Symbol}} = 
         push!(eqs, eq.lhs ~ eq.rhs + term)
     end
 
-    @set! sys.eqs = eqs
-    @set! sys.brownians = brownvars
-    @set! sys.noise_eqs = nothing
+    @reset sys.eqs = eqs
+    @reset sys.brownians = brownvars
+    @reset sys.noise_eqs = nothing
 
     return sys
 end
@@ -976,18 +1012,18 @@ function convert_system_indepvar(sys::System, t; name = nameof(sys))
     end
     cstrs = map(sub, get_constraints(sys))
     costs = Vector{Union{Real, BasicSymbolic}}(map(sub, get_costs(sys)))
-    @set! sys.eqs = neweqs
-    @set! sys.iv = t
-    @set! sys.unknowns = newsts
-    @set! sys.bindings = binds
-    @set! sys.initial_conditions = ics
-    @set! sys.name = name
-    @set! sys.noise_eqs = neqs
-    @set! sys.constraints = cstrs
-    @set! sys.costs = costs
+    @reset sys.eqs = neweqs
+    @reset sys.iv = t
+    @reset sys.unknowns = newsts
+    @reset sys.bindings = binds
+    @reset sys.initial_conditions = ics
+    @reset sys.name = name
+    @reset sys.noise_eqs = neqs
+    @reset sys.constraints = cstrs
+    @reset sys.costs = costs
 
     var_to_name = Dict(k => get(varmap, v, v) for (k, v) in get_var_to_name(sys))
-    @set! sys.var_to_name = var_to_name
+    @reset sys.var_to_name = var_to_name
     return sys
 end
 
@@ -1039,7 +1075,7 @@ function respecialize(sys::AbstractSystem, mapping; all = false)
     end
 
     new_ps = copy(get_ps(sys))
-    @set! sys.ps = new_ps
+    @reset sys.ps = new_ps
 
     extras = Union{SymbolicT, Pair}[]
     if all
@@ -1057,7 +1093,7 @@ function respecialize(sys::AbstractSystem, mapping; all = false)
     ps_to_specialize = Iterators.flatten((extras, mapping))
 
     defs = copy(initial_conditions(sys))
-    @set! sys.initial_conditions = defs
+    @reset sys.initial_conditions = defs
     final_defs = copy(defs)
     evaluate_varmap!(final_defs, Iterators.map(x -> x isa Pair ? x[1] : x, ps_to_specialize))
 
@@ -1108,6 +1144,7 @@ function respecialize(sys::AbstractSystem, mapping; all = false)
         else
             new_p = SSym(getname(k); type = T, shape = SU.shape(v))
         end
+        new_p = toparam(new_p)
 
         get_ps(sys)[idx] = new_p
         initial_conditions(sys)[new_p] = v
@@ -1115,39 +1152,47 @@ function respecialize(sys::AbstractSystem, mapping; all = false)
     end
 
     substituter = Base.Fix2(substitute, subrules)
-    @set! sys.eqs = map(substituter, get_eqs(sys))
-    @set! sys.observed = map(substituter, get_observed(sys))
-    @set! sys.initialization_eqs = map(substituter, get_initialization_eqs(sys))
+    @reset sys.eqs = map(substituter, get_eqs(sys))
+    @reset sys.observed = map(substituter, get_observed(sys))
+    @reset sys.initialization_eqs = map(substituter, get_initialization_eqs(sys))
     if get_noise_eqs(sys) !== nothing
-        @set! sys.noise_eqs = map(substituter, get_noise_eqs(sys))
+        @reset sys.noise_eqs = map(substituter, get_noise_eqs(sys))
     end
-    @set! sys.assertions = Dict([substituter(k) => v for (k, v) in assertions(sys)])
-    @set! sys.bindings = Dict([substituter(k) => substituter(v) for (k, v) in bindings(sys)])
-    @set! sys.initial_conditions = Dict([substituter(k) => substituter(v) for (k, v) in initial_conditions(sys)])
-    @set! sys.guesses = Dict([k => substituter(v) for (k, v) in guesses(sys)])
-    @set! sys.continuous_events = map(get_continuous_events(sys)) do cev
-        SymbolicContinuousCallback(
-            map(substituter, cev.conditions), substituter(cev.affect),
-            substituter(cev.affect_neg), substituter(cev.initialize),
-            substituter(cev.finalize), cev.rootfind,
-            cev.reinitializealg, cev.zero_crossing_id
+    @reset sys.assertions = Dict([substituter(k) => v for (k, v) in assertions(sys)])
+    @reset sys.bindings = Dict([substituter(k) => substituter(v) for (k, v) in bindings(sys)])
+    @reset sys.initial_conditions = Dict([substituter(k) => substituter(v) for (k, v) in initial_conditions(sys)])
+    @reset sys.guesses = Dict([k => substituter(v) for (k, v) in guesses(sys)])
+    ps = Set(get_ps(sys))
+    event_substituter = SU.Substituter{false}(subrules, !in(ps))
+    @reset sys.continuous_events = map(get_continuous_events(sys)) do cev
+        affect = event_substituter(cev.affect)
+        setproperties(
+            cev, (;
+                conditions = map(event_substituter, cev.conditions), affect,
+                affect_neg = cev.affect_neg === cev.affect ? affect : event_substituter(cev.affect_neg),
+                initialize = event_substituter(cev.initialize), finalize = event_substituter(cev.finalize),
+            )
         )
     end
-    @set! sys.discrete_events = map(get_discrete_events(sys)) do dev
-        SymbolicDiscreteCallback(
-            map(substituter, dev.conditions), substituter(dev.affect),
-            substituter(dev.initialize), substituter(dev.finalize), dev.reinitializealg
+    @reset sys.discrete_events = map(get_discrete_events(sys)) do dev
+        setproperties(
+            dev, (;
+                conditions = is_timed_condition(dev.conditions) ? dev.conditions :
+                    event_substituter(dev.conditions),
+                affect = event_substituter(dev.affect),
+                initialize = event_substituter(dev.initialize), finalize = event_substituter(dev.finalize),
+            )
         )
     end
     if get_schedule(sys) !== nothing
         sched = get_schedule(sys)
-        @set! sys.schedule = Schedule(
+        @reset sys.schedule = Schedule(
             sched.var_sccs, AnyDict(k => substituter(v) for (k, v) in sched.dummy_sub)
         )
     end
-    @set! sys.constraints = map(substituter, get_constraints(sys))
-    @set! sys.tstops = map(substituter, get_tstops(sys))
-    @set! sys.costs = Vector{Union{Real, BasicSymbolic}}(map(substituter, get_costs(sys)))
+    @reset sys.constraints = map(substituter, get_constraints(sys))
+    @reset sys.tstops = map(substituter, get_tstops(sys))
+    @reset sys.costs = Vector{Union{Real, BasicSymbolic}}(map(substituter, get_costs(sys)))
     sys = complete(sys; split = is_split(sys))
     return sys
 end
@@ -1226,7 +1271,7 @@ function add_diffcache(sys::AbstractSystem, len::Int)
 
     ps = copy(get_ps(sys))
     push!(ps, param)
-    @set! sys.ps = ps
+    @reset sys.ps = ps
     return sys, param
 end
 
@@ -1263,7 +1308,7 @@ function add_misc_parameter(sys::AbstractSystem, type::SU.TypeT, szs::UnitRange{
     sys = SU.setmetadata(sys, MiscParameterCnt, misc_param_count)
     ps = copy(get_ps(sys))
     push!(ps, param)
-    @set! sys.ps = ps
+    @reset sys.ps = ps
     return sys, param
 end
 
@@ -1351,5 +1396,5 @@ function discover_maybe_zeros(sys::System)
         end
     end
 
-    return @set! sys.maybe_zeros = mbzs
+    return @reset sys.maybe_zeros = mbzs
 end

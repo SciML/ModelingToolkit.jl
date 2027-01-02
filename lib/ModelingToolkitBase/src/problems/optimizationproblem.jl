@@ -415,7 +415,7 @@ function system_with_cost_weights(sys::System, weights)
             )
         )
     end
-    @set! sys.consolidate = weighted_consolidate(weights)
+    @reset sys.consolidate = weighted_consolidate(weights)
     return sys
 end
 
@@ -483,8 +483,8 @@ function _constraints_to_penalties(sys::System, weights)
         push!(penalties, value(pen))
         _weight_parameters!(new_ps, sys, w)
     end
-    @set! sys.costs = [get_costs(sys); penalties]
-    @set! sys.constraints = Union{Equation, Inequality}[]
+    @reset sys.costs = [get_costs(sys); penalties]
+    @reset sys.constraints = Union{Equation, Inequality}[]
 
     subsystems = get_systems(sys)
     if !isempty(subsystems)
@@ -499,16 +499,16 @@ function _constraints_to_penalties(sys::System, weights)
             end
             push!(newsystems, _constraints_to_penalties(ssys, subweights))
         end
-        @set! sys.systems = newsystems
+        @reset sys.systems = newsystems
     end
 
     if !isempty(new_ps)
-        @set! sys.ps = [get_ps(sys); new_ps]
+        @reset sys.ps = [get_ps(sys); new_ps]
         if has_index_cache(sys) && get_index_cache(sys) !== nothing
             # the `IndexCache` constructor reads `is_parameter` and family, so it must be
             # cleared before rebuilding to avoid seeing the stale cache.
-            @set! sys.index_cache = nothing
-            @set! sys.index_cache = IndexCache(sys)
+            @reset sys.index_cache = nothing
+            @reset sys.index_cache = IndexCache(sys)
         end
     end
     return sys
