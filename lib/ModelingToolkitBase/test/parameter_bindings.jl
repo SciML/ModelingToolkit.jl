@@ -12,6 +12,15 @@ using NonlinearSolve
 import DiffEqNoiseProcess
 import SymbolicUtils as SU
 
+function _indexed_binding_allocation(n)
+    @parameters p[1:n]
+    pairs = [p[i] => Float64(i) for i in 1:n]
+    ModelingToolkitBase.bindingsdict(pairs)
+    first = @allocated ModelingToolkitBase.bindingsdict(pairs)
+    second = @allocated ModelingToolkitBase.bindingsdict(pairs)
+    return min(first, second)
+end
+
 @testset "ODESystem with callbacks" begin
     @discretes p1(t) = 1.0
     @parameters p2 = 2p1
@@ -345,6 +354,93 @@ end
     @test any(isequal(p), ModelingToolkitBase.get_ps(sys))
     sys = mtkcompile(sys)
     @test length(ModelingToolkitBase.bound_parameters(sys)) == 2
+end
+
+@testset "Bindings keyed on elements of an array parameter (#5210)" begin
+    @parameters p[1:2] q
+    @variables x(t) = 1.0
+    eqs = [D(x) ~ -p[1] * x + p[2]]
+    @named ref = System(eqs, t; bindings = [p => [1.0, 2.0]])
+    ref_binding = ModelingToolkitBase.bindings(ref)[p]
+
+    @testset "$desc" for (desc, bnds) in [
+            ("element-wise", [p[1] => 1.0, p[2] => 2.0]),
+            ("slice", [p[1:2] => [1.0, 2.0]]),
+            ("dict", Dict(p[1] => 1.0, p[2] => 2.0)),
+        ]
+        @named sys = System(eqs, t; bindings = bnds)
+        @test isequal(ModelingToolkitBase.bindings(sys)[p], ref_binding)
+        @test !any(k -> isequal(k, p[1]) || isequal(k, p[2]), keys(ModelingToolkitBase.bindings(sys)))
+        sys = mtkcompile(sys)
+        prob = ODEProblem(sys, [], (0.0, 1.0))
+        @test prob.ps[p] == [1.0, 2.0]
+    end
+
+    @testset "Symbolic values" begin
+        @named sys = System(eqs, t, [x], [p, q]; bindings = [p[1] => 2q, p[2] => q], initial_conditions = [q => 3.0])
+        sys = mtkcompile(sys)
+        prob = ODEProblem(sys, [], (0.0, 1.0))
+        @test prob.ps[p] == [6.0, 3.0]
+    end
+
+    @test_throws ModelingToolkitBase.PartialArrayBindingError System(eqs, t; bindings = [p[1] => 1.0], name = :sys)
+    @test_throws ModelingToolkitBase.ConflictingArrayBindingError System(eqs, t; bindings = [p => [1.0, 2.0], p[1] => 1.0], name = :sys)
+    @test_throws ModelingToolkitBase.ConflictingArrayBindingError System(eqs, t; bindings = [p[1] => 1.0, p => [1.0, 2.0]], name = :sys)
+
+    @testset "Mixed elements and slices" begin
+        @parameters r[1:4]
+        @named sys = System(Equation[], t, [], [r]; bindings = [r[1] => 1.0, r[2:3] => [2.0, 3.0], r[4] => 4.0])
+        @named ref = System(Equation[], t, [], [r]; bindings = [r => [1.0, 2.0, 3.0, 4.0]])
+        @test isequal(ModelingToolkitBase.bindings(sys)[r], ModelingToolkitBase.bindings(ref)[r])
+        @test_throws DimensionMismatch System(
+            Equation[], t, [], [r]; bindings = [r[1:2] => [1.0 2.0], r[3:4] => [3.0, 4.0]],
+            name = :shape,
+        )
+    end
+
+    @testset "Overlapping writes must agree" begin
+        for bindings in (
+                [p[1:2] => [1.0, 2.0], p[2] => 9.0],
+                [p[2] => 9.0, p[1:2] => [1.0, 2.0]],
+                Dict(p[1:2] => [1.0, 2.0], p[2] => 9.0),
+                Any[p[1] => 1.0, p[1] => 2.0],
+            )
+            @test_throws ModelingToolkitBase.ConflictingArrayBindingError System(
+                eqs, t; bindings, name = :conflict
+            )
+        end
+        @named sys = System(eqs, t; bindings = [p[1:2] => [1.0, 2.0], p[2] => 2.0])
+        @test isequal(ModelingToolkitBase.bindings(sys)[p], ref_binding)
+    end
+
+    @testset "Declared axes and empty arrays" begin
+        @parameters off[0:2] empty_p[1:0]
+        @variables z(t) = 2.0
+        offset_eqs = [D(z) ~ -off[0] * z + off[1] + off[2]]
+        for bindings in (
+                [off[0] => 1.0, off[1] => 2.0, off[2] => 3.0],
+                [off[0:1] => [1.0, 2.0], off[2] => 3.0],
+            )
+            sys = mtkcompile(System(offset_eqs, t; bindings, name = :offset))
+            prob = ODEProblem(sys, [], (0.0, 1.0))
+            @test prob.ps[off] == [1.0, 2.0, 3.0]
+            @test prob.ps[off[0]] == 1.0
+        end
+        @named whole_empty = System(Equation[], t, [], [empty_p]; bindings = [empty_p => Float64[]])
+        @named sliced_empty = System(
+            Equation[], t, [], [empty_p]; bindings = [empty_p[1:0] => Float64[]]
+        )
+        @test isequal(
+            ModelingToolkitBase.bindings(sliced_empty)[empty_p],
+            ModelingToolkitBase.bindings(whole_empty)[empty_p],
+        )
+    end
+
+    @testset "Element-wise allocation scales linearly" begin
+        small = _indexed_binding_allocation(512)
+        large = _indexed_binding_allocation(1024)
+        @test large < 3small
+    end
 end
 
 @testset "Issue#5553: `discover_maybe_zeros` finds bound parameters of completed systems" begin

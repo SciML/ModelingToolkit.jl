@@ -486,6 +486,136 @@ function defsdict(x::Union{AbstractDict, AbstractArray{<:Pair}})
     return result
 end
 
+"""
+    $(TYPEDSIGNATURES)
+
+Like [`defsdict`](@ref), but for user-provided `bindings`, which may also be keyed on
+elements or slices of a symbolic array (`p[1] => 1.0`, `p[1:2] => [1.0, 2.0]`). Such keys
+are folded into a binding for the whole array. Every element of the array must then be
+bound, and an array cannot be bound both as a whole and element-wise. Overlapping element
+or slice bindings must agree.
+"""
+bindingsdict(x::SymmapT) = x
+function bindingsdict(x::Union{AbstractDict, AbstractArray})
+    result = SymmapT()
+    whole_keys = Set{SymbolicT}()
+    indexed_roots = OrderedSet{SymbolicT}()
+    indexed_keys = Dict{SymbolicT, SymbolicT}()
+    buffers = Dict{SymbolicT, Array{SymbolicT}}()
+    assigned = Dict{SymbolicT, BitArray}()
+    for (k, v) in x
+        k = unwrap(k)
+        root, kind = split_composite_var(k)
+        if kind === COMPOSITE_ARRAY
+            root in whole_keys && throw(ConflictingArrayBindingError(root, k))
+            if !haskey(buffers, root)
+                push!(indexed_roots, root)
+                indexed_keys[root] = k
+                buffers[root] = fill(COMMON_NOTHING, size(root))
+                assigned[root] = falses(size(root))
+                result[root] = COMMON_NOTHING
+            end
+            buffer = buffers[root]
+            indices = _binding_indices(root, k)
+            value = SU.Const{VartypeT}(v)
+            if ndims(k) == 0
+                if assigned[root][indices...] && !isequal(buffer[indices...], value)
+                    throw(ConflictingArrayBindingError(root, k))
+                end
+                buffer[indices...] = value
+                assigned[root][indices...] = true
+            else
+                kshape = SU.shape(k)
+                vshape = SU.shape(v)
+                if SU.is_array_shape(kshape) && SU.is_array_shape(vshape) &&
+                        Tuple(length.(kshape)) != Tuple(length.(vshape))
+                    throw(DimensionMismatch("Binding for $k has size $(Tuple(length.(vshape))), expected $(Tuple(length.(kshape)))"))
+                end
+                values = collect(value)
+                selected = view(buffer, indices...)
+                selected_assigned = view(assigned[root], indices...)
+                for (i, v) in zip(eachindex(selected), values)
+                    if selected_assigned[i] && !isequal(selected[i], v)
+                        throw(ConflictingArrayBindingError(root, k))
+                    end
+                end
+                buffer[indices...] = values
+                assigned[root][indices...] .= true
+            end
+        else
+            validate_given_atomic_array_key(k)
+            if haskey(indexed_keys, k)
+                throw(ConflictingArrayBindingError(k, indexed_keys[k]))
+            end
+            push!(whole_keys, k)
+            result[k] = SU.Const{VartypeT}(v)
+        end
+    end
+    for root in indexed_roots
+        buffer = buffers[root]
+        unbound = SymbolicT[]
+        for (idx, elval) in zip(SU.stable_eachindex(root), vec(buffer))
+            elval === COMMON_NOTHING && push!(unbound, root[idx])
+        end
+        isempty(unbound) || throw(PartialArrayBindingError(root, unbound))
+        value = if all(SU.isconst, buffer)
+            unwrap_const.(buffer)
+        else
+            buffer
+        end
+        axes(root) == axes(value) || (value = OffsetArray(value, axes(root)))
+        result[root] = BSImpl.Const{VartypeT}(value)
+    end
+    return result
+end
+
+_binding_index(index::Colon, axis) = index
+_binding_index(index::Integer, axis) = index - first(axis) + 1
+function _binding_index(index::AbstractRange, axis)
+    return (first(index) - first(axis) + 1):(last(index) - first(axis) + 1)
+end
+_binding_index(index::AbstractArray, axis) = index .- first(axis) .+ 1
+_binding_index(index, axis) = index
+
+function _binding_indices(root::SymbolicT, k::SymbolicT)
+    root_axes = axes(root)
+    if ndims(k) == 0
+        idx = get_stable_index(k)
+        return ntuple(d -> _binding_index(idx.idxs[d], root_axes[d]), length(idx.idxs))
+    end
+    indices = unwrap_const.(arguments(k)[2:end])
+    return map(_binding_index, indices, root_axes)
+end
+
+struct ConflictingArrayBindingError <: Exception
+    root::SymbolicT
+    k::SymbolicT
+end
+
+function Base.showerror(io::IO, err::ConflictingArrayBindingError)
+    print(io, "Symbolic array ", err.root, " was given conflicting bindings (via ", err.k, "). ")
+    return print(
+        io,
+        "Provide either a single binding for the whole array or bindings for its elements, ",
+        "and make overlapping element or slice bindings agree."
+    )
+end
+
+struct PartialArrayBindingError <: Exception
+    root::SymbolicT
+    unbound::Vector{SymbolicT}
+end
+
+function Base.showerror(io::IO, err::PartialArrayBindingError)
+    return print(
+        io, """
+        Elements of symbolic array $(err.root) were given bindings, but not all of them. \
+        Bindings are stored for the whole array, so every element must be bound. Missing \
+        bindings for: $(join(err.unbound, ", ")).
+        """
+    )
+end
+
 as_atomicmap(::Type{T}, x::AtomicMapT{T}) where {T} = x
 function as_atomicmap(::Type{T}, x::Union{AbstractDict, AbstractArray{<:Pair}}) where {T}
     result = AtomicMapT{T}()
@@ -528,6 +658,9 @@ instead.
   evaluated-at forms of a variable (such as `x(t - 1)` or `x(0)`) rather than functions of
   `iv` itself are filtered out.
 - `ps`: The parameters of the system.
+- `bindings`: Values for parameters and other variables. Bindings may use elements or
+  slices of a symbolic array. Together they must bind every element, and you must give
+  either a whole-array binding or indexed bindings for each array.
 - `brownians`: The brownian variables appearing in `eqs`, for systems written in brownian
   form. Defaults to no brownian variables.
 
@@ -641,7 +774,7 @@ function System(
     end
     var_to_name = Dict{Symbol, SymbolicT}()
 
-    bindings = defsdict(bindings)
+    bindings = bindingsdict(bindings)
     initial_conditions = defsdict(initial_conditions)
     guesses = defsdict(guesses)
     all_dvs = as_atomic_array_set(dvs)
