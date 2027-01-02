@@ -146,8 +146,6 @@ function subset_system(
     return subsys
 end
 
-const BlockIdxsT = typeof(BlockVector{Int}(undef_blocks, Int[]))
-
 struct SCCDecomposition
     subsystems::Vector{System}
     var_sccs::Vector{Vector{Int}}
