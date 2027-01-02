@@ -1050,7 +1050,9 @@ function parse_extend!(exprs, ext, dict, mod, body, kwargs)
                 vars = Expr(:tuple)
                 append!(vars.args, names(model))
                 implicit_arglist = Expr(:tuple)
-                append!(implicit_arglist.args, _arguments(model))
+                # Inherited components can be unpacked without being constructor keywords.
+                model_kwargs = get(model.structure, :kwargs, EMPTY_DICT)
+                append!(implicit_arglist.args, intersect(_arguments(model), keys(model_kwargs)))
                 append!(
                     implicit_arglist.args,
                     keys(get(model.structure, :structural_parameters, EMPTY_DICT))
